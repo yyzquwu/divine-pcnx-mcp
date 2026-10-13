@@ -1,0 +1,202 @@
+import http from 'node:http';
+import { randomBytes, randomUUID, timingSafeEqual, createHash } from 'node:crypto';
+import { readFile, writeFile, stat } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+import { Runner, ReportError, validate, provider, programs } from './report.mjs';
+import { Vault } from './vault.mjs';
+import { publicReports } from './catalog.mjs';
+import { Store } from './store.mjs';
+import { Queue } from './queue.mjs';
+import { inquire, dates } from './inquiry.mjs';
+import {documents,validateDocuments} from './documents.mjs';
+import {readDocuments} from './document-store.mjs';
+
+const root = path.dirname(fileURLToPath(import.meta.url));
+export async function createServer({ port = 4127, stateDir = path.resolve(root, '../../work/pcnx-runner'), downloads = path.join(root, 'downloads'), runner, inquiry, token = randomBytes(32).toString('hex') } = {}) {
+  runner ||= new Runner(downloads);
+  const privateDir = path.join(stateDir, 'private');
+  await new Vault(privateDir).secure();
+  const store = new Store(path.join(privateDir, 'reports.sqlite'));
+  const runInquiry = inquiry || (async (f,id) => {
+    const dir=path.join(privateDir,'inquiries',id),r=await inquire({PATID:f.patid,month:f.month},undefined,dir);
+    if (r.error?.includes('sign-in')) throw new ReportError('SIGN_IN_REQUIRED','PCNX sign-in is required.',409);
+    if (!r.request_scope_verified || !r.identity_verified || !['Active Medicaid','Inactive Medicaid'].includes(r.coverage)) throw new ReportError('INQUIRY_REVIEW_REQUIRED','Historical inquiry could not be verified. Private evidence is retained; no count or chart change was made.',422);
+    const file=path.join(dir,`${f.month}_${f.patid}.json`);
+    return {patid:f.patid,month:f.month,coverage:r.coverage,other_payer:r.other_payer,county_code:r.county_code,aid_code:r.aid_code,agency_episode_covers_month_end:r.agency_episode_covers_month_end,request_scope_verified:true,identity_verified:true,posted:false,source_file:file,sha256:createHash('sha256').update(await readFile(file)).digest('hex'),completed_at:r.completed_at};
+  });
+  const queue = new Queue(store, runner, downloads, runInquiry);
+  queue.documents=(v,id,update)=>documents(runner,v,id,path.join(privateDir,'documents'),update,store);
+  let connecting = false, app;
+  const readBody = async req => {
+    if (!(req.headers['content-type'] || '').startsWith('application/json')) throw new ReportError('INVALID_REQUEST', 'Use Content-Type: application/json.', 415);
+    let body = '';
+    for await (const c of req) { body += c; if (Buffer.byteLength(body) > 16384) throw new ReportError('REQUEST_TOO_LARGE', 'Request exceeds 16 KB.', 413); }
+    try { return JSON.parse(body); } catch { throw new ReportError('INVALID_JSON', 'Invalid JSON.'); }
+  };
+  const assets = { '/': ['index.html', 'text/html'], '/app.js': ['app.js', 'text/javascript'], '/style.css': ['style.css', 'text/css'] };
+  const server = http.createServer(async (req, res) => {
+    const host = `127.0.0.1:${server.address().port}`;
+    const base = `http://${host}`;
+    const send = (code, body) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
+    const sendFile = async job => {
+      const file = path.join(downloads, job.result.name);
+      const info = await stat(file);
+      if (job.result.warnings?.length) res.setHeader('X-PCNX-Date-Scope-Review', 'required');
+      res.writeHead(200, { 'Content-Type': job.result.format === 'csv' ? `text/csv; charset=${job.result.charset || 'utf-8'}` : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'Content-Length': info.size, 'Content-Disposition': `attachment; filename="${job.result.name}"`, 'X-PCNX-Job': job.id });
+      createReadStream(file).on('error', () => res.destroy()).pipe(res);
+    };
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Content-Security-Policy', "default-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+    try {
+      if (req.headers.host !== host || req.headers.origin && req.headers.origin !== base)
+        throw new ReportError('FORBIDDEN', 'Only this local application may use the endpoint.', 403);
+      const u = new URL(req.url, base);
+      if (req.method === 'GET' && assets[u.pathname]) {
+        const [name, type] = assets[u.pathname];
+        res.setHeader('Content-Type', `${type}; charset=utf-8`);
+        const content = await readFile(path.join(root, name));
+        res.end(content); return;
+      }
+      const supplied = Buffer.from(req.headers['x-pcnx-token'] || '');
+      const expected = Buffer.from(token);
+      if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected))
+        throw new ReportError('UNAUTHORIZED', 'Open the app using Start PCNX Reports, or supply X-PCNX-Token.', 401);
+      if(queue.closing&&req.method==='POST')throw new ReportError('STOPPING','Service is stopping. Retry after it restarts.',503);
+      if (req.method === 'GET' && u.pathname === '/api/reports') {
+        send(200, { provider, programs, reports: publicReports() }); return;
+      }
+      if (req.method === 'GET' && u.pathname === '/api/health') {
+        send(200, { version: '0.5.2', state: 'available', paused_for_sign_in: queue.paused, queued: store.count(['queued']) }); return;
+      }
+      if (req.method === 'GET' && u.pathname === '/api/data/snapshots') { send(200, { snapshots: store.snapshots() }); return; }
+      if(req.method==='POST'&&u.pathname==='/api/patient/documents'){
+        const j=queue.submit(validateDocuments(await readBody(req)));send(202,{...j,status_url:`/api/jobs/${j.id}`});return;
+      }
+      if(req.method==='POST'&&u.pathname==='/api/patient/documents/read'){
+        send(200,await readDocuments(store,path.join(privateDir,'documents'),await readBody(req)));return;
+      }
+      if(req.method==='POST'&&['/api/patient/data','/api/patient/overview','/api/patient/ids'].includes(u.pathname)){
+        const {patientData,patientOverview,patientIds}=await import('./patient-data.mjs');
+        const fn={'/api/patient/data':patientData,'/api/patient/overview':patientOverview,'/api/patient/ids':patientIds};send(200,fn[u.pathname](store,await readBody(req)));return;
+      }
+      if(req.method==='POST'&&u.pathname==='/api/patient/snapshots'){
+        send(200,(await import('./document-store.mjs')).patientSnapshots(store,await readBody(req)));return;
+      }
+      if(req.method==='POST'&&u.pathname==='/api/patient/document-coverage'){
+        send(200,await (await import('./document-coverage.mjs')).documentCoverage(store,path.join(privateDir,'documents'),await readBody(req)));return;
+      }
+      if (req.method === 'POST' && u.pathname === '/api/reports/discover') {
+        const v=await readBody(req);
+        if (!v || Array.isArray(v) || Object.keys(v).some(k=>k!=='report') || !['medication-history','diagnosis-history'].includes(v.report)) throw new ReportError('INVALID_REQUEST','Choose medication-history or diagnosis-history.');
+        const j=queue.submit({report:'report-discovery',target:v.report,programs:['ALL'],format:'json'});
+        send(202,{...j,status_url:`/api/jobs/${j.id}`});return;
+      }
+      if (req.method === 'POST' && u.pathname === '/api/eligibility/inquire') {
+        const v=await readBody(req);
+        if (!v || Array.isArray(v) || Object.keys(v).some(k=>!['patid','month'].includes(k)) || typeof v.patid!=='string' || !/^\d{1,12}$/.test(v.patid) || typeof v.month!=='string') throw new ReportError('INVALID_REQUEST','Supply only a numeric patid and YYYY-MM month.');
+        let d;try {d=dates(v.month);} catch {throw new ReportError('INVALID_REQUEST','Use a valid month within the supported historical year.');}
+        const j=queue.submit({report:'historical-eligibility',patid:v.patid,month:v.month,start_date:d.a,end_date:d.z,programs:['ALL'],format:'json'});
+        send(202,{...j,status_url:`/api/jobs/${j.id}`});return;
+      }
+      if (req.method === 'POST' && ['/api/data/census','/api/data/authorizations','/api/data/eligibility','/api/data/financial-eligibility'].includes(u.pathname)) {
+        send(200, store.query(u.pathname.endsWith('/financial-eligibility') ? 'financial-eligibility-change' : u.pathname.endsWith('/census') ? 'census' : u.pathname.endsWith('/eligibility') ? 'county-aid-code' : 'authorization-status', await readBody(req))); return;
+      }
+      if (req.method === 'POST' && ['/api/data/medications','/api/data/diagnoses'].includes(u.pathname)) {
+        send(200,store.history(u.pathname.endsWith('/medications')?'medication-history':'diagnosis-history',await readBody(req)));return;
+      }
+      if (req.method === 'GET' && u.pathname === '/api/status') {
+        const status = await runner.status();
+        const current = store.first(['running']);
+        send(200, { ...status, version: '0.5.2', paused_for_sign_in: queue.paused, queued: store.count(['queued']), ...(queue.paused && status.state === 'ready' ? { message: 'Signed in. Click Connect PCNX to save the session and resume queued reports.' } : {}), ...(current ? { current_job: current.id, message: current.message } : {}) }); return;
+      }
+      if (req.method === 'POST' && u.pathname === '/api/session/open') {
+        const v = !req.headers['transfer-encoding'] && (!req.headers['content-length'] || req.headers['content-length'] === '0') ? {} : await readBody(req);
+        if (!v || typeof v !== 'object' || Array.isArray(v) || Object.keys(v).some(k => k !== 'interactive') || v.interactive !== undefined && typeof v.interactive !== 'boolean') throw new ReportError('INVALID_REQUEST','Supply an optional boolean interactive setting.');
+        if (queue.busy || connecting) throw new ReportError('BUSY', 'Wait for the current operation to finish.', 409);
+        const paused = queue.paused;
+        connecting = true;
+        queue.paused = true;
+        try {
+          const s = await runner.open({interactive:v.interactive ?? true});
+          if (s.state === 'ready') queue.resume();
+          else {
+            const j = store.first(['queued']);
+            if (j) store.save({ ...j, state: 'waiting_sign_in', code: 'SIGN_IN_REQUIRED', message: 'Finish verification, then click Connect PCNX again to resume.' });
+          }
+          send(200,s);
+        } catch (e) {
+          queue.paused = paused || e.code === 'SIGN_IN_REQUIRED';
+          if (e.code === 'SIGN_IN_REQUIRED') {
+            const j = store.first(['queued']);
+            if (j) store.save({...j,state:'waiting_sign_in',code:e.code,message:'Finish verification, then click Connect PCNX again to resume.'});
+          }
+          if (!queue.paused) setImmediate(() => queue.pump());
+          throw e;
+        } finally { connecting = false; }
+        return;
+      }
+      if (req.method === 'POST' && u.pathname === '/api/service/stop') {
+        if (queue.busy || connecting) throw new ReportError('BUSY','Wait for the active report before restarting.',409);
+        queue.closing=true;
+        send(200,{ state: 'stopping' }); setTimeout(() => app.close().catch(() => {}),100); return;
+      }
+      if (req.method === 'POST' && ['/api/reports/export', '/api/reports/download','/api/data/refresh'].includes(u.pathname)) {
+        const direct = u.pathname.endsWith('/download');
+        const input = await readBody(req);
+        let maxAge = 0;
+        if (u.pathname === '/api/data/refresh') {
+          maxAge = input.max_age_minutes ?? 60;
+          if (!Number.isInteger(maxAge) || maxAge < 0 || maxAge > 1440) throw new ReportError('INVALID_REQUEST','max_age_minutes must be 0–1440.');
+          delete input.max_age_minutes;
+          if (input.format && input.format !== 'csv') throw new ReportError('INVALID_REQUEST','Data refresh requires CSV.');
+          input.format = 'csv';
+        }
+        const filters = validate(input);
+        const job = queue.submit(filters,maxAge);
+        if (!direct) { send(job.state === 'complete' ? 200 : 202, { ...job, status_url: `/api/jobs/${job.id}` }); return; }
+        if (direct) {
+          const finished = await queue.wait(job.id);
+          if (res.destroyed) return;
+          if (finished.state !== 'complete') { send(finished.state === 'waiting_sign_in' ? 409 : 502, { id: job.id, code: finished.code, message: finished.message }); return; }
+          await sendFile(finished);
+        }
+        return;
+      }
+      const match = u.pathname.match(/^\/api\/jobs\/([a-f0-9-]{36})(\/download|\/export)?$/);
+      if (req.method === 'GET' && match) {
+        const job = store.job(match[1]);
+        if (!job) throw new ReportError('NOT_FOUND', 'Job not found. Completed files remain in downloads after a restart.', 404);
+        if (!match[2]) { send(200, job); return; }
+        if (job.filters.format === 'json') throw new ReportError('NOT_DOWNLOAD','Read this result through the job endpoint.',400);
+        if (job.state !== 'complete') throw new ReportError('NOT_READY', 'The export has not completed.', 409);
+        if (match[2] === '/export') {
+          const b = store.batch(job.id), source = b ? store.fresh(b) : undefined;
+          send(200, { id: job.id, state: job.state, filename: job.result.name, file: source?.source_file, result: job.result, filters: job.filters, source, download_url: job.download_url }); return;
+        }
+        await sendFile(job); return;
+      }
+      throw new ReportError('NOT_FOUND', 'Endpoint not found.', 404);
+    } catch (e) {
+      if (!res.headersSent) send(e.status || 500, { code: e.code || 'INTERNAL_ERROR', message: e instanceof ReportError ? e.message : 'The local runner could not finish this action. Check that Chrome is installed and restart the app.' });
+      else res.end();
+    }
+  });
+  server.requestTimeout = 20000;
+  server.headersTimeout = 15000;
+  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve); });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  await writeFile(path.join(privateDir, 'connection.json'), JSON.stringify({ base, token, pid: process.pid }), { mode: 0o600 });
+  app = { server, runner, store, queue, token, base, close: async () => { queue.closing = true; await runner.close(); while (queue.busy) await new Promise(r => setTimeout(r,20)); server.closeAllConnections(); await new Promise(r => server.close(r)); store.close(); } };
+  setImmediate(() => queue.pump());
+  return app;
+}
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const app = await createServer();
+  console.log(`PCNX Report Runner: ${app.base} (local only)`);
+  console.log('Use the launcher to open the authenticated control page.');
+  for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, async () => { await app.close(); process.exit(0); });
+}

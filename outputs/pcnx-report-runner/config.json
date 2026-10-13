@@ -1,0 +1,8 @@
+{
+  "auto_sign_in": true,
+  "reuse_session": true,
+  "headless": true,
+  "private_directory": "../../work/pcnx-runner/private",
+  "credential_file": "login.dpapi",
+  "session_file": "session.dpapi"
+}

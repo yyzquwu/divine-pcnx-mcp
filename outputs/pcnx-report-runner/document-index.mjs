@@ -1,0 +1,66 @@
+import {createHash} from 'node:crypto';
+import {guard,canon,nameKey} from './documents.mjs';
+import {ReportError} from './report.mjs';
+
+const cats=['Patient Information','Admission/Intake','CalOMS','Financial Eligibility','Clinical Documentation','Discharge','ROI','Historical Forms'];
+const iso=s=>{const m=s.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);return m?`${m[3]}-${m[1]}-${m[2]}`:null;};
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+// Capture patient identity, episode scope and grid in one browser round trip.
+const readState=es=>{
+ const panels=es.filter(e=>e.matches('[role="tabpanel"]')),p=panels[0],context={headers:es.filter(e=>e.matches('a,[role="link"]')).map(e=>e.innerText),episodes:es.filter(e=>e.matches('select,[role="combobox"]')).map(e=>[...e.querySelectorAll('option:checked')].map(o=>o.textContent.trim())),panel_count:panels.length};
+ if(!p)return context;
+ const visible=e=>!!e.getClientRects().length&&!e.closest('[aria-hidden="true"],[hidden]');
+ const allowed=['id','data-key','data-rk','data-id','data-record-id','data-row-key','data-item-id','aria-rowindex','data-p-index'],selector=allowed.map(k=>`[${k}]`).join(',');
+ const raw=[...p.querySelectorAll('tr:not([role]),[role="row"]')].filter(visible).map(r=>{
+  const limits={descendants:32,value_chars:128},truncated={descendants:false,values:false},attrs=e=>Object.fromEntries(allowed.flatMap(k=>{const v=e.getAttribute(k);if(v===null||/^\s*(?:\{|\[)/.test(v))return [];if(v.length>limits.value_chars)truncated.values=true;return [[k,v.slice(0,limits.value_chars)]];}));
+  const attributes=attrs(r),nodes=[...r.querySelectorAll(selector)].map((e,index)=>({e,index})).filter(({e})=>visible(e)&&!e.closest('input,textarea,select,[contenteditable="true"]'));truncated.descendants=nodes.length>limits.descendants;
+  return {cells:[...r.querySelectorAll('td:not([role]),[role="cell"]')].filter(visible).map(c=>c.textContent.trim()),attributes,dom_references:{verified_as_source_record_id:false,limits,truncated,descendants:nodes.slice(0,limits.descendants).map(({e,index})=>({tag:e.tagName.toLowerCase(),index,attributes:attrs(e)}))}};
+ }).filter(r=>r.cells.length);
+ const range=p.innerText.match(/(\d+)\s+of\s+(\d+)\s+rows/),busy=p.getAttribute('aria-busy')==='true'||[...p.querySelectorAll('[aria-busy="true"],[role="progressbar"]')].some(visible);
+ return {...context,raw,total:range?Number(range[2]):null,busy,sig:JSON.stringify([raw,range?.[0]])};
+};
+async function waitPage(read,before,changed=false){
+ const start=Date.now();let prev,since=start,sawBusy=false;
+ for(;;){
+  const s=await read(),now=Date.now();
+  if(s.busy){sawBusy=true;since=now;}else if(s.sig!==prev?.sig)since=now;
+  // Changed grids can show placeholders. Keep the original settling bounds unless busy finished.
+  const progressed=!changed||s.sig!==before?.sig||sawBusy,settled=sawBusy||now-start>=(changed?1250:1500);
+  if(!s.busy&&now-since>=250&&progressed&&settled)return {...s,ready:true};
+  if(now-start>=10000)return {...s,ready:false};
+  prev=s;await sleep(100);
+ }
+}
+export async function captureIndex(p,identity,id,update){
+ const context=p.getByRole('link',{name:'Client Name',exact:true}).or(p.getByRole('combobox',{name:'Header Episode',exact:true}));
+ const check=async panel=>{
+  guard(p);const s=await (panel?context.or(panel):context).evaluateAll(readState);guard(p);
+  const h=s.headers[0],m=h?.match(/^(.+?)\s*\((\d+)\)/);
+  if(s.headers.length!==1||!m||[...h.matchAll(/\((\d+)\)/g)].length!==1||typeof identity.name!=='string'||!identity.name.trim()||canon(m[2])!==identity.patid||nameKey(m[1])!==nameKey(identity.name))throw new ReportError('IDENTITY_MISMATCH','Patient ID or verified name changed during document indexing.',409);
+  if(identity.episode_scope!=='All Episodes'||s.episodes.length!==1||s.episodes[0].length!==1||s.episodes[0][0]!=='All Episodes')throw new ReportError('SCOPE_MISMATCH','All Episodes was not retained during document indexing.',409);
+  if(panel&&s.panel_count!==1)throw new ReportError('DOCUMENT_INDEX_LAYOUT_REVIEW','One visible document category grid is required.',422);
+  return s;
+ };
+ const entries=[],sections=[];let prior;
+ for(const category of cats){
+  await check();update(`Reading All Doc/Chart: ${category}`);
+  await p.getByRole('main').getByRole('tab',{name:category,exact:true}).click();
+  const panel=p.getByRole('tabpanel',{name:category,exact:true});await panel.waitFor({state:'visible'});
+  const read=()=>check(panel);prior||=await read();
+  if(await panel.getByRole('button',{name:'Clear Filters',exact:true}).isVisible())await panel.getByRole('button',{name:'Clear Filters',exact:true}).click();
+  let current=await waitPage(read,prior);
+  const first=panel.getByRole('button',{name:'Go to first page',exact:true});if(current.ready&&await first.isEnabled()){await first.click();current=await waitPage(read,current,true);}
+  let total=null,count=0,pages=0,exhausted=false,last='';const rejected_rows=[];
+  for(;pages<100;){
+   guard(p);if(!current.ready)break;
+   const {raw,sig}=current;total=current.total;
+   if(pages&&sig===last)break;last=sig;pages++;
+   for(const r of raw){if(r.cells.length!==6){if(total!==0)rejected_rows.push(r);continue;}const [type,episode,date,time,author,status]=r.cells;entries.push({document_id:`${id}:${entries.length+1}`,source_record_id:null,metadata_fingerprint:createHash('sha256').update(JSON.stringify([category,r.cells])).digest('hex'),category,historical:category==='Historical Forms',document_type:type,document_date:iso(date),service_date:null,date_basis:'All Doc/Chart Date column; meaning varies by form',time,episode:episode==='--'?null:episode,site:null,author,status:status==='--'?null:status,source:r});count++;}
+   const next=panel.getByRole('button',{name:'Go to next page',exact:true});if(await next.isDisabled()){await check();exhausted=true;break;}
+   await next.click();current=await waitPage(read,current,true);
+  }
+  prior=current;sections.push({category,source_total:total,captured_rows:count,captured_pages:pages,view_exhausted:exhausted,count_verified:total!==null&&count===total,readiness_verified:current.ready,rejected_rows});
+ }
+ await check();
+ return {entries,sections,coverage:{episode_scope:identity.episode_scope,categories:cats,all_visible_category_pages_captured:sections.every(s=>s.view_exhausted&&s.count_verified),longitudinal_completeness:false,limitations:['This is the authenticated Divine All Doc/Chart view, not proof of every EHR document.','The Date column is preserved without assuming it is the service date. Site and stable source record ID are absent in this grid.','Document IDs are snapshot references; fingerprints identify matching metadata, not necessarily unique clinical records.','Whitelisted DOM references are unverified rendering evidence, not stable source record identifiers; duplicate metadata remains ambiguous.']}};
+}

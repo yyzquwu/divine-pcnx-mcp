@@ -1,0 +1,84 @@
+import {mkdir,writeFile} from 'node:fs/promises';
+import {createHash,randomUUID} from 'node:crypto';
+import path from 'node:path';
+import {ReportError} from './report.mjs';
+import {guard,canon,nameKey} from './documents.mjs';
+import {resolveDocument,captureDetail,readPreview} from './document-detail.mjs';
+import {verifyCapturedPdfPreview} from './document-viewer.mjs';
+
+const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+const hash=s=>createHash('sha256').update(s).digest('hex');
+const fail=(code,message,status=409)=>{throw new ReportError(code,message,status);};
+const same=(a,b)=>typeof a?.patid==='string'&&/^\d{1,12}$/.test(a.patid)&&typeof b?.patid==='string'&&/^\d{1,12}$/.test(b.patid)&&canon(a.patid)===canon(b.patid)&&typeof a.name==='string'&&!!a.name.trim()&&typeof b.name==='string'&&nameKey(a.name)===nameKey(b.name);
+const safeError=e=>({code:e instanceof ReportError&&/^[A-Z][A-Z0-9_]{1,63}$/.test(e.code||'')?e.code:'DOCUMENT_BATCH_FAILED',message:'Document batch stopped at this item. Review the failure code; previous verified captures remain available.'});
+
+// Resolve every exact reference before the caller opens a browser session.
+export async function resolveBatch(store,dir,v){
+ if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).some(k=>!['index_snapshot_id','document_ids'].includes(k))||!uuid.test(v.index_snapshot_id||'')||!Array.isArray(v.document_ids)||v.document_ids.length<1||v.document_ids.length>5||new Set(v.document_ids).size!==v.document_ids.length||v.document_ids.some(id=>typeof id!=='string'||!id.startsWith(v.index_snapshot_id+':')||!/^\d{1,8}$/.test(id.slice(37))))fail('INVALID_QUERY','Supply one index snapshot and 1–5 distinct exact document IDs.',400);
+ const all=[];for(const id of v.document_ids)all.push(await resolveDocument(store,dir,v.index_snapshot_id,id));
+ const {identity,source}=all[0],jobIdentity=store.job(v.index_snapshot_id)?.result?.identity;
+ if(jobIdentity&&!same(jobIdentity,identity)||all.some(r=>!same(r.identity,identity)||r.identity.episode_scope!=='All Episodes'||r.source.sha256!==source.sha256))fail('IDENTITY_MISMATCH','Document batch references do not share one verified patient and index.');
+ return {identity,source,entries:all.map(r=>r.entry)};
+}
+
+async function checkContext(p,identity){
+ guard(p);const header=p.getByRole('link',{name:'Client Name',exact:true}),ep=p.getByRole('combobox',{name:'Header Episode',exact:true});
+ if(await header.count()!==1||await ep.count()!==1)fail('IDENTITY_MISMATCH','Batch patient controls are missing or ambiguous.');
+ const h=await header.innerText(),m=h.match(/^(.+?)\s*\((\d{1,12})\)/);
+ if(!m||[...h.matchAll(/\((\d+)\)/g)].length!==1||!same({name:m[1],patid:m[2]},identity))fail('IDENTITY_MISMATCH','The patient changed before preview cleanup.');
+ const selected=await ep.locator('option:checked').allTextContents();if(identity.episode_scope!=='All Episodes'||selected.length!==1||selected[0].trim()!=='All Episodes')fail('SCOPE_MISMATCH','All Episodes changed before preview cleanup.');
+ guard(p);
+}
+
+// Only close the single successfully captured read-only preview owned by this batch.
+export async function closeVerifiedPreview(p,identity,entry,captured){
+ if(captured?.source_selection_verified!==true||captured.preview_identity_context_verified!==true||!same(captured.identity,identity)||captured.document?.document_id!==entry.document_id||captured.document?.metadata_fingerprint!==entry.metadata_fingerprint)fail('DOCUMENT_CLEANUP_UNVERIFIED','Only the verified preview captured by this batch may be closed.');
+ await checkContext(p,identity);
+ const anchor=p.getByRole('button',{name:'Console Widget Viewer Undock Widget',exact:true});if(await anchor.count()!==1)fail('DOCUMENT_CLEANUP_UNVERIFIED','One owned Console viewer is required.');
+ const viewer=anchor.locator('xpath=ancestor::*[.//button[normalize-space(.)="Open Record"] and .//button[normalize-space(.)="Close All"] and .//button[normalize-space(.)="Print"]][1]');
+ const escaped=entry.document_type.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'),content=viewer.getByRole('tabpanel',{name:new RegExp(`^${escaped}(?:\\s*[\\uE000-\\uF8FF]*)?$`)});
+ if(await viewer.count()!==1||await viewer.getByRole('tabpanel',{includeHidden:true}).count()!==1||await content.count()!==1||!await content.isVisible())fail('DOCUMENT_CLEANUP_UNVERIFIED','The owned preview is missing, changed or accompanied by another panel.');
+ const pdf=captured.source_extraction?.method==='verified_paginated_pdf_preview';
+ if(await content.evaluate(e=>e.isContentEditable)||await p.getByRole('button',{name:'Discard',exact:true}).isVisible())fail('DOCUMENT_CLEANUP_UNVERIFIED','An editable form prevents preview cleanup.');
+ if(!pdf){const controls=await content.locator('*').evaluateAll(es=>({unsafe:es.length>4000||es.some(e=>!!e.getClientRects().length&&!['hidden','collapse'].includes(getComputedStyle(e).visibility)&&(e.isContentEditable||['IFRAME','FRAME'].includes(e.tagName)||e.matches('input,select,textarea')&&!e.disabled&&!e.readOnly))}));if(controls.unsafe)fail('DOCUMENT_CLEANUP_UNVERIFIED','An editable form, unverified frame or excessive structure prevents preview cleanup.');}
+ const selection=async()=>{
+  const panel=p.getByRole('tabpanel',{name:entry.category,exact:true});if(await panel.count()!==1)fail('DOCUMENT_CLEANUP_UNVERIFIED','The source category changed before cleanup.');
+  const rows=await panel.locator('tr:not([role]),[role="row"]').evaluateAll(es=>es.filter(e=>!!e.getClientRects().length&&!e.closest('[hidden],[aria-hidden="true"]')).map(e=>({aria:e.getAttribute('aria-selected'),highlight:e.matches('.p-selectable-row.p-highlight'),cells:[...e.querySelectorAll('td:not([role]),[role="cell"]')].filter(c=>!!c.getClientRects().length&&!c.closest('[hidden],[aria-hidden="true"]')).map(c=>c.textContent.trim())})));
+  const aria=rows.filter(r=>r.aria==='true'),high=rows.filter(r=>r.highlight),mode=captured.selection_evidence?.mode,chosen=mode==='aria-selected'?aria:mode==='pcnx-highlight'&&!rows.some(r=>r.aria!==null)?high:[];
+  if(rows.some(r=>r.aria!==null&&!['true','false'].includes(r.aria))||chosen.length!==1||high.length>1||high.length===1&&high[0]!==chosen[0]||hash(JSON.stringify([entry.category,chosen[0].cells]))!==entry.metadata_fingerprint)fail('DOCUMENT_CLEANUP_UNVERIFIED','The captured source row is no longer uniquely selected.');
+ };await selection();
+ const close=viewer.getByRole('button',{name:'Close All',exact:true});if(await close.count()!==1||!await close.isEnabled())fail('DOCUMENT_CLEANUP_UNVERIFIED','One enabled owned preview close control is required.');
+ await checkContext(p,identity);
+ if(pdf){
+  const ready=async()=>await content.count()===1&&await content.isVisible()&&await viewer.getByRole('button',{name:'Print',exact:true}).isEnabled()&&await viewer.getByRole('progressbar').count()===0;
+  if(!await ready())fail('DOCUMENT_CLEANUP_UNVERIFIED','The verified PDF preview stopped being ready before cleanup.');
+  const proof=await verifyCapturedPdfPreview({content,source:captured.source_extraction,inspect:locator=>locator.evaluate(readPreview)});
+  if(proof?.verified!==true)fail('DOCUMENT_CLEANUP_UNVERIFIED','The final PDF page could not be verified before cleanup.');
+  await checkContext(p,identity);await selection();if(!await ready()||await viewer.getByRole('tabpanel',{includeHidden:true}).count()!==1||await p.getByRole('button',{name:'Discard',exact:true}).isVisible())fail('DOCUMENT_CLEANUP_UNVERIFIED','The verified PDF preview stopped being ready before cleanup.');
+ }
+ await close.click();await content.waitFor({state:'detached',timeout:5000});await checkContext(p,identity);
+ if(await viewer.getByRole('tabpanel',{includeHidden:true}).count())fail('DOCUMENT_CLEANUP_UNVERIFIED','The preview did not close completely.');
+}
+
+export async function captureDocumentBatch(store,dir,parentId,p,identity,resolved,update=()=>{},capture=captureDetail){
+ if(!uuid.test(parentId||'')||!same(identity,resolved?.identity)||identity.episode_scope!=='All Episodes'||identity.verified_in_chart_header!==true||resolved?.identity?.verified_in_chart_header!==true||!uuid.test(resolved?.source?.snapshot_id||'')||!Array.isArray(resolved.entries)||resolved.entries.length<1||resolved.entries.length>5||new Set(resolved.entries.map(e=>e.document_id)).size!==resolved.entries.length)fail('INVALID_QUERY','One pre-resolved verified document batch is required.',400);
+ const checked=await resolveBatch(store,dir,{index_snapshot_id:resolved.source.snapshot_id,document_ids:resolved.entries.map(e=>e.document_id)});
+ if(!same(checked.identity,identity)||checked.source.sha256!==resolved.source.sha256||checked.source.source_file!==resolved.source.source_file||JSON.stringify(checked.entries)!==JSON.stringify(resolved.entries))fail('SOURCE_CHANGED','The verified parent index changed after batch preflight.');
+ await mkdir(dir,{recursive:true});const source=resolved.source,items=resolved.entries.map(e=>({document_id:e.document_id,category:e.category,document_type:e.document_type,state:'not_attempted',snapshot_id:null,failure_code:null,message:null,cleanup_state:'not_attempted'}));let stop_error=null;
+ for(const [index,entry] of resolved.entries.entries()){
+  const id=randomUUID(),started=new Date().toISOString(),item=items[index],filters={report:'patient-documents',action:'document',index_snapshot_id:source.snapshot_id,document_id:entry.document_id,programs:['ALL'],format:'json'};
+  update(`Reading document ${index+1} of ${items.length}`);let captured;
+  try{
+   captured=await capture(p,identity,entry,update);
+   if(captured?.source_selection_verified!==true||captured.preview_identity_context_verified!==true||!same(captured.identity,identity)||captured.document?.document_id!==entry.document_id||captured.document?.metadata_fingerprint!==entry.metadata_fingerprint||!Array.isArray(captured.lines))fail('DOCUMENT_CAPTURE_UNVERIFIED','The child capture did not preserve its verified document reference.');
+   const generated_at=new Date().toISOString(),data={action:'document',identity,identity_verified:true,document:captured,index_snapshot_id:source.snapshot_id,document_id:entry.document_id,parent_sha256:source.sha256,parent_snapshot_id:parentId,generated_at,changed_clinical_records:false},source_file=path.resolve(dir,id+'.json'),b=JSON.stringify(data,null,2),result={snapshot_id:id,action:'document',source_file,sha256:hash(b),identity,identity_verified:true,index_snapshot_id:source.snapshot_id,document_id:entry.document_id,parent_sha256:source.sha256,parent_snapshot_id:parentId,generated_at,records:captured.lines.length,coverage:captured.coverage};
+   await writeFile(source_file,b,{flag:'wx'});store.save({id,parent_snapshot_id:parentId,filters,state:'complete',created_at:started,finished_at:generated_at,attempts:1,message:'Verified read-only preview captured by document batch.',result});
+   Object.assign(item,{state:'preview_captured',snapshot_id:id,generated_at,records:captured.lines.length,sha256:result.sha256,cleanup_state:index===items.length-1?'not_needed_final_item':'pending'});
+  }catch(e){
+   const error=safeError(e),finished_at=new Date().toISOString();store.save({id,parent_snapshot_id:parentId,filters,state:'failed',code:error.code,message:error.message,created_at:started,finished_at,attempts:1});Object.assign(item,{state:'failed',snapshot_id:id,failure_code:error.code,message:error.message});stop_error={...error,phase:'capture',document_id:entry.document_id};break;
+  }
+  if(index<items.length-1)try{await closeVerifiedPreview(p,identity,entry,captured);item.cleanup_state='closed';}catch(e){const error=safeError(e);item.cleanup_state='failed';item.cleanup_failure_code=error.code;stop_error={...error,phase:'cleanup',document_id:entry.document_id};break;}
+ }
+ const counts={requested:items.length,captured:items.filter(i=>i.state==='preview_captured').length,failed:items.filter(i=>i.state==='failed').length,not_attempted:items.filter(i=>i.state==='not_attempted').length};
+ return {action:'documents',identity,identity_verified:true,index_snapshot_id:source.snapshot_id,parent_sha256:source.sha256,items,batch_status:stop_error?'partial':'complete',counts,records:items.length,stop_error,coverage:{single_browser_session:true,stop_on_first_failure:true,automatic_resume:false,parent_job_completion_means:'The bounded batch attempt finished; inspect batch_status and every item. It does not mean every document was captured.',completed_children_published_individually:true,preview_only:true,full_document_completeness:false,longitudinal_completeness:false,limitations:['Each preview retains its own source hash and capture time.','Failed and unattempted rows are not absent documents. Request exact remaining IDs to retry.','Metadata duplicates remain ambiguous; DOM references are not stable source record identifiers.','A captured preview is not a verified original document or a complete chart.']},generated_at:new Date().toISOString(),changed_clinical_records:false};
+}

@@ -1,0 +1,25 @@
+*
+!/.gitignore
+!/README.md
+!/Install-PCNX.ps1
+!/Install PCNX.cmd
+!/Start PCNX.cmd
+!/Update-PCNX.ps1
+!/Update PCNX.cmd
+!/requirements.txt
+!/manifest.json
+!/outputs/
+/outputs/*
+!/outputs/pcnx-report-runner/
+/outputs/pcnx-report-runner/*
+!/outputs/pcnx-report-runner/*.mjs
+!/outputs/pcnx-report-runner/*.js
+!/outputs/pcnx-report-runner/*.ps1
+!/outputs/pcnx-report-runner/*.cmd
+!/outputs/pcnx-report-runner/*.css
+!/outputs/pcnx-report-runner/*.html
+!/outputs/pcnx-report-runner/*.py
+!/outputs/pcnx-report-runner/README.md
+!/outputs/pcnx-report-runner/package.json
+!/outputs/pcnx-report-runner/package-lock.json
+!/outputs/pcnx-report-runner/config.json

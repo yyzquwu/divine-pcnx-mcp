@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PCNX Report Runner</title><link rel="stylesheet" href="/style.css"><script type="module" src="/app.js"></script></head>
+<body><main>
+<header><div class="brand">DIVINE HEALTHCARE <span>/ OPERATIONS</span></div><div class="local"><i></i> Runs on this computer</div></header>
+<section class="intro"><p class="eyebrow">REPORT WORKSPACE</p><h1>Your PCNX reports.<br><span>Ready when you need them.</span></h1><p class="sub">Refresh once. Reuse validated results for census, service and authorization review.</p></section>
+<section class="card saved"><div class="section-top"><h2>Saved census</h2><span id="saved-state" class="step">Checking…</span></div><p id="saved-summary" role="status">Checking for a validated census snapshot…</p><p id="saved-source" class="hint"></p><div class="saved-actions"><button id="census-refresh" type="button">Refresh census from PCNX</button><button id="saved-download" type="button" hidden>Download saved census</button></div><p class="hint">Refresh includes all available Divine sites and admission history from January 1, 2000 through today. Active records do not confirm housing occupancy.</p></section>
+<div class="notice"><strong>CSV downloads for reconciliation</strong><span>Select a report to see what its dates mean. Match patient, program and episode when reviewing board updates.</span></div>
+<div class="layout"><section class="card"><div class="section-top"><h2>Configure your report</h2><span class="step">01</span></div>
+<form id="form"><label for="report">Report</label><select id="report"></select><p class="hint" id="report-purpose"></p>
+<div id="basis-wrap" hidden><label for="date-basis">Report date basis</label><select id="date-basis"></select></div><p class="hint" id="date-hint"></p>
+<div class="dates"><div><label for="start">Start date</label><input id="start" type="date" required></div><div><label for="end">End date</label><input id="end" type="date" required></div></div>
+<label for="scope">Programs / sites</label><select id="scope"><option value="all">All Divine programs</option><option value="selected">Choose programs</option></select>
+<fieldset id="program-list" hidden><legend>Select at least one program</legend><div id="programs"></div></fieldset>
+<label for="format">Download format</label><select id="format"><option value="csv">CSV (.csv) — reconciliation</option><option value="xlsx">Excel Record (.xlsx)</option></select>
+<button class="primary" id="run" type="submit" disabled>Run & download report <span>↗</span></button><p class="hint">Files are also saved in this app’s downloads folder.</p></form></section>
+<aside><section class="card connection"><div class="section-top"><h2>PCNX connection</h2><span class="step">02</span></div><div class="status" id="status">Checking connection…</div><p id="session-message">Connect using your saved login. Microsoft may still ask you to approve verification.</p><button id="open" type="button">Connect PCNX</button><button id="refresh" class="text-btn" type="button">Check connection</button><p class="hint">Saved login and session data are encrypted for this Windows account. MFA remains enabled.</p></section>
+<section class="card result"><div class="section-top"><h2>Latest export</h2><span class="step">03</span></div><p id="job" role="status" aria-live="polite">Your export status and download will appear here.</p><button id="download" type="button" hidden>Download report</button></section></aside></div>
+<footer><span>Provider: Divine Healthcare Services, Inc.</span><span>Private local endpoint · v0.2</span></footer>
+</main></body></html>

@@ -1,0 +1,149 @@
+import { DatabaseSync } from 'node:sqlite';
+import { readFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import path from 'node:path';
+import { inspectCsv } from './csv.mjs';
+import { reportById } from './catalog.mjs';
+import { ReportError, provider, headerMatches } from './report.mjs';
+import { histId, histPid, entries, quality } from './history.mjs';
+
+export const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
+export const key = f => JSON.stringify({ ...f, programs: [...f.programs].sort() });
+const scopeCols = "json_extract(k,'$.report'),json_extract(k,'$.programs'),COALESCE(json_extract(k,'$.date_basis'),'')";
+const scopeWhere = "json_extract(k,'$.report')=? AND json_extract(k,'$.programs')=? AND COALESCE(json_extract(k,'$.date_basis'),'')=?";
+const states = v => Array.isArray(v) ? v : [v];
+const now = () => new Date().toISOString();
+const iso = s => { const m = norm(s).match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:$|\s)/); const d = m && `${m[3]}-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}`; return d && Number.isFinite(Date.parse(d)) && new Date(d).toISOString().startsWith(d) ? d : null; };
+const err = (code, message, status = 400) => { throw new ReportError(code, message, status); };
+
+export class Store {
+  constructor(file) {
+    this.db = new DatabaseSync(file);
+    this.stmts = new Map();
+    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
+      CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, k TEXT NOT NULL, state TEXT NOT NULL, d TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS jobs_k ON jobs(k,state);
+      CREATE TABLE IF NOT EXISTS batches (id TEXT PRIMARY KEY, report TEXT NOT NULL, k TEXT NOT NULL, at TEXT NOT NULL, d TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS rows (batch TEXT NOT NULL REFERENCES batches(id), seq INTEGER NOT NULL, patid TEXT NOT NULL, site TEXT, status TEXT, loc TEXT, end_date TEXT, d TEXT NOT NULL, PRIMARY KEY(batch,seq));
+      CREATE INDEX IF NOT EXISTS rows_lookup ON rows(batch,patid,site,status);
+      CREATE TABLE IF NOT EXISTS history_entries (batch TEXT NOT NULL REFERENCES batches(id), seq INTEGER NOT NULL, slot INTEGER NOT NULL, patid TEXT NOT NULL, site TEXT, status TEXT, d TEXT NOT NULL, PRIMARY KEY(batch,seq,slot));
+      CREATE INDEX IF NOT EXISTS history_lookup ON history_entries(batch,patid,site,status);
+      CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state);
+      CREATE INDEX IF NOT EXISTS jobs_scope ON jobs(${scopeCols});
+      CREATE INDEX IF NOT EXISTS jobs_patient_documents ON jobs(json_extract(d,'$.result.identity.patid')) WHERE state='complete' AND json_extract(d,'$.filters.report')='patient-documents';
+      CREATE INDEX IF NOT EXISTS jobs_document_parent ON jobs(json_extract(d,'$.filters.index_snapshot_id')) WHERE json_extract(d,'$.filters.report')='patient-documents' AND json_extract(d,'$.filters.action')='document';
+      CREATE INDEX IF NOT EXISTS batches_k_at ON batches(k,at);
+      CREATE INDEX IF NOT EXISTS batches_all ON batches(report,json_extract(d,'$.filters.programs'));
+      CREATE INDEX IF NOT EXISTS rows_patient_nocase ON rows(batch,patid COLLATE NOCASE);
+      CREATE INDEX IF NOT EXISTS rows_site_status ON rows(batch,site COLLATE NOCASE,status COLLATE NOCASE);
+      CREATE INDEX IF NOT EXISTS history_site_status ON history_entries(batch,site COLLATE NOCASE,status COLLATE NOCASE);`);
+  }
+  close() { this.db.close(); }
+  stmt(sql) {
+    if (!this.stmts.has(sql)) { if (this.stmts.size >= 64) this.stmts.delete(this.stmts.keys().next().value); this.stmts.set(sql,this.db.prepare(sql)); }
+    return this.stmts.get(sql);
+  }
+  job(id) { const r = this.stmt('SELECT d FROM jobs WHERE id=?').get(id); return r ? JSON.parse(r.d) : null; }
+  jobs(v) { const ss=v===undefined?[]:states(v); return this.stmt(`SELECT d FROM jobs${v===undefined?'':` WHERE state IN (${ss.map(()=>'?').join(',')})`} ORDER BY rowid`).all(...ss).map(r=>JSON.parse(r.d)); }
+  first(v) { const ss=states(v),r=this.stmt(`SELECT d FROM jobs WHERE state IN (${ss.map(()=>'?').join(',')}) ORDER BY rowid LIMIT 1`).get(...ss); return r ? JSON.parse(r.d) : undefined; }
+  count(v) { const ss=states(v); return this.stmt(`SELECT COUNT(*) n FROM jobs WHERE state IN (${ss.map(()=>'?').join(',')})`).get(...ss).n; }
+  save(j) { this.stmt('INSERT INTO jobs VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET k=excluded.k,state=excluded.state,d=excluded.d').run(j.id, key(j.filters), j.state, JSON.stringify(j)); return j; }
+  batch(id) { const r = this.stmt('SELECT d FROM batches WHERE id=?').get(id); return r ? JSON.parse(r.d) : null; }
+  pending(f) { const r=this.stmt("SELECT d FROM jobs WHERE k=? AND state IN ('queued','running','waiting_sign_in') ORDER BY rowid LIMIT 1").get(key(f)); return r ? JSON.parse(r.d) : undefined; }
+  cached(f, mins) { const r = this.stmt('SELECT id FROM batches WHERE k=? AND at>=? ORDER BY rowid DESC LIMIT 1').get(key(f), new Date(Date.now() - mins * 60000).toISOString()); return r && !this.fresh(this.batch(r.id)).stale ? this.job(r.id) : null; }
+  snapshots() { return this.stmt('SELECT d FROM batches ORDER BY rowid DESC LIMIT 100').all().map(r => this.fresh(JSON.parse(r.d))); }
+  latest(report, history=false) {
+    for (const r of this.stmt("SELECT d FROM batches WHERE report=? AND json_extract(d,'$.filters.programs')='[\"ALL\"]' ORDER BY rowid DESC").iterate(report)) { const b=JSON.parse(r.d); if (!history || b.quality) return b; }
+  }
+  fresh(b) {
+    const f=b.filters,r=this.stmt(`SELECT d FROM jobs WHERE ${scopeWhere} ORDER BY rowid DESC LIMIT 1`).get(f.report,JSON.stringify([...f.programs].sort()),f.date_basis||'');
+    const attempt = r && JSON.parse(r.d);
+    const failed = attempt && ['failed','waiting_sign_in'].includes(attempt.state) && attempt.id !== b.id;
+    return { ...b, age_minutes: Math.round((Date.now() - Date.parse(b.generated_at)) / 60000), stale: Date.now() - Date.parse(b.generated_at) > 86400000 || !!failed, last_refresh: attempt ? { id: attempt.id, state: attempt.state, code: attempt.code, message: attempt.message } : null };
+  }
+  async ingest(j, dir) {
+    const f = path.join(dir, j.result.name);
+    if (path.basename(j.result.name) !== j.result.name) err('INVALID_DOWNLOAD', 'Invalid report filename.');
+    const [bytes, meta] = await Promise.all([readFile(f), readFile(`${f}.json`, 'utf8').then(JSON.parse)]);
+    const spec = reportById(j.filters.report), csv = inspectCsv(bytes, spec);
+    const h = csv.header < 0 ? [] : csv.rows[csv.header].map(norm);
+    if (h.length !== new Set(h).size || h.some(x => !x)) err('IMPORT_INVALID', 'Duplicate or blank report columns.', 502);
+    if (meta.report !== j.filters.report || meta.provider !== provider || meta.start_date !== j.filters.start_date || meta.end_date !== j.filters.end_date || meta.records !== csv.records || j.result.records !== csv.records || !Number.isFinite(Date.parse(meta.generated_at)) || Date.parse(meta.generated_at) > Date.now()+60000) err('IMPORT_INVALID', 'Export metadata does not match the downloaded report.', 502);
+    const fe = j.filters.report === 'financial-eligibility-change';
+    const id = h.findIndex(x => spec.history ? x === histId(spec.id) : fe ? x === 'Client' : /^(patid|patient id|member id|client id|patid-ep)$/i.test(x));
+    if (spec.history && (!headerMatches(csv.rows.slice(0,csv.header).flat().join(' '),j.filters) || meta.date_basis !== (spec.date_bases?.[j.filters.date_basis]||spec.date_basis) || JSON.stringify(meta.programs?.slice().sort())!==JSON.stringify(j.filters.programs.slice().sort()))) err('IMPORT_INVALID','History source dates, basis or site scope changed.',502);
+    const required = j.filters.report === 'census' ? ['Patient ID','Program','Patient Status','Site Admission Date','Date of Discharge'] : j.filters.report === 'authorization-status' ? ['Member ID','Program','Request Status','Begin Date','End Date'] : [];
+    if (csv.records && required.some(x => !h.includes(x))) err('IMPORT_INVALID', 'Required report columns changed. Previous data retained.', 502);
+    const eligible = j.filters.report === 'county-aid-code';
+    const idPattern = fe ? /\(\d+\)$/ : eligible ? /^\d+-\d+$/ : /^\d+$/;
+    const pid = r => spec.history ? histPid(spec.id,r[id]) : fe ? norm(r[id]).match(/\((\d+)\)$/)[1] : norm(r[id]).split('-')[0];
+    // A numeric identifier on a malformed-width record must never disappear silently.
+    if (!spec.history && csv.header >= 0 && csv.rows.slice(csv.header + 1).some(r => idPattern.test(norm(r[id])) && r.length !== h.length)) err('IMPORT_INVALID', 'A client record has an unexpected column count.', 502);
+    if (csv.empty && csv.records) err('IMPORT_INVALID', 'Report has contradictory empty-result and client rows.', 502);
+    if (!csv.records && !csv.empty_marker && !/no data found|no records found/i.test(csv.rows.flat().join(' '))) err('IMPORT_INVALID','Zero rows without an explicit PCNX empty-result marker. Previous data retained.',502);
+    const data = csv.dataRows.map(r => Object.fromEntries(h.map((k,i) => [k, r[i]])));
+    if (spec.history && data.some(r=>spec.agency_wide ? norm(r.Provider)!==provider : j.filters.programs[0]!=='ALL'&&!j.filters.programs.includes(norm(r.Program)))) err('IMPORT_INVALID','History provider or site identity differs from the request.',502);
+    const b = { id: j.id, report: j.filters.report, filters: j.filters, generated_at: meta.generated_at, imported_at: now(), coverage_start: meta.start_date, coverage_end: meta.end_date, date_basis: meta.date_basis, programs: meta.programs, records: data.length, unique_clients: new Set(csv.dataRows.map(pid)).size, columns: h, sha256: createHash('sha256').update(bytes).digest('hex'), source_file: f, warnings: meta.warnings || [], empty: csv.empty, interpretation: j.filters.report === 'census' ? 'PCNX admission records; Active is not confirmed housing occupancy.' : 'Source report records; preserve service, site and episode distinctions.' };
+    if (spec.history) Object.assign(b,{date_scope:meta.date_scope,quality:quality(spec.id,data),source_layout:csv.source_layout,omitted_fields:csv.omitted_fields,available_programs:meta.available_programs,program_selection:meta.program_selection,interpretation:spec.purpose});
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)').run(j.id, b.report, key(j.filters), b.generated_at, JSON.stringify(b));
+      const ins = this.db.prepare('INSERT INTO rows VALUES (?,?,?,?,?,?,?,?)');
+      data.forEach((r,i) => ins.run(j.id, i, pid(csv.dataRows[i]), norm(r.Program), norm(r['Patient Status'] ?? r['Request Status'] ?? r['Eligibilty Info'] ?? r['Eligibility Info'] ?? r['Audit Value']), norm(r['Level of Care Admitted'] ?? r['Authorization Level Of Care']), iso(r['End Date']), JSON.stringify(r)));
+      if (spec.history) {
+        const put=this.db.prepare('INSERT INTO history_entries VALUES (?,?,?,?,?,?,?)');
+        data.forEach((r,i)=>entries(spec.id,r,i).forEach(e=>put.run(j.id,i,e.slot,e.patid,e.site,e.status,JSON.stringify(e))));
+      }
+      j.result.snapshot_id = b.id;
+      j.state = 'complete'; j.finished_at = now(); j.message = `Downloaded and validated ${b.records} records.`;
+      this.save(j);
+      this.db.exec('COMMIT');
+    } catch (e) { this.db.exec('ROLLBACK'); throw e; }
+    return b;
+  }
+  query(report, v = {}) {
+    const allowed = ['snapshot_id','patid','site','status','level_of_care','end_from','end_to','limit','offset'];
+    if (!v || typeof v !== 'object' || Array.isArray(v) || Object.keys(v).some(k => !allowed.includes(k))) err('INVALID_QUERY', 'Use the supported named query filters.');
+    for (const k of ['snapshot_id','patid','site','status','level_of_care','end_from','end_to']) if (v[k] !== undefined && (typeof v[k] !== 'string' || !v[k].trim() || v[k].length > 250)) err('INVALID_QUERY', `Invalid ${k}.`);
+    if (report !== 'authorization-status' && (v.end_from || v.end_to)) err('INVALID_QUERY', 'End-date filtering is only for authorizations.');
+    for (const k of ['end_from','end_to']) if (v[k] && (!/^\d{4}-\d{2}-\d{2}$/.test(v[k]) || !Number.isFinite(Date.parse(v[k])) || new Date(v[k]).toISOString().slice(0,10) !== v[k])) err('INVALID_QUERY', 'Use valid YYYY-MM-DD end dates.');
+    if (v.end_from && v.end_to && v.end_from > v.end_to) err('INVALID_QUERY', 'End-date range is reversed.');
+    const limit = v.limit ?? 100, offset = v.offset ?? 0;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 500 || !Number.isInteger(offset) || offset < 0) err('INVALID_QUERY', 'Limit must be 1–500 and offset nonnegative.');
+    // Default is the latest ALL-sites snapshot, never a later site-only sample.
+    const b = v.snapshot_id ? this.batch(v.snapshot_id) : this.latest(report);
+    if (!b || b.report !== report) err('NO_SNAPSHOT', 'No matching validated snapshot. Refresh ALL sites or specify a snapshot_id.', 404);
+    const w = ['batch=?'], args = [b.id];
+    for (const [k,c] of [['patid','patid'],['site','site'],['status','status'],['level_of_care','loc']]) if (v[k]) { w.push(`${c}=? COLLATE NOCASE`); args.push(v[k].trim()); }
+    if (v.end_from) { w.push('end_date>=?'); args.push(v.end_from); }
+    if (v.end_to) { w.push('end_date<=?'); args.push(v.end_to); }
+    const where = w.join(' AND ');
+    const totals = this.db.prepare(`SELECT COUNT(*) records,COUNT(DISTINCT patid) unique_clients FROM rows WHERE ${where}`).get(...args);
+    const rows = this.db.prepare(`SELECT d FROM rows WHERE ${where} ORDER BY seq LIMIT ? OFFSET ?`).all(...args,limit,offset).map(r => JSON.parse(r.d));
+    const groups = this.db.prepare(`SELECT site,status,COUNT(*) records,COUNT(DISTINCT patid) unique_clients FROM rows WHERE ${where} GROUP BY site,status ORDER BY site,status`).all(...args);
+    return { snapshot: this.fresh(b), filters: v, ...totals, groups, rows, offset, limit, next_offset: offset + rows.length < totals.records ? offset + rows.length : null };
+  }
+  history(report,v={}) {
+    const med=report==='medication-history', dates=med?['review_date','start_date','end_date']:['diagnosis_date','entry_date','submission_date','resolved_date'];
+    const fields=['snapshot_id','patid','status','limit','offset','date_field','date_from','date_to',...(med?['site','name','route','form_status']:['code','record_id'])];
+    if (!v || typeof v!=='object' || Array.isArray(v) || Object.keys(v).some(k=>!fields.includes(k))) err('INVALID_QUERY','Use supported history query filters.');
+    for (const [k,s] of Object.entries(v)) if (!['limit','offset'].includes(k) && (typeof s!=='string'||!s.trim()||s.length>250)) err('INVALID_QUERY',`Invalid ${k}.`);
+    const limit=v.limit??100,offset=v.offset??0;
+    if (!Number.isInteger(limit)||limit<1||limit>500||!Number.isInteger(offset)||offset<0) err('INVALID_QUERY','Limit must be 1–500 and offset nonnegative.');
+    if (v.date_field&&!dates.includes(v.date_field)||(v.date_from||v.date_to)&&!v.date_field) err('INVALID_QUERY','Select an explicit supported date_field.');
+    for (const k of ['date_from','date_to']) if(v[k]&&(!/^\d{4}-\d{2}-\d{2}$/.test(v[k])||!Number.isFinite(Date.parse(v[k]))||new Date(v[k]).toISOString().slice(0,10)!==v[k])) err('INVALID_QUERY','Use valid YYYY-MM-DD dates.');
+    if(v.date_from&&v.date_to&&v.date_from>v.date_to)err('INVALID_QUERY','Date range reversed.');
+    const b=v.snapshot_id?this.batch(v.snapshot_id):this.latest(report,true);
+    if(!b||b.report!==report||!b.quality)err('NO_SNAPSHOT','Refresh this history report to create a validated snapshot.',404);
+    const w=['batch=?'],args=[b.id];
+    for(const k of fields.filter(k=>!['snapshot_id','limit','offset','date_field','date_from','date_to'].includes(k))) if(v[k]) {
+      if(k==='name'){w.push("(json_extract(d,'$.name')=? COLLATE NOCASE OR json_extract(d,'$.unlisted_name')=? COLLATE NOCASE)");args.push(v[k].trim(),v[k].trim());}
+      else{w.push(k==='patid'?'patid=?':`${['site','status'].includes(k)?k:`json_extract(d,'$.${k}')`}=? COLLATE NOCASE`);args.push(v[k].trim());}
+    }
+    if(v.date_from){w.push(`json_extract(d,'$.${v.date_field}')>=?`);args.push(v.date_from);}
+    if(v.date_to){w.push(`json_extract(d,'$.${v.date_field}')<=?`);args.push(v.date_to);}
+    const where=w.join(' AND '),counts=this.db.prepare(`SELECT COUNT(*) records,COUNT(DISTINCT patid) unique_clients,COUNT(DISTINCT seq) source_rows FROM history_entries WHERE ${where}`).get(...args);
+    const rows=this.db.prepare(`SELECT d FROM history_entries WHERE ${where} ORDER BY seq,slot LIMIT ? OFFSET ?`).all(...args,limit,offset).map(r=>JSON.parse(r.d));
+    return {snapshot:this.fresh(b),filters:v,...counts,record_unit:med?'recorded medication slot; repeated form history retained':'source diagnosis row; repeated form history retained',rows,limit,offset,next_offset:offset+rows.length<counts.records?offset+rows.length:null,date_filter_note:'Inclusive filter on the selected recorded date. Missing/unreadable dates do not match. This is not an active-during-quarter calculation.'};
+  }
+}

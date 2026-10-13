@@ -1,0 +1,35 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { chromium } from 'playwright';
+import { uiFixture } from './ui-fixture.mjs';
+
+test('browser refresh stores and downloads a census, exposes source date, and works on mobile',async()=>{
+  const app=await uiFixture();const browser=await chromium.launch({channel:'chrome',headless:true});
+  try{
+    const page=await browser.newPage({viewport:{width:1365,height:1100}}),errors=[];
+    page.on('pageerror',e=>errors.push(e.message));
+    await page.goto(`${app.base}/#token=fictional-ui-test-token`);
+    await page.getByText('No saved data',{exact:true}).waitFor();
+    assert.equal(new URL(page.url()).hash,'');
+    await page.getByRole('button',{name:'Refresh census from PCNX',exact:true}).click();
+    await page.getByText('Validated',{exact:true}).waitFor();
+    assert.match(await page.locator('#saved-summary').innerText(),/1 admission record.*1 unique client/);
+    assert.match(await page.locator('#saved-source').innerText(),/2000-01-01/);
+    const dl=page.waitForEvent('download');await page.getByRole('button',{name:'Download saved census',exact:true}).click();
+    assert.match((await dl).suggestedFilename(),/\.csv$/);
+    await page.getByLabel('Report',{exact:true}).selectOption('county-aid-code');
+    assert.equal(await page.locator('#scope').isDisabled(),true);
+    assert.equal(await page.locator('#scope').inputValue(),'all');
+    await page.getByLabel('Report',{exact:true}).selectOption('authorization-status');
+    assert.equal(await page.locator('#scope').isDisabled(),false);
+    assert.equal(await page.getByLabel('Report date basis').isVisible(),true);
+    await page.getByLabel('Report',{exact:true}).selectOption('diagnosis-history');
+    assert.equal(await page.locator('#scope').isDisabled(),true);
+    assert.deepEqual(await page.locator('#date-basis option').allTextContents(),['Data Entry Date','Date of Diagnosis']);
+    await page.getByLabel('Report',{exact:true}).selectOption('medication-history');
+    assert.equal(await page.locator('#basis-wrap').isHidden(),true);
+    await page.setViewportSize({width:390,height:844});
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+    assert.deepEqual(errors,[]);
+  }finally{await browser.close();await app.close();}
+});
