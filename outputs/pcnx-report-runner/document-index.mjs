@@ -16,18 +16,20 @@ const readState=es=>{
   const attributes=attrs(r),nodes=[...r.querySelectorAll(selector)].map((e,index)=>({e,index})).filter(({e})=>visible(e)&&!e.closest('input,textarea,select,[contenteditable="true"]'));truncated.descendants=nodes.length>limits.descendants;
   return {cells:[...r.querySelectorAll('td:not([role]),[role="cell"]')].filter(visible).map(c=>c.textContent.trim()),attributes,dom_references:{verified_as_source_record_id:false,limits,truncated,descendants:nodes.slice(0,limits.descendants).map(({e,index})=>({tag:e.tagName.toLowerCase(),index,attributes:attrs(e)}))}};
  }).filter(r=>r.cells.length);
- const range=p.innerText.match(/(\d+)\s+of\s+(\d+)\s+rows/),busy=p.getAttribute('aria-busy')==='true'||[...p.querySelectorAll('[aria-busy="true"],[role="progressbar"]')].some(visible);
- return {...context,raw,total:range?Number(range[2]):null,busy,sig:JSON.stringify([raw,range?.[0]])};
+ const range=p.innerText.match(/(\d+)\s+of\s+(\d+)\s+rows/),busy=p.getAttribute('aria-busy')==='true'||[...p.querySelectorAll('[aria-busy="true"],[role="progressbar"],.p-datatable-loading-overlay,.p-datatable-loading-icon')].some(visible);
+ const loading_signals=[...p.querySelectorAll('[aria-busy="true"],[role="progressbar"],[class*="loading" i],[class*="spinner" i]')].filter(visible).slice(0,5).map(e=>JSON.stringify({tag:e.tagName.toLowerCase(),role:e.getAttribute('role'),class_name:(e.getAttribute('class')||'').slice(0,120),aria_busy:e.getAttribute('aria-busy')}));
+ return {...context,raw,total:range?Number(range[2]):null,busy,loading_signals,sig:JSON.stringify([raw,range?.[0]])};
 };
 async function waitPage(read,before,changed=false){
- const start=Date.now();let prev,since=start,sawBusy=false;
+ const start=Date.now(),signals=new Set();let prev,since=start,sawBusy=false,polls=0;
  for(;;){
-  const s=await read(),now=Date.now();
+  const s=await read(),now=Date.now();polls++;for(const x of s.loading_signals??[])if(signals.size<5)signals.add(x);
   if(s.busy){sawBusy=true;since=now;}else if(s.sig!==prev?.sig)since=now;
   // Changed grids can show placeholders. Keep the original settling bounds unless busy finished.
   const progressed=!changed||s.sig!==before?.sig||sawBusy,settled=sawBusy||now-start>=(changed?1250:1500);
-  if(!s.busy&&now-since>=250&&progressed&&settled)return {...s,ready:true};
-  if(now-start>=10000)return {...s,ready:false};
+  const diagnostics={duration_ms:now-start,polls,busy_observed:sawBusy,loading_signals:[...signals].map(JSON.parse)};
+  if(!s.busy&&now-since>=250&&progressed&&settled)return {...s,ready:true,diagnostics};
+  if(now-start>=10000)return {...s,ready:false,diagnostics};
   prev=s;await sleep(100);
  }
 }
@@ -43,13 +45,15 @@ export async function captureIndex(p,identity,id,update){
  };
  const entries=[],sections=[];let prior;
  for(const category of cats){
+  const started=Date.now(),waits=[],loading=new Set();
   await check();update(`Reading All Doc/Chart: ${category}`);
   await p.getByRole('main').getByRole('tab',{name:category,exact:true}).click();
   const panel=p.getByRole('tabpanel',{name:category,exact:true});await panel.waitFor({state:'visible'});
   const read=()=>check(panel);prior||=await read();
   if(await panel.getByRole('button',{name:'Clear Filters',exact:true}).isVisible())await panel.getByRole('button',{name:'Clear Filters',exact:true}).click();
-  let current=await waitPage(read,prior);
-  const first=panel.getByRole('button',{name:'Go to first page',exact:true});if(current.ready&&await first.isEnabled()){await first.click();current=await waitPage(read,current,true);}
+  const wait=async(before,changed=false)=>{const r=await waitPage(read,before,changed);waits.push(r.diagnostics);for(const x of r.diagnostics.loading_signals)if(loading.size<5)loading.add(JSON.stringify(x));return r;};
+  let current=await wait(prior);
+  const first=panel.getByRole('button',{name:'Go to first page',exact:true});if(current.ready&&await first.isEnabled()){await first.click();current=await wait(current,true);}
   let total=null,count=0,pages=0,exhausted=false,last='';const rejected_rows=[];
   for(;pages<100;){
    guard(p);if(!current.ready)break;
@@ -57,9 +61,9 @@ export async function captureIndex(p,identity,id,update){
    if(pages&&sig===last)break;last=sig;pages++;
    for(const r of raw){if(r.cells.length!==6){if(total!==0)rejected_rows.push(r);continue;}const [type,episode,date,time,author,status]=r.cells;entries.push({document_id:`${id}:${entries.length+1}`,source_record_id:null,metadata_fingerprint:createHash('sha256').update(JSON.stringify([category,r.cells])).digest('hex'),category,historical:category==='Historical Forms',document_type:type,document_date:iso(date),service_date:null,date_basis:'All Doc/Chart Date column; meaning varies by form',time,episode:episode==='--'?null:episode,site:null,author,status:status==='--'?null:status,source:r});count++;}
    const next=panel.getByRole('button',{name:'Go to next page',exact:true});if(await next.isDisabled()){await check();exhausted=true;break;}
-   await next.click();current=await waitPage(read,current,true);
+   await next.click();current=await wait(current,true);
   }
-  prior=current;sections.push({category,source_total:total,captured_rows:count,captured_pages:pages,view_exhausted:exhausted,count_verified:total!==null&&count===total,readiness_verified:current.ready,rejected_rows});
+  prior=current;sections.push({category,source_total:total,captured_rows:count,captured_pages:pages,view_exhausted:exhausted,count_verified:total!==null&&count===total,readiness_verified:current.ready,rejected_rows,performance:{duration_ms:Date.now()-started,wait_ms:waits.reduce((n,w)=>n+w.duration_ms,0),polls:waits.reduce((n,w)=>n+w.polls,0),waits:waits.length,busy_observed_waits:waits.filter(w=>w.busy_observed).length,loading_signals:[...loading].map(JSON.parse)}});
  }
  await check();
  return {entries,sections,coverage:{episode_scope:identity.episode_scope,categories:cats,all_visible_category_pages_captured:sections.every(s=>s.view_exhausted&&s.count_verified),longitudinal_completeness:false,limitations:['This is the authenticated Divine All Doc/Chart view, not proof of every EHR document.','The Date column is preserved without assuming it is the service date. Site and stable source record ID are absent in this grid.','Document IDs are snapshot references; fingerprints identify matching metadata, not necessarily unique clinical records.','Whitelisted DOM references are unverified rendering evidence, not stable source record identifiers; duplicate metadata remains ambiguous.']}};

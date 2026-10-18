@@ -7,6 +7,7 @@ const root = path.dirname(fileURLToPath(import.meta.url));
 const file = process.env.PCNX_CONNECTION_FILE || path.resolve(root,'../../work/pcnx-runner/private/connection.json');
 const error = (code,message,status) => Object.assign(new Error(message),{code,...(status ? {status} : {})});
 const same = (a,b) => a?.base === b?.base && a?.token === b?.token;
+const savedReads=new Set(['/api/patient/authorization-review','/api/data/changes','/api/data/readiness','/api/patient/cohort','/api/patient/activity','/api/jobs/read','/api/patient/documents/read','/api/patient/data','/api/patient/overview','/api/patient/ids','/api/patient/snapshots','/api/patient/document-coverage','/api/data/census','/api/data/authorizations','/api/data/eligibility','/api/data/financial-eligibility','/api/data/medications','/api/data/diagnoses']);
 export function runLauncher(command,args,{spawn:start=spawn,timeout=30000}={}) {
   return new Promise((resolve,reject)=>{
     let child,timer,settled=false;
@@ -26,7 +27,7 @@ const launch = async () => {
 };
 
 // Injected dependencies keep transport/recovery tests isolated from the installed service.
-export function createClient({read = () => readFile(file,'utf8'), start = launch, fetch:send = globalThis.fetch, timeout = 10000, sessionTimeout = 90000} = {}) {
+export function createClient({read = () => readFile(file,'utf8'), start = launch, fetch:send = globalThis.fetch, timeout = 10000, sessionTimeout = 240000} = {}) {
   let cached, loading, starting, recovering;
   const connection = async () => {
     const c = JSON.parse(await read()), port = /^http:\/\/127\.0\.0\.1:(\d{1,5})$/.exec(c?.base)?.[1];
@@ -54,7 +55,7 @@ export function createClient({read = () => readFile(file,'utf8'), start = launch
     let payload;
     try { payload = body === undefined ? undefined : JSON.stringify(body); }
     catch { throw error('INVALID_REQUEST','Local PCNX request could not be serialized.'); }
-    const post = body !== undefined;
+    const post = body !== undefined,unsafe=post&&!savedReads.has(url);
     let c = await get();
     for (let attempt = 0; attempt < 2; attempt++) {
       const signal = AbortSignal.timeout(url === '/api/session/open' ? sessionTimeout : timeout);
@@ -64,9 +65,9 @@ export function createClient({read = () => readFile(file,'utf8'), start = launch
       } catch (e) {
         // A refusal occurs before delivery. Other POST failures may follow acceptance.
         const refused = e?.cause?.code === 'ECONNREFUSED';
-        if (!attempt && !signal.aborted && (!post || refused)) { c = await recover(c,refused); continue; }
+        if (!attempt && !signal.aborted && (!unsafe || refused)) { c = await recover(c,refused); continue; }
         if (same(c,cached)) cached = undefined;
-        throw transportError(signal,post);
+        throw transportError(signal,unsafe);
       }
       // Authentication is checked before the service handles a request, so a 401 is safe to retry.
       if (r.status === 401 && !attempt) {
@@ -75,14 +76,20 @@ export function createClient({read = () => readFile(file,'utf8'), start = launch
       }
       let d;
       try { d = await r.json(); }
-      catch {
-        if (signal.aborted) throw transportError(signal,post);
+      catch (e) {
+        if (signal.aborted) throw transportError(signal,unsafe);
+        if(['UND_ERR_SOCKET','ECONNRESET','ECONNABORTED','EPIPE'].includes(e?.cause?.code)) {
+          if(!attempt&&!unsafe){c=await recover(c);continue;}
+          throw transportError(signal,unsafe);
+        }
         throw error(r.ok ? 'INVALID_RESPONSE' : 'HTTP_ERROR',r.ok ? 'Local PCNX service returned an invalid JSON response.' : `Local PCNX request failed (HTTP ${r.status}).`,r.status);
       }
       if (!r.ok) {
         const message = typeof d?.message === 'string' ? d.message.split(c.token).join('[redacted]').split(c.base).join('[local service]').slice(0,500) : `Local PCNX request failed (HTTP ${r.status}).`;
         const code = typeof d?.code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(d.code) && !d.code.includes(c.token) ? d.code : 'HTTP_ERROR';
-        throw error(code,message,r.status);
+        const e=error(code,message,r.status);
+        if(typeof d?.id==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(d.id))e.job_id=d.id;
+        throw e;
       }
       return d;
     }

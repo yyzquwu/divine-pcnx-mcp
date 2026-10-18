@@ -72,6 +72,30 @@ test('a POST accepted before its socket closes is never replayed',async t=>{
   assert.equal(accepted,1);assert.equal(starts,0);
 });
 
+test('known saved-data POST reads recover once after a socket closes without starting browser work',async t=>{
+ for(const route of ['/api/patient/cohort','/api/patient/documents/read','/api/jobs/read','/api/data/changes','/api/patient/authorization-review']) {
+  let calls=0;const s=await service(t,(req,res)=>{req.resume();if(++calls===1){req.socket.destroy();return;}json(res,200,{ok:true});});
+  const api=createClient({read:async()=>JSON.stringify({...conn,base:s.base}),start:()=>assert.fail('Read retry must not launch the service')});assert.deepEqual(await api(route,{snapshot_id:'synthetic'}),{ok:true});assert.equal(calls,2);
+ }
+});
+
+test('saved-data reads retry a disconnected response body but job submissions are not replayed',async()=>{
+ for(const route of ['/api/patient/data','/api/data/refresh']) {
+  let calls=0;const api=createClient({read:async()=>JSON.stringify(conn),start:()=>assert.fail('Unexpected startup'),fetch:async()=>{calls++;if(calls>1)return Response.json({ok:true});return new Response(new ReadableStream({start(controller){controller.enqueue(new TextEncoder().encode('{'));controller.error(new TypeError('terminated',{cause:{code:'UND_ERR_SOCKET'}}));}}),{status:200});}});
+  if(route==='/api/patient/data'){assert.deepEqual(await api(route,{}),{ok:true});assert.equal(calls,2);}else{await assert.rejects(api(route,{}),e=>e.code==='TRANSPORT_ERROR'&&e.message.includes('may still have been accepted'));assert.equal(calls,1);}
+ }
+});
+
+test('read POST recovery is bounded and its errors do not imply a submitted job',async()=>{
+ let calls=0;const api=createClient({read:async()=>JSON.stringify(conn),start:()=>assert.fail('Unexpected startup'),fetch:async()=>{calls++;throw new TypeError('connection lost',{cause:{code:'ECONNRESET'}});}});
+ await assert.rejects(api('/api/patient/activity',{}),e=>e.code==='TRANSPORT_ERROR'&&!e.message.includes('may still have been accepted'));assert.equal(calls,2);
+});
+
+test('read POST timeouts keep the original deadline and do not create job-replay guidance',async t=>{
+ let calls=0;const s=await service(t,req=>{calls++;req.resume();}),api=createClient({read:async()=>JSON.stringify({...conn,base:s.base}),start:()=>assert.fail('Unexpected startup'),timeout:40});
+ await assert.rejects(api('/api/patient/data',{}),e=>e.code==='REQUEST_TIMEOUT'&&!e.message.includes('may still have been accepted'));assert.equal(calls,1);
+});
+
 test('ambiguous transport failures hide private causes and do not replay POSTs',async()=>{
   let calls=0;
   const api=createClient({read:async()=>JSON.stringify(conn),start:()=>assert.fail('unexpected startup'),fetch:async()=>{calls++;throw Error(`private ${conn.token} ${conn.base}`,{cause:{code:'ECONNRESET'}});}});

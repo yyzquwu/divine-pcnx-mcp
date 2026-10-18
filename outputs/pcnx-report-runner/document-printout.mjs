@@ -6,7 +6,8 @@ import {fileURLToPath} from 'node:url';
 import path from 'node:path';
 import os from 'node:os';
 import {guard,canon,nameKey} from './documents.mjs';
-import {ReportError,provider,dateText} from './report.mjs';
+import {ReportError,provider,dateText,openExportDialog} from './report.mjs';
+export {openExportDialog} from './report.mjs';
 import {watchDownload} from './download.mjs';
 import {setInquiryDates} from './inquiry.mjs';
 
@@ -51,13 +52,6 @@ export function pagePrintoutMetadata(d,{limit=50,offset=0}={}){
   return {...out,...(truncated.length?{truncated_fields:truncated}:{})};
  });
  return {documents_total:docs.length,documents,document_metadata_scope:{unit:'PDF pages',first_page:first,last_page:last,overlapping_documents:documents.length,derived,metadata_values_truncated:documents.some(m=>m.truncated_fields),limitations:['Metadata describes documents overlapping the returned PDF pages; page ranges refer to the original saved PDF.']}};
-}
-export async function openExportDialog(frame){
- for(let n=0;n<2;n++){
-  await frame.getByRole('button',{name:'Export',exact:true}).click();
-  if(await frame.locator('#FormatOptions').waitFor({state:'visible',timeout:15000}).then(()=>true,()=>false))return;
- }
- throw new ReportError('EXPORT_DIALOG_UNAVAILABLE','Report export dialog did not open after a bounded retry; no document accepted.',502);
 }
 export async function openPrintoutViewer(p,{timeout=120000}={}){
  const popup=p.waitForEvent('popup',{timeout});popup.catch(()=>{});

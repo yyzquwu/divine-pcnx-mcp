@@ -5,7 +5,7 @@ export const credentialOrigin = url => {
   try { return new URL(url).origin === 'https://login.microsoftonline.com'; } catch { return false; }
 };
 const visible = loc => loc.isVisible().catch(() => false);
-const pause = () => new Promise(r => setTimeout(r, 600));
+const pause = () => new Promise(r => setTimeout(r, 100));
 
 export async function prepareAuth() {
   const { cfg, vault } = await localVault();
@@ -80,37 +80,48 @@ export async function bootstrapTaskSession(page,ready,{timeout=45000}={}) {
   return result;
 }
 
-export async function autoSignIn(runner) {
+export async function autoSignIn(runner,{timeout=45000}={}) {
   const auth = runner.auth;
   const ready=async()=>runner.isAuthenticated?runner.isAuthenticated():((await runner.status()).state==='ready');
   if(await ready()){runner.authPending=false;runner.authMessage='';return;}
-  if (!auth?.saved&&!auth?.session) return;
   let creds;
   const credential=async()=>{
     if(!auth.saved)return null;
     if(!creds){creds=await auth.vault.load('login');if(!creds||typeof creds.username!=='string'||typeof creds.password!=='string')throw new Error('Invalid saved login.');runner.noteAuth?.('credential_fallback');}
     return creds;
   };
-  let netsmartSent = false, emailSent = false, passwordSent = false, enterpriseClicked = false, systemChosen = false;
+  let netsmartSent = false, emailSent = false, passwordSent = false, systemChosen = false;
+  const owned=new Set([runner.page]),listeners=new Map(),enterprise=new Map();
+  const track=p=>{if(listeners.has(p))return;owned.add(p);const listener=q=>track(q);listeners.set(p,listener);p.on('popup',listener);};
+  track(runner.page);
+  const bump=key=>{if(runner.authStats)runner.authStats[key]=(runner.authStats[key]||0)+1;};
+  const needLogin=()=>{runner.authMessage='Saved credentials are unavailable. Complete normal verification in the PCNX sign-in window.';};
   runner.authMessage = 'Signing in with the encrypted local configuration…';
   try {
-    const until = Date.now() + 45000;
+    const until = Date.now() + timeout;
     while (Date.now() < until && runner.ctx && !runner.page.isClosed()) {
       if (await ready()) { runner.authPending=false;runner.authMessage = ''; return; }
-      const pages=runner.ctx.pages().filter(p=>!p.isClosed()),external=pages.filter(p=>['https://auth.netsmartcloud.com','https://login.microsoftonline.com'].includes(sessionOrigin(p.url())));
+      for(let depth=0;depth<8;depth++){
+        let added=false;for(const p of runner.ctx.pages())if(!owned.has(p)&&owned.has(await p.opener().catch(()=>null))){track(p);added=true;}if(!added)break;
+      }
+      if(owned.size>10){runner.authMessage='Sign-in opened too many pages. Review the dedicated PCNX session.';return;}
+      const pages=[...owned].filter(p=>!p.isClosed()),external=pages.filter(p=>['https://auth.netsmartcloud.com','https://login.microsoftonline.com'].includes(sessionOrigin(p.url())));
       for (const p of [...external,...pages.filter(p=>!external.includes(p))]) {
+        try {
         const url = p.url();
-        if (url.startsWith('https://lasapcpcnx.netsmartcloud.com/')) {
-          const enterprise = p.getByRole('button', { name: 'Login with Enterprise Credentials', exact: true });
-          if (!external.length&&!enterpriseClicked && await visible(enterprise) && await enterprise.isEnabled()) {
-            enterpriseClicked = true;
-            await p.getByRole('button', { name: 'Login with Enterprise Credentials', exact: true }).click();
-          }
+        const source=sessionOrigin(url);
+        if (source==='https://lasapcpcnx.netsmartcloud.com'||source==='https://auth.netsmartcloud.com') {
           if (!systemChosen && await visible(p.locator('#niam-system-code-header'))) {
             const choice = p.getByText(/^DIVINE HEALTHCARE SERVICES, INC\. \(DIVI\)\s*:/).last();
             if (!(await visible(choice))) await p.getByRole('button', { name: 'dropdown trigger', exact: true }).click();
             await choice.waitFor({ state: 'visible', timeout: 10000 });
-            systemChosen = true; await choice.click();
+            systemChosen = true;bump('provider_actions');await choice.click();
+          }
+        }
+        if (source==='https://lasapcpcnx.netsmartcloud.com') {
+          const button = p.getByRole('button', { name: 'Login with Enterprise Credentials', exact: true }),prior=enterprise.get(p)||{count:0,at:0};
+          if (!external.length&&!(p===runner.page&&pages.some(q=>q!==p))&&prior.count<2&&Date.now()-prior.at>=1500&&await visible(button)&&await button.isEnabled()) {
+            enterprise.set(p,{count:prior.count+1,at:Date.now()});await button.click({timeout:5000});bump('enterprise_actions');
           }
           continue;
         }
@@ -118,7 +129,7 @@ export async function autoSignIn(runner) {
         if (sessionOrigin(url) === 'https://auth.netsmartcloud.com') {
           const id = p.getByRole('textbox', { name: 'Netsmart ID', exact: false });
           if (!netsmartSent && await visible(id)) {
-            if(!await credential())continue;
+            if(!await credential()){needLogin();return;}
             await id.fill(creds.username); netsmartSent = true;
             await p.getByRole('button', { name: 'Next', exact: true }).click();
           }
@@ -132,19 +143,19 @@ export async function autoSignIn(runner) {
         }
         if (/Approve sign.in request|Verify your identity|Enter (the )?code|Check your.*app|Open your Authenticator/i.test(body)) {
           if(!runner.authPending)runner.noteAuth?.('mfa_required');runner.authPending=true;
-          runner.authMessage = 'Complete Microsoft verification in the existing PCNX browser, then click Connect PCNX again.'; return;
+          runner.authMessage = 'Microsoft verification is required. Use Connect PCNX to show the verification window; completion resumes work automatically.'; return;
         }
         const email = p.locator('input[type="email"]:visible');
         const password = p.locator('input[type="password"]:visible');
         if (!emailSent && await email.count() === 1) {
-          if(!await credential())continue;
+          if(!await credential()){needLogin();return;}
           await email.fill(creds.username);
           emailSent = true;
           await p.getByRole('button', { name: 'Next', exact: true }).click();
           continue;
         }
         if (!passwordSent && await password.count() === 1) {
-          if(!await credential())continue;
+          if(!await credential()){needLogin();return;}
           await password.fill(creds.password);
           passwordSent = true;
           await p.getByRole('button', { name: 'Sign in', exact: true }).click();
@@ -158,9 +169,10 @@ export async function autoSignIn(runner) {
         if (creds&&await visible(p.getByRole('button', { name: creds.username, exact: true }))) {
           await p.getByRole('button', { name: creds.username, exact: true }).click(); continue;
         }
+        }catch(e){if(p!==runner.page&&p.isClosed())continue;throw e;}
       }
       await pause();
     }
-    runner.authMessage = 'Automatic sign-in needs a step in the PCNX browser. Complete any MFA or account prompt, then click Connect PCNX again.';
-  } finally { creds = null; }
+    runner.authMessage = 'Automatic sign-in needs verification. Use Connect PCNX to show the sign-in window; completion resumes queued work automatically.';
+  } finally { creds = null;for(const [p,listener]of listeners)p.off('popup',listener); }
 }

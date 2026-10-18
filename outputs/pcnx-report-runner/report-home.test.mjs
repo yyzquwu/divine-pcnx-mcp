@@ -1,0 +1,91 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtemp,readFile} from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {chromium} from 'playwright';
+import {Runner,ReportError,origin,provider,programs} from './report.mjs';
+import {reportById} from './catalog.mjs';
+import {Store} from './store.mjs';
+import {Queue} from './queue.mjs';
+
+const spec=reportById('progress-note-status'),vo='https://lasapcnx.netsmartcloud.com';
+const filters={report:spec.id,start_date:'2026-10-01',end_date:'2026-10-02',programs:['ALL'],format:'csv'};
+const csv='"Progress Note Status Report"\r\n"Patient ID","Patient Name","Date of Service","Status"\r\n"00123","Fictional Person","10/01/2026","Final"\r\n';
+const auth='<div>AVPM | DIVI | Fictional provider</div><button>Logout</button>';
+const home=auth+`<input aria-label="What can I help you find?"><div role="row"><button>Undock ${spec.form}</button><span onclick="window.form()">${spec.form}</span></div>`;
+const form=auth+`<button onclick="window.home()">Discard</button><button id="nxSubmitButton_${spec.form_id}" onclick="window.run()">Process</button><button>Select Provider(s) Clear</button><div role="option" class="ui-state-highlight">${provider}</div><div role="option" class="ui-state-highlight">${programs[0]}</div><input aria-label="PATID [Leave Blank to Select All] search"><input aria-label="Start Date date"><input aria-label="End Date date"><button>Select Program(s) [Leave Blank to Select All] Clear</button><button>Select Program(s) [Leave Blank to Select All] All</button>`;
+const dialog=`<div role="alertdialog" aria-label="Form Return"><p>${spec.form} has completed. Do you wish to return to form?</p><button onclick="window.form()">Yes</button></div>`;
+const main=`<script>window.home=()=>{location.hash='/home';document.body.innerHTML=${JSON.stringify(home)}};window.form=()=>{location.hash='/form/report';document.body.innerHTML=${JSON.stringify(form)}};window.run=()=>{document.body.innerHTML=${JSON.stringify(dialog)};window.open('${vo}/AvatarNX-ReportViewer/View.aspx?synthetic')};onload=home;</script>`;
+const controls='<button onclick="document.querySelector(\'#options\').hidden=false">Export</button><iframe id="report_iframe" src="/heading"></iframe><div id="options" hidden><select id="FormatOptions"><option>Separated Values (CSV)</option></select><input id="Delimiter"><input id="Separator"><label><input type="radio">Isolate Page/Report Sections</label><label><input type="radio">Isolate Group Sections</label><label><input type="checkbox">Preserve Date Formatting</label><label><input type="checkbox">Preserve Number Formatting</label><button onclick="location.href=\'/download\'">Ok</button></div>';
+
+async function fixture(t,{homeDelay=0}={}){
+ const browser=await chromium.launch({channel:'chrome',headless:true}),ctx=await browser.newContext({acceptDownloads:true});t.after(()=>browser.close());
+ await ctx.route('**/*',route=>{
+  const u=new URL(route.request().url());
+  if(u.pathname==='/download')return route.fulfill({contentType:'text/csv',headers:{'Content-Disposition':'attachment; filename="synthetic.csv"'},body:csv});
+  const app=homeDelay?main.replace('location.hash=\'/home\';document.body.innerHTML=',`location.hash='/home';document.body.innerHTML='<p>Loading</p>';setTimeout(()=>document.body.innerHTML=`).replace('};window.form=',`,${homeDelay})};window.form=`):main;
+  return route.fulfill({contentType:'text/html',body:u.origin===origin?app:u.pathname==='/controls'?controls:u.pathname==='/heading'?'<p>Date Range: 10/01/2026 - 10/02/2026</p>':'<iframe id="Viewer" src="/controls"></iframe>'});
+ });
+ const p=await ctx.newPage();await p.goto(origin+'/#/home');await p.getByRole('button',{name:'Logout',exact:true}).waitFor();
+ let saves=0,closes=0;
+ const r=new Runner(await mkdtemp(path.join(os.tmpdir(),'pcnx-home-')));Object.assign(r,{ctx,page:p,browser,headless:true,auth:{saved:false,cfg:{reuse_session:true},vault:{save:async()=>{saves++;}}}});
+ const close=r.close.bind(r);r.close=async()=>{closes++;await close();};
+ return {r,p,ctx,counts:()=>({saves,closes})};
+}
+
+test('two complete CSV exports reuse one signed-in page and finish at Home without login routing',async t=>{
+ const f=await fixture(t),unrelated=await f.ctx.newPage();await unrelated.goto('https://unrelated.example/');
+ for(let n=0;n<2;n++){
+  const timing={},result=await f.r.run(filters,`synthetic-${n}`,(message,metrics)=>Object.assign(timing,metrics));assert.equal(result.records,1);assert.equal(result.cleanup_warning,undefined);
+  assert.deepEqual(Object.keys(timing).sort(),['report_cleanup_ms','report_connect_ms','report_download_ms','report_export_options_ms','report_filters_ms','report_render_ms','report_validate_ms']);assert.ok(Object.values(timing).every(v=>Number.isSafeInteger(v)&&v>=0));
+  assert.equal(await readFile(path.join(f.r.dir,result.name),'utf8'),csv);assert.equal(f.r.page,f.p);assert.equal(f.p.isClosed(),false);
+  assert.equal((await f.r.status()).session_surface.at_home,true);assert.equal((await f.r.status()).state,'ready');assert.deepEqual(f.ctx.pages(),[f.p,unrelated]);
+ }
+ assert.deepEqual(f.counts(),{saves:1,closes:0});assert.equal(f.r.authStats.session_unchanged,1);assert.equal(f.r.authStats.report_page_reused,2);assert.equal(f.r.authStats.report_home_returns,2);
+ assert.equal(f.r.authStats.task_pages,0);assert.equal(f.r.authStats.credential_fallback,0);assert.equal(f.r.authStats.browser_launches,0);
+});
+
+test('viewer timeout retries in the same session after restoring the completed-report dialog',async t=>{
+ const f=await fixture(t),store=new Store(':memory:'),q=new Queue(store,f.r,f.r.dir);t.after(()=>{q.closing=true;store.close();});
+ const run=f.r.run.bind(f.r);let attempts=0;
+ f.r.run=(v,id,update)=>run(v,id,message=>{update(message);if(message==='Waiting for report export controls'&&++attempts===1)throw Object.assign(new Error('Synthetic viewer timeout'),{name:'TimeoutError'});});
+ const done=await q.wait(q.submit(filters).id);assert.equal(done.state,'complete');assert.equal(done.attempts,2);assert.equal(attempts,2);
+ assert.equal(f.r.page,f.p);assert.deepEqual(f.ctx.pages(),[f.p]);assert.equal((await f.r.status()).session_surface.at_home,true);
+ assert.equal(f.counts().closes,0);assert.equal(f.r.authStats.report_home_returns,2);assert.equal(f.r.authStats.task_pages,0);
+});
+
+test('existing report or clinical forms are preserved before acquiring the report page',async t=>{
+ const f=await fixture(t);
+ for(const body of [form,auth+'<button>Discard</button><button id="nxSubmitButton_clinical">Submit</button>']){
+  await f.p.evaluate(body=>{location.hash='/form/existing';document.body.innerHTML=body;},body);
+  await assert.rejects(f.r.run(filters,'blocked',()=>{}),e=>e.code==='UNEXPECTED_OPEN_FORM');assert.equal(await f.p.locator('body').innerHTML(),body);
+ }
+ assert.equal(f.counts().closes,0);assert.equal(f.r.authStats.report_page_reused,0);
+});
+
+test('changed clinical form or unmatched return dialog is never discarded by cleanup',async t=>{
+ const f=await fixture(t);
+ for(const body of [auth+'<button onclick="window.discarded=true">Discard</button><button id="nxSubmitButton_clinical">Submit</button>',dialog.replace(spec.form,'Unrelated form')]){
+  await f.p.evaluate(()=>window.home());const task=await f.r.acquireReportPage(spec);
+  await f.p.evaluate(body=>{location.hash='/form/changed';document.body.innerHTML=body;},body);
+  await assert.rejects(task.release(),e=>['UNEXPECTED_OPEN_FORM','REPORT_RETURN_MISMATCH'].includes(e.code));
+  assert.equal(await f.p.evaluate(()=>!!window.discarded),false);assert.equal(await f.p.locator('body').innerHTML(),body);assert.equal(f.p.isClosed(),false);
+ }
+});
+
+test('expired authentication pauses instead of closing or repeatedly retrying the browser',async t=>{
+ const f=await fixture(t),store=new Store(':memory:'),q=new Queue(store,f.r,f.r.dir);t.after(()=>{q.closing=true;store.close();});
+ const run=f.r.run.bind(f.r);f.r.run=(v,id,update)=>run(v,id,message=>{update(message);if(message==='Opening report filters')throw new ReportError('SIGN_IN_REQUIRED','Synthetic expired session',409);});
+ const done=await q.wait(q.submit(filters).id);assert.equal(done.state,'waiting_sign_in');assert.equal(done.attempts,1);assert.equal(q.paused,true);assert.equal(f.p.isClosed(),false);assert.equal(f.counts().closes,0);
+});
+
+test('session cache failure cannot turn a verified export into a duplicate retry',async t=>{
+ const f=await fixture(t);f.r.auth.vault.save=async()=>{throw Error('Synthetic disk failure');};
+ const result=await f.r.run(filters,'cache-failure',()=>{});assert.equal(result.records,1);assert.equal(result.cleanup_warning,undefined);assert.equal((await f.r.status()).session_surface.at_home,true);assert.equal(f.r.authStats.session_save_failed,1);
+});
+
+test('Home navigation waits for the authenticated controls after the URL changes',async t=>{
+ const f=await fixture(t,{homeDelay:500}),result=await f.r.run(filters,'delayed-home',()=>{});
+ assert.equal(result.cleanup_warning,undefined);assert.equal(f.r.authStats.report_home_returns,1);assert.equal(f.r.authStats.report_cleanup_failed,0);assert.equal((await f.r.status()).session_surface.at_home,true);
+});

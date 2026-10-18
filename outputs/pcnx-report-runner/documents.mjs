@@ -37,6 +37,7 @@ export function validateDocuments(v){
  return {report:'patient-documents',...v,programs:['ALL'],format:'json'};
 }
 export async function documents(r,v,id,dir,update,store){
+ let clock=Date.now();const mark=(key,message)=>{const now=Date.now();update(message,{[key]:Math.max(0,now-clock)});clock=now;};
  let parent;
  if(v.action==='document'){
   parent=await (await import('./document-detail.mjs')).resolveDocument(store,dir,v.index_snapshot_id,v.document_id);
@@ -50,10 +51,11 @@ export async function documents(r,v,id,dir,update,store){
  await r.open({interactive:false});guard(r.page);
  if((await r.status()).state!=='ready')throw new ReportError('SIGN_IN_REQUIRED','Complete normal PCNX verification.',409);
  await r.guardReportForm();
+ mark('preflight_ms','Preparing a dedicated PCNX page');
  const task=await r.acquireTaskPage(),p=task.page;let identity=null,chartSummary=null;
  r.busy=true;
  try{
-  update('Inspecting approved PCNX document controls');
+  mark('task_page_ms','Inspecting approved PCNX document controls');
   const discard=p.getByRole('button',{name:'Discard',exact:true});
   guard(p);if(!p.url().endsWith('/home')||await discard.isVisible())throw new ReportError('FORM_OPEN','The owned document page did not open at an empty PCNX Home.',409);
   if(['lookup','index','profile','document','documents','loc','chart'].includes(v.action)||v.patid){
@@ -63,6 +65,7 @@ export async function documents(r,v,id,dir,update,store){
    await p.getByRole('row').filter({hasText:resultPattern}).first().waitFor({state:'visible',timeout:30000}).catch(()=>{});
    guard(p);if(await search.inputValue()!==query)throw new ReportError('SEARCH_CHANGED','Patient search changed before results were captured.',409);
    const rr=await p.getByRole('row').allTextContents(),candidates=rr.filter(s=>/\(\d+\)/.test(s)).map(s=>({patid:canon(s.match(/\((\d+)\)/)[1]),source_patid:s.match(/\((\d+)\)/)[1],name:s.split('\n').map(s=>s.trim()).find(s=>/\(\d+\)/.test(s))?.replace(/\s*\(\d+\).*$/,''),source_text:s.replace(/\s+/g,' ').trim()}));
+   mark('patient_search_ms','Patient search completed');
    if(v.action!=='lookup'){
     const hit=resolvePatient(candidates,v);
     if(!hit){
@@ -75,7 +78,8 @@ export async function documents(r,v,id,dir,update,store){
     const ep=p.getByRole('combobox',{name:'Header Episode',exact:true});await ep.selectOption({label:'All Episodes'});
     const episode_scope=(await ep.locator('option:checked').innerText()).trim();if(episode_scope!=='All Episodes')throw new ReportError('SCOPE_MISMATCH','All Episodes was not retained.',409);
     identity={...hit,name:header.replace(/\s*\(\d+\).*$/,''),search_name:hit.name,header,episode_scope,verified_in_chart_header:true,...(v.expected_name?{expected_name:v.expected_name,expected_name_verified:true}:{})};
-    if(['index','profile','document','documents','loc','chart'].includes(v.action)){guard(p);await p.getByRole('tab',{name:'All Doc/Chart',exact:true}).click();await p.waitForLoadState('networkidle',{timeout:10000}).catch(()=>{});}
+    mark('chart_selection_ms','Opening read-only chart controls');
+    if(['index','profile','document','documents','loc','chart'].includes(v.action)){const at=Date.now();guard(p);await p.getByRole('tab',{name:'All Doc/Chart',exact:true}).click();const timing=await (await import('./chart-ready.mjs')).waitChartReady(p,identity);update('Reading chart evidence',{...timing,chart_navigation_ms:Math.max(0,Date.now()-at)});}
    }
    if(v.action==='chart'){
     const {captureChartBundle,saveChartBundle}=await import('./chart-bundle.mjs');

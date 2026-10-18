@@ -12,6 +12,9 @@ import { Queue } from './queue.mjs';
 import { inquire, dates } from './inquiry.mjs';
 import {documents,validateDocuments} from './documents.mjs';
 import {readDocuments} from './document-store.mjs';
+import {dataOptions,liveRequest,jobData} from './live-data.mjs';
+import {openArchive} from './archive-bridge.mjs';
+import {fetchRequest,fetched} from './cached-fetch.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 export async function createServer({ port = 4127, stateDir = path.resolve(root, '../../work/pcnx-runner'), downloads = path.join(root, 'downloads'), runner, inquiry, token = randomBytes(32).toString('hex') } = {}) {
@@ -19,6 +22,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   const privateDir = path.join(stateDir, 'private');
   await new Vault(privateDir).secure();
   const store = new Store(path.join(privateDir, 'reports.sqlite'));
+  const archive = await openArchive(store,privateDir);
   const runInquiry = inquiry || (async (f,id) => {
     const dir=path.join(privateDir,'inquiries',id),r=await inquire({PATID:f.patid,month:f.month},undefined,dir);
     if (r.error?.includes('sign-in')) throw new ReportError('SIGN_IN_REQUIRED','PCNX sign-in is required.',409);
@@ -28,18 +32,41 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   });
   const queue = new Queue(store, runner, downloads, runInquiry);
   queue.documents=(v,id,update)=>documents(runner,v,id,path.join(privateDir,'documents'),update,store);
-  let connecting = false, app;
+  let connecting = false, app, verificationTimer;
+  const watchVerification=()=>{
+    clearTimeout(verificationTimer);
+    verificationTimer=setTimeout(async()=>{
+      if(queue.closing)return;
+      if(queue.busy||connecting){watchVerification();return;}
+      connecting=true;
+      try{
+        const status=await runner.finishVerification();
+        if(status.state==='ready'){queue.resume();return;}
+        if(status.state==='closed')return;
+      }catch{ return; } // Preserve the window and paused jobs on an unexpected state.
+      finally{connecting=false;}
+      watchVerification();
+    },2000);verificationTimer.unref();
+  };
   const readBody = async req => {
     if (!(req.headers['content-type'] || '').startsWith('application/json')) throw new ReportError('INVALID_REQUEST', 'Use Content-Type: application/json.', 415);
-    let body = '';
-    for await (const c of req) { body += c; if (Buffer.byteLength(body) > 16384) throw new ReportError('REQUEST_TOO_LARGE', 'Request exceeds 16 KB.', 413); }
-    try { return JSON.parse(body); } catch { throw new ReportError('INVALID_JSON', 'Invalid JSON.'); }
+    const chunks=[];let size=0;
+    for await (const c of req) { size+=c.length; if (size > 16384) throw new ReportError('REQUEST_TOO_LARGE', 'Request exceeds 16 KB.', 413);chunks.push(c); }
+    try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw new ReportError('INVALID_JSON', 'Invalid JSON.'); }
   };
   const assets = { '/': ['index.html', 'text/html'], '/app.js': ['app.js', 'text/javascript'], '/style.css': ['style.css', 'text/css'] };
   const server = http.createServer(async (req, res) => {
     const host = `127.0.0.1:${server.address().port}`;
     const base = `http://${host}`;
-    const send = (code, body) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
+    let acceptedId;
+    const send = (code, body) => { if(archive&&body?.id&&store.batch(body.id))body={...body,database:archive.receipt(body.id)};res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
+    const waitJob=async(id,ms)=>{
+      if(!ms)return;
+      const ctl=new AbortController(),abort=()=>ctl.abort();res.once('close',abort);
+      try{if(res.destroyed)ctl.abort();await queue.wait(id,{timeoutMs:ms,signal:ctl.signal});}
+      finally{res.off('close',abort);}
+    };
+    const sendData=data=>send(data.state==='complete'?200:['queued','running'].includes(data.state)?202:data.state==='waiting_sign_in'?409:502,data);
     const sendFile = async job => {
       const file = path.join(downloads, job.result.name);
       const info = await stat(file);
@@ -70,11 +97,30 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
         send(200, { provider, programs, reports: publicReports() }); return;
       }
       if (req.method === 'GET' && u.pathname === '/api/health') {
-        send(200, { version: '0.5.2', state: 'available', paused_for_sign_in: queue.paused, queued: store.count(['queued']) }); return;
+        send(200, { version: '0.13.1', state: 'available', paused_for_sign_in: queue.paused, queued: store.count(['queued']) }); return;
       }
       if (req.method === 'GET' && u.pathname === '/api/data/snapshots') { send(200, { snapshots: store.snapshots() }); return; }
+      if(req.method==='GET'&&u.pathname==='/api/archive/status'){send(200,archive?.status()??{enabled:false});return;}
+      if(req.method==='POST'&&u.pathname==='/api/data/readiness'){
+        send(200,(await import('./source-readiness.mjs')).sourceReadiness(store,await readBody(req)));return;
+      }
+      if(req.method==='POST'&&u.pathname==='/api/patient/cohort'){
+        send(200,(await import('./patient-cohort.mjs')).patientCohort(store,await readBody(req)));return;
+      }
+      if(req.method==='POST'&&u.pathname==='/api/patient/activity'){
+        send(200,(await import('./patient-activity.mjs')).patientActivity(store,await readBody(req)));return;
+      }
+      if(req.method==='POST'&&u.pathname==='/api/patient/authorization-review'){
+        send(200,(await import('./authorization-review.mjs')).authorizationReview(store,await readBody(req)));return;
+      }
+      if(req.method==='POST'&&u.pathname==='/api/data/changes'){
+        send(200,(await import('./snapshot-changes.mjs')).snapshotChanges(store,await readBody(req)));return;
+      }
+      if(req.method==='POST'&&u.pathname==='/api/jobs/read'){
+        send(200,(await import('./jobs-read.mjs')).jobsRead(store,await readBody(req)));return;
+      }
       if(req.method==='POST'&&u.pathname==='/api/patient/documents'){
-        const j=queue.submit(validateDocuments(await readBody(req)));send(202,{...j,status_url:`/api/jobs/${j.id}`});return;
+        const j=await (await import('./document-cache.mjs')).submitDocuments(store,queue,path.join(privateDir,'documents'),await readBody(req));send(j.state==='complete'?200:202,{...j,status_url:`/api/jobs/${j.id}`});return;
       }
       if(req.method==='POST'&&u.pathname==='/api/patient/documents/read'){
         send(200,await readDocuments(store,path.join(privateDir,'documents'),await readBody(req)));return;
@@ -111,28 +157,30 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
       if (req.method === 'GET' && u.pathname === '/api/status') {
         const status = await runner.status();
         const current = store.first(['running']);
-        send(200, { ...status, version: '0.5.2', paused_for_sign_in: queue.paused, queued: store.count(['queued']), ...(queue.paused && status.state === 'ready' ? { message: 'Signed in. Click Connect PCNX to save the session and resume queued reports.' } : {}), ...(current ? { current_job: current.id, message: current.message } : {}) }); return;
+        send(200, { ...status, version: '0.13.1', database_archive:archive?.status()??{enabled:false}, paused_for_sign_in: queue.paused, queued: store.count(['queued']), ...(queue.paused && status.state === 'ready' ? { message: 'Signed in. Click Connect PCNX to save the session and resume queued reports.' } : {}), ...(current ? { current_job: current.id, message: current.message } : {}) }); return;
       }
       if (req.method === 'POST' && u.pathname === '/api/session/open') {
         const v = !req.headers['transfer-encoding'] && (!req.headers['content-length'] || req.headers['content-length'] === '0') ? {} : await readBody(req);
         if (!v || typeof v !== 'object' || Array.isArray(v) || Object.keys(v).some(k => k !== 'interactive') || v.interactive !== undefined && typeof v.interactive !== 'boolean') throw new ReportError('INVALID_REQUEST','Supply an optional boolean interactive setting.');
         if (queue.busy || connecting) throw new ReportError('BUSY', 'Wait for the current operation to finish.', 409);
         const paused = queue.paused;
+        clearTimeout(verificationTimer);
         connecting = true;
         queue.paused = true;
         try {
-          const s = await runner.open({interactive:v.interactive ?? true});
+          const s = await (runner.connect?runner.connect({interactive:v.interactive ?? true}):runner.open({interactive:v.interactive ?? true}));
           if (s.state === 'ready') queue.resume();
           else {
             const j = store.first(['queued']);
-            if (j) store.save({ ...j, state: 'waiting_sign_in', code: 'SIGN_IN_REQUIRED', message: 'Finish verification, then click Connect PCNX again to resume.' });
+            if (j) {store.save({ ...j, state: 'waiting_sign_in', code: 'SIGN_IN_REQUIRED', message: 'Complete required verification. Work resumes automatically when the background session is ready.' });queue.notify(j.id);}
+            if(s.session_surface?.browser_visible&&runner.finishVerification)watchVerification();
           }
           send(200,s);
         } catch (e) {
           queue.paused = paused || e.code === 'SIGN_IN_REQUIRED';
           if (e.code === 'SIGN_IN_REQUIRED') {
             const j = store.first(['queued']);
-            if (j) store.save({...j,state:'waiting_sign_in',code:e.code,message:'Finish verification, then click Connect PCNX again to resume.'});
+            if (j) {store.save({...j,state:'waiting_sign_in',code:e.code,message:'Complete required verification. Use Connect PCNX if the verification window is not open.'});queue.notify(j.id);}
           }
           if (!queue.paused) setImmediate(() => queue.pump());
           throw e;
@@ -144,11 +192,25 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
         queue.closing=true;
         send(200,{ state: 'stopping' }); setTimeout(() => app.close().catch(() => {}),100); return;
       }
+      if(req.method==='POST'&&u.pathname==='/api/data/fetch'){
+        const f=fetchRequest(store,await readBody(req));
+        if(f.plan){send(200,f.plan);return;}
+        const j=f.saved||queue.submit(f.filters,f.max_age_minutes);acceptedId=j.id;
+        await waitJob(j.id,f.options.wait_ms);
+        if(!res.destroyed)sendData(fetched(store,j.id,f.options,!!f.saved||j.reused));return;
+      }
+      if(req.method==='POST'&&u.pathname==='/api/data/live'){
+        const {filters,options}=liveRequest(await readBody(req)),job=queue.submit(filters,0,{coalesce:false});
+        acceptedId=job.id;
+        await waitJob(job.id,options.wait_ms);
+        if(!res.destroyed)sendData(jobData(store,job.id,options,true));return;
+      }
       if (req.method === 'POST' && ['/api/reports/export', '/api/reports/download','/api/data/refresh'].includes(u.pathname)) {
         const direct = u.pathname.endsWith('/download');
         const input = await readBody(req);
         let maxAge = 0;
         if (u.pathname === '/api/data/refresh') {
+          if(!input||typeof input!=='object'||Array.isArray(input))throw new ReportError('INVALID_REQUEST','Send report filters as a JSON object.');
           maxAge = input.max_age_minutes ?? 60;
           if (!Number.isInteger(maxAge) || maxAge < 0 || maxAge > 1440) throw new ReportError('INVALID_REQUEST','max_age_minutes must be 0–1440.');
           delete input.max_age_minutes;
@@ -157,20 +219,30 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
         }
         const filters = validate(input);
         const job = queue.submit(filters,maxAge);
+        acceptedId=job.id;
         if (!direct) { send(job.state === 'complete' ? 200 : 202, { ...job, status_url: `/api/jobs/${job.id}` }); return; }
         if (direct) {
-          const finished = await queue.wait(job.id);
+          const ctl=new AbortController(),abort=()=>ctl.abort();res.once('close',abort);
+          let finished;
+          try{if(res.destroyed)ctl.abort();finished=await queue.wait(job.id,{signal:ctl.signal});}finally{res.off('close',abort);}
           if (res.destroyed) return;
           if (finished.state !== 'complete') { send(finished.state === 'waiting_sign_in' ? 409 : 502, { id: job.id, code: finished.code, message: finished.message }); return; }
           await sendFile(finished);
         }
         return;
       }
-      const match = u.pathname.match(/^\/api\/jobs\/([a-f0-9-]{36})(\/download|\/export)?$/);
+      const match = u.pathname.match(/^\/api\/jobs\/([a-f0-9-]{36})(\/download|\/export|\/data)?$/);
       if (req.method === 'GET' && match) {
         const job = store.job(match[1]);
         if (!job) throw new ReportError('NOT_FOUND', 'Job not found. Completed files remain in downloads after a restart.', 404);
-        if (!match[2]) { send(200, job); return; }
+        if(!match[2]||match[2]==='/data'){
+          const args={};for(const [k,v]of u.searchParams){if(!['wait_ms','limit','offset'].includes(k)||Object.hasOwn(args,k)||!/^\d+$/.test(v))throw new ReportError('INVALID_REQUEST','Use distinct integer wait_ms, limit and offset query parameters.');args[k]=Number(v);}
+          const options=dataOptions(args);
+          if(!match[2]&&(Object.hasOwn(args,'limit')||Object.hasOwn(args,'offset')))throw new ReportError('INVALID_REQUEST','Row paging requires the data endpoint.');
+          if(match[2]&&job.filters.format!=='csv')throw new ReportError('UNSUPPORTED_RESULT','This endpoint reads validated CSV report rows.',400);
+          await waitJob(job.id,options.wait_ms);if(res.destroyed)return;
+          if(match[2])sendData(jobData(store,job.id,options));else send(200,store.job(job.id));return;
+        }
         if (job.filters.format === 'json') throw new ReportError('NOT_DOWNLOAD','Read this result through the job endpoint.',400);
         if (job.state !== 'complete') throw new ReportError('NOT_READY', 'The export has not completed.', 409);
         if (match[2] === '/export') {
@@ -181,7 +253,8 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
       }
       throw new ReportError('NOT_FOUND', 'Endpoint not found.', 404);
     } catch (e) {
-      if (!res.headersSent) send(e.status || 500, { code: e.code || 'INTERNAL_ERROR', message: e instanceof ReportError ? e.message : 'The local runner could not finish this action. Check that Chrome is installed and restart the app.' });
+      if(res.destroyed)return;
+      if (!res.headersSent) send(e.status || 500, { code: e.code || 'INTERNAL_ERROR', message: e instanceof ReportError ? e.message : 'The local runner could not finish this action. Check that Chrome is installed and restart the app.',...(acceptedId?{id:acceptedId,status_url:`/api/jobs/${acceptedId}`}:{}) });
       else res.end();
     }
   });
@@ -190,7 +263,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve); });
   const base = `http://127.0.0.1:${server.address().port}`;
   await writeFile(path.join(privateDir, 'connection.json'), JSON.stringify({ base, token, pid: process.pid }), { mode: 0o600 });
-  app = { server, runner, store, queue, token, base, close: async () => { queue.closing = true; await runner.close(); while (queue.busy) await new Promise(r => setTimeout(r,20)); server.closeAllConnections(); await new Promise(r => server.close(r)); store.close(); } };
+  app = { server, runner, store, queue, archive, token, base, close: async () => { queue.closing = true;clearTimeout(verificationTimer);while(connecting)await new Promise(r=>setTimeout(r,20)); await runner.close(); while (queue.busy) await new Promise(r => setTimeout(r,20)); server.closeAllConnections(); await new Promise(r => server.close(r)); await archive?.close();store.close(); } };
   setImmediate(() => queue.pump());
   return app;
 }

@@ -1,16 +1,23 @@
 import { randomUUID } from 'node:crypto';
 import { ReportError } from './report.mjs';
+import {jobTiming} from './job-timing.mjs';
+import {boundExport} from './export-policy.mjs';
 
 export class Queue {
   constructor(store, runner, dir, inquiry) {
+    this.waiters=new Map();
     Object.assign(this, { store, runner, dir, inquiry, busy: false, paused: false, closing: false });
     for (const j of store.jobs(['running'])) store.save({ ...j, state: 'failed', code: 'INTERRUPTED', message: 'Service restarted during this export. Request a refresh to retry; previous data is retained.', finished_at: new Date().toISOString() });
     this.paused = store.count(['waiting_sign_in']) > 0;
   }
-  submit(filters, maxAge = 0) {
+  get closing(){return this._closing;}
+  set closing(value){this._closing=value;if(value)for(const id of this.waiters.keys())this.notify(id);}
+  notify(id){for(const fn of [...(this.waiters.get(id)||[])])fn();}
+  submit(filters, maxAge = 0, {coalesce=true}={}) {
     if (this.closing) throw new ReportError('STOPPING', 'Service is stopping. Retry after it restarts.', 503);
-    const existing = this.store.pending(filters) || (maxAge > 0 && this.store.cached(filters,maxAge));
+    const existing = coalesce && this.store.pending(filters) || (maxAge > 0 && this.store.cached(filters,maxAge));
     if (existing) return { ...existing, reused: true };
+    boundExport(filters);
     if (this.store.count(['queued','waiting_sign_in']) >= 30) throw new ReportError('QUEUE_FULL', 'Up to 30 exports may wait. Try again after they finish.', 429);
     const j = this.store.save({ id: randomUUID(), filters, state: 'queued', message: this.paused ? 'Queued; PCNX needs sign-in attention.' : 'Queued for export', created_at: new Date().toISOString(), attempts: 0 });
     setImmediate(() => this.pump());
@@ -23,7 +30,7 @@ export class Queue {
     this.busy = true;
     try {
       for (;;) {
-        Object.assign(j, { state: 'running', message: 'Connecting to PCNX', attempts: j.attempts + 1 }); this.store.save(j);
+        const at=new Date().toISOString();Object.assign(j, { state: 'running', message: 'Connecting to PCNX', attempts: j.attempts + 1,started_at:j.started_at||at,last_started_at:at,performance:{attempt:j.attempts+1} }); this.store.save(j);
         try {
           if ((await this.runner.status()).state !== 'ready' && !(await (this.runner.canConnect?.() ?? this.runner.canAutoSignIn?.()))) throw new ReportError('SIGN_IN_REQUIRED','PCNX sign-in is required.',409);
           if (j.filters.report === 'report-discovery') {
@@ -31,7 +38,7 @@ export class Queue {
             Object.assign(j,{state:'complete',message:'Report controls discovered; no export submitted.',finished_at:new Date().toISOString()}); this.store.save(j); break;
           }
           if(j.filters.report==='patient-documents'){
-            j.result=await this.documents(j.filters,j.id,message=>{j.message=message;this.store.save(j);});
+            j.result=await this.documents(j.filters,j.id,(message,metrics)=>{j.message=message;j.performance={...j.performance,...jobTiming(metrics),attempt:j.attempts};this.store.save(j);});
             Object.assign(j,{state:'complete',message:'Read-only document request completed.',finished_at:new Date().toISOString()});this.store.save(j);break;
           }
           if (j.filters.report === 'historical-eligibility') {
@@ -39,7 +46,7 @@ export class Queue {
             await this.runner.close(); j.result = await this.inquiry(j.filters,j.id);
             Object.assign(j,{state:'complete',message:'Historical coverage response verified. Enrollment and billing qualification remain separate.',finished_at:new Date().toISOString()}); this.store.save(j); break;
           }
-          j.result = await this.runner.run(j.filters,j.id,message => { j.message = message; this.store.save(j); });
+          j.result = await this.runner.run(j.filters,j.id,(message,metrics) => { j.message = message;j.performance={...j.performance,...jobTiming(metrics),attempt:j.attempts};this.store.save(j); });
           j.download_url = `/api/jobs/${j.id}/download`;
           if (j.filters.format === 'csv') await this.store.ingest(j,this.dir);
           else { Object.assign(j,{ state: 'complete', message: 'Excel report downloaded.', finished_at: new Date().toISOString() }); this.store.save(j); }
@@ -47,19 +54,38 @@ export class Queue {
         } catch (e) {
           j.failed_step = j.message;
           if (e.code === 'SIGN_IN_REQUIRED') { Object.assign(j,{ state: 'waiting_sign_in', code: e.code, message: 'Sign-in needed. Use Connect PCNX; the queued request will resume after verification.' }); this.paused = true; }
-          else if (['PCNX_TIMEOUT','PCNX_ERROR'].includes(e.code) && !(e.code === 'PCNX_TIMEOUT' && ['medication-history','diagnosis-history'].includes(j.filters.report)) && j.attempts < 2 && !this.closing) { await this.runner.close().catch(() => {}); continue; }
+          else if (['PCNX_TIMEOUT','PCNX_ERROR'].includes(e.code) && !(e.code === 'PCNX_TIMEOUT' && ['medication-history','diagnosis-history'].includes(j.filters.report)) && j.attempts < 2 && !this.closing) { continue; }
           else Object.assign(j,{ state: 'failed', code: e.code || 'IMPORT_OR_EXPORT_FAILED', message: e instanceof ReportError ? e.message : 'Export/import failed. Previous validated data is retained.', finished_at: new Date().toISOString() });
           this.store.save(j); break;
         }
       }
-    } finally { this.busy = false; if (!this.closing) setImmediate(() => this.pump()); }
+    } finally { this.busy = false; this.notify(j.id); if (!this.closing) setImmediate(() => this.pump()); }
   }
   resume() {
     for (const j of this.store.jobs(['waiting_sign_in'])) { delete j.code; this.store.save({ ...j, state: 'queued', message: 'Sign-in complete; queued for export' }); }
     this.paused = false; setImmediate(() => this.pump());
   }
-  async wait(id) {
-    while (!this.closing) { const j = this.store.job(id); if (!j) throw new ReportError('NOT_FOUND', 'Job not found.', 404); if (!['queued','running'].includes(j.state)) return j; await new Promise(r => setTimeout(r,100)); }
-    throw new ReportError('STOPPING', 'Service is stopping. Job history is retained.', 503);
+  wait(id,{timeoutMs=0,signal}={}) {
+    return new Promise((resolve,reject)=>{
+      let timer,done=false;
+      const finish=(j,e)=>{
+        if(done)return;done=true;clearTimeout(timer);signal?.removeEventListener('abort',abort);
+        const set=this.waiters.get(id);set?.delete(check);if(!set?.size)this.waiters.delete(id);
+        e?reject(e):resolve(j);
+      };
+      const abort=()=>finish(null,new ReportError('REQUEST_ABORTED','Stopped waiting; the submitted job is retained.',499));
+      const check=(expired=false)=>{
+        try{
+          if(this.closing)throw new ReportError('STOPPING','Service is stopping. Job history is retained.',503);
+          const j=this.store.job(id);if(!j)throw new ReportError('NOT_FOUND','Job not found.',404);
+          if(expired||!['queued','running'].includes(j.state))finish(j);
+        }catch(e){finish(null,e);}
+      };
+      if(signal?.aborted){abort();return;}
+      if(!this.waiters.has(id))this.waiters.set(id,new Set());this.waiters.get(id).add(check);
+      signal?.addEventListener('abort',abort,{once:true});
+      if(timeoutMs>0)timer=setTimeout(()=>check(true),timeoutMs);
+      check();
+    });
   }
 }

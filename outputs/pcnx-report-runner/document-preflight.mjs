@@ -1,0 +1,18 @@
+import {ReportError} from './report.mjs';
+
+const pid="json_extract(d,'$.filters.patid')";
+export const chartRequestId=`CASE WHEN typeof(${pid})='text' AND length(${pid}) BETWEEN 1 AND 12 AND ${pid} NOT GLOB '*[^0-9]*' THEN coalesce(nullif(ltrim(${pid},'0'),''),'0') END`;
+export function checkSnapshotAge(v){if(v!==undefined&&(!Number.isSafeInteger(v)||v<0||v>1440))throw new ReportError('INVALID_QUERY','max_age_minutes must be an integer from 0 to 1440.');}
+const compact=j=>j?{id:j.id,state:j.state,code:j.code??null,result_state:j.result?.state??null,created_at:j.created_at??null,finished_at:j.finished_at??null,request:Object.fromEntries(['action','patid','expected_name','form','start_date','end_date','episode','loc_episode'].filter(k=>j.filters[k]!==undefined).map(k=>[k,j.filters[k]]))}:null;
+const request=j=>JSON.stringify(Object.entries(j.filters).sort(([a],[b])=>a.localeCompare(b)));
+export const snapshotPreflightLimits=['Source age is saved completion metadata, not a file/hash check or the age of clinical events.','Attempts are grouped by numeric chart ID and action, not by episode, document or date scope. Inspect each recorded request; a failure in another scope does not invalidate saved evidence.','Name-only attempts and parent-index-only document requests cannot be assigned by a direct patient selector and are excluded from attempt tracking.','Newest insertion is not newest clinical evidence; source readers must still verify identity, scope, hashes and coverage.'];
+export function documentAttempts(store,ids,actions){
+ const act="json_extract(d,'$.filters.action')",pending="state IN ('queued','running','waiting_sign_in')",sql=`WITH found AS (SELECT ${chartRequestId} patid,${act} action,MAX(rowid) rid,MAX(CASE WHEN ${pending} THEN rowid END) pending_rid,SUM(CASE WHEN ${pending} THEN 1 ELSE 0 END) pending_count FROM jobs WHERE json_extract(d,'$.filters.report')='patient-documents' AND ${chartRequestId} IN (${ids.map(()=>'?').join(',')}) AND ${act} IN (${actions.map(()=>'?').join(',')}) GROUP BY ${chartRequestId},${act}) SELECT f.*,j.d latest,p.d pending FROM found f JOIN jobs j ON j.rowid=f.rid LEFT JOIN jobs p ON p.rowid=f.pending_rid`;
+ try{return new Map(store.stmt(sql).all(...ids,...actions).map(r=>[JSON.stringify([r.patid,r.action]),{...r,latest:JSON.parse(r.latest),pending:r.pending?JSON.parse(r.pending):null}]));}
+ catch{throw new ReportError('SOURCE_READ_FAILED','Saved chart attempts could not be inspected. No freshness or absence conclusion was accepted.');}
+}
+export function snapshotPreflight(saved,attempt,max,now){
+ const j=saved?.j,date=j?.result?.generated_at??j?.finished_at,ms=typeof date==='string'&&/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(date)?Date.parse(date):NaN,age=Number.isFinite(ms)&&new Date(ms).toISOString().slice(0,19)===date.slice(0,19)?(now-ms)/60000:null;
+ const state=!j?'missing':age===null?'unknown_source_time':age<0?'future_source_time':max===0?'fresh_capture_requested':age>max?'older_than_requested_age':'within_requested_age';
+ return {selected_snapshot_id:j?.id??null,source_generated_at:date??null,source_time_basis:j?.result?.generated_at!=null?'completion_generated_at':j?.finished_at?'job_finished_at':null,source_age_minutes:age!==null&&age>=0?Math.round(age*1000)/1000:null,source_time_state:state,source_hash_checked:false,readiness_verified:false,latest_direct_id_attempt:compact(attempt?.latest),latest_attempt_is_newer_than_selected:j&&attempt?attempt.rid>saved.rid:null,latest_attempt_has_same_recorded_request:j&&attempt?request(j)===request(attempt.latest):null,pending_direct_id_attempt_count:attempt?.pending_count??0,latest_pending_direct_id_attempt:compact(attempt?.pending)};
+}

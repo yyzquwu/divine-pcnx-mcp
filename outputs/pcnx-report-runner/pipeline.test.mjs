@@ -73,6 +73,19 @@ test('MFA pauses the queue and reconnect resumes the same job without repeated l
   } finally { await f.app.close(); }
 });
 
+test('completed interactive verification resumes the original queued job without another Connect click',async()=>{
+  const f=await fixture();let polls=0;
+  try{
+    f.signed(false);const {data:j}=await f.post('/api/data/refresh',{...filters,max_age_minutes:0});
+    assert.equal((await f.app.queue.wait(j.id)).state,'waiting_sign_in');
+    f.runner.connect=async()=>({state:'sign_in_required',session_surface:{browser_visible:true}});
+    f.runner.finishVerification=async()=>{polls++;f.signed(true);return {state:'ready',session_surface:{browser_visible:false}};};
+    assert.equal((await f.post('/api/session/open',{})).data.state,'sign_in_required');
+    for(let n=0;n<60&&f.app.store.job(j.id).state!=='complete';n++)await new Promise(r=>setTimeout(r,100));
+    assert.equal(f.app.store.job(j.id).state,'complete');assert.equal(f.app.queue.paused,false);assert.equal(polls,1);assert.equal(f.calls(),1);assert.equal(f.app.store.jobs().length,1);
+  }finally{await f.app.close();}
+});
+
 test('session API validates mode and recovers queued work after a connection infrastructure failure',async()=>{
   const f=await fixture();let enter,release,options;
   const entered=new Promise(r=>{enter=r;}),blocked=new Promise(r=>{release=r;});
@@ -125,7 +138,7 @@ test('MCP SDK handshake and tool calls cover refresh, status, query, export and 
   const f=await fixture(); const client=new Client({name:'fictional-e2e',version:'1.0'});
   const transport=new StdioClientTransport({command:process.execPath,args:[path.join(root,'mcp.mjs')],env:{...process.env,PCNX_CONNECTION_FILE:path.join(f.stateDir,'private','connection.json')},stderr:'pipe'});
   try {
-    await client.connect(transport); const list=await client.listTools(); assert.equal(list.tools.length,28); assert.ok(list.tools.find(t=>t.name==='pcnx_eligibility')); assert.ok(list.tools.find(t=>t.name==='pcnx_inquire_month')); assert.ok(list.tools.find(t=>t.name==='pcnx_financial_eligibility')); assert.ok(list.tools.find(t=>t.name==='pcnx_refresh').inputSchema.properties.report.enum.includes('financial-eligibility-change')); for(const name of ['pcnx_patients','pcnx_patient_documents','pcnx_document','pcnx_document_batch','pcnx_patient_profile','pcnx_patient_chart','pcnx_document_detail','pcnx_patient_data','pcnx_patient_overview','pcnx_patient_snapshots','pcnx_patient_loc','pcnx_patient_ids','pcnx_document_coverage'])assert.ok(list.tools.find(t=>t.name===name));
+    await client.connect(transport); const list=await client.listTools(); assert.equal(list.tools.length,36); assert.ok(list.tools.find(t=>t.name==='pcnx_eligibility')); assert.ok(list.tools.find(t=>t.name==='pcnx_inquire_month')); assert.ok(list.tools.find(t=>t.name==='pcnx_financial_eligibility')); assert.ok(list.tools.find(t=>t.name==='pcnx_refresh').inputSchema.properties.report.enum.includes('financial-eligibility-change')); for(const name of ['pcnx_patients','pcnx_patient_documents','pcnx_document','pcnx_document_batch','pcnx_patient_profile','pcnx_patient_chart','pcnx_document_detail','pcnx_patient_data','pcnx_patient_overview','pcnx_patient_snapshots','pcnx_patient_loc','pcnx_patient_ids','pcnx_document_coverage'])assert.ok(list.tools.find(t=>t.name===name));
     const call=async(name,args={})=>{const r=await client.callTool({name,arguments:args});assert.ok(!r.isError,JSON.stringify(r));return r.structuredContent;};
     assert.equal((await call('pcnx_status')).state,'ready');
     const j=await call('pcnx_refresh',{...filters,format:undefined,max_age_minutes:0});

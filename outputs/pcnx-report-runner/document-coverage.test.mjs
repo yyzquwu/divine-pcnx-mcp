@@ -72,3 +72,30 @@ test('coverage verifies category counts and reads exact parent attempts through 
  assert.equal(d.categories.find(c=>c.category==='Clinical Documentation').count_verified,false);
  assert.equal(d.rows[7].state,'preview_captured');assert.equal(plans.length,1);assert.match(plans[0],/USING INDEX jobs_document_parent/);assert.doesNotMatch(plans[0],/SCAN jobs|TEMP B-TREE/);
 });
+
+test('exact document, category and state filters retain whole-index coverage and duplicate ambiguity',async t=>{
+ const f=await fixture();t.after(()=>f.store.close());f.detail(7,'complete');const q=await documentCoverage(f.store,f.dir,{index_snapshot_id:f.id,categories:['Clinical Documentation'],document_types:['Duplicate','Captured'],limit:1});assert.equal(q.total_index_rows,8);assert.equal(q.records,3);assert.equal(q.states.unread,5);assert.equal(q.matched_states.ambiguous,2);assert.equal(q.matched_states.preview_captured,1);assert.equal(q.rows[0].state,'ambiguous');assert.deepEqual(q.next_query.arguments.document_types,['Duplicate','Captured']);const n=await documentCoverage(f.store,f.dir,q.next_query.arguments);assert.equal(n.rows[0].document_id,f.id+':3');
+ assert.equal((await documentCoverage(f.store,f.dir,{index_snapshot_id:f.id,document_types:['duplicate']})).records,0);const ready=await documentCoverage(f.store,f.dir,{index_snapshot_id:f.id,states:['preview_captured']});assert.equal(ready.records,1);assert.equal(ready.rows[0].document_type,'Captured');assert.equal(ready.preview_recorded_at_completion_count,1);
+});
+
+test('bulk coverage matches independently checked single-index results while isolating missing and mismatched sources',async t=>{
+ const f=await fixture();t.after(()=>f.store.close());const missing=randomUUID(),q=await documentCoverage(f.store,f.dir,{indexes:[{index_snapshot_id:missing,expected_patid:'1'},{index_snapshot_id:f.id,expected_patid:'000123'}],document_types:['Unread','Duplicate'],rows_per_index:2}),one=await documentCoverage(f.store,f.dir,{index_snapshot_id:f.id,expected_patid:'123',document_types:['Unread','Duplicate'],limit:2});assert.equal(q.results[0].state,'unavailable');assert.equal(q.results[0].records,null);assert.deepEqual(q.results[1].rows,one.rows);assert.equal(q.results[1].source.parent_hash_verified,true);assert.equal(q.results[1].records,3);assert.equal(q.results[1].next_offset,2);assert.deepEqual(q.review_counts,{available:1,empty:0,unavailable:1});const next=await documentCoverage(f.store,f.dir,q.results[1].next_query.arguments);assert.equal(next.rows[0].document_id,f.id+':3');
+ const wrong=await documentCoverage(f.store,f.dir,{indexes:[{index_snapshot_id:f.id,expected_patid:'124'}]});assert.equal(wrong.results[0].error.code,'IDENTITY_MISMATCH');assert.equal(wrong.results[0].records,null);
+});
+
+test('summary-only coverage keeps verified counts, exposes continuation and rechecks parent bytes on every call',async t=>{
+ const f=await fixture();t.after(()=>f.store.close());const args={indexes:[{index_snapshot_id:f.id,expected_patid:'123'}],rows_per_index:0},q=await documentCoverage(f.store,f.dir,args);assert.deepEqual(q.results[0].rows,[]);assert.equal(q.results[0].records,8);assert.equal(q.results[0].next_offset,0);assert.equal((await documentCoverage(f.store,f.dir,q.results[0].next_query.arguments)).rows[0].document_id,f.id+':1');await writeFile(f.file,JSON.stringify(f.data)+' ');const bad=await documentCoverage(f.store,f.dir,args);assert.equal(bad.results[0].state,'unavailable');assert.equal(bad.results[0].error.code,'SOURCE_CHANGED');assert.equal(bad.results[0].total_index_rows,null);await f.save();assert.equal((await documentCoverage(f.store,f.dir,args)).results[0].records,8);
+});
+
+test('filtered emptiness remains separate from incomplete, failed or missing index evidence',async t=>{
+ const f=await fixture();t.after(()=>f.store.close());const q=await documentCoverage(f.store,f.dir,{indexes:[{index_snapshot_id:f.id,expected_patid:'123'}],document_types:['Not Recorded In This Index']});assert.equal(q.results[0].state,'empty');assert.equal(q.results[0].records,0);assert.equal(q.results[0].total_index_rows,8);assert.equal(q.results[0].coverage.index_capture_complete,false);assert.equal(q.results[0].next_offset,null);assert.match(q.limitations.join(' '),/not proof/);
+});
+
+test('bulk selectors and exact filters reject invalid/coerced/mixed/unbounded requests before reads',async t=>{
+ const f=await fixture();t.after(()=>f.store.close());const item={index_snapshot_id:f.id,expected_patid:'123'},m=t.mock.method(f.store,'job',()=>{throw Error('Read before validation');});
+ for(const v of [{indexes:[]},{indexes:[item,item]},{indexes:[{...item,expected_patid:123}]},{indexes:[{...item,index_snapshot_id:'bad'}]},{indexes:[{...item,extra:1}]},{indexes:Array.from({length:26},()=>({...item,index_snapshot_id:randomUUID()}))},{indexes:[item],limit:1},{indexes:[item],index_snapshot_id:f.id},{indexes:[item],rows_per_index:11},{indexes:[item],rows_per_index:-1},{indexes:[item],rows_per_index:1.5},{indexes:[item],states:['unknown']},{indexes:[item],categories:['unknown']},{indexes:[item],document_types:['A','A']},{indexes:[item],document_types:[]},{indexes:[item],document_types:[1]},{index_snapshot_id:f.id,expected_patid:'not-an-id'},{index_snapshot_id:f.id,states:[]}])await assert.rejects(documentCoverage(f.store,f.dir,v),e=>e.code==='INVALID_QUERY');assert.equal(m.mock.callCount(),0);
+});
+
+test('bulk coverage preserves request order and remains read-only',async t=>{
+ const f=await fixture();t.after(()=>f.store.close());const n=f.store.db.prepare('SELECT total_changes() n').get().n,q=await documentCoverage(f.store,f.dir,{indexes:[{index_snapshot_id:f.id,expected_patid:'123'},{index_snapshot_id:randomUUID(),expected_patid:'456'}]});assert.equal(q.results[0].expected_patid,'123');assert.equal(q.results[1].expected_patid,'456');assert.equal(f.store.db.prepare('SELECT total_changes() n').get().n,n);assert.equal(q.live_refresh_performed,false);
+});

@@ -1,10 +1,12 @@
-import { spawn } from 'node:child_process';
+import { VaultWorker } from './vault-worker.mjs';
 import { readFile, access } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const writes = new Map();
+const workers = new Map();
+export function closeVaultWorkers(){for(const worker of workers.values())worker.close();workers.clear();}
 export async function config() { return JSON.parse(await readFile(path.join(root, 'config.json'), 'utf8')); }
 export class Vault {
   constructor(dir) { this.dir = dir; }
@@ -14,24 +16,12 @@ export class Vault {
   }
   async exists(name) { return access(this.file(name)).then(() => true, () => false); }
   async run(mode, name, data) {
-    let input;try { input = data === undefined ? '' : JSON.stringify(data); } catch { throw new Error('Invalid data for encrypted configuration.'); }
-    return new Promise((resolve, reject) => {
-      const p = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-File', path.join(root, 'Vault.ps1'), '-Mode', mode, '-Path', this.file(name)], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
-      let out = '';
-      const timer = setTimeout(() => { p.kill(); reject(new Error('Encrypted configuration operation timed out.')); }, 15000);
-      p.stdout.setEncoding('utf8'); p.stdout.on('data', c => { out += c; });
-      // Never surface child stderr or command traces; they may contain sensitive input.
-      p.stderr.resume();
-      p.on('error', () => { clearTimeout(timer); reject(new Error('Windows credential helper could not start.')); });
-      p.on('close', code => {
-        clearTimeout(timer);
-        if (code) { reject(new Error('Cannot access encrypted configuration under this Windows account.')); return; }
-        try { resolve(JSON.parse(out)); } catch { reject(new Error('Invalid encrypted configuration.')); }
-        out = '';
-      });
-      p.stdin.on('error', () => {});
-      p.stdin.end(input);
-    });
+    this.file(name);
+    if(!['save','load','secure'].includes(mode))throw Error('Invalid vault operation.');
+    let input;try { input=JSON.stringify({mode,name,raw:data===undefined?'':JSON.stringify(data)});if(input.length>16*1024*1024)throw Error(); } catch { throw new Error('Invalid data for encrypted configuration.'); }
+    const dir=path.resolve(this.dir);let worker=workers.get(dir);
+    if(!worker||worker.closed){worker=new VaultWorker(path.join(root,'Vault.ps1'),dir);workers.set(dir,worker);}
+    return worker.request(input);
   }
   async load(name) { return await this.exists(name) ? this.run('load', name) : null; }
   async save(name, data) {

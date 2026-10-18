@@ -22,8 +22,8 @@ test('ready authentication does not decrypt or submit saved credentials',async()
 
 test('existing MFA popup is reused before enterprise login and never receives automatic input',async()=>{
   let clicks=0,loads=0,mfa=0;
-  const main={url:()=>origin+'/#/home',isClosed:()=>false,getByRole:()=>({isVisible:async()=>true,isEnabled:async()=>true,click:async()=>{clicks++;}})};
-  const popup={url:()=> 'https://login.microsoftonline.com/fixture',isClosed:()=>false,locator:()=>({innerText:async()=> 'Approve sign-in request in your Authenticator'})};
+  const main={on:()=>{},off:()=>{},url:()=>origin+'/#/home',isClosed:()=>false,getByRole:()=>({isVisible:async()=>true,isEnabled:async()=>true,click:async()=>{clicks++;}})};
+  const popup={on:()=>{},off:()=>{},opener:async()=>main,url:()=> 'https://login.microsoftonline.com/fixture',isClosed:()=>false,locator:()=>({innerText:async()=> 'Approve sign-in request in your Authenticator'})};
   const r={auth:{saved:true,session:cache,vault:{load:async()=>{loads++;}}},page:main,ctx:{pages:()=>[main,popup]},isAuthenticated:async()=>false,noteAuth:key=>{if(key==='mfa_required')mfa++;}};
   await autoSignIn(r);await autoSignIn(r);assert.equal(clicks,0);assert.equal(loads,0);assert.equal(mfa,1);assert.equal(r.authPending,true);
 });
@@ -70,14 +70,14 @@ test('isolated browser session restoration and task recovery',async t=>{
       const fakeBrowser={newContext:async options=>{restoredContext=await browser.newContext(options);await restoredContext.route('**/*',route=>route.fulfill({contentType:'text/html',body:html}));return restoredContext;},on:()=>{},close:async()=>restoredContext.close()};
       r=new Runner('unused',{chromium:{launch:async()=>{launches++;return fakeBrowser;}}},{prepareAuth:async()=>({cfg:{reuse_session:true,headless:true,auto_sign_in:false},saved:false,session:snapshot,vault:{exists:async n=>n==='session',load:async()=>{loads++;throw Error('no credential access');},save:async()=>{saves++;}}})});
       const result=await r.open({interactive:false});assert.equal(result.state,'ready');assert.equal(loads,0);assert.equal(r.authStats.credential_fallback,0);assert.equal(r.authStats.session_restored,1);assert.equal(launches,1);assert.equal(saves,1);
-      await r.open({interactive:false});assert.equal(launches,1);assert.equal(r.authStats.browser_launches,1);assert.equal(r.authStats.session_reused,1);await r.close();assert.equal(saves,2);
+      await r.open({interactive:false});assert.equal(launches,1);assert.equal(r.authStats.browser_launches,1);assert.equal(r.authStats.session_reused,1);await r.close();assert.equal(saves,1);assert.ok(r.authStats.session_unchanged>=1);
     }finally{await r?.close();await seed.close();}
   });
   await t.test('failed task authentication invalidates stale Home; Connect refreshes only a safe anchor',async()=>{
     const ctx=await browser.newContext();try{
       let ready=true;await ctx.route('**/*',route=>route.fulfill({contentType:'text/html',body:ready?home:'<p>Sign in</p>'}));const anchor=await ctx.newPage();await anchor.goto(origin+'/#/home');
       const r=new Runner('unused',null,{bootstrapTaskSession:(page,ready)=>bootstrapTaskSession(page,ready,{timeout:100})});Object.assign(r,{ctx,page:anchor,headless:false,auth:{saved:false,cfg:{reuse_session:false,headless:true}}});r.waitAuthenticated=async(page=r.page)=>r.isAuthenticated(page);
-      ready=false;await assert.rejects(r.acquireTaskPage(),e=>e.code==='SIGN_IN_REQUIRED');assert.equal(r.authStats.task_pages,1);assert.equal(r.authStats.browser_launches,0);assert.equal(r.page,anchor);assert.deepEqual(ctx.pages(),[anchor]);assert.equal((await r.status()).state,'sign_in_required');assert.equal((await r.open({interactive:false})).state,'sign_in_required');
+      ready=false;await assert.rejects(r.acquireTaskPage(),e=>e.code==='SIGN_IN_REQUIRED');assert.equal(r.authStats.task_pages,1);assert.equal(r.authStats.browser_launches,0);assert.equal(r.page,anchor);assert.deepEqual(ctx.pages(),[anchor]);assert.equal((await r.status()).state,'sign_in_required');ready=true;assert.equal((await r.open({interactive:false})).state,'ready');r.taskAuthInvalid={context:ctx,anchor};
       await anchor.evaluate(()=>history.replaceState(null,'','/#/form/unowned'));await assert.rejects(r.open(),e=>e.code==='UNEXPECTED_OPEN_FORM');assert.equal(r.taskAuthInvalid.anchor,anchor);
       await anchor.evaluate(()=>history.replaceState(null,'','/#/home'));ready=true;assert.equal((await r.open()).state,'ready');assert.equal(r.taskAuthInvalid,null);assert.deepEqual(ctx.pages(),[anchor]);
       const task=await r.acquireTaskPage();await task.page.goto('https://login.microsoftonline.com/fixture');await task.release();assert.equal((await r.status()).state,'sign_in_required');assert.equal(r.taskAuthInvalid.anchor,anchor);assert.deepEqual(ctx.pages(),[anchor]);

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,readFile,readdir,rm} from 'node:fs/promises';
+import {mkdtemp,readFile,writeFile,readdir,rm} from 'node:fs/promises';
 import {spawn} from 'node:child_process';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
@@ -13,7 +13,8 @@ async function fixture(t){
 }
 async function lock(file){
  const script="$ErrorActionPreference='Stop';$s=[IO.File]::Open($env:PCNX_VAULT_TEST_FILE,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read);try{[Console]::Out.WriteLine('locked');$null=[Console]::In.ReadLine()}finally{$s.Dispose()}";
- const p=spawn('powershell.exe',['-NoProfile','-NonInteractive','-Command',script],{windowsHide:true,env:{...process.env,PCNX_VAULT_TEST_FILE:file},stdio:['pipe','pipe','pipe']});p.stderr.resume();
+ const helper=path.join(path.dirname(file),'lock-test.ps1');await writeFile(helper,script);
+ const p=spawn('powershell.exe',['-NoProfile','-NonInteractive','-File',helper],{windowsHide:true,env:{...process.env,PCNX_VAULT_TEST_FILE:file},stdio:['pipe','pipe','pipe']});p.stderr.resume();
  const closed=new Promise(resolve=>p.once('close',resolve));
  await new Promise((resolve,reject)=>{const timer=setTimeout(()=>{p.kill();reject(Error('Synthetic lock helper timed out'));},10000);p.stdout.once('data',()=>{clearTimeout(timer);resolve();});p.once('error',()=>{clearTimeout(timer);reject(Error('Synthetic lock helper failed'));});p.once('close',()=>{clearTimeout(timer);reject(Error('Synthetic lock helper exited early'));});});
  return async()=>{p.stdin.end('\n');await closed;};

@@ -1,4 +1,5 @@
 import { createRequire } from 'node:module';
+import { createHash } from 'node:crypto';
 import { readFile, writeFile, mkdir, rename, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { prepareAuth, autoSignIn, bootstrapTaskSession } from './auth.mjs';
@@ -55,18 +56,18 @@ export function headerMatches(header, v) {
 export function selectedMatches(actual, expected) {
   return actual.length === expected.length && expected.every(p => actual.includes(p));
 }
-export async function verifyFile(file, format = 'xlsx', spec) {
+export async function readExport(file, format = 'xlsx', spec) {
   const size = (await stat(file)).size;
   if (size < 100) fail('INVALID_DOWNLOAD', 'PCNX returned an empty or incomplete file.', 502);
   const data = await readFile(file);
   if (format === 'csv') {
-    try { inspectCsv(data, spec); } catch (e) { fail('INVALID_DOWNLOAD', spec?.history ? e.message : 'PCNX did not return a recognizable CSV report.', 502); }
-    return size;
+    try { return {bytes:size,csv:inspectCsv(data,spec)}; } catch (e) { fail('INVALID_DOWNLOAD', spec?.history ? e.message : 'PCNX did not return a recognizable CSV report.', 502); }
   }
   if (data[0] !== 0x50 || data[1] !== 0x4b || !data.includes(Buffer.from('[Content_Types].xml')) || !data.includes(Buffer.from('xl/workbook.xml')))
     fail('INVALID_DOWNLOAD', 'The download is not an Excel workbook. It may be an error or login page.', 502);
-  return size;
+  return {bytes:size,csv:null};
 }
+export async function verifyFile(file,format='xlsx',spec){return (await readExport(file,format,spec)).bytes;}
 // Called only after the verified file and its source metadata have been saved.
 export async function finishExport(r,viewer,result){
   try {
@@ -85,9 +86,38 @@ export async function returnReportPage(r,p,spec){
   await dialog.getByRole('button',{name:'Yes',exact:true}).click();
   if(!await r.waitAuthenticated(p))fail('SIGN_IN_REQUIRED','The owned report page did not return to its authenticated state.',409);
 }
+export async function openExportDialog(frame){
+  for(let n=0;n<2;n++){
+    await frame.getByRole('button',{name:'Export',exact:true}).click();
+    if(await frame.locator('#FormatOptions').waitFor({state:'visible',timeout:15000}).then(()=>true,()=>false))return;
+  }
+  fail('EXPORT_DIALOG_UNAVAILABLE','Report export options did not open after two attempts. The browser session was retained.',502);
+}
+
+export async function findReport(r,p,spec,{timeout=8000}={}){
+  const context=r.ctx,search=p.getByRole('textbox',{name:'What can I help you find?',exact:true}),process=p.locator(`[id="nxSubmitButton_${spec.form_id}"]:visible`);
+  const safe=async()=>r.page===p&&r.ctx===context&&!p.isClosed()&&p.url()===`${origin}/#/home`&&!await p.getByRole('button',{name:'Discard',exact:true}).isVisible()&&await p.locator('[id^="nxSubmitButton_"]:visible').count()===0&&await r.isAuthenticated(p);
+  for(let attempt=0;attempt<2;attempt++){
+    if(!await safe())fail('UNEXPECTED_OPEN_FORM','Report search requires authenticated Home. The current page was preserved.',409);
+    // A repeated query can leave PCNX's autocomplete closed; reset its value first.
+    await search.fill('');await search.fill(spec.form);
+    const row=p.getByRole('row').filter({has:p.getByRole('button',{name:`Undock ${spec.form}`,exact:true})});
+    try{await row.getByText(spec.form,{exact:true}).click({timeout});return;}
+    catch(e){
+      if(e.name!=='TimeoutError'||attempt)throw e;
+      if(await process.isVisible())return;
+      if(!await safe()||await search.inputValue()!==spec.form)fail('UNEXPECTED_OPEN_FORM','Report search changed before recovery. The current page was preserved.',409);
+      await p.reload({waitUntil:'domcontentloaded'});
+      const restored=await r.bootstrapTaskSession(p,()=>r.isAuthenticated(p));
+      if(!restored.ready)fail('SIGN_IN_REQUIRED','PCNX requires verification after refreshing its Home search.',409);
+      for(const popup of restored.popups)await popup.close();
+      r.authStats.report_search_reloads=(r.authStats.report_search_reloads||0)+1;
+    }
+  }
+}
 
 export class Runner {
-  constructor(dir, pw, deps={}) { this.dir = dir; this.pw = pw; this.ctx = null; this.page = null; this.busy = false;this.prepareAuth=deps.prepareAuth||prepareAuth;this.localVault=deps.localVault||localVault;this.bootstrapTaskSession=deps.bootstrapTaskSession||bootstrapTaskSession;this.authStats={browser_launches:0,task_pages:0,task_session_restored:0,task_session_failed:0,session_reused:0,session_restored:0,credential_fallback:0,mfa_required:0,session_saved:0,session_save_failed:0,session_restore_failed:0}; }
+  constructor(dir, pw, deps={}) { this.dir = dir; this.pw = pw; this.ctx = null; this.page = null; this.busy = false;this.prepareAuth=deps.prepareAuth||prepareAuth;this.localVault=deps.localVault||localVault;this.bootstrapTaskSession=deps.bootstrapTaskSession||bootstrapTaskSession;this.authStats={browser_launches:0,report_page_reused:0,report_home_returns:0,report_cleanup_failed:0,task_pages:0,task_session_restored:0,task_session_failed:0,session_reused:0,session_restored:0,credential_fallback:0,mfa_required:0,session_saved:0,session_save_failed:0,session_restore_failed:0}; }
   noteAuth(outcome){if(Object.hasOwn(this.authStats,outcome)){this.authStats[outcome]++;this.authOutcome=outcome;}}
   async canAutoSignIn() {
     if(this.auth)return !!this.auth.saved;
@@ -116,10 +146,45 @@ export class Runner {
     try{
       const snapshot=await captureSession(context,page,{pages});snapshot.session_storage=this.mergeTaskSeed({...storage,...snapshot.session_storage},page,context);
       if(!await this.isAuthenticated(page))return false;
-      await auth.vault.save('session',snapshot);auth.session=snapshot;this.noteAuth('session_saved');return true;
+      const hash=createHash('sha256').update(JSON.stringify(snapshot)).digest('hex');
+      if(this.sessionCheckpoint?.vault===auth.vault&&this.sessionCheckpoint.hash===hash){auth.session=snapshot;this.authStats.session_unchanged=(this.authStats.session_unchanged||0)+1;return true;}
+      await auth.vault.save('session',snapshot);auth.session=snapshot;this.sessionCheckpoint={vault:auth.vault,hash};this.noteAuth('session_saved');return true;
     }catch(e){this.noteAuth('session_save_failed');throw e;}
   }
+  async acquireReportPage(spec){
+    await this.background();
+    const p=this.page,context=this.ctx;
+    if(!context||!await this.isAuthenticated(p))fail('SIGN_IN_REQUIRED','PCNX sign-in is required before opening a report.',409);
+    const home=async()=>p.url()===`${origin}/#/home`&&!await p.getByRole('button',{name:'Discard',exact:true}).isVisible()&&await p.locator('[id^="nxSubmitButton_"]:visible').count()===0;
+    if(!await home())fail('UNEXPECTED_OPEN_FORM','Return the dedicated PCNX page to Home before exporting. The existing form was preserved.',409);
+    const popups=new Set();let released=false,step='close_viewer';
+    const track=page=>{popups.add(page);page.on('popup',track);};p.on('popup',track);
+    this.noteAuth('report_page_reused');
+    return {page:p,release:async()=>{
+      if(released)return;released=true;
+      try{
+        for(const page of popups)await page.close();
+        if(this.ctx!==context||this.page!==p||p.isClosed())fail('REPORT_CLEANUP_FAILED','The report session changed before it could return Home.',502);
+        step='return_form';await returnReportPage(this,p,spec);
+        if(!await this.isAuthenticated(p))fail('SIGN_IN_REQUIRED','PCNX requires verification. The browser was kept open.',409);
+        if(!await home()){
+          const own=p.locator(`[id="nxSubmitButton_${spec.form_id}"]:visible`),discard=p.getByRole('button',{name:'Discard',exact:true});
+          if(new URL(p.url()).origin!==origin||await own.count()!==1||await p.locator('[id^="nxSubmitButton_"]:visible').count()!==1||!await discard.isVisible())
+            fail('UNEXPECTED_OPEN_FORM','The report page changed unexpectedly. It was preserved for review.',409);
+          step='return_home';await discard.click();await p.waitForURL(`${origin}/#/home`);
+        }
+        step='verify_home';
+        await p.getByRole('textbox',{name:'What can I help you find?',exact:true}).waitFor({state:'visible',timeout:15000});
+        await p.locator('[id^="nxSubmitButton_"]:visible').waitFor({state:'hidden',timeout:15000});
+        if(!await this.waitAuthenticated(p)||!await home())fail('REPORT_CLEANUP_FAILED','PCNX did not return to an authenticated Home page.',502);
+        this.noteAuth('report_home_returns');
+        try{await this.saveSession();}catch{/* A cache failure must not invalidate the downloaded report. */}
+      }catch(e){this.noteAuth('report_cleanup_failed');console.error(JSON.stringify({event:'report_cleanup_failed',step,code:e.code||e.name||'Error'}));throw e;}
+      finally{p.off('popup',track);for(const page of popups)page.off('popup',track);}
+    }};
+  }
   async acquireTaskPage(){
+    await this.background();
     const context=this.ctx,anchor=this.page;
     if(!context||!await this.isAuthenticated(anchor))fail('SIGN_IN_REQUIRED','PCNX sign-in is required before opening a task page.',409);
     const baseline={...this.auth?.session?.session_storage,...await sessionStorage(context,anchor,{pages:[]})},seed=this.mergeTaskSeed(baseline,anchor,context),page=await context.newPage();let released=false,acquired=false,popups=[];
@@ -170,15 +235,53 @@ export class Runner {
       catch { this.authMessage = 'Connected. Session could not be saved; automatic login will run again next time.'; }
     }
   }
+  async connect({interactive=true}={}){
+    let status=await this.open({interactive:false});
+    if(status.state!=='ready'&&interactive)status=await this.open({interactive:true});
+    if(status.state==='ready'){await this.background();return this.status();}
+    return status;
+  }
+  async finishVerification(){
+    if(!this.page||this.page.isClosed())return this.status();
+    // Only routing is retried here. Never repeat passwords or answer MFA prompts.
+    if(!await this.isAuthenticated())await this.bootstrapTaskSession(this.page,()=>this.isAuthenticated(),{timeout:1200});
+    if(await this.isAuthenticated()){this.authPending=false;await this.background();try{await this.saveSession();}catch{}}
+    return this.status();
+  }
+  async background(){
+    if(this.headless!==false||!this.browser||this.auth?.cfg.headless===false)return;
+    if(this.busy)fail('BUSY','Wait for the current operation before returning to background mode.',409);
+    const browser=this.browser,context=this.ctx,page=this.page;
+    const safe=async()=>this.browser===browser&&this.ctx===context&&this.page===page&&!page.isClosed()&&page.url()===`${origin}/#/home`&&await this.isAuthenticated(page)&&!await page.getByRole('button',{name:'Discard',exact:true}).isVisible()&&await page.locator('[id^="nxSubmitButton_"]:visible').count()===0&&context.pages().every(p=>p===page||p.isClosed());
+    if(!await safe())fail('UNEXPECTED_OPEN_FORM','Background handoff requires the dedicated PCNX session at Home with no other open pages. Existing pages were preserved.',409);
+    const snapshot=await captureSession(context,page,{pages:[]});
+    snapshot.session_storage=this.mergeTaskSeed({...this.auth.session?.session_storage,...snapshot.session_storage},page,context);
+    let next;
+    try{
+      next=await this.pw.chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true});this.authStats.browser_launches++;
+      const ctx=await next.newContext({acceptDownloads:true,storageState:snapshot.storage_state});
+      await installSessionStorage(ctx,snapshot.session_storage);ctx.setDefaultTimeout(25000);ctx.setDefaultNavigationTimeout(60000);
+      const p=await ctx.newPage();await p.goto(`${origin}/#/home`,{waitUntil:'domcontentloaded'});
+      const restored=await this.bootstrapTaskSession(p,()=>this.isAuthenticated(p));
+      if(!restored.ready)fail('SIGN_IN_REQUIRED','The background session could not be verified. The existing sign-in window was preserved.',409);
+      for(const popup of restored.popups)await popup.close();
+      if(!await safe()||!await this.isAuthenticated(p)||p.url()!==`${origin}/#/home`||await p.getByRole('button',{name:'Discard',exact:true}).isVisible()||await p.locator('[id^="nxSubmitButton_"]:visible').count())fail('UNEXPECTED_OPEN_FORM','The sign-in session changed during background handoff. Existing pages were preserved.',409);
+      // The visible session is closed only after the replacement is authenticated.
+      await browser.close();this.browser=next;this.ctx=ctx;this.page=p;this.headless=true;this.taskSeed=null;this.taskAuthInvalid=null;this.authPending=false;
+      next.on('disconnected',()=>{if(this.browser===next){this.ctx=null;this.page=null;}});
+      this.authStats.background_handoffs=(this.authStats.background_handoffs||0)+1;
+      try{await this.saveSession();}catch{}
+    }catch(e){if(this.browser!==next)await next?.close().catch(()=>{});this.authStats.background_handoff_failed=(this.authStats.background_handoff_failed||0)+1;throw e;}
+  }
   async open({ interactive = true } = {}) {
     if (this.busy) fail('BUSY', 'An export is running. Wait for it to finish.', 409);
     if(this.taskAuthInvalid?.context===this.ctx&&this.taskAuthInvalid.anchor===this.page){
-      if(!interactive)return this.status();
-      if(new URL(this.page.url()).origin!==origin||!this.page.url().endsWith('/home')||await this.page.getByRole('button',{name:'Discard',exact:true}).isVisible())fail('UNEXPECTED_OPEN_FORM','Return the dedicated PCNX browser to Home before refreshing authentication. Nothing was discarded.',409);
-      await this.page.goto(`${origin}/#/home`,{waitUntil:'domcontentloaded'});this.taskAuthInvalid=null;await this.waitAuthenticated();
+      if(new URL(this.page.url()).origin!==origin||!this.page.url().endsWith('/home')||await this.page.getByRole('button',{name:'Discard',exact:true}).isVisible()||await this.page.locator('[id^="nxSubmitButton_"]:visible').count())fail('UNEXPECTED_OPEN_FORM','Return the dedicated PCNX browser to Home before refreshing authentication. Nothing was discarded.',409);
+      await this.page.reload({waitUntil:'domcontentloaded'});this.taskAuthInvalid=null;this.authPending=false;
     }
     if (await this.isAuthenticated()) {
       this.authPending=false;this.authMessage='';this.noteAuth('session_reused');
+      if(!interactive)await this.background();
       if (interactive) { await this.page.bringToFront(); try{await this.saveSession();}catch{this.authMessage='Connected. Session checkpoint is unavailable.';} }
       return this.status();
     }
@@ -215,7 +318,7 @@ export class Runner {
     const browser=this.browser;
     browser.on('disconnected', () => { if(this.browser===browser){this.ctx = null; this.page = null;} });
     await this.page.goto(`${origin}/#/home`, {waitUntil:'domcontentloaded'});
-    if(restored&&await this.waitAuthenticated()){this.noteAuth('session_restored');this.authPending=false;try{await this.saveSession();}catch{this.authMessage='Connected. Session checkpoint is unavailable.';}return this.status();}
+    if(restored&&await this.isAuthenticated()){this.noteAuth('session_restored');this.authPending=false;try{await this.saveSession();}catch{this.authMessage='Connected. Session checkpoint is unavailable.';}return this.status();}
     const fallbacks=this.authStats.credential_fallback;await this.signIn();
     if(restored&&this.authStats.credential_fallback===fallbacks&&await this.isAuthenticated())this.noteAuth('session_restored');
     return this.status();
@@ -235,10 +338,12 @@ export class Runner {
     if (!p || p.isClosed() || new URL(p.url()).origin !== origin) return;
     const discard = await p.getByRole('button', { name: 'Discard', exact: true }).isVisible();
     if (p.url().endsWith('/home') && !discard) return;
+    if(!discard&&await p.locator('[id^="nxSubmitButton_"]:visible').count()===0&&await p.getByRole('button',{name:'Login with Enterprise Credentials',exact:true}).isVisible())return;
     const known = p.locator(reports.map(s => `[id="nxSubmitButton_${s.form_id}"]:visible`).join(','));
     if (await known.count() !== 1 || await p.locator('[id^="nxSubmitButton_"]:visible').count() !== 1) fail('UNEXPECTED_OPEN_FORM', 'Report access stopped: an existing form or chart is open. Nothing was discarded. Return the dedicated PCNX window to Home.', 409);
   }
   async run(input, id, update) {
+    let clock=Date.now();const mark=(key,message)=>{const now=Date.now();update(message,{[key]:Math.max(0,now-clock)});clock=now;};
     const v = validate(input);
     const spec = reportById(v.report);
     if (this.busy) fail('BUSY', 'An export is already running.', 409);
@@ -246,20 +351,18 @@ export class Runner {
     if ((await this.status()).state!=='ready'&&await this.canConnect()) { update('Connecting to PCNX in the background'); await this.open({ interactive: false }); }
     if ((await this.status()).state !== 'ready') fail('SIGN_IN_REQUIRED', this.headless ? 'PCNX requires sign-in attention. Run Connect-PCNX.ps1, complete any verification, then retry the export.' : this.authMessage || 'Open PCNX and sign in to Divine Healthcare first.', 409);
     await this.guardReportForm();
-    const task = await this.acquireTaskPage();
+    const task = await this.acquireReportPage(spec);
     this.busy = true;
     const p = task.page;
     let viewer, download, result;
     try {
-      update('Opening report filters');
+      mark('report_connect_ms','Opening report filters');
       const process = p.locator(`[id="nxSubmitButton_${spec.form_id}"]`);
       if (!(await process.isVisible())) {
         const discard = p.getByRole('button', { name: 'Discard', exact: true });
         if (await discard.isVisible()) { await this.guardReportForm(); await discard.click(); await p.waitForURL(`${origin}/#/home`); }
         if (!p.url().endsWith('/home')) fail('FORM_OPEN', 'Return the dedicated PCNX window to its home screen before exporting.', 409);
-        await p.getByRole('textbox', { name: 'What can I help you find?', exact: true }).fill(spec.form);
-        const row = p.getByRole('row').filter({ has: p.getByRole('button', { name: `Undock ${spec.form}`, exact: true }) });
-        await row.getByText(spec.form, { exact: true }).click();
+        await findReport(this,p,spec);
       }
       await process.waitFor({ state: 'visible', timeout: 60000 });
       update('Selecting Divine Healthcare');
@@ -292,7 +395,7 @@ export class Runner {
       const picked = opts.filter(x => x.selected).map(x => x.name);
       if ((spec.program && !live.length) || !selectedMatches(picked, spec.program && !(all && spec.all_blank) ? [provider, ...(all ? live : v.programs)] : [provider]))
         fail('FILTER_MISMATCH', 'The selected provider/programs could not be verified. Nothing was exported.', 502);
-      update('Running PCNX report');
+      mark('report_filters_ms','Running PCNX report');
       const popup = p.waitForEvent('popup', { timeout: 180000 });
       popup.catch(() => {});
       await process.click();
@@ -316,8 +419,8 @@ export class Runner {
         fail('REPORT_MISMATCH', 'The report header did not confirm the requested date range and basis.', 502);
       }
       }
-      update('Opening report export options');
-      await frame.getByRole('button', { name: 'Export', exact: true }).click();
+      mark('report_render_ms','Opening report export options');
+      await openExportDialog(frame);
       update(`Configuring ${v.format.toUpperCase()} export`);
       await frame.locator('#FormatOptions').selectOption({ label: v.format === 'csv' ? 'Separated Values (CSV)' : 'Microsoft Excel Record (XLSX)' });
       if (v.format === 'csv') {
@@ -334,7 +437,7 @@ export class Runner {
           await frame.getByRole('checkbox', { name, exact: true }).check();
       }
       download = watchDownload(this.ctx, spec.id === 'census' || spec.history ? 600000 : 120000, viewer);
-      update('Waiting for the report download');
+      mark('report_export_options_ms','Waiting for the report download');
       await frame.getByRole('button', { name: 'Ok', exact: true }).click();
       const dl = await download.promise;
       update('Receiving report file');
@@ -343,10 +446,9 @@ export class Runner {
       const name = `${v.report}${v.date_basis ? `_${v.date_basis}` : ''}_${v.start_date}_${v.end_date}_${id}.${v.format}`;
       const file = path.join(this.dir, name);
       await dl.saveAs(`${file}.partial`);
-      update('Validating downloaded report');
-      const bytes = await verifyFile(`${file}.partial`, v.format, spec);
+      mark('report_download_ms','Validating downloaded report');
+      const {bytes,csv} = await readExport(`${file}.partial`, v.format, spec);
       await rename(`${file}.partial`, file);
-      const csv = v.format === 'csv' ? inspectCsv(await readFile(file), spec) : null;
       if (spec.history && csv && !headerMatches(csv.rows.slice(0,csv.header < 0 ? undefined : csv.header).flat().join(' '),v)) fail('REPORT_MISMATCH','Source CSV parameters did not confirm the requested dates and basis.',502);
       const field = spec.id === 'medication-history' ? 'Medication Review Date' : spec.id === 'diagnosis-history' ? (v.date_basis === 'diagnosis-date' ? 'Diagnosis Date' : 'Dx Form Submission Date') : spec.id === 'financial-eligibility-change' ? 'Date of Change' : spec.id === 'county-aid-code' ? '271 Posted Date' : spec.id === 'census' ? 'Site Admission Date' : spec.id === 'discharge-reason' ? 'Date of Discharge' : spec.id === 'authorization-status' ? ({ 'authorization-end': 'End Date', 'authorization-start': 'Begin Date' })[v.date_basis] : 'Date of Service';
       const scope = csv ? dateScope(csv, field, v) : null;
@@ -363,6 +465,7 @@ export class Runner {
       Object.assign(result, { date_scope: scope, warnings });
       if (spec.all_blank && all) Object.assign(result,{programs:['ALL'],available_programs:live,program_selection:'Blank program filter: all provider data (SAPC guide p32)'});
       await writeFile(`${file}.json`, JSON.stringify({ ...v, ...result, provider, generated_at: new Date().toISOString(), source: spec.form, purpose: spec.purpose }, null, 2));
+      mark('report_validate_ms','Report validated; returning to Home');
       return result;
     } catch (e) {
       if (e instanceof ReportError) throw e;
@@ -377,11 +480,15 @@ export class Runner {
       fail('PCNX_ERROR', 'The PCNX export stopped. Check the dedicated browser before trying again.', 502);
     } finally {
       download?.dispose();
-      // PCNX removes Logout while its completed-report return dialog is open.
-      // Restore only this verified report task before checking its session.
-      if(result)try{await returnReportPage(this,p,spec);}catch{result.cleanup_warning='The verified report was saved, but its owned return dialog could not be restored.';}
-      try { await task.release(); }
-      finally { try{await viewer?.close().catch(()=>{if(result)result.cleanup_warning='The verified report was saved, but its owned viewer did not close cleanly.';});}finally{this.busy=false;} }
+      // Keep the authenticated tab and context; restore Home after success or failure.
+      let cleanup;
+      try{await viewer?.close();}catch{cleanup=new ReportError('REPORT_CLEANUP_FAILED','The owned report viewer could not close cleanly.',502);}
+      try{await task.release();}catch(e){cleanup=e;}finally{this.busy=false;}
+      if(cleanup){
+        if(result)result.cleanup_warning='The verified report was saved, but PCNX could not finish returning Home. The browser was kept open for review.';
+        else throw cleanup;
+      }
+      if(result&&!cleanup)mark('report_cleanup_ms','Report saved; PCNX returned to Home');
     }
   }
   async close() { const browser=this.browser,context=this.ctx,page=this.page,auth=this.auth;if(auth?.cfg.reuse_session&&context&&page)try{await this.saveSession({page,context,auth});}catch{}await browser?.close();if(this.browser===browser){this.browser=null;this.ctx=null;this.page=null;this.taskSeed=null;} }

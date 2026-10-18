@@ -16,6 +16,15 @@ function add(s,id,report,rr=[],extra={}) {
 const census=(extra={})=>({'Patient ID':'00123','Program':'Site A','Patient Status':'Active','Site Admission Date':'6/1/2026','Date of Discharge':'','Level of Care Admitted':'OP',...extra});
 const hrow = (s,b,rr) => rr.forEach((r,i)=>entries(b.report,r,i).forEach(e=>s.db.prepare('INSERT INTO history_entries VALUES (?,?,?,?,?,?,?)').run(b.id,i,e.slot,e.patid,e.site,e.status,JSON.stringify(e))));
 
+test('cited row lookup is snapshot-pinned, intersects exact patient/filters and preserves source order',t=>{
+  const s=make(t),rr=[census(),census({_patid:'123'}),census({Program:'Site B'}),census()];add(s,'old','census',rr);add(s,'new','census',[census({Program:'New'})]);
+  const args={patid:'00123',domain:'admissions',snapshot_id:'old',source_row_numbers:[4,2,3,99],limit:1},q=patientData(s,args);assert.equal(q.records,2);assert.deepEqual(q.source_row_numbers,[3]);assert.equal(q.patient_source_rows,3);assert.equal(q.next_offset,1);assert.deepEqual(patientData(s,{...args,offset:1}).source_row_numbers,[4]);assert.deepEqual(patientData(s,{...args,site:'Site B'}).rows,[rr[2]]);assert.equal(patientData(s,{...args,patid:'000123'}).records,0);
+});
+
+test('cited row selectors reject unpinned, empty, repeated, nonintegral or excessive inputs before reads',t=>{
+  const s=make(t),m=t.mock.method(s,'batch',()=>{throw Error('Unexpected read');});for(const source_row_numbers of [[],[0],[-1],[1.5],['1'],[1,1],Array.from({length:51},(_,i)=>i+1),[Number.MAX_SAFE_INTEGER+1]])assert.throws(()=>patientData(s,{patid:'1',domain:'admissions',snapshot_id:'a',source_row_numbers}),e=>e.code==='INVALID_QUERY');assert.throws(()=>patientData(s,{patid:'1',domain:'admissions',source_row_numbers:[1]}),e=>e.code==='INVALID_QUERY');assert.equal(m.mock.callCount(),0);
+});
+
 test('admissions preserve overlapping site rows, source scope/hash/columns, and exact zero-prefixed identity',t=>{
   const s=make(t),rr=[census(),census({Program:'Site B','Level of Care Admitted':'IOP','Site Admission Date':'6/15/2026'}),census({_patid:'123','Patient ID':'123',Program:'Site C'})];
   const b=add(s,'admit','census',rr,{warnings:['Requested range differs from source admission dates.']});
@@ -86,6 +95,7 @@ test('history quality gates legacy sources while repeated slots, source forms an
   const q=patientData(s,{patid:'00123',domain:'medications',status:'active',date_field:'start_date',date_from:'2026-06-01',date_to:'2026-06-01',limit:1});
   assert.equal(q.snapshot.id,'valid');assert.equal(q.records,2);assert.equal(q.source_rows,1);assert.equal(q.patient_source_rows,2);assert.equal(q.snapshot.quality.forms_without_medication,1);assert.equal(q.rows[0].slot,1);assert.deepEqual(q.rows[0].source,med);assert.equal(q.next_offset,1);
   assert.equal(patientData(s,{patid:'00123',domain:'medications',offset:1}).rows[0].slot,6);
+  const cited=patientData(s,{patid:'00123',domain:'medications',snapshot_id:'valid',source_row_numbers:[1]});assert.deepEqual(cited.rows.map(r=>r.slot),[1,6]);assert.deepEqual(cited.source_row_numbers,[1,1]);assert.equal(patientData(s,{patid:'00123',domain:'medications',snapshot_id:'valid',source_row_numbers:[2]}).records,0);
   assert.equal(patientData(s,{patid:'00123',domain:'medications',snapshot_id:'new-legacy'}).state,'unvalidated');
   const dx={...Object.fromEntries(dxCols.map(k=>[k,''])),'Client Name (PATID)':'Synthetic Patient (00123)','Record ID':'99','ICD-10 Code':'F00','Diagnosis Date':'6/1/2026','Diagnosis Entry Date':'9/1/2026','Diagnosing Practitioner':null};
   const d=add(s,'dx','diagnosis-history',[dx],{quality:quality('diagnosis-history',[dx]),filters:{date_basis:'diagnosis-entry'},omitted_fields:['Diagnosing Practitioner']});hrow(s,d,[dx]);
@@ -152,4 +162,35 @@ test('ID discovery queries bounded padding variants through the batch/patid inde
   assert.match(plan,/USING COVERING INDEX rows_lookup \(batch=\? AND patid=\?\)/);
   assert.deepEqual(patientIds(s,{patid:'000',domains:['admissions']}).domains.admissions.candidates.map(c=>c.patid),['0','000']);
   for(const v of [null,[],{patid:123},{patid:' 123'},{patid:'1'.repeat(65)},{patid:'123',domains:[]},{patid:'123',domains:['coverage','coverage']},{patid:'123',limit:5},{patid:'123',snapshot_ids:{unknown:'x'}}])assert.throws(()=>patientIds(s,v),e=>e.code==='INVALID_QUERY');
+});
+
+test('bulk ID discovery matches single-source candidates without joining padded inputs or names',t=>{
+  const s=make(t);add(s,'bulk','census',[census({'Patient Name':'FIRST'}),census({_patid:'123','Patient ID':'123','Patient Name':'SECOND'}),census({_patid:'456','Patient ID':'456','Patient Name':'THIRD'})]);
+  const patids=['123','00123','456','000999'],domains=['admissions','authorizations'],q=patientIds(s,{patids,domains});
+  assert.deepEqual(q.patients.map(p=>p.requested_patid),patids);assert.equal(q.sources.admissions.snapshot_id,'bulk');assert.equal(q.sources.authorizations.state,'missing');
+  for(const p of q.patients)for(const d of domains){const old=patientIds(s,{patid:p.requested_patid,domains:[d]}).domains[d],now=p.domains[d];for(const k of ['state','candidate_id_count','matching_source_rows','candidates','identity_verified'])assert.deepEqual(now[k],old[k]);assert.equal(Object.hasOwn(now,'source'),false);}
+  assert.deepEqual(q.patients[0].padding_overlap_inputs,['00123']);assert.deepEqual(q.patients[1].padding_overlap_inputs,['123']);assert.equal(q.patients[3].domains.admissions.matching_source_rows,0);assert.equal(q.patients[0].domains.authorizations.matching_source_rows,null);
+});
+
+test('bulk name evidence remains bounded independently per exact source ID',t=>{
+  const s=make(t);add(s,'names','census',[...Array.from({length:6},(_,i)=>census({'Patient Name':'NAME '+i})),...Array.from({length:5},(_,i)=>census({_patid:'456','Patient ID':'456','Patient Name':'OTHER '+i})),census({_patid:'789','Patient ID':'789','Patient Name':''})]);
+  const q=patientIds(s,{patids:['123','456','789'],domains:['admissions']});
+  for(const p of q.patients.slice(0,2)){const c=p.domains.admissions.candidates[0];assert.equal(c.observed_names.length,3);assert.equal(c.observed_names_truncated,true);assert.equal(c.identity_verified,false);}
+  assert.deepEqual(q.patients[2].domains.admissions.candidates[0].observed_names,[]);
+});
+
+test('bulk ID validation runs before source access and handles the full numeric padding bounds',t=>{
+  const s=make(t);let reads=0;const latest=s.latest.bind(s);t.mock.method(s,'latest',(...a)=>{reads++;return latest(...a);});
+  for(const v of [{patids:[]},{patids:['1','1']},{patids:[' 1']},{patids:[1]},{patids:['1'],patid:'1'},{patids:Array.from({length:51},(_,i)=>String(i))},{patids:['1'],domains:[]},{patids:['1'],snapshot_ids:{bad:'x'}},{patids:['1'],limit:1}])assert.throws(()=>patientIds(s,v),e=>e.code==='INVALID_QUERY');assert.equal(reads,0);
+  const long='1'.padStart(64,'0');add(s,'bounds','census',[census({_patid:long,'Patient ID':long}),census({_patid:'000','Patient ID':'000'})]);const ids=Array.from({length:50},(_,i)=>String(i)),q=patientIds(s,{patids:ids,domains:['admissions']});assert.equal(q.patients.length,50);assert.equal(q.patients[0].domains.admissions.candidates[0].patid,'000');assert.equal(q.patients[1].domains.admissions.candidates[0].patid,long);assert.equal(reads,1);
+});
+
+test('bulk candidate errors cannot become zero matches and successful domains retain provenance',t=>{
+  const s=make(t);add(s,'broken','census',[census({_patid:'456','Patient ID':'456','Patient Name':'SYNTHETIC'})]);s.db.prepare('UPDATE rows SET d=? WHERE batch=?').run('invalid JSON','broken');add(s,'valid','discharge-reason',[{'_patid':'123',PATID:'123','Client Name':'SYNTHETIC'}]);
+  const q=patientIds(s,{patids:['123','456'],domains:['admissions','discharges','medications']});assert.equal(q.sources.admissions.state,'error');assert.equal(q.snapshot_ids.admissions,undefined);for(const p of q.patients){assert.equal(p.domains.admissions.candidates,null);assert.equal(p.domains.admissions.matching_source_rows,null);assert.equal(p.domains.medications.state,'missing');}assert.equal(q.patients[0].domains.discharges.candidates[0].patid,'123');
+});
+
+test('bulk discovery pins one source per domain, preserves legacy history gates and performs no writes',t=>{
+  const s=make(t),b=add(s,'old-bulk','census',[census()]);add(s,'legacy-bulk','medication-history',[{'_patid':'123','Patient ID':'123','Patient Name':'SYNTHETIC'}]);add(s,'new-bulk','census',[census({_patid:'456','Patient ID':'456'})]);const changes=s.db.prepare('SELECT total_changes() n').get().n;
+  const q=patientIds(s,{patids:['123','456'],domains:['admissions','medications'],snapshot_ids:{admissions:b.id}});assert.equal(q.sources.admissions.selection,'explicit_snapshot');assert.equal(q.sources.medications.state,'unvalidated');assert.equal(q.patients[0].domains.admissions.candidate_id_count,1);assert.equal(q.patients[1].domains.admissions.candidate_id_count,0);assert.equal(q.patients[0].domains.medications.candidates,null);assert.equal(s.db.prepare('SELECT total_changes() n').get().n,changes);
 });

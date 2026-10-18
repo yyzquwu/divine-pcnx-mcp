@@ -6,9 +6,10 @@ import { inspectCsv } from './csv.mjs';
 import { reportById } from './catalog.mjs';
 import { ReportError, provider, headerMatches } from './report.mjs';
 import { histId, histPid, entries, quality } from './history.mjs';
+import {chartRequestId} from './document-preflight.mjs';
 
 export const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
-export const key = f => JSON.stringify({ ...f, programs: [...f.programs].sort() });
+export const key = f => JSON.stringify(Object.fromEntries(Object.keys(f).sort().map(k=>[k,k==='programs'?[...f[k]].sort():f[k]])));
 const scopeCols = "json_extract(k,'$.report'),json_extract(k,'$.programs'),COALESCE(json_extract(k,'$.date_basis'),'')";
 const scopeWhere = "json_extract(k,'$.report')=? AND json_extract(k,'$.programs')=? AND COALESCE(json_extract(k,'$.date_basis'),'')=?";
 const states = v => Array.isArray(v) ? v : [v];
@@ -24,6 +25,10 @@ export class Store {
       CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, k TEXT NOT NULL, state TEXT NOT NULL, d TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS jobs_k ON jobs(k,state);
       CREATE TABLE IF NOT EXISTS batches (id TEXT PRIMARY KEY, report TEXT NOT NULL, k TEXT NOT NULL, at TEXT NOT NULL, d TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS archive_outbox (snapshot_id TEXT PRIMARY KEY REFERENCES batches(id), state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0, receipt TEXT);
+      CREATE INDEX IF NOT EXISTS archive_due ON archive_outbox(state,next_at);
+      CREATE TRIGGER IF NOT EXISTS archive_capture AFTER INSERT ON batches BEGIN INSERT OR IGNORE INTO archive_outbox(snapshot_id) VALUES(NEW.id); END;
+      INSERT OR IGNORE INTO archive_outbox(snapshot_id) SELECT id FROM batches;
       CREATE TABLE IF NOT EXISTS rows (batch TEXT NOT NULL REFERENCES batches(id), seq INTEGER NOT NULL, patid TEXT NOT NULL, site TEXT, status TEXT, loc TEXT, end_date TEXT, d TEXT NOT NULL, PRIMARY KEY(batch,seq));
       CREATE INDEX IF NOT EXISTS rows_lookup ON rows(batch,patid,site,status);
       CREATE TABLE IF NOT EXISTS history_entries (batch TEXT NOT NULL REFERENCES batches(id), seq INTEGER NOT NULL, slot INTEGER NOT NULL, patid TEXT NOT NULL, site TEXT, status TEXT, d TEXT NOT NULL, PRIMARY KEY(batch,seq,slot));
@@ -31,12 +36,25 @@ export class Store {
       CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state);
       CREATE INDEX IF NOT EXISTS jobs_scope ON jobs(${scopeCols});
       CREATE INDEX IF NOT EXISTS jobs_patient_documents ON jobs(json_extract(d,'$.result.identity.patid')) WHERE state='complete' AND json_extract(d,'$.filters.report')='patient-documents';
+      CREATE INDEX IF NOT EXISTS jobs_patient_document_requests ON jobs(${chartRequestId},json_extract(d,'$.filters.action')) WHERE json_extract(d,'$.filters.report')='patient-documents';
       CREATE INDEX IF NOT EXISTS jobs_document_parent ON jobs(json_extract(d,'$.filters.index_snapshot_id')) WHERE json_extract(d,'$.filters.report')='patient-documents' AND json_extract(d,'$.filters.action')='document';
       CREATE INDEX IF NOT EXISTS batches_k_at ON batches(k,at);
       CREATE INDEX IF NOT EXISTS batches_all ON batches(report,json_extract(d,'$.filters.programs'));
       CREATE INDEX IF NOT EXISTS rows_patient_nocase ON rows(batch,patid COLLATE NOCASE);
       CREATE INDEX IF NOT EXISTS rows_site_status ON rows(batch,site COLLATE NOCASE,status COLLATE NOCASE);
       CREATE INDEX IF NOT EXISTS history_site_status ON history_entries(batch,site COLLATE NOCASE,status COLLATE NOCASE);`);
+    // JSON field order is not request scope. Migrate internal lookup keys atomically;
+    // original filters, source metadata, IDs, rowids and evidence bytes are retained.
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for(const table of ['jobs','batches']) {
+        const update=this.db.prepare(`UPDATE ${table} SET k=? WHERE id=?`);
+        for(const r of this.db.prepare(`SELECT id,k FROM ${table} ORDER BY rowid`).iterate()) {
+          const canonical=key(JSON.parse(r.k));if(canonical!==r.k)update.run(canonical,r.id);
+        }
+      }
+      this.db.exec('COMMIT');
+    } catch(e){this.db.exec('ROLLBACK');throw e;}
   }
   close() { this.db.close(); }
   stmt(sql) {
@@ -50,7 +68,13 @@ export class Store {
   save(j) { this.stmt('INSERT INTO jobs VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET k=excluded.k,state=excluded.state,d=excluded.d').run(j.id, key(j.filters), j.state, JSON.stringify(j)); return j; }
   batch(id) { const r = this.stmt('SELECT d FROM batches WHERE id=?').get(id); return r ? JSON.parse(r.d) : null; }
   pending(f) { const r=this.stmt("SELECT d FROM jobs WHERE k=? AND state IN ('queued','running','waiting_sign_in') ORDER BY rowid LIMIT 1").get(key(f)); return r ? JSON.parse(r.d) : undefined; }
-  cached(f, mins) { const r = this.stmt('SELECT id FROM batches WHERE k=? AND at>=? ORDER BY rowid DESC LIMIT 1').get(key(f), new Date(Date.now() - mins * 60000).toISOString()); return r && !this.fresh(this.batch(r.id)).stale ? this.job(r.id) : null; }
+  cached(f, mins) {
+    const k=key(f),r=this.stmt('SELECT d FROM batches WHERE k=? AND at>=? ORDER BY rowid DESC LIMIT 1').get(k,new Date(Date.now()-mins*60000).toISOString());
+    if(!r)return null;
+    const b=JSON.parse(r.d),last=this.stmt('SELECT id,state FROM jobs WHERE k=? ORDER BY rowid DESC LIMIT 1').get(k);
+    if(!Number.isFinite(Date.parse(b.generated_at))||Date.parse(b.generated_at)>Date.now()+60000||reportById(b.report)?.history&&!b.quality||last&&last.id!==b.id&&['failed','waiting_sign_in'].includes(last.state))return null;
+    return this.job(b.id);
+  }
   snapshots() { return this.stmt('SELECT d FROM batches ORDER BY rowid DESC LIMIT 100').all().map(r => this.fresh(JSON.parse(r.d))); }
   latest(report, history=false) {
     for (const r of this.stmt("SELECT d FROM batches WHERE report=? AND json_extract(d,'$.filters.programs')='[\"ALL\"]' ORDER BY rowid DESC").iterate(report)) { const b=JSON.parse(r.d); if (!history || b.quality) return b; }
@@ -99,6 +123,7 @@ export class Store {
       this.save(j);
       this.db.exec('COMMIT');
     } catch (e) { this.db.exec('ROLLBACK'); throw e; }
+    try { this.onCapture?.(b.id); } catch { /* The committed outbox resumes after restart. */ }
     return b;
   }
   query(report, v = {}) {

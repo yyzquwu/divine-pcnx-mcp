@@ -14,6 +14,7 @@ const defs = {
   'progress-notes': { report:'progress-note-status',fields:{program:'Program',status:'Form Status',service_date:'Date of Service',note_type:'Note Type',service_type:'Service Type'},dates:['service_date'],note:'Progress note status rows describe documented services and form status. They do not provide full note text or establish billing/payment status.' }
 };
 export const patientDomains = Object.keys(defs);
+export const patientReports = Object.fromEntries(patientDomains.map(d=>[d,defs[d].report]));
 const identity = 'Exact numeric-string PATID; leading zeros are significant and are never removed or added. A canonical UI ID may miss saved report IDs with leading zeros. No aliases are merged.';
 const selection = 'Uses one saved snapshot per domain, selected by insertion order, not by clinical date. Default selection requires ALL sites and validated history quality. Requested export dates are source parameters, not a guarantee that row dates fall within that range; domains may use different ranges and date bases.';
 const noMatch = 'No matching rows in this saved source and query scope. This does not establish absence of enrollment, coverage, services, financial records, medications or diagnoses.';
@@ -23,16 +24,17 @@ const validId = v => typeof v==='string' && /^\d{1,64}$/.test(v);
 const jsonPath = k => '$.'+JSON.stringify(k);
 const parsers = new WeakSet();
 const nameFields = {'census':['Patient Name'],'authorization-status':['First Name','Last Name'],'county-aid-code':['Name'],'financial-eligibility-change':['Client'],'provider-services-closed':['Client Name'],'provider-services-submitted':['Client Name'],'discharge-reason':['Client Name'],'medication-history':['Patient Name'],'diagnosis-history':['Client Name (PATID)'],'progress-note-status':['Patient Name']};
-const savedDate = v => typeof v==='string' && /^\d{4}-\d{2}-\d{2}$/.test(v) && Number.isFinite(Date.parse(v)) && new Date(v).toISOString().slice(0,10)===v ? v : isoDate(v);
+export const savedDate = v => typeof v==='string' && /^\d{4}-\d{2}-\d{2}$/.test(v) && Number.isFinite(Date.parse(v)) && new Date(v).toISOString().slice(0,10)===v ? v : isoDate(v);
 const blank = (base,state,code,message,snapshot=null) => ({...base,state,snapshot,error:{code,message},records:null,unique_clients:null,source_rows:null,patient_source_rows:null,rows:null,source_row_numbers:null,next_offset:null});
 
 function validate(v) {
-  const allowed=['patid','domain','snapshot_id','limit','offset','site','status','date_field','date_from','date_to'];
+  const allowed=['patid','domain','snapshot_id','limit','offset','site','status','date_field','date_from','date_to','source_row_numbers'];
   if(!obj(v)||Object.keys(v).some(k=>!allowed.includes(k)))fail('Use supported patient data filters.');
   if(!validId(v.patid))fail('PATID must be an exact string of 1–64 digits; preserve leading zeros.');
   if(!patientDomains.includes(v.domain))fail('Select a supported patient data domain.');
   const d=defs[v.domain],limit=v.limit??100,offset=v.offset??0;
   if(!Number.isSafeInteger(limit)||limit<1||limit>500||!Number.isSafeInteger(offset)||offset<0)fail('Limit must be 1–500 and offset a nonnegative safe integer.');
+  if(v.source_row_numbers!==undefined&&(!Array.isArray(v.source_row_numbers)||!v.source_row_numbers.length||v.source_row_numbers.length>50||v.source_row_numbers.some(n=>!Number.isSafeInteger(n)||n<1)||new Set(v.source_row_numbers).size!==v.source_row_numbers.length||!v.snapshot_id))fail('Use 1–50 distinct positive source row numbers with an explicit snapshot_id.');
   for(const k of ['snapshot_id','site','status','date_field','date_from','date_to'])if(v[k]!==undefined&&(typeof v[k]!=='string'||!v[k].trim()||v[k].length>250))fail(`Invalid ${k}.`);
   if(v.site&&!d.fields.program)fail('This source has no program/site field.');
   if(v.date_field&&!d.dates.includes(v.date_field)||(v.date_from||v.date_to)&&!v.date_field)fail('Choose an explicit supported recorded date_field.');
@@ -52,6 +54,7 @@ export function patientData(store,v) {
     if(d.history&&!b.quality)return blank(base,'unvalidated','HISTORY_NOT_VALIDATED','This legacy history snapshot lacks validated history quality. Refresh it before using patient history entries.',snapshot);
     const fm=Object.fromEntries(Object.entries(d.fields).map(([k,n])=>[k,d.history?n:[n].flat().find(c=>b.columns?.includes(c))??null]));
     const table=d.history?'history_entries':'rows',w=['batch=?','patid=?'],args=[b.id,v.patid];
+    if(v.source_row_numbers){w.push(`seq IN (${v.source_row_numbers.map(()=>'?').join(',')})`);args.push(...v.source_row_numbers.map(n=>n-1));}
     const expr=k=>{
       if(!fm[k])fail(`The selected snapshot has no source field for ${k}.`,'UNAVAILABLE_FILTER');
       args.push(jsonPath(fm[k]));return 'json_extract(d,?)';
@@ -88,6 +91,7 @@ export function patientOverview(store,v) {
 }
 
 export function patientIds(store,v) {
+  if(obj(v)&&Object.hasOwn(v,'patids'))return patientIdsBatch(store,v);
   const {domains,ids}=selectDomains(v),canonical=v.patid.replace(/^0+(?=\d)/,''),variants=Array.from({length:65-canonical.length},(_,i)=>canonical.padStart(canonical.length+i,'0'));
   const result=Object.fromEntries(domains.map(domain=>{
     const d=defs[domain],base={domain,report:d.report,source:null,candidate_id_count:null,matching_source_rows:null,candidates:null,identity_verified:false};
@@ -109,4 +113,22 @@ export function patientIds(store,v) {
     }
   }));
   return {requested_patid:v.patid,numeric_padding_key:canonical,read_only:true,live_refresh_performed:false,identity_policy:'Numeric padding equivalence produces candidates only. Exact source IDs remain separate and are never merged. Verify source identity, including observed names and chart context, before querying or combining records. Observed names are limited source evidence, not verified identities.',selection_note:selection,domains:result};
+}
+
+function patientIdsBatch(store,v) {
+  const {patids,...rest}=v;
+  if(!Array.isArray(patids)||!patids.length||patids.length>50||patids.some(id=>!validId(id))||new Set(patids).size!==patids.length||Object.hasOwn(rest,'patid'))fail('Supply either patid or 1–50 distinct exact numeric-string patids.');
+  const {domains,ids}=selectDomains({...rest,patid:patids[0]}),first=patientIds(store,{patid:patids[0],domains,snapshot_ids:ids}),canonical=id=>id.replace(/^0+(?=\d)/,''),keys=[...new Set(patids.map(canonical))],variants=keys.flatMap(k=>Array.from({length:65-k.length},(_,i)=>k.padStart(k.length+i,'0'))),marks=variants.map(()=>'?').join(','),sources={},pinned={};
+  const patients=patids.map(patid=>({requested_patid:patid,numeric_padding_key:canonical(patid),identity_verified:false,padding_overlap_inputs:patids.filter(id=>id!==patid&&canonical(id)===canonical(patid)),domains:{}}));
+  for(const domain of domains) {
+    const q=first.domains[domain],available=['candidates','empty'].includes(q.state),src=sources[domain]={state:available?'available':q.state,report:q.report,...q.source,...(q.error?{error:q.error}:{})};let candidates=new Map();
+    if(available)try {
+      pinned[domain]=src.snapshot_id;
+      const b=store.batch(src.snapshot_id),cols=nameFields[q.report].filter(c=>b.columns?.includes(c)),paths=cols.map(jsonPath),names=cols.length?`(SELECT json_group_array(json(n)) FROM (SELECT json_object(${cols.map(()=> '?,json_extract(d,?)').join(',')}) n FROM rows WHERE batch=? AND patid=c.patid AND (${cols.map(()=>"NULLIF(TRIM(json_extract(d,?)),'') IS NOT NULL").join(' OR ')}) GROUP BY n ORDER BY MIN(seq) LIMIT 4))`:"'[]'";
+      const sql=`WITH counts AS (SELECT patid,COUNT(*) source_rows FROM rows WHERE batch=? AND patid IN (${marks}) GROUP BY patid) SELECT c.*,${names} names FROM counts c ORDER BY length(patid),patid`,args=[b.id,...variants,...(cols.length?[...cols.flatMap((c,i)=>[c,paths[i]]),b.id,...paths]:[])];
+      for(const r of store.stmt(sql).all(...args)){const k=canonical(r.patid),nn=JSON.parse(r.names);if(!candidates.has(k))candidates.set(k,[]);candidates.get(k).push({patid:r.patid,source_rows:r.source_rows,identity_verified:false,observed_names:nn.slice(0,3),observed_names_truncated:nn.length>3,name_fields_available:cols});}
+    } catch {src.state='error';src.error={code:'SOURCE_READ_FAILED',message:'Saved identity candidates could not be read. No identity or absence conclusion can be drawn.'};delete pinned[domain];}
+    for(const p of patients){const cc=candidates.get(p.numeric_padding_key)??[];p.domains[domain]=src.state==='available'?{state:cc.length?'candidates':'empty',candidate_id_count:cc.length,matching_source_rows:cc.reduce((n,c)=>n+c.source_rows,0),candidates:cc,identity_verified:false,...(!cc.length?{no_match_note:'No numeric-padding candidates in this saved source scope. This does not establish absence of a patient or records.'}:{})}:{state:src.state,candidate_id_count:null,matching_source_rows:null,candidates:null,identity_verified:false};}
+  }
+  return {read_only:true,live_refresh_performed:false,patient_count:patients.length,identity_policy:first.identity_policy,selection_note:first.selection_note,snapshot_ids:pinned,sources,patients,limitations:['Shared source metadata applies to every returned patient/domain cell; retain its dates, scope, hash and refresh state.','Padding-equivalent input IDs remain separate; padding_overlap_inputs flags repeated candidate sets without joining identities.','Deduplicate repeated external-board IDs before this call, then map results back to every original board item. Missing board IDs require separate identity review.']};
 }

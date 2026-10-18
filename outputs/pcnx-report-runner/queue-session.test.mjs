@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {Store} from './store.mjs';
 import {Queue} from './queue.mjs';
 import {ReportError} from './report.mjs';
+import {jobsRead} from './jobs-read.mjs';
 
 const filters={report:'patient-documents',action:'lookup',query:'SYNTHETIC',programs:['ALL']};
 function fixture(t,runner){
@@ -36,4 +37,21 @@ test('restart preserves authentication pause without attempting repeated restora
  const store=new Store(':memory:');let calls=0;store.save({id:'synthetic-waiting',state:'waiting_sign_in',filters,attempts:1});
  const q=new Queue(store,{status:async()=>{calls++;return {state:'closed'};},canConnect:async()=>true},'unused');t.after(()=>{q.closing=true;store.close();});
  const next=q.submit({...filters,query:'SECOND SYNTHETIC'});await q.pump();assert.equal(q.paused,true);assert.equal(calls,0);assert.equal(store.job(next.id).state,'queued');
+});
+
+test('timing checkpoints survive completion while rejecting private or unbounded diagnostic fields',async t=>{
+ const q=fixture(t,{status:async()=>({state:'ready'})});q.documents=async(f,id,update)=>{update('Reading synthetic chart',{preflight_ms:12,chart_navigation_ms:55,chart_network_idle:false,attempt:999,token:'PRIVATE_DIAGNOSTIC',patient_search_ms:Infinity,task_page_ms:-1,chart_selection_ms:'10',extra:{narrative:'PRIVATE_DIAGNOSTIC'}});assert.equal(q.store.job(id).performance.chart_navigation_ms,55);return {synthetic:true};};
+ const done=await q.wait(q.submit(filters).id);assert.ok(Number.isFinite(Date.parse(done.started_at)));assert.equal(done.started_at,done.last_started_at);assert.deepEqual(done.performance,{attempt:1,preflight_ms:12,chart_navigation_ms:55,chart_network_idle:false});const compact=jobsRead(q.store,{ids:[done.id]});assert.deepEqual(compact.jobs[0].performance,done.performance);assert.ok(!JSON.stringify(compact).includes('PRIVATE_DIAGNOSTIC'));
+});
+
+test('retry timing is bound to the current attempt and cannot reuse a previous navigation duration',async t=>{
+ let runs=0,closed=0,first;const q=fixture(t,{status:async()=>({state:'ready'}),close:async()=>{closed++;}});q.documents=async(f,id,update)=>{runs++;if(runs===1){first=q.store.job(id).started_at;update('Synthetic first attempt',{chart_navigation_ms:9000,chart_network_idle:false});throw new ReportError('PCNX_ERROR','Synthetic failure');}update('Synthetic retry',{preflight_ms:2});return {synthetic:true};};const done=await q.wait(q.submit(filters).id);assert.equal(runs,2);assert.equal(closed,0);assert.equal(done.started_at,first);assert.equal(done.attempts,2);assert.deepEqual(done.performance,{attempt:2,preflight_ms:2});assert.ok(Date.parse(done.last_started_at)>=Date.parse(first));
+});
+
+test('sign-in resume retains the first start while new-attempt metrics replace interrupted metrics',async t=>{
+ let signed=false;const q=fixture(t,{status:async()=>({state:'ready'})});q.documents=async(f,id,update)=>{update('Synthetic auth',{preflight_ms:signed?2:99});if(!signed)throw new ReportError('SIGN_IN_REQUIRED','Synthetic sign-in');return {synthetic:true};};const id=q.submit(filters).id,paused=await q.wait(id);assert.equal(paused.performance.preflight_ms,99);signed=true;q.resume();const done=await q.wait(id);assert.equal(done.started_at,paused.started_at);assert.equal(done.performance.preflight_ms,2);assert.equal(done.performance.attempt,2);
+});
+
+test('compact timing filters historical malformed diagnostics independently of the queue writer',t=>{
+ const q=fixture(t,{}),j=q.submit(filters);q.paused=true;q.store.save({...j,state:'complete',performance:{attempt:1,preflight_ms:5,chart_network_idle:true,chart_navigation_ms:NaN,patient_search_ms:'PRIVATE_DIAGNOSTIC',token:'PRIVATE_DIAGNOSTIC'}});assert.deepEqual(jobsRead(q.store,{ids:[j.id]}).jobs[0].performance,{attempt:1,preflight_ms:5,chart_network_idle:true});
 });

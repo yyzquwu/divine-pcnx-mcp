@@ -4,6 +4,9 @@ import path from 'node:path';
 import {ReportError} from './report.mjs';
 import {pagePrintoutMetadata} from './document-printout.mjs';
 import {canon,nameKey} from './documents.mjs';
+import {snapshotBulk} from './snapshot-bulk.mjs';
+import {checkSnapshotAge} from './document-preflight.mjs';
+import {checkSnapshotCompact,compactSnapshots} from './snapshot-compact.mjs';
 const evidence=async file=>{try{return await readFile(file);}catch{throw new ReportError('SOURCE_UNAVAILABLE','Saved source evidence could not be read.',404);}};
 const obj=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
 const uuid=v=>typeof v==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(v);
@@ -86,12 +89,18 @@ export async function readDocuments(store,dir,v){
 }
 
 export function patientSnapshots(store,v={}){
- if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).some(k=>!['patid','action','limit','offset'].includes(k))||typeof v.patid!=='string'||!/^\d{1,12}$/.test(v.patid))throw new ReportError('INVALID_QUERY','Supply an exact numeric patient ID and optional action/limit/offset.');
+ checkSnapshotCompact(v?.compact);
+ if(v?.compact===true){const {compact,...args}=v;const q=compactSnapshots(patientSnapshots(store,args));if(q.patients)for(const p of q.patients)for(const a of Object.values(p.actions))if(a.next_query)a.next_query.arguments.compact=true;return q;}
+ if(v&&Object.hasOwn(v,'compact')){const {compact,...args}=v;return patientSnapshots(store,args);}
+ if(v&&Object.hasOwn(v,'patids'))return snapshotBulk(store,v);
+ if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).some(k=>!['patid','action','limit','offset','max_age_minutes'].includes(k))||typeof v.patid!=='string'||!/^\d{1,12}$/.test(v.patid))throw new ReportError('INVALID_QUERY','Supply an exact numeric patient ID and optional action/limit/offset/max_age_minutes.');
+ checkSnapshotAge(v.max_age_minutes);
  if(v.action!==undefined&&!['index','printout','profile','document','documents','loc','discover','chart'].includes(v.action))throw new ReportError('INVALID_QUERY','Choose a supported patient snapshot action.');
  const limit=v.limit??20,offset=v.offset??0,patid=v.patid.replace(/^0+(?=\d)/,'');
  if(!Number.isInteger(limit)||limit<1||limit>100||!Number.isSafeInteger(offset)||offset<0)throw new ReportError('INVALID_QUERY','Limit must be 1–100 and offset nonnegative.');
  const where="state='complete' AND json_extract(d,'$.filters.report')='patient-documents' AND json_extract(d,'$.result.identity.patid')=?"+(v.action?" AND json_extract(d,'$.filters.action')=?":""),args=[patid,...(v.action?[v.action]:[])];
  const records=store.stmt(`SELECT COUNT(*) n FROM jobs WHERE ${where}`).get(...args).n;
  const snapshots=store.stmt(`SELECT d FROM jobs WHERE ${where} ORDER BY rowid DESC LIMIT ? OFFSET ?`).all(...args,limit,offset).map(r=>{const j=JSON.parse(r.d);return {snapshot_id:j.id,action:j.filters.action,generated_at:j.result.generated_at||j.finished_at,identity:j.result.identity,records:j.result.records??j.result.pages??null,coverage:j.result.coverage,source_file:j.result.source_file,sha256:j.result.sha256,...(j.filters.index_snapshot_id?{index_snapshot_id:j.filters.index_snapshot_id,document_id:j.filters.document_id}:{}),saved_not_live:true};});
- return {patid,identity_policy:'PCNX chart ID normalized from displayed numeric padding; original source ID remains in identity.',records,limit,offset,next_offset:offset+snapshots.length<records?offset+snapshots.length:null,snapshots};
+ const pre=v.max_age_minutes===undefined?null:snapshotBulk(store,{patids:[patid],actions:v.action?[v.action]:['index','printout','profile','document','documents','loc','discover','chart'],max_age_minutes:v.max_age_minutes});
+ return {patid,identity_policy:'PCNX chart ID normalized from displayed numeric padding; original source ID remains in identity.',records,limit,offset,next_offset:offset+snapshots.length<records?offset+snapshots.length:null,snapshots,...(pre?{preflight:{observed_at:pre.observed_at,max_age_minutes:pre.max_age_minutes,selection:'Newest completed snapshot per action, independent of the inventory page offset.',actions:Object.fromEntries(Object.entries(pre.patients[0].actions).map(([a,r])=>[a,r.preflight])),limits:pre.preflight_limits}}:{})};
 }

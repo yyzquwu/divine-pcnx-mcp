@@ -12,7 +12,7 @@ $connFile = Join-Path $stateDir 'private\connection.json'
 $ready = $false
 if (Test-Path -LiteralPath $connFile) {
     $conn = Get-Content -LiteralPath $connFile -Raw | ConvertFrom-Json
-    try { $s = Invoke-RestMethod "$($conn.base)/api/health" -Headers @{'X-PCNX-Token'=$conn.token} -TimeoutSec 3; $ready = $s.version -eq '0.5.2' } catch {}
+    try { $s = Invoke-RestMethod "$($conn.base)/api/health" -Headers @{'X-PCNX-Token'=$conn.token} -TimeoutSec 3; $ready = $s.version -eq '0.13.1' } catch {}
 }
 if (!$ready) {
     $proc = Start-Process -FilePath $nodeExe -ArgumentList ('"{0}"' -f (Join-Path $appDir 'server.mjs')) -WorkingDirectory $appDir -WindowStyle Hidden -RedirectStandardOutput (Join-Path $stateDir 'server.log') -RedirectStandardError (Join-Path $stateDir 'server-error.log') -PassThru
@@ -20,7 +20,7 @@ if (!$ready) {
         Start-Sleep -Milliseconds 200
         if (Test-Path -LiteralPath $connFile) {
             $conn = Get-Content -LiteralPath $connFile -Raw | ConvertFrom-Json
-            try { $s = Invoke-RestMethod "$($conn.base)/api/health" -Headers @{'X-PCNX-Token'=$conn.token} -TimeoutSec 2; $ready = $s.version -eq '0.5.2'; if($ready){break} } catch {}
+            try { $s = Invoke-RestMethod "$($conn.base)/api/health" -Headers @{'X-PCNX-Token'=$conn.token} -TimeoutSec 2; $ready = $s.version -eq '0.13.1'; if($ready){break} } catch {}
         }
         if ($proc.HasExited) { throw "Runner could not start. See $stateDir\server-error.log" }
     }

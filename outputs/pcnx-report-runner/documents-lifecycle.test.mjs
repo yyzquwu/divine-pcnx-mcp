@@ -21,10 +21,10 @@ async function fixture(t){
  return {browser,ctx,anchor,r,dir,saves,tasks,markers,run,counts:()=>({opens,releases}),failCache:()=>{cacheFault=true;}};
 }
 
-test('lookup and needs-selection early returns reuse the authenticated context and save every owned operation',async t=>{
+test('lookup and needs-selection returns checkpoint authentication without rewriting unchanged state',async t=>{
  const f=await fixture(t),first=await f.run(),second=await f.run({action:'index',query:'OTHER PERSON'});
  assert.equal(first.candidates.length,1);assert.equal(second.state,'needs_selection');assert.equal(second.identity_verified,false);assert.equal(JSON.parse(await readFile(second.source_file,'utf8')).state,'needs_selection');
- assert.deepEqual(f.counts(),{opens:2,releases:2});assert.equal(f.tasks.length,2);assert.notEqual(f.tasks[0],f.tasks[1]);assert.ok(f.tasks.every(p=>p.isClosed()));assert.deepEqual(f.ctx.pages(),[f.anchor]);assert.equal(f.r.page,f.anchor);assert.equal(f.r.ctx,f.ctx);assert.equal(f.r.browser,f.browser);assert.equal(f.browser.isConnected(),true);assert.equal(f.r.busy,false);assert.equal(await f.anchor.locator('input').inputValue(),'');assert.equal(await f.anchor.evaluate(()=>sessionStorage.getItem('fixture_auth')),'synthetic-session');assert.deepEqual(f.markers,['synthetic-session','synthetic-session']);assert.equal(f.saves.filter(s=>s.kind==='session').length,2);
+ assert.deepEqual(f.counts(),{opens:2,releases:2});assert.equal(f.tasks.length,2);assert.notEqual(f.tasks[0],f.tasks[1]);assert.ok(f.tasks.every(p=>p.isClosed()));assert.deepEqual(f.ctx.pages(),[f.anchor]);assert.equal(f.r.page,f.anchor);assert.equal(f.r.ctx,f.ctx);assert.equal(f.r.browser,f.browser);assert.equal(f.browser.isConnected(),true);assert.equal(f.r.busy,false);assert.equal(await f.anchor.locator('input').inputValue(),'');assert.equal(await f.anchor.evaluate(()=>sessionStorage.getItem('fixture_auth')),'synthetic-session');assert.deepEqual(f.markers,['synthetic-session','synthetic-session']);assert.equal(f.saves.filter(s=>s.kind==='session').length,1);assert.equal(f.r.authStats.session_unchanged,1);assert.deepEqual(f.saves.at(-1).value,f.r.auth.session);
 });
 
 test('failed owned reads release only their own page and still checkpoint valid authentication',async t=>{
@@ -36,7 +36,7 @@ test('verified token rotation seeds the next task while a later anchor refresh t
  const f=await fixture(t),acquire=f.r.acquireTaskPage;let first=true;
  f.r.acquireTaskPage=async()=>{const task=await acquire();if(first){first=false;await task.page.evaluate(()=>sessionStorage.setItem('fixture_auth','verified-rotation'));}return task;};
  await f.run();await f.run();assert.deepEqual(f.markers,['synthetic-session','verified-rotation']);assert.equal(await f.anchor.evaluate(()=>sessionStorage.getItem('fixture_auth')),'synthetic-session');
- await f.anchor.evaluate(()=>sessionStorage.setItem('fixture_auth','newer-anchor-token'));await f.run();assert.equal(f.markers.at(-1),'newer-anchor-token');assert.ok(f.tasks.every(p=>p.isClosed()));assert.equal(f.r.page,f.anchor);assert.equal(f.saves.filter(s=>s.kind==='session').length,3);
+ await f.anchor.evaluate(()=>sessionStorage.setItem('fixture_auth','newer-anchor-token'));await f.run();assert.equal(f.markers.at(-1),'newer-anchor-token');assert.ok(f.tasks.every(p=>p.isClosed()));assert.equal(f.r.page,f.anchor);assert.equal(f.saves.filter(s=>s.kind==='session').length,2);assert.equal(f.r.authStats.session_unchanged,1);assert.deepEqual(f.saves.at(-1).value.session_storage[origin],[['fixture_auth','newer-anchor-token']]);
 });
 
 test('cache failures cannot invalidate a completed document result or close the authenticated context',async t=>{

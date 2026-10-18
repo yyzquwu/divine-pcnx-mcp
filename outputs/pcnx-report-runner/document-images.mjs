@@ -4,22 +4,43 @@ import path from 'node:path';
 import {ReportError} from './report.mjs';
 const hash=b=>createHash('sha256').update(b).digest('hex');
 const fail=(code,message)=>{throw new ReportError(code,message,422);};
-const shape=root=>[...root.querySelectorAll('img')].map((e,index)=>({index,src:e.currentSrc||e.src,loaded:e.complete&&e.naturalWidth>0&&e.naturalHeight>0,width:Math.ceil(e.getBoundingClientRect().width),height:Math.ceil(e.getBoundingClientRect().height),natural_width:e.naturalWidth,natural_height:e.naturalHeight,visible:!!e.getClientRects().length&&!e.closest('[hidden],[aria-hidden="true"]')&&!['hidden','collapse','none'].includes(getComputedStyle(e).visibility)&&getComputedStyle(e).display!=='none'}));
+const shape=es=>es.map((e,index)=>{
+ let visible=!!e.getClientRects().length;
+ for(let p=e;visible&&p;p=p.parentElement||p.getRootNode().host){const s=getComputedStyle(p);if(p.hidden||p.getAttribute('aria-hidden')==='true'||['hidden','collapse'].includes(s.visibility)||s.display==='none')visible=false;}
+ return {index,src:e.currentSrc||e.src,loaded:e.complete&&e.naturalWidth>0&&e.naturalHeight>0,width:Math.ceil(e.getBoundingClientRect().width),height:Math.ceil(e.getBoundingClientRect().height),natural_width:e.naturalWidth,natural_height:e.naturalHeight,visible};
+});
 const pixels=e=>{if(!e.complete||!e.naturalWidth||!e.naturalHeight||e.naturalWidth*e.naturalHeight>20000000)throw Error('Image unavailable');const c=e.ownerDocument.createElement('canvas');c.width=e.naturalWidth;c.height=e.naturalHeight;c.getContext('2d').drawImage(e,0,0);const s=c.toDataURL('image/png');if(s.length>Math.ceil(2*1024*1024*4/3)+32)throw Error('Image exceeds capture size');return s.slice('data:image/png;base64,'.length);};
 
 export async function captureImages(content,verify,dir,id){
- if(!dir||!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(id||''))fail('DOCUMENT_PREVIEW_IMAGE_ONLY','This preview uses images; use an individual document preview to capture its visual evidence.');
- const state=await content.evaluate(shape),images=state.filter(e=>e.visible&&e.width>1&&e.height>1);
+ if(!dir||!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(id||''))fail('DOCUMENT_PREVIEW_IMAGE_ONLY','Image preview capture requires a private evidence path and exact child snapshot ID.');
+ const state=await content.locator('img').evaluateAll(shape),images=state.filter(e=>e.visible&&e.width>1&&e.height>1);
  if(!images.length||images.length>8||images.some(e=>!e.loaded||e.width<1||e.height<1||e.natural_width*e.natural_height>20000000))fail('DOCUMENT_PREVIEW_IMAGE_UNAVAILABLE','The image-only preview was not fully loaded or exceeded capture bounds.');
  const sig=hash(JSON.stringify(state)),result=[],buffers=[];let total=0;
  for(const [i,img]of images.entries()){
   await verify();const loc=content.locator('img').nth(img.index),get=async()=>{try{return Buffer.from(await loc.evaluate(pixels),'base64');}catch{fail('DOCUMENT_IMAGE_PIXELS_UNAVAILABLE','Native preview image pixels could not be read safely. No cropped or occluded screenshot was accepted.');}},b=await get();
   if(b.length>2*1024*1024||(total+=b.length)>8*1024*1024)fail('DOCUMENT_TOO_LARGE','Rendered preview images exceed the supported evidence size.');
   const again=await get();await verify();
-  if(hash(b)!==hash(again)||hash(JSON.stringify(await content.evaluate(shape)))!==sig)fail('DOCUMENT_SOURCE_CHANGED','The rendered images changed during source capture.');
+  if(hash(b)!==hash(again)||hash(JSON.stringify(await content.locator('img').evaluateAll(shape)))!==sig)fail('DOCUMENT_SOURCE_CHANGED','The rendered images changed during source capture.');
   buffers.push(b);result.push({image:i+1,source_file:path.resolve(dir,`${id}.preview.${i+1}.png`),sha256:hash(b),bytes:b.length,width:b.readUInt32BE(16),height:b.readUInt32BE(20),natural_width:img.natural_width,natural_height:img.natural_height,capture_method:'native_image_canvas'});
  }
  await verify();await mkdir(dir,{recursive:true});for(const [i,r]of result.entries())await writeFile(r.source_file,buffers[i],{flag:'wx'});return result;
+}
+
+export async function imageSignature(content){
+ const state=await content.locator('img').evaluateAll(shape),images=state.filter(e=>e.visible&&e.width>1&&e.height>1);
+ return images.length&&images.length<=8&&images.every(e=>e.loaded&&e.natural_width*e.natural_height<=20000000)?hash(JSON.stringify(state)):null;
+}
+
+// Recheck captured native pixels and surrounding identity before closing an owned image preview.
+export async function verifyLiveImages(content,verify,images){
+ await verify();const state=await content.locator('img').evaluateAll(shape),visible=state.filter(e=>e.visible&&e.width>1&&e.height>1),sig=hash(JSON.stringify(state));
+ if(!Array.isArray(images)||!images.length||images.length>8||visible.length!==images.length)fail('DOCUMENT_SOURCE_CHANGED','Image preview references changed before cleanup.');
+ for(const [i,r]of images.entries()) {
+  const v=visible[i];if(!v.loaded||r.image!==i+1||v.natural_width!==r.natural_width||v.natural_height!==r.natural_height)fail('DOCUMENT_SOURCE_CHANGED','Image dimensions or loading state changed before cleanup.');
+  await verify();let b;try{b=Buffer.from(await content.locator('img').nth(v.index).evaluate(pixels),'base64');}catch{fail('DOCUMENT_SOURCE_CHANGED','Native image pixels were unavailable before cleanup.');}
+  if(hash(b)!==r.sha256||b.length!==r.bytes)fail('DOCUMENT_SOURCE_CHANGED','Image preview pixels changed before cleanup.');
+ }
+ await verify();if(hash(JSON.stringify(await content.locator('img').evaluateAll(shape)))!==sig)fail('DOCUMENT_SOURCE_CHANGED','Image preview changed during cleanup verification.');return {verified:true};
 }
 
 export async function verifyImages(dir,id,images){

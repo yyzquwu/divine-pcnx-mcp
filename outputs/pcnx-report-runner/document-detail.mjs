@@ -4,7 +4,7 @@ import path from 'node:path';
 import {ReportError} from './report.mjs';
 import {guard,canon,nameKey} from './documents.mjs';
 import {capturePagedPreview} from './document-viewer.mjs';
-import {captureImages} from './document-images.mjs';
+import {captureImages,imageSignature} from './document-images.mjs';
 
 const hash = s => createHash('sha256').update(s).digest('hex');
 const fail = (code,message,status=409) => {throw new ReportError(code,message,status);};
@@ -53,8 +53,8 @@ const grid = panel => panel.evaluate((p,selector)=>{
   // the same rows when a laid-out row has an aria-hidden ancestor.
   const all=[...p.querySelectorAll(selector)].map((r,index)=>({r,index})).filter(({r})=>visible(r));
   const rows=all.map(({r,index})=>({index,cells:[...r.querySelectorAll('td:not([role]),[role="cell"]')].filter(visible).map(c=>c.textContent.trim())})).filter(r=>r.cells.length);
-  const m=p.innerText.match(/(\d+)\s+of\s+(\d+)\s+rows/),busy=p.getAttribute('aria-busy')==='true'||[...p.querySelectorAll('[aria-busy="true"],[role="progressbar"]')].some(visible);
-  return {rows,selected:all.filter(({r})=>r.getAttribute('aria-selected')==='true').map(({index})=>index),aria:all.filter(({r})=>r.hasAttribute('aria-selected')).map(({r,index})=>({index,value:r.getAttribute('aria-selected')})),highlighted:all.filter(({r})=>r.matches('.p-selectable-row.p-highlight')).map(({index})=>index),total:m?+m[2]:null,busy,sig:JSON.stringify([rows,m?.[0]])};
+  const m=p.innerText.match(/(\d+)\s+of\s+(\d+)\s+rows/),prime_busy=[...p.querySelectorAll('.p-datatable-loading-overlay,.p-datatable-loading-icon')].some(visible),busy=prime_busy||p.getAttribute('aria-busy')==='true'||[...p.querySelectorAll('[aria-busy="true"],[role="progressbar"]')].some(visible);
+  return {rows,selected:all.filter(({r})=>r.getAttribute('aria-selected')==='true').map(({index})=>index),aria:all.filter(({r})=>r.hasAttribute('aria-selected')).map(({r,index})=>({index,value:r.getAttribute('aria-selected')})),highlighted:all.filter(({r})=>r.matches('.p-selectable-row.p-highlight')).map(({index})=>index),total:m?+m[2]:null,busy,prime_busy,sig:JSON.stringify([rows,m?.[0]])};
 },rowSelector);
 
 const previewShape=root=>{
@@ -193,11 +193,12 @@ async function diagnostics(panel,viewer,index,phase,clicked,sourceMatches,title)
 }
 
 async function settled(panel,before,opt) {
-  const start=Date.now();let last,since=start,sawBusy=false;
+  const start=Date.now();let last,since=start,sawBusy=false,sawPrime=false;
   for(;;){
     const s=await grid(panel),now=Date.now();
+    if(s.prime_busy)sawPrime=true;
     if(s.busy){sawBusy=true;since=now;}else if(s.sig!==last)since=now;
-    if(!s.busy&&now-since>=opt.settleMs&&(before===undefined||s.sig!==before||sawBusy)&&now-start>=opt.initialMs) return s;
+    if(!s.busy&&now-since>=opt.settleMs&&(before===undefined||s.sig!==before||sawBusy)&&(sawPrime||now-start>=opt.initialMs)) return s;
     if(now-start>=opt.timeout) fail('DOCUMENT_SOURCE_UNREADY','Document grid did not settle after navigation.');
     last=s.sig;await pause(opt.pollMs);
   }
@@ -271,7 +272,8 @@ export async function captureDetail(p,identity,entry,update=()=>{},options={}) {
     return verified;
   };
   const title=entry.document_type.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'),content=viewer.getByRole('tabpanel',{name:new RegExp(`^${title}(?:\\s*[\\uE000-\\uF8FF]*)?$`)});
-  const start=Date.now();let last,since=start,data,selectionSeen=false,paged=null,images=null;
+  const start=Date.now();let last,since=start,data,selectionSeen=false,paged=null,images=null,imageLast=null,imageSince=start;
+  const captureVisual=()=>captureImages(content,async()=>{await selected();const x=await content.evaluate(readPreview);if(await content.count()!==1||!await content.isVisible()||!await viewer.getByRole('button',{name:'Print',exact:true}).isEnabled()||await viewer.getByRole('progressbar').count()||x.busy||x.editable||x.readonly_controls||x.extraction.iframe_count||x.extraction.limit_exceeded||!['empty','title_only'].includes(contentState(x.body_text,entry.document_type)))fail('DOCUMENT_SOURCE_CHANGED','The image preview changed its read-only content state.');},opt.image_dir,opt.image_id);
   update('Reading the source document preview without opening an editable record');
   for(;;){
     if(!await selected(false)){
@@ -299,14 +301,17 @@ export async function captureDetail(p,identity,entry,update=()=>{},options={}) {
       previewState.reason=data.busy?'content_busy':!substantive?'content_'+previewState.content_state:'text_settling';
       if(data.busy||!substantive||sig!==last)since=Date.now();
       if(!data.busy&&substantive&&Date.now()-since>=opt.settleMs){previewState.reason='ready';break;}
+      if(!data.busy&&!substantive&&['empty','title_only'].includes(previewState.content_state)&&opt.image_dir&&opt.image_id){
+        const sig=await imageSignature(content);if(sig!==imageLast){imageLast=sig;imageSince=Date.now();}
+        if(sig&&Date.now()-start>=opt.initialMs&&Date.now()-imageSince>=opt.settleMs){images=await captureVisual();previewState.reason='stable_images_ready';break;}
+      }else{imageLast=null;imageSince=Date.now();}
       last=sig;
     }else since=Date.now();
     if(Date.now()-start>=opt.timeout){
       if(ready&&!data.busy&&previewState.content_state==='placeholder')fail('DOCUMENT_PREVIEW_PLACEHOLDER','The preview remained a loading or unavailable-content placeholder.',422);
       if(ready&&!data.busy&&['empty','title_only'].includes(previewState.content_state)){
         if(await content.locator('img').count()){
-          const verify=async()=>{await selected();const x=await content.evaluate(readPreview);if(await content.count()!==1||!await content.isVisible()||!await viewer.getByRole('button',{name:'Print',exact:true}).isEnabled()||await viewer.getByRole('progressbar').count()||x.busy||x.editable||x.readonly_controls||x.extraction.iframe_count||x.extraction.limit_exceeded||!['empty','title_only'].includes(contentState(x.body_text,entry.document_type)))fail('DOCUMENT_SOURCE_CHANGED','The image preview changed its read-only content state.');};
-          images=await captureImages(content,verify,opt.image_dir,opt.image_id);break;
+          images=await captureVisual();break;
         }
         fail('DOCUMENT_PREVIEW_EMPTY','The preview contained no substantive body text.',422);
       }
@@ -316,7 +321,7 @@ export async function captureDetail(p,identity,entry,update=()=>{},options={}) {
   }
   phase='final_verification';await selected();
   const lines=images?[]:paged?.lines||data.text.split(/\r?\n/).map(text=>text.trim()).filter(Boolean).map((text,i)=>({line:i+1,text}));
-  if(images){data.extraction={...data.extraction,method:'verified_rendered_image_preview',image_count:images.length,text_state:'unavailable_image_only'};data.fields=[];}
+  if(images){data.extraction={...data.extraction,method:'verified_rendered_image_preview',image_count:images.length,text_state:'unavailable_image_only',readiness_basis:previewState.reason==='stable_images_ready'?'stable_loaded_images':'timeout_checked_images',preview_wait_ms:Date.now()-start};data.fields=[];}
   return {identity,document:{document_id:entry.document_id,document_type:entry.document_type,category:entry.category,metadata_fingerprint:entry.metadata_fingerprint,source_record_id:null,source_metadata:entry.source.cells},source_selection_verified:true,selection_evidence:{mode:selectionMode,transition_verified:true,matching_visible_rows:1,preclick_source_verified:true},preview_identity_context_verified:true,source_extraction:paged?.source_extraction||data.extraction,lines,...(images?{rendered_images:images}:{}),fields:paged?.fields||data.fields,text_sha256:paged?.text_sha256||hash(data.text),generated_at:new Date().toISOString(),changed_clinical_records:false,coverage:{episode_scope:identity.episode_scope,category_pages_verified:signatures.size,category_rows_verified:seen,preview_only:true,full_document_completeness:false,longitudinal_completeness:false,...paged?.coverage,...(images?{text_available:false,image_preview:true}:{}),limitations:['Content is the displayed Console Widget Viewer preview, not a complete chart or independently verified original document.','Patient identity is verified in the chart header and selection context; the preview may not print a patient ID.','Source selection uses a unique metadata tuple; the UI has not exposed a stable source record ID.',...(images?['Rendered PNG images require visual reading; no OCR text or complete-document claim is provided.']:[])]}};
   }catch(e){e.document_diagnostics={...await diagnostics(panel,viewer,found.index,phase,clicked,sourceMatches,entry.document_type),selection_mode:selectionMode,preview:previewState,...(e.document_page_diagnostics?{page_capture:e.document_page_diagnostics}:{})};throw e;}
 }
