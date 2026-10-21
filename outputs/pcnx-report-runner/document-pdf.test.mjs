@@ -1,0 +1,67 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtemp,readFile,writeFile} from 'node:fs/promises';
+import {randomUUID,createHash} from 'node:crypto';
+import os from 'node:os';
+import path from 'node:path';
+import {chromium} from 'playwright';
+import {captureEmbeddedPdf,verifyEmbeddedPdf,verifySavedPdf} from './document-pdf.mjs';
+import {captureDetail} from './document-detail.mjs';
+import {closeVerifiedPreview} from './document-batch.mjs';
+import {readDocuments} from './document-store.mjs';
+
+const hash=b=>createHash('sha256').update(b).digest('hex');
+const identity={patid:'123',name:'ALPHA EXAMPLE',episode_scope:'All Episodes',verified_in_chart_header:true};
+const category='Clinical Documentation',cells=['Problem List/Treatment Plan','1','12/11/2025','10:00 AM','Fictional Counselor','Final'];
+const entry={document_id:randomUUID()+':1',document_type:cells[0],category,source:{cells},metadata_fingerprint:hash(JSON.stringify([category,cells]))};
+
+async function setup(browser,pdf,kind='data'){
+ const p=await browser.newPage();p.setDefaultTimeout(1500);
+ const html=`<a href="#" aria-label="Client Name">ALPHA EXAMPLE (123)</a><select aria-label="Header Episode"><option>All Episodes</option></select><main><button role="tab">Clinical Documentation</button><div role="tabpanel" aria-label="Clinical Documentation"><div role="row" id="row">${cells.map(c=>`<span role="cell">${c}</span>`).join('')}</div><p>1 of 1 rows</p><button aria-label="Go to first page" disabled></button><button aria-label="Go to next page" disabled></button></div><section><button aria-label="Console Widget Viewer Undock Widget">Undock</button><div id="preview"></div><button onclick="forbidden++">Open Record</button><button onclick="preview.innerHTML='';closes++">Close All</button><button id="print" disabled onclick="forbidden++">Print</button></section></main>`;
+ await p.route('**/*',r=>r.fulfill({contentType:'text/html',body:html}));await p.goto('https://lasapcpcnx.netsmartcloud.com/#/home');
+ await p.evaluate(({pdf,kind})=>{
+  window.forbidden=0;window.closes=0;
+  const src=kind==='blob'?URL.createObjectURL(new Blob([Uint8Array.from(atob(pdf),c=>c.charCodeAt(0))],{type:'application/pdf'})):'data:application/pdf;base64,'+pdf;
+  document.getElementById('row').onclick=()=>{document.getElementById('row').setAttribute('aria-selected','true');document.getElementById('preview').innerHTML='<div role="tabpanel" aria-label="Problem List/Treatment Plan"><iframe style="width:300px;height:300px"></iframe></div>';document.querySelector('iframe').src=src;document.getElementById('print').disabled=false;};
+ },{pdf:pdf.toString('base64'),kind});return p;
+}
+
+test('embedded signed-plan PDF capture, MCP saved reading, and cleanup preserve exact source binding',async t=>{
+ const b=await chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true});t.after(()=>b.close());
+ const gen=await b.newPage();await gen.setContent('<h1>Synthetic signed treatment plan</h1><p>Final - Electronically Signed</p><div style="break-before:page">Second page: synthetic housing goal</div>');const pdf=await gen.pdf();await gen.close();
+ for(const kind of ['data','blob'])await t.test(kind,async()=>{
+  const p=await setup(b,pdf,kind),dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-embedded-pdf-')),id=randomUUID();
+  try{
+   const d=await captureDetail(p,identity,entry,()=>{},{timeout:2000,settleMs:20,initialMs:20,pollMs:10,image_dir:dir,image_id:id});
+   assert.equal(d.source_extraction.method,'verified_embedded_pdf');assert.equal(d.preview_pdf.pages,2);assert.equal(d.preview_pdf.sha256,hash(pdf));assert.deepEqual(await readFile(d.preview_pdf.source_file),pdf);assert.match(d.lines.map(l=>l.text).join('\n'),/Second page/);assert.deepEqual([...new Set(d.lines.map(l=>l.page))],[1,2]);assert.equal(d.changed_clinical_records,false);assert.equal(d.coverage.full_document_completeness,false);
+   await verifySavedPdf(dir,id,d.preview_pdf);
+   const parent=entry.document_id.split(':')[0],raw={action:'document',identity,identity_verified:true,document:d,index_snapshot_id:parent,document_id:entry.document_id,parent_sha256:'a'.repeat(64),changed_clinical_records:false},file=path.join(dir,id+'.json'),bytes=JSON.stringify(raw);await writeFile(file,bytes);
+   const job={id,state:'complete',filters:{report:'patient-documents',action:'document',index_snapshot_id:parent,document_id:entry.document_id},result:{source_file:file,sha256:hash(bytes),identity}},store={job:key=>key===id?job:null};
+   const out=await readDocuments(store,dir,{snapshot_id:id,expected_action:'document',limit:1});assert.equal(out.records,d.lines.length);assert.equal(out.source.document.preview_pdf.sha256,hash(pdf));assert.equal(out.next_offset,1);
+   await closeVerifiedPreview(p,identity,entry,d);assert.equal(await p.evaluate(()=>closes),1);assert.equal(await p.evaluate(()=>forbidden),0);
+   await writeFile(d.preview_pdf.source_file,Buffer.concat([pdf,Buffer.from('tamper')]));await assert.rejects(readDocuments(store,dir,{snapshot_id:id,expected_action:'document'}),e=>e.code==='SOURCE_CHANGED');
+  }finally{await p.close();}
+ });
+ await t.test('replacement frame and changed patient stop cleanup without Close All',async()=>{
+  for(const mode of ['frame','identity','editable']){
+   const p=await setup(b,pdf),dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-embedded-change-')),id=randomUUID();try{
+    const d=await captureDetail(p,identity,entry,()=>{},{timeout:2000,settleMs:20,initialMs:20,pollMs:10,image_dir:dir,image_id:id});
+    await p.evaluate(mode=>{if(mode==='frame')document.querySelector('iframe').src='data:application/pdf;base64,AAAA';if(mode==='identity')document.querySelector('a').textContent='OTHER PERSON (999)';if(mode==='editable')document.querySelector('#preview [role=tabpanel]').insertAdjacentHTML('beforeend','<input value="draft">');},mode);
+    await assert.rejects(closeVerifiedPreview(p,identity,entry,d));assert.equal(await p.evaluate(()=>closes),0);assert.equal(await p.evaluate(()=>forbidden),0);
+   }finally{await p.close();}
+  }
+ });
+ await t.test('arbitrary remote frames, HTML data, srcdoc, and malformed PDFs are never downloaded',async()=>{
+  const p=await b.newPage();await p.setContent('<div id="content"><iframe></iframe></div>');const content=p.locator('#content'),dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-embedded-invalid-'));await p.route('**/*',r=>r.abort());await p.evaluate(()=>{window.captureRequests=0;window.fetch=()=>{window.captureRequests++;throw Error('Unexpected fetch');};});
+  for(const src of ['https://untrusted.invalid/file.pdf','data:text/html;base64,PGgxPnByaXZhdGU8L2gxPg==','data:application/pdf;base64,AAAA']){
+   await p.locator('iframe').evaluate((e,src)=>e.src=src,src);await assert.rejects(captureEmbeddedPdf({content,verify:async()=>{},dir,id:randomUUID()}));
+  }
+  // The capture itself never initiates HTTP; the single remote frame load is browser navigation.
+  assert.equal(await p.evaluate(()=>captureRequests),0);await p.locator('iframe').evaluate(e=>e.srcdoc='<p>Unverified HTML</p>');await assert.rejects(captureEmbeddedPdf({content,verify:async()=>{},dir,id:randomUUID()}));await p.close();
+ });
+ await t.test('image-only PDF remains downloadable with explicit unavailable text',async()=>{
+  const gen=await b.newPage();await gen.setContent('<canvas width="100" height="100"></canvas>');await gen.evaluate(()=>{const c=document.querySelector('canvas').getContext('2d');c.fillRect(0,0,90,90);});const bytes=await gen.pdf();await gen.close();const p=await setup(b,bytes),dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-embedded-image-'));try{
+   const d=await captureDetail(p,identity,entry,()=>{},{timeout:2000,settleMs:20,initialMs:20,pollMs:10,image_dir:dir,image_id:randomUUID()});assert.equal(d.lines.length,0);assert.equal(d.coverage.text_available,false);assert.equal(d.coverage.all_pdf_pages_have_text,false);assert.equal(d.preview_pdf.pages,1);assert.deepEqual(await readFile(d.preview_pdf.source_file),bytes);
+  }finally{await p.close();}
+ });
+});

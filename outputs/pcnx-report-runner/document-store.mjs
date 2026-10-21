@@ -1,4 +1,4 @@
-import {readFile} from 'node:fs/promises';
+import {readFile,realpath} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import path from 'node:path';
 import {ReportError} from './report.mjs';
@@ -18,6 +18,20 @@ function sameIdentity(a,b){
  if(!obj(a)||!obj(b)||typeof a.patid!=='string'||!/^\d{1,12}$/.test(a.patid)||typeof b.patid!=='string'||!/^\d{1,12}$/.test(b.patid)||canon(a.patid)!==canon(b.patid)||a.name!==undefined&&(typeof a.name!=='string'||!a.name.trim()||typeof b.name!=='string'||nameKey(a.name)!==nameKey(b.name)))throw new ReportError('IDENTITY_MISMATCH','Saved source identity differs from its recorded patient identity.',409);
 }
 
+// Release-directory junctions may name the same private evidence. Only the
+// exact UUID file directly inside the trusted canonical directory is eligible.
+export async function documentFile(dir,id,source){
+ const file=path.resolve(dir,id+'.json'),no=()=>{throw new ReportError('NO_SNAPSHOT','No matching private document evidence file.',404);};
+ if(path.basename(path.resolve(source))!==id+'.json')no();
+ try{
+  const [base,parent]=await Promise.all([realpath(dir),realpath(path.dirname(path.resolve(source)))]);
+  if(parent!==base)no();
+  const [actual,saved]=await Promise.all([realpath(file),realpath(source)]);
+  if(actual!==path.join(base,id+'.json')||saved!==actual)no();
+  return actual;
+ }catch(e){if(e instanceof ReportError)throw e;throw new ReportError('SOURCE_UNAVAILABLE','Saved document evidence could not be read.',404);}
+}
+
 export async function readDocuments(store,dir,v){
  if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).some(k=>!['snapshot_id','limit','offset','expected_action','category','document_type','status'].includes(k))||!/^[-a-f0-9]{36}$/.test(v.snapshot_id||''))throw new ReportError('INVALID_QUERY','Supply a document snapshot ID and supported paging/filter options.');
  if(v.expected_action!==undefined&&!['lookup','index','printout','profile','document','documents','loc','chart'].includes(v.expected_action))throw new ReportError('INVALID_QUERY','Unsupported document snapshot type.');
@@ -25,8 +39,8 @@ export async function readDocuments(store,dir,v){
  const limit=v.limit??50,offset=v.offset??0;
  if(!Number.isInteger(limit)||limit<1||limit>100||!Number.isSafeInteger(offset)||offset<0)throw new ReportError('INVALID_QUERY','Limit must be 1–100 and offset nonnegative.');
  const j=store.job(v.snapshot_id),file=path.join(dir,`${v.snapshot_id}.json`);
- if(!j||j.state!=='complete'||j.filters?.report!=='patient-documents'||typeof j.result?.source_file!=='string'||path.resolve(j.result.source_file)!==path.resolve(file))throw new ReportError('NO_SNAPSHOT','No completed patient document snapshot matched.',404);
- const b=await evidence(file);
+ if(!j||j.state!=='complete'||j.filters?.report!=='patient-documents'||typeof j.result?.source_file!=='string')throw new ReportError('NO_SNAPSHOT','No completed patient document snapshot matched.',404);
+ const b=await evidence(await documentFile(dir,v.snapshot_id,j.result.source_file));
  if(createHash('sha256').update(b).digest('hex')!==j.result.sha256)throw new ReportError('SOURCE_CHANGED','Saved document evidence failed its hash check.',409);
  let d;try{d=JSON.parse(b);}catch{throw new ReportError('SOURCE_CHANGED','Saved document evidence is not valid JSON.',409);}
  if(!obj(d)||['entries','pages','candidates','sections','components','items'].some(k=>d[k]!==undefined&&(!Array.isArray(d[k])||d[k].some(r=>!obj(r))))||['profile','document','chart_summary','pdf'].some(k=>d[k]!==undefined&&!obj(d[k])))invalid();
@@ -51,6 +65,14 @@ export async function readDocuments(store,dir,v){
   if(!reference(j.filters.index_snapshot_id,j.filters.document_id)||d.index_snapshot_id!==j.filters.index_snapshot_id||d.document_id!==j.filters.document_id||!digest(d.parent_sha256))invalid();
   if(d.document?.document!==undefined&&(!obj(d.document.document)||d.document.document.document_id!==d.document_id))invalid();
   for(const k of ['index_snapshot_id','document_id','parent_sha256'])if(j.result[k]!==undefined&&j.result[k]!==d[k])invalid();
+  if(d.document?.preview_pdf!==undefined){
+   const x=d.document.source_extraction,pdf=d.document.preview_pdf,lines=d.document.lines;
+   if(!obj(pdf)||!Number.isInteger(pdf.pages)||pdf.pages<1||pdf.pages>200||x?.method!=='verified_embedded_pdf'||x.page_count!==pdf.pages||x.all_pdf_pages_processed!==true||!Array.isArray(x.page_metadata)||x.page_metadata.length!==pdf.pages||x.page_metadata.some(m=>!obj(m))||!Array.isArray(lines))invalid();
+   let last=1;const counts=Array(pdf.pages).fill(0);
+   for(const [i,l]of lines.entries()){if(l.line!==i+1||!Number.isInteger(l.page)||l.page<last||l.page>pdf.pages||!l.text.trim())invalid();counts[l.page-1]++;last=l.page;}
+   if(x.page_metadata.some((m,i)=>m.page!==i+1||m.line_count!==counts[i]||m.text_available!==(counts[i]>0)||!digest(m.text_sha256))||x.pdf_text_pages!==counts.filter(n=>n>0).length||d.document.text_sha256!==createHash('sha256').update(JSON.stringify(lines)).digest('hex'))invalid();
+   await (await import('./document-pdf.mjs')).verifySavedPdf(dir,v.snapshot_id,pdf);
+  }else if(d.document?.source_extraction?.method==='verified_embedded_pdf')invalid();
   if(d.document?.rendered_images!==undefined){if(!Array.isArray(d.document.rendered_images)||d.document.source_extraction?.method!=='verified_rendered_image_preview'||d.document.lines?.length!==0||d.document.source_extraction.image_count!==d.document.rendered_images.length)invalid();await (await import('./document-images.mjs')).verifyImages(dir,v.snapshot_id,d.document.rendered_images);}
  }
  if(action==='documents'){

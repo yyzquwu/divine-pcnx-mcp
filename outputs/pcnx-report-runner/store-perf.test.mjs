@@ -132,3 +132,74 @@ test('document lookup indexes upgrade old jobs unchanged and serve patient pagin
  s.save({...jj[1],state:'complete',result:{identity:{patid:'999'}}});assert.equal(patientSnapshots(s,{patid:'123'}).records,1);
  assert.equal(s.job('old-index').result.sha256,'a'.repeat(64));
 });
+
+test('calculation retention obeys LRU, bytes, expiry, failed calculation and mutation boundaries',t=>{
+ const s=memory(t);s.cacheMaxEntries=2;s.cacheMaxBytes=500;s.cacheTtlMs=10;
+ let at=Date.now(),calls=0;t.mock.method(Date,'now',()=>at);const get=id=>s.calculation(id,()=>({n:++calls}));
+ assert.equal(get('a').n,1);assert.equal(get('b').n,2);assert.equal(get('a').n,1);get('c');assert.deepEqual([...s.calculations.keys()],['a','c']);assert.equal(get('b').n,4);
+ at+=11;assert.equal(get('b').n,5);assert.equal(s.calculations.size,1);
+ assert.equal(s.calculation('large',()=>({data:'x'.repeat(1000)})).data.length,1000);assert.equal(s.calculations.has('large'),false);assert.ok(s.calculationBytes<=s.cacheMaxBytes);
+ assert.throws(()=>s.calculation('error',()=>{throw Error('no partial result');}));assert.equal(s.calculations.has('error'),false);
+ assert.throws(()=>s.calculation('mutates',()=>{s.save(job('new'));return {ok:true};}),e=>e.code==='SOURCE_READ_FAILED');assert.equal(s.calculations.has('mutates'),false);
+ s.cacheMaxBytes=20;get('x');assert.ok(s.calculationBytes<=20);assert.ok(s.calculations.size<=2);
+});
+
+test('filtered summaries reuse calculations without exposing mutable groups and reflect metadata and row changes',t=>{
+ const s=memory(t),b=batch('b');put(s,b);row(s,'b',0,'001','Site A','Active');row(s,'b',1,'002','Site A','Active');
+ let counts=0;const stmt=s.stmt.bind(s);t.mock.method(s,'stmt',sql=>{if(sql.startsWith('SELECT COUNT(*) records'))counts++;return stmt(sql);});
+ const q=s.query('census',{snapshot_id:'b',site:'Site A',limit:1});assert.equal(counts,1);q.groups[0].records=99;
+ s.save(job('failed',f,'failed'));const next=s.query('census',{snapshot_id:'b',site:'Site A',offset:1,limit:1});assert.equal(counts,1);assert.equal(next.records,2);assert.equal(next.groups[0].records,2);assert.equal(next.snapshot.stale,true);
+ row(s,'b',2,'003','Site A','Active');assert.equal(s.query('census',{snapshot_id:'b',site:'Site A'}).records,3);assert.equal(counts,2);
+ const med=batch('med',{...f,report:'medication-history'},{quality:{}});put(s,med);hist(s,'med',0,1);hist(s,'med',0,2);
+ const opts={snapshot_id:'med',patid:'00123',limit:1};assert.equal(s.history('medication-history',opts).records,2);assert.equal(counts,3);assert.equal(s.history('medication-history',{...opts,offset:1}).rows[0].slot,2);assert.equal(counts,3);
+ hist(s,'med',1,1);assert.equal(s.history('medication-history',opts).records,3);assert.equal(counts,4);
+});
+
+test('external-connection writes invalidate retained summaries even with unchanged source metadata',async t=>{
+ const dir=await mkdtemp(path.join(tmpdir(),'pcnx-external-')),file=path.join(dir,'db.sqlite'),s=new Store(file);let external;
+ t.after(async()=>{external?.close();s.close();await rm(dir,{recursive:true,force:true});});
+ const b=batch('b');put(s,b);row(s,'b',0,'001','Site A','Active');assert.equal(s.query('census',{snapshot_id:'b'}).records,1);
+ external=new DatabaseSync(file);external.prepare('DELETE FROM rows WHERE batch=?').run('b');assert.equal(s.query('census',{snapshot_id:'b'}).records,0);
+});
+
+test('owned read-only connections skip startup migrations and retain queries and cross-connection invalidation',async t=>{
+ const dir=await mkdtemp(path.join(tmpdir(),'pcnx-read-only-')),file=path.join(dir,'db.sqlite'),writer=new Store(file);let reader;
+ t.after(async()=>{reader?.close();writer.close();await rm(dir,{recursive:true,force:true});});
+ const b=batch('b');put(writer,b);row(writer,'b',0,'001','Site A','Active');writer.db.exec('DELETE FROM store_migrations');
+ reader=new Store(file,{readOnly:true});assert.equal(reader.query('census',{snapshot_id:'b'}).records,1);assert.equal(reader.db.prepare('SELECT COUNT(*) n FROM store_migrations').get().n,0);
+ assert.equal(reader.db.prepare('SELECT total_changes() n').get().n,0);assert.throws(()=>reader.save(job('forbidden')));
+ row(writer,'b',1,'002','Site A','Active');assert.equal(reader.query('census',{snapshot_id:'b'}).records,2);assert.equal(reader.db.prepare('SELECT total_changes() n').get().n,0);
+});
+
+test('a row revision between cached summary and page retrieval cannot return mixed counts and rows',t=>{
+ const s=memory(t),b=batch('b');put(s,b);row(s,'b',0,'001','Site A','Active');assert.equal(s.query('census',{snapshot_id:'b'}).records,1);
+ let changed=false;const calculation=s.calculation.bind(s);t.mock.method(s,'calculation',(id,calculate)=>{const v=calculation(id,calculate);if(!changed){changed=true;row(s,'b',1,'002','Site A','Active');}return v;});
+ assert.throws(()=>s.query('census',{snapshot_id:'b'}),e=>e.code==='SOURCE_READ_FAILED');assert.equal(s.calculations.size,0);assert.equal(s.query('census',{snapshot_id:'b'}).records,2);
+});
+
+test('versioned migrations preserve evidence and archive retry state and do not rescan applied history',async t=>{
+ const dir=await mkdtemp(path.join(tmpdir(),'pcnx-migrations-')),file=path.join(dir,'db.sqlite'),db=new DatabaseSync(file),rawKey=JSON.stringify({...f,programs:['Z','A']}),j=job('j'),b=batch('b');
+ t.after(()=>rm(dir,{recursive:true,force:true}));
+ db.exec('CREATE TABLE jobs (id TEXT PRIMARY KEY,k TEXT NOT NULL,state TEXT NOT NULL,d TEXT NOT NULL); CREATE TABLE batches (id TEXT PRIMARY KEY,report TEXT NOT NULL,k TEXT NOT NULL,at TEXT NOT NULL,d TEXT NOT NULL)');
+ db.prepare('INSERT INTO jobs VALUES (?,?,?,?)').run(j.id,rawKey,j.state,JSON.stringify(j));db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)').run(b.id,b.report,rawKey,b.generated_at,JSON.stringify(b));db.close();
+ let s=new Store(file);
+ try {
+  assert.equal(s.db.prepare('SELECT COUNT(*) n FROM store_migrations').get().n,2);assert.equal(s.db.prepare('SELECT k FROM jobs').get().k,key(JSON.parse(rawKey)));assert.deepEqual(s.job('j'),j);assert.deepEqual(s.batch('b'),b);
+  assert.equal(s.db.prepare('SELECT state FROM archive_outbox WHERE snapshot_id=?').get('b').state,'pending');
+  s.db.prepare('UPDATE archive_outbox SET state=?,attempts=?,next_at=?,receipt=? WHERE snapshot_id=?').run('retry',3,12345,'unchanged receipt','b');
+  // This deliberately noncanonical raw key proves an applied migration is not rerun.
+  s.db.prepare('UPDATE jobs SET k=? WHERE id=?').run(rawKey,'j');s.close();s=new Store(file);
+  assert.equal(s.db.prepare('SELECT k FROM jobs').get().k,rawKey);assert.deepEqual({...s.db.prepare('SELECT state,attempts,next_at,receipt FROM archive_outbox WHERE snapshot_id=?').get('b')},{state:'retry',attempts:3,next_at:12345,receipt:'unchanged receipt'});
+  s.save(j);assert.equal(s.db.prepare('SELECT k FROM jobs').get().k,key(f));put(s,batch('new'));assert.equal(s.db.prepare('SELECT state FROM archive_outbox WHERE snapshot_id=?').get('new').state,'pending');
+ }finally{s.close();}
+});
+
+test('migration failure rolls back historical keys and applied markers together and retries safely',async t=>{
+ const dir=await mkdtemp(path.join(tmpdir(),'pcnx-migration-failure-')),file=path.join(dir,'db.sqlite'),db=new DatabaseSync(file),rawKey=JSON.stringify({...f,programs:['Z','A']}),b=batch('b');
+ t.after(()=>rm(dir,{recursive:true,force:true}));
+ db.exec('CREATE TABLE jobs (id TEXT PRIMARY KEY,k TEXT NOT NULL,state TEXT NOT NULL,d TEXT NOT NULL); CREATE TABLE batches (id TEXT PRIMARY KEY,report TEXT NOT NULL,k TEXT NOT NULL,at TEXT NOT NULL,d TEXT NOT NULL)');
+ db.prepare('INSERT INTO jobs VALUES (?,?,?,?)').run('j',rawKey,'queued',JSON.stringify(job('j')));db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)').run('b',b.report,JSON.stringify({...f,programs:1}),b.generated_at,JSON.stringify(b));db.close();
+ assert.throws(()=>new Store(file));
+ const check=new DatabaseSync(file);try{assert.equal(check.prepare('SELECT k FROM jobs').get().k,rawKey);assert.equal(check.prepare('SELECT COUNT(*) n FROM store_migrations').get().n,0);check.prepare('UPDATE batches SET k=?').run(rawKey);}finally{check.close();}
+ const s=new Store(file);try{assert.equal(s.db.prepare('SELECT COUNT(*) n FROM store_migrations').get().n,2);assert.equal(s.db.prepare('SELECT k FROM jobs').get().k,key(JSON.parse(rawKey)));assert.equal(s.db.prepare('SELECT COUNT(*) n FROM archive_outbox').get().n,1);}finally{s.close();}
+});

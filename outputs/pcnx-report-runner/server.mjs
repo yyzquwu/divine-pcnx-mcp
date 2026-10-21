@@ -15,14 +15,18 @@ import {readDocuments} from './document-store.mjs';
 import {dataOptions,liveRequest,jobData} from './live-data.mjs';
 import {openArchive} from './archive-bridge.mjs';
 import {fetchRequest,fetched} from './cached-fetch.mjs';
+import {openWorkflows,workflowRequest} from './workflow-bridge.mjs';
+import {ComparisonWorker} from './comparison-worker.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
-export async function createServer({ port = 4127, stateDir = path.resolve(root, '../../work/pcnx-runner'), downloads = path.join(root, 'downloads'), runner, inquiry, token = randomBytes(32).toString('hex') } = {}) {
+export async function createServer({ port = 4127, stateDir = path.resolve(root, '../../work/pcnx-runner'), downloads = path.join(root, 'downloads'), runner, inquiry, workflowBridge, token = randomBytes(32).toString('hex') } = {}) {
   runner ||= new Runner(downloads);
   const privateDir = path.join(stateDir, 'private');
   await new Vault(privateDir).secure();
   const store = new Store(path.join(privateDir, 'reports.sqlite'));
   const archive = await openArchive(store,privateDir);
+  const workflows = workflowBridge ?? await openWorkflows(privateDir);
+  const comparisons = new ComparisonWorker(path.join(privateDir,'reports.sqlite'));
   const runInquiry = inquiry || (async (f,id) => {
     const dir=path.join(privateDir,'inquiries',id),r=await inquire({PATID:f.patid,month:f.month},undefined,dir);
     if (r.error?.includes('sign-in')) throw new ReportError('SIGN_IN_REQUIRED','PCNX sign-in is required.',409);
@@ -31,6 +35,10 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
     return {patid:f.patid,month:f.month,coverage:r.coverage,other_payer:r.other_payer,county_code:r.county_code,aid_code:r.aid_code,agency_episode_covers_month_end:r.agency_episode_covers_month_end,request_scope_verified:true,identity_verified:true,posted:false,source_file:file,sha256:createHash('sha256').update(await readFile(file)).digest('hex'),completed_at:r.completed_at};
   });
   const queue = new Queue(store, runner, downloads, runInquiry);
+  const reviewPaused=()=>queue.paused&&queue.pauseReason==='report_review';
+  const pauseStatus=()=>({paused_for_sign_in:queue.paused&&!reviewPaused()||store.count(['waiting_sign_in'])>0,paused_for_report_review:reviewPaused()});
+  const reviewMessage='Review the report date warning in the dedicated PCNX window and return to Home before using Connect PCNX to resume queued reports.';
+  const resumeVerified=async()=>{const reviewed=reviewPaused();if(reviewed&&!await runner.reportReviewResolved?.())throw new ReportError('REPORT_DATE_REVIEW_REQUIRED',reviewMessage,409);queue.resume({reviewed});};
   queue.documents=(v,id,update)=>documents(runner,v,id,path.join(privateDir,'documents'),update,store);
   let connecting = false, app, verificationTimer;
   const watchVerification=()=>{
@@ -41,17 +49,17 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
       connecting=true;
       try{
         const status=await runner.finishVerification();
-        if(status.state==='ready'){queue.resume();return;}
+        if(status.state==='ready'){await resumeVerified();return;}
         if(status.state==='closed')return;
       }catch{ return; } // Preserve the window and paused jobs on an unexpected state.
       finally{connecting=false;}
       watchVerification();
     },2000);verificationTimer.unref();
   };
-  const readBody = async req => {
+  const readBody = async (req,maxBytes=16384) => {
     if (!(req.headers['content-type'] || '').startsWith('application/json')) throw new ReportError('INVALID_REQUEST', 'Use Content-Type: application/json.', 415);
     const chunks=[];let size=0;
-    for await (const c of req) { size+=c.length; if (size > 16384) throw new ReportError('REQUEST_TOO_LARGE', 'Request exceeds 16 KB.', 413);chunks.push(c); }
+    for await (const c of req) { size+=c.length; if (size > maxBytes) throw new ReportError('REQUEST_TOO_LARGE', `Request exceeds ${maxBytes/1024} KB.`, 413);chunks.push(c); }
     try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw new ReportError('INVALID_JSON', 'Invalid JSON.'); }
   };
   const assets = { '/': ['index.html', 'text/html'], '/app.js': ['app.js', 'text/javascript'], '/style.css': ['style.css', 'text/css'] };
@@ -97,12 +105,21 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
         send(200, { provider, programs, reports: publicReports() }); return;
       }
       if (req.method === 'GET' && u.pathname === '/api/health') {
-        send(200, { version: '0.13.1', state: 'available', paused_for_sign_in: queue.paused, queued: store.count(['queued']) }); return;
+        send(200, { version: '0.14.7', state: 'available', ...pauseStatus(), queued: store.count(['queued']) }); return;
       }
       if (req.method === 'GET' && u.pathname === '/api/data/snapshots') { send(200, { snapshots: store.snapshots() }); return; }
       if(req.method==='GET'&&u.pathname==='/api/archive/status'){send(200,archive?.status()??{enabled:false});return;}
+      if(req.method==='GET'&&u.pathname==='/api/workflows/status'){send(200,workflows?.status()??{enabled:false,reason:'Divine workflow integration is not configured.'});return;}
+      if(req.method==='POST'&&u.pathname==='/api/workflows'){
+        const v=workflowRequest(await readBody(req,512*1024));
+        if(!workflows)throw new ReportError('WORKFLOW_UNAVAILABLE','Configure the Divine database workflow bridge before starting a workflow.',503);
+        send(200,await workflows.request(v));return;
+      }
       if(req.method==='POST'&&u.pathname==='/api/data/readiness'){
         send(200,(await import('./source-readiness.mjs')).sourceReadiness(store,await readBody(req)));return;
+      }
+      if(req.method==='POST'&&u.pathname==='/api/data/source-set'){
+        send(200,(await import('./source-set.mjs')).sourceSet(store,await readBody(req,128*1024),archive));return;
       }
       if(req.method==='POST'&&u.pathname==='/api/patient/cohort'){
         send(200,(await import('./patient-cohort.mjs')).patientCohort(store,await readBody(req)));return;
@@ -114,7 +131,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
         send(200,(await import('./authorization-review.mjs')).authorizationReview(store,await readBody(req)));return;
       }
       if(req.method==='POST'&&u.pathname==='/api/data/changes'){
-        send(200,(await import('./snapshot-changes.mjs')).snapshotChanges(store,await readBody(req)));return;
+        send(200,await comparisons.request(await readBody(req)));return;
       }
       if(req.method==='POST'&&u.pathname==='/api/jobs/read'){
         send(200,(await import('./jobs-read.mjs')).jobsRead(store,await readBody(req)));return;
@@ -155,9 +172,9 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
         send(200,store.history(u.pathname.endsWith('/medications')?'medication-history':'diagnosis-history',await readBody(req)));return;
       }
       if (req.method === 'GET' && u.pathname === '/api/status') {
-        const status = await runner.status();
+        const status = reviewPaused()?{state:'report_review_required',message:reviewMessage,...(runner.reportReviewStatus?{report_review_surface:await runner.reportReviewStatus()}: {})}:await runner.status();
         const current = store.first(['running']);
-        send(200, { ...status, version: '0.13.1', database_archive:archive?.status()??{enabled:false}, paused_for_sign_in: queue.paused, queued: store.count(['queued']), ...(queue.paused && status.state === 'ready' ? { message: 'Signed in. Click Connect PCNX to save the session and resume queued reports.' } : {}), ...(current ? { current_job: current.id, message: current.message } : {}) }); return;
+        send(200, { ...status, version: '0.14.7', database_archive:archive?.status()??{enabled:false}, ...pauseStatus(), queued: store.count(['queued']), ...(queue.paused && !reviewPaused() && status.state === 'ready' ? { message: 'Signed in. Click Connect PCNX to save the session and resume queued reports.' } : {}), ...(current ? { current_job: current.id, message: current.message } : {}) }); return;
       }
       if (req.method === 'POST' && u.pathname === '/api/session/open') {
         const v = !req.headers['transfer-encoding'] && (!req.headers['content-length'] || req.headers['content-length'] === '0') ? {} : await readBody(req);
@@ -168,8 +185,9 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
         connecting = true;
         queue.paused = true;
         try {
+          if(reviewPaused()&&runner.page&&!runner.page.isClosed()&&!await runner.reportReviewResolved?.())throw new ReportError('REPORT_DATE_REVIEW_REQUIRED',reviewMessage,409);
           const s = await (runner.connect?runner.connect({interactive:v.interactive ?? true}):runner.open({interactive:v.interactive ?? true}));
-          if (s.state === 'ready') queue.resume();
+          if (s.state === 'ready') await resumeVerified();
           else {
             const j = store.first(['queued']);
             if (j) {store.save({ ...j, state: 'waiting_sign_in', code: 'SIGN_IN_REQUIRED', message: 'Complete required verification. Work resumes automatically when the background session is ready.' });queue.notify(j.id);}
@@ -178,6 +196,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
           send(200,s);
         } catch (e) {
           queue.paused = paused || e.code === 'SIGN_IN_REQUIRED';
+          if(e.code==='SIGN_IN_REQUIRED'&&queue.pauseReason!=='report_review')queue.pauseReason='sign_in';
           if (e.code === 'SIGN_IN_REQUIRED') {
             const j = store.first(['queued']);
             if (j) {store.save({...j,state:'waiting_sign_in',code:e.code,message:'Complete required verification. Use Connect PCNX if the verification window is not open.'});queue.notify(j.id);}
@@ -209,16 +228,18 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
         const direct = u.pathname.endsWith('/download');
         const input = await readBody(req);
         let maxAge = 0;
+        let priority='interactive';
         if (u.pathname === '/api/data/refresh') {
           if(!input||typeof input!=='object'||Array.isArray(input))throw new ReportError('INVALID_REQUEST','Send report filters as a JSON object.');
           maxAge = input.max_age_minutes ?? 60;
           if (!Number.isInteger(maxAge) || maxAge < 0 || maxAge > 1440) throw new ReportError('INVALID_REQUEST','max_age_minutes must be 0–1440.');
           delete input.max_age_minutes;
+          priority=input.priority??'interactive';delete input.priority;
           if (input.format && input.format !== 'csv') throw new ReportError('INVALID_REQUEST','Data refresh requires CSV.');
           input.format = 'csv';
         }
         const filters = validate(input);
-        const job = queue.submit(filters,maxAge);
+        const job = queue.submit(filters,maxAge,{priority});
         acceptedId=job.id;
         if (!direct) { send(job.state === 'complete' ? 200 : 202, { ...job, status_url: `/api/jobs/${job.id}` }); return; }
         if (direct) {
@@ -263,7 +284,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve); });
   const base = `http://127.0.0.1:${server.address().port}`;
   await writeFile(path.join(privateDir, 'connection.json'), JSON.stringify({ base, token, pid: process.pid }), { mode: 0o600 });
-  app = { server, runner, store, queue, archive, token, base, close: async () => { queue.closing = true;clearTimeout(verificationTimer);while(connecting)await new Promise(r=>setTimeout(r,20)); await runner.close(); while (queue.busy) await new Promise(r => setTimeout(r,20)); server.closeAllConnections(); await new Promise(r => server.close(r)); await archive?.close();store.close(); } };
+  app = { server, runner, store, queue, archive, workflows, comparisons, token, base, close: async () => { queue.closing = true;clearTimeout(verificationTimer);while(connecting)await new Promise(r=>setTimeout(r,20)); await runner.close(); while (queue.busy) await new Promise(r => setTimeout(r,20)); await workflows?.close();await comparisons.close();server.closeAllConnections(); await new Promise(r => server.close(r)); await archive?.close();store.close(); } };
   setImmediate(() => queue.pump());
   return app;
 }

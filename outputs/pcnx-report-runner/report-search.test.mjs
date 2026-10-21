@@ -17,7 +17,8 @@ test('a retained exact query is reset so PCNX autocomplete can reopen',async t=>
 });
 test('a stalled Home search reloads only its owned page and routes normal authentication automatically',async t=>{
   const f=await fixture(t,n=>`<input aria-label="What can I help you find?">${n>1?row:''}`),other=await f.r.ctx.newPage();await other.setContent('<p>Unrelated page</p>');
-  await findReport(f.r,f.p,spec,{timeout:200});assert.equal(f.loads(),2);assert.equal(f.restores(),1);assert.equal(f.r.authStats.report_search_reloads,1);assert.equal(await f.p.evaluate(()=>opens),1);assert.equal(other.isClosed(),false);assert.equal(await other.locator('body').innerText(),'Unrelated page');
+  await f.p.bringToFront();
+  await findReport(f.r,f.p,spec,{timeout:1000});assert.equal(f.loads(),2);assert.equal(f.restores(),1);assert.equal(f.r.authStats.report_search_reloads,1);assert.equal(await f.p.evaluate(()=>opens),1);assert.equal(other.isClosed(),false);assert.equal(await other.locator('body').innerText(),'Unrelated page');
 });
 test('unexpected forms and user-changed queries are preserved during search recovery',async t=>{
   for(const kind of ['form','query']){

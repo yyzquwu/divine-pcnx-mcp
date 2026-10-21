@@ -8,6 +8,7 @@ const file = process.env.PCNX_CONNECTION_FILE || path.resolve(root,'../../work/p
 const error = (code,message,status) => Object.assign(new Error(message),{code,...(status ? {status} : {})});
 const same = (a,b) => a?.base === b?.base && a?.token === b?.token;
 const savedReads=new Set(['/api/patient/authorization-review','/api/data/changes','/api/data/readiness','/api/patient/cohort','/api/patient/activity','/api/jobs/read','/api/patient/documents/read','/api/patient/data','/api/patient/overview','/api/patient/ids','/api/patient/snapshots','/api/patient/document-coverage','/api/data/census','/api/data/authorizations','/api/data/eligibility','/api/data/financial-eligibility','/api/data/medications','/api/data/diagnoses']);
+savedReads.add('/api/data/source-set');
 export function runLauncher(command,args,{spawn:start=spawn,timeout=30000}={}) {
   return new Promise((resolve,reject)=>{
     let child,timer,settled=false;
@@ -58,7 +59,7 @@ export function createClient({read = () => readFile(file,'utf8'), start = launch
     const post = body !== undefined,unsafe=post&&!savedReads.has(url);
     let c = await get();
     for (let attempt = 0; attempt < 2; attempt++) {
-      const signal = AbortSignal.timeout(url === '/api/session/open' ? sessionTimeout : timeout);
+      const signal = AbortSignal.timeout(url === '/api/session/open' ? sessionTimeout : url === '/api/workflows' ? Math.max(timeout,65000) : timeout);
       let r;
       try {
         r = await send(c.base + url,{method:post ? 'POST' : 'GET',headers:{'X-PCNX-Token':c.token,...(post ? {'Content-Type':'application/json'} : {})},body:payload,signal,redirect:'error'});

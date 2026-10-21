@@ -5,6 +5,8 @@ import {ReportError} from './report.mjs';
 import {guard,canon,nameKey} from './documents.mjs';
 import {capturePagedPreview} from './document-viewer.mjs';
 import {captureImages,imageSignature} from './document-images.mjs';
+import {captureEmbeddedPdf} from './document-pdf.mjs';
+import {documentFile} from './document-store.mjs';
 
 const hash = s => createHash('sha256').update(s).digest('hex');
 const fail = (code,message,status=409) => {throw new ReportError(code,message,status);};
@@ -26,8 +28,8 @@ export async function resolveDocument(store,dir,indexSnapshotId,documentId) {
   const obj=v=>v!==null&&typeof v==='object'&&!Array.isArray(v),patid=v=>typeof v==='string'&&/^\d{1,12}$/.test(v);
   if(typeof indexSnapshotId!=='string'||!uuid.test(indexSnapshotId)||typeof documentId!=='string'||!documentId.startsWith(indexSnapshotId+':')||!/^\d{1,8}$/.test(documentId.slice(indexSnapshotId.length+1))) fail('INVALID_QUERY','Supply an index snapshot and its document reference.',400);
   const j=store.job(indexSnapshotId),file=path.resolve(dir,indexSnapshotId+'.json');
-  if(!j||j.state!=='complete'||j.filters?.report!=='patient-documents'||j.filters.action!=='index'||typeof j.result?.source_file!=='string'||path.resolve(j.result.source_file)!==file) fail('NO_SNAPSHOT','No completed document index matched.',404);
-  let b;try{if((await stat(file)).size>16*1024*1024)fail('SOURCE_TOO_LARGE','Document index exceeds the supported evidence size.',422);b=await readFile(file);}catch(e){if(e instanceof ReportError)throw e;fail('SOURCE_UNAVAILABLE','The saved document index could not be read.',404);}
+  if(!j||j.state!=='complete'||j.filters?.report!=='patient-documents'||j.filters.action!=='index'||typeof j.result?.source_file!=='string') fail('NO_SNAPSHOT','No completed document index matched.',404);
+  let b;try{const saved=await documentFile(dir,indexSnapshotId,j.result.source_file);if((await stat(saved)).size>16*1024*1024)fail('SOURCE_TOO_LARGE','Document index exceeds the supported evidence size.',422);b=await readFile(saved);}catch(e){if(e instanceof ReportError)throw e;fail('SOURCE_UNAVAILABLE','The saved document index could not be read.',404);}
   if(b.length>16*1024*1024)fail('SOURCE_TOO_LARGE','Document index exceeds the supported evidence size.',422);
   if(hash(b)!==j.result.sha256) fail('SOURCE_CHANGED','Document index evidence failed its hash check.');
   let d;try{d=JSON.parse(b);}catch{fail('SOURCE_CHANGED','Document index is not valid saved JSON.');}
@@ -272,7 +274,7 @@ export async function captureDetail(p,identity,entry,update=()=>{},options={}) {
     return verified;
   };
   const title=entry.document_type.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'),content=viewer.getByRole('tabpanel',{name:new RegExp(`^${title}(?:\\s*[\\uE000-\\uF8FF]*)?$`)});
-  const start=Date.now();let last,since=start,data,selectionSeen=false,paged=null,images=null,imageLast=null,imageSince=start;
+  const start=Date.now();let last,since=start,data,selectionSeen=false,paged=null,images=null,embedded=null,imageLast=null,imageSince=start;
   const captureVisual=()=>captureImages(content,async()=>{await selected();const x=await content.evaluate(readPreview);if(await content.count()!==1||!await content.isVisible()||!await viewer.getByRole('button',{name:'Print',exact:true}).isEnabled()||await viewer.getByRole('progressbar').count()||x.busy||x.editable||x.readonly_controls||x.extraction.iframe_count||x.extraction.limit_exceeded||!['empty','title_only'].includes(contentState(x.body_text,entry.document_type)))fail('DOCUMENT_SOURCE_CHANGED','The image preview changed its read-only content state.');},opt.image_dir,opt.image_id);
   update('Reading the source document preview without opening an editable record');
   for(;;){
@@ -288,7 +290,10 @@ export async function captureDetail(p,identity,entry,update=()=>{},options={}) {
       data=await content.evaluate(readPreview);
       Object.assign(previewState,{data_length:data.text.length,data_body_length:data.body_text.length,data_busy:data.busy,data_editable:data.editable,readonly_control_count:data.readonly_controls,content_state:contentState(data.body_text,entry.document_type),source_extraction:data.extraction});
       if(data.extraction.limit_exceeded)fail(data.extraction.limit_exceeded==='rendered_text'?'DOCUMENT_TOO_LARGE':'DOCUMENT_PREVIEW_STRUCTURE_UNSUPPORTED','The preview exceeded a bounded rendered-content traversal limit; no partial text was accepted.',422);
-      if(data.extraction.iframe_count)fail('DOCUMENT_PREVIEW_UNSUPPORTED','The preview contains an unverified frame boundary; no partial text was accepted.',422);
+      if(data.extraction.iframe_count){
+        const verify=async()=>{await selected();const x=await content.evaluate(readPreview);if(await content.count()!==1||!await content.isVisible()||!await viewer.getByRole('button',{name:'Print',exact:true}).isEnabled()||await viewer.getByRole('progressbar').count()||x.busy||x.editable||x.readonly_controls||x.extraction.native_controls_total||x.extraction.iframe_count!==1||x.extraction.limit_exceeded||!['empty','title_only'].includes(contentState(x.body_text,entry.document_type)))fail('DOCUMENT_SOURCE_CHANGED','Embedded PDF preview scope or read-only state changed.');};
+        embedded=await captureEmbeddedPdf({content,verify,dir:opt.image_dir,id:opt.image_id});if(embedded.rendered_images)images=embedded.rendered_images;break;
+      }
       if(data.editable){
         paged=await capturePagedPreview({content,verify:()=>selected(),isReady:async()=>await content.count()===1&&await content.isVisible()&&await viewer.getByRole('button',{name:'Print',exact:true}).isEnabled()&&await viewer.getByRole('progressbar').count()===0,inspect:locator=>locator.evaluate(readPreview),substantive:text=>contentState(text,entry.document_type)==='substantive',initial:data,update,options:opt});
         if(paged)break;
@@ -320,8 +325,8 @@ export async function captureDetail(p,identity,entry,update=()=>{},options={}) {
     await pause(opt.pollMs);
   }
   phase='final_verification';await selected();
-  const lines=images?[]:paged?.lines||data.text.split(/\r?\n/).map(text=>text.trim()).filter(Boolean).map((text,i)=>({line:i+1,text}));
+  const lines=embedded?.lines||(images?[]:paged?.lines||data.text.split(/\r?\n/).map(text=>text.trim()).filter(Boolean).map((text,i)=>({line:i+1,text})));
   if(images){data.extraction={...data.extraction,method:'verified_rendered_image_preview',image_count:images.length,text_state:'unavailable_image_only',readiness_basis:previewState.reason==='stable_images_ready'?'stable_loaded_images':'timeout_checked_images',preview_wait_ms:Date.now()-start};data.fields=[];}
-  return {identity,document:{document_id:entry.document_id,document_type:entry.document_type,category:entry.category,metadata_fingerprint:entry.metadata_fingerprint,source_record_id:null,source_metadata:entry.source.cells},source_selection_verified:true,selection_evidence:{mode:selectionMode,transition_verified:true,matching_visible_rows:1,preclick_source_verified:true},preview_identity_context_verified:true,source_extraction:paged?.source_extraction||data.extraction,lines,...(images?{rendered_images:images}:{}),fields:paged?.fields||data.fields,text_sha256:paged?.text_sha256||hash(data.text),generated_at:new Date().toISOString(),changed_clinical_records:false,coverage:{episode_scope:identity.episode_scope,category_pages_verified:signatures.size,category_rows_verified:seen,preview_only:true,full_document_completeness:false,longitudinal_completeness:false,...paged?.coverage,...(images?{text_available:false,image_preview:true}:{}),limitations:['Content is the displayed Console Widget Viewer preview, not a complete chart or independently verified original document.','Patient identity is verified in the chart header and selection context; the preview may not print a patient ID.','Source selection uses a unique metadata tuple; the UI has not exposed a stable source record ID.',...(images?['Rendered PNG images require visual reading; no OCR text or complete-document claim is provided.']:[])]}};
-  }catch(e){e.document_diagnostics={...await diagnostics(panel,viewer,found.index,phase,clicked,sourceMatches,entry.document_type),selection_mode:selectionMode,preview:previewState,...(e.document_page_diagnostics?{page_capture:e.document_page_diagnostics}:{})};throw e;}
+  return {identity,document:{document_id:entry.document_id,document_type:entry.document_type,category:entry.category,metadata_fingerprint:entry.metadata_fingerprint,source_record_id:null,source_metadata:entry.source.cells},source_selection_verified:true,selection_evidence:{mode:selectionMode,transition_verified:true,matching_visible_rows:1,preclick_source_verified:true},preview_identity_context_verified:true,source_extraction:embedded?.source_extraction||paged?.source_extraction||data.extraction,lines,...(embedded?{preview_pdf:embedded.preview_pdf}:{}),...(images?{rendered_images:images}:{}),fields:embedded?.fields||paged?.fields||data.fields,text_sha256:embedded?.text_sha256||paged?.text_sha256||hash(data.text),generated_at:new Date().toISOString(),changed_clinical_records:false,coverage:{episode_scope:identity.episode_scope,category_pages_verified:signatures.size,category_rows_verified:seen,preview_only:true,full_document_completeness:false,longitudinal_completeness:false,...paged?.coverage,...embedded?.coverage,...(images?{text_available:false,image_preview:true}:{}),limitations:['Content is the displayed Console Widget Viewer preview, not a complete chart or independently verified original document.','Patient identity is verified in the chart header and selection context; the preview may not print a patient ID.','Source selection uses a unique metadata tuple; the UI has not exposed a stable source record ID.',...(embedded?.coverage.limitations||[]),...(images?['Rendered PNG images require visual reading; no OCR text or complete-document claim is provided.']:[])]}};
+  }catch(e){e.document_diagnostics={...await diagnostics(panel,viewer,found.index,phase,clicked,sourceMatches,entry.document_type),selection_mode:selectionMode,preview:previewState,...(e.document_pdf_diagnostics?{pdf_capture:e.document_pdf_diagnostics}:{}),...(e.document_page_diagnostics?{page_capture:e.document_page_diagnostics}:{})};throw e;}
 }

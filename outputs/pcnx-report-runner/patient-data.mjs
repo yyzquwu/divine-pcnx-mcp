@@ -1,22 +1,8 @@
 import { ReportError } from './report.mjs';
 import { isoDate } from './history.mjs';
 
-const defs = {
-  admissions: { report:'census',fields:{program:'Program',status:'Patient Status',level_of_care:'Level of Care Admitted',admission_date:'Site Admission Date',discharge_date:'Date of Discharge',last_billed_date:'Last Billed Date of Service'},dates:['admission_date','discharge_date','last_billed_date'],note:'Admission/site rows are retained separately, including overlapping dates. This source has no episode identifier; dates do not create one. Active status does not confirm current enrollment or housing occupancy.' },
-  authorizations: { report:'authorization-status',fields:{program:'Program',status:'Request Status',level_of_care:'Authorization Level Of Care',authorization_number:'Auth No.',begin_date:'Begin Date',end_date:'End Date',request_date:'Request Date / Time'},dates:['begin_date','end_date','request_date'],note:'Authorization requests, replacements and overlaps remain separate. Status and dates do not prove service delivery, coverage or a payable claim.' },
-  coverage: { report:'county-aid-code',fields:{patient_episode:'Patid-Ep',status:['Eligibilty Info','Eligibility Info'],eligibility_period:'Eligibility Period',posted_date:'271 Posted Date',admission_date:'Admit Date'},dates:['posted_date','admission_date'],note:'Posted 271 responses only. Eligibility Period and coverage details remain source text. Missing responses do not mean ineligible; no clinical or billing eligibility is inferred.' },
-  'financial-eligibility': { report:'financial-eligibility-change',fields:{episode:'Episode Number',status:'Audit Value',change_date:'Date of Change',plan_start:'Plan Level Start Date',plan_end:'Plan Level End Date',coverage_start:'Coverage Effective Date',coverage_end:'Coverage Expiration Date'},dates:['change_date','plan_start','plan_end','coverage_start','coverage_end'],note:'Financial eligibility Add/Edit/Delete/Review audit rows retain previous and changed values. They are not a current coverage decision, account ledger or patient balance.' },
-  'services-closed': { report:'provider-services-closed',fields:{program:'Contracting Provider Program',status:'Status',authorization_number:'Auth Number',service_date:'Date of Service',billed_date:'Date Billed',check_date:'Check Date',voided_date:'Date Voided'},dates:['service_date','billed_date','check_date','voided_date'],note:'CLOSED-filter service/billing detail. Monetary fields remain source text; voids and adjustments are retained without deriving balances or payment totals. Reconcile separately with SUBMITTED-filter detail.' },
-  'services-submitted': { report:'provider-services-submitted',fields:{program:'Contracting Provider Program',status:'Status',authorization_number:'Auth Number',service_date:'Date of Service',billed_date:'Date Billed',check_date:'Check Date',voided_date:'Date Voided'},dates:['service_date','billed_date','check_date','voided_date'],note:'SUBMITTED-filter service/billing detail; PCNX exports may label this batch status Open. Monetary fields remain source text; no balance or cross-status deduplication is inferred.' },
-  discharges: { report:'discharge-reason',fields:{program:'Program',status:'Form Status',discharge_date:'Date of Discharge',reason:'Reason for Discharge'},dates:['discharge_date'],note:'Discharge reason form rows exclude RBH discharge forms. A site/program discharge does not establish full-program or housing discharge; this source has no episode identifier.' },
-  medications: { report:'medication-history',history:true,fields:{program:'site',status:'status',review_date:'review_date',start_date:'start_date',end_date:'end_date'},dates:['review_date','start_date','end_date'],note:'Recorded medication slots retain repeated forms, source rows and shared symptoms. Blank fields are unknown. Forms without populated medication slots are counted in patient_source_rows but produce no medication entries.' },
-  diagnoses: { report:'diagnosis-history',history:true,fields:{status:'status',record_id:'record_id',diagnosis_date:'diagnosis_date',entry_date:'entry_date',submission_date:'submission_date',resolved_date:'resolved_date'},dates:['diagnosis_date','entry_date','submission_date','resolved_date'],note:'Agency-level diagnosis form history retains record IDs and source rows. This is not a site-level or active-during-period diagnosis register.' },
-  'progress-notes': { report:'progress-note-status',fields:{program:'Program',status:'Form Status',service_date:'Date of Service',note_type:'Note Type',service_type:'Service Type'},dates:['service_date'],note:'Progress note status rows describe documented services and form status. They do not provide full note text or establish billing/payment status.' }
-};
-export const patientDomains = Object.keys(defs);
-export const patientReports = Object.fromEntries(patientDomains.map(d=>[d,defs[d].report]));
-const identity = 'Exact numeric-string PATID; leading zeros are significant and are never removed or added. A canonical UI ID may miss saved report IDs with leading zeros. No aliases are merged.';
-const selection = 'Uses one saved snapshot per domain, selected by insertion order, not by clinical date. Default selection requires ALL sites and validated history quality. Requested export dates are source parameters, not a guarantee that row dates fall within that range; domains may use different ranges and date bases.';
+import { patientDefinitions as defs, patientDomains, patientReports, identityPolicy as identity, selectionNote as selection, patientSource as resolvePatientSource } from './source-context.mjs';
+export { patientDomains, patientReports };
 const noMatch = 'No matching rows in this saved source and query scope. This does not establish absence of enrollment, coverage, services, financial records, medications or diagnoses.';
 const fail = (msg,code='INVALID_QUERY') => { throw new ReportError(code,msg); };
 const obj = v => v && typeof v==='object' && !Array.isArray(v);
@@ -47,12 +33,10 @@ export function patientData(store,v) {
   const {d,limit,offset}=validate(v),base={patid:v.patid,domain:v.domain,report:d.report,identity_policy:identity,selection_note:selection,interpretation:d.note,filters:{...v},limit,offset,supported_date_fields:d.dates};
   let b;
   try {
-    b=v.snapshot_id?store.batch(v.snapshot_id):store.latest(d.report,!!d.history);
-    if(!b&&d.history&&!v.snapshot_id)b=store.latest(d.report);
-    if(!b||b.report!==d.report)return blank(base,'missing','NO_SNAPSHOT','No matching saved source. Refresh the report for ALL sites or choose a matching snapshot_id.');
-    const snapshot=store.fresh(b);
-    if(d.history&&!b.quality)return blank(base,'unvalidated','HISTORY_NOT_VALIDATED','This legacy history snapshot lacks validated history quality. Refresh it before using patient history entries.',snapshot);
-    const fm=Object.fromEntries(Object.entries(d.fields).map(([k,n])=>[k,d.history?n:[n].flat().find(c=>b.columns?.includes(c))??null]));
+    const q=resolvePatientSource(store,v.domain,v.snapshot_id);
+    if(q.state!=='available')return blank(base,q.state,q.error.code,q.error.message,q.snapshot);
+    const {snapshot,field_map:fm}=q;
+    b=q.batch;
     const table=d.history?'history_entries':'rows',w=['batch=?','patid=?'],args=[b.id,v.patid];
     if(v.source_row_numbers){w.push(`seq IN (${v.source_row_numbers.map(()=>'?').join(',')})`);args.push(...v.source_row_numbers.map(n=>n-1));}
     const expr=k=>{

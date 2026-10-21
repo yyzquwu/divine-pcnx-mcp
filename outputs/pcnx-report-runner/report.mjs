@@ -8,6 +8,9 @@ import { reportById, reports } from './catalog.mjs';
 import { inspectCsv, dateScope } from './csv.mjs';
 import { watchDownload } from './download.mjs';
 import {captureSession,installSessionStorage,sessionState,sessionStorage} from './session.mjs';
+import {reportCode,reportFailure,reportSurface} from './report-diagnostics.mjs';
+import {reportDateConfirmation,waitReportPopup} from './report-date-confirmation.mjs';
+import {enterReportDates,verifyReportDates} from './report-dates.mjs';
 
 export const origin = 'https://lasapcpcnx.netsmartcloud.com';
 export const provider = 'DIVINE HEALTHCARE SERVICES, INC.';
@@ -160,9 +163,10 @@ export class Runner {
     const popups=new Set();let released=false,step='close_viewer';
     const track=page=>{popups.add(page);page.on('popup',track);};p.on('popup',track);
     this.noteAuth('report_page_reused');
-    return {page:p,release:async()=>{
+    return {page:p,ownedPopupCount:()=>popups.size,release:async({preserveSurface=false}={})=>{
       if(released)return;released=true;
       try{
+        if(preserveSurface)return;
         for(const page of popups)await page.close();
         if(this.ctx!==context||this.page!==p||p.isClosed())fail('REPORT_CLEANUP_FAILED','The report session changed before it could return Home.',502);
         step='return_form';await returnReportPage(this,p,spec);
@@ -342,6 +346,14 @@ export class Runner {
     const known = p.locator(reports.map(s => `[id="nxSubmitButton_${s.form_id}"]:visible`).join(','));
     if (await known.count() !== 1 || await p.locator('[id^="nxSubmitButton_"]:visible').count() !== 1) fail('UNEXPECTED_OPEN_FORM', 'Report access stopped: an existing form or chart is open. Nothing was discarded. Return the dedicated PCNX window to Home.', 409);
   }
+  async reportReviewResolved(){
+    const p=this.page;
+    let timer;try{return await Promise.race([(async()=>!!p&&!p.isClosed()&&p.url()===`${origin}/#/home`&&await p.locator('[role="dialog"]:visible,[role="alertdialog"]:visible,[id^="nxSubmitButton_"]:visible').count()===0&&!await p.getByRole('button',{name:'Discard',exact:true}).isVisible()&&await this.isAuthenticated(p))(),new Promise(resolve=>{timer=setTimeout(()=>resolve(false),500);})]);}catch{return false;}finally{clearTimeout(timer);}
+  }
+  async reportReviewStatus(){
+    const [surface,home_verified]=await Promise.all([reportSurface(this.page),this.reportReviewResolved()]);
+    return {...surface,home_verified};
+  }
   async run(input, id, update) {
     let clock=Date.now();const mark=(key,message)=>{const now=Date.now();update(message,{[key]:Math.max(0,now-clock)});clock=now;};
     const v = validate(input);
@@ -354,8 +366,13 @@ export class Runner {
     const task = await this.acquireReportPage(spec);
     this.busy = true;
     const p = task.page;
-    let viewer, download, result;
+    let viewer, download, result, primary,interruptedStage,confirmationReason,preserveSurface=false,stage='report_setup';
+    const confirmation=reportDateConfirmation({runner:this,page:p,spec,request:v,origin,dateText,provider,review:reason=>{
+      preserveSurface=true;interruptedStage??=stage;confirmationReason??=reason;stage='report_date_confirmation';
+      return new ReportError('REPORT_DATE_REVIEW_REQUIRED','The report date confirmation requires review in the dedicated PCNX window. No dates were changed and no unverified warning was accepted.',409);
+    }});
     try {
+      stage='report_search';
       mark('report_connect_ms','Opening report filters');
       const process = p.locator(`[id="nxSubmitButton_${spec.form_id}"]`);
       if (!(await process.isVisible())) {
@@ -365,6 +382,7 @@ export class Runner {
         await findReport(this,p,spec);
       }
       await process.waitFor({ state: 'visible', timeout: 60000 });
+      stage='report_filters';
       update('Selecting Divine Healthcare');
       await p.getByRole('button', { name: `${spec.provider} Clear`, exact: true }).click();
       await p.getByRole('option', { name: provider, exact: true }).click();
@@ -379,35 +397,39 @@ export class Runner {
         await p.getByRole('option', { name: value, exact: true }).click();
         if ((await dd.locator('.p-dropdown-label').innerText()).trim() !== value) fail('FILTER_MISMATCH', `PCNX did not retain ${label}.`, 502);
       }
-      for (const [name, value] of [[spec.start, v.start_date], [spec.end, v.end_date]]) {
-        const field = p.getByRole('textbox', { name, exact: true });
-        await field.fill(dateText(value));
-        await field.press('Tab');
-        if (await field.inputValue() !== dateText(value)) fail('FILTER_MISMATCH', 'PCNX did not retain the requested dates.', 502);
-      }
+      const dates={confirmation,dateText,mismatch:()=>fail('FILTER_MISMATCH','PCNX did not retain the requested dates and date basis.',502)};
+      await enterReportDates(p,spec,v,dates);
       if (spec.program) await p.getByRole('button', { name: `${spec.program} Clear`, exact: true }).click();
       update('Selecting programs');
       const all = v.programs[0] === 'ALL';
       if (spec.program && all && !spec.all_blank) await p.getByRole('button', { name: `${spec.program} All`, exact: true }).click();
       else if (spec.program && !all) for (const name of v.programs) await p.getByRole('option', { name, exact: true }).click();
+      if(confirmation.eligible)await confirmation.check();
+      await verifyReportDates(p,spec,v,dates);
       const opts = await p.getByRole('option').evaluateAll(es => es.map(e => ({ name: e.textContent.trim(), selected: e.classList.contains('ui-state-highlight') })));
       const live = opts.filter(x => x.name.startsWith('DIVI ')).map(x => x.name);
       const picked = opts.filter(x => x.selected).map(x => x.name);
       if ((spec.program && !live.length) || !selectedMatches(picked, spec.program && !(all && spec.all_blank) ? [provider, ...(all ? live : v.programs)] : [provider]))
         fail('FILTER_MISMATCH', 'The selected provider/programs could not be verified. Nothing was exported.', 502);
       mark('report_filters_ms','Running PCNX report');
+      const popupDeadline=Date.now()+180000;
       const popup = p.waitForEvent('popup', { timeout: 180000 });
       popup.catch(() => {});
-      await process.click();
-      viewer = await popup;
+      stage='process_click';
+      await confirmation.perform(()=>process.click());
+      stage='wait_report_popup';
+      viewer = await waitReportPopup(popup,confirmation,{deadline:popupDeadline});
+      stage='wait_report_viewer';
       update('Waiting for PCNX report viewer');
       await viewer.waitForURL('https://lasapcnx.netsmartcloud.com/AvatarNX-ReportViewer/View.aspx?**', { timeout: 180000, waitUntil: 'domcontentloaded' });
       update('Waiting for report export controls');
       const frame = viewer.frameLocator('#Viewer');
+      stage='wait_export_controls';
       await frame.getByRole('button', { name: 'Export', exact: true }).waitFor({ state: 'visible', timeout: spec.history ? 600000 : 180000 });
       // Inspect only the report header/empty-result marker; do not log patient records.
       const content = frame.frameLocator('iframe[id$="_iframe"]:visible');
       update('Verifying report date header');
+      stage='verify_report_header';
       let empty = false;
       if (!spec.history || v.format === 'xlsx') {
       const heading = content.getByText(spec.id === 'financial-eligibility-change' ? /Changes\s+for\s+/i : spec.id === 'census' ? /Provider\s+Site\s+Admission\s+Dates\s*:/i : ['discharge-reason','county-aid-code','diagnosis-history'].includes(spec.id) ? /Parameters\s+Selected\s*:/i : /Date\s*Range\s*:/i).first();
@@ -420,6 +442,7 @@ export class Runner {
       }
       }
       mark('report_render_ms','Opening report export options');
+      stage='report_export_options';
       await openExportDialog(frame);
       update(`Configuring ${v.format.toUpperCase()} export`);
       await frame.locator('#FormatOptions').selectOption({ label: v.format === 'csv' ? 'Separated Values (CSV)' : 'Microsoft Excel Record (XLSX)' });
@@ -439,6 +462,7 @@ export class Runner {
       download = watchDownload(this.ctx, spec.id === 'census' || spec.history ? 600000 : 120000, viewer);
       mark('report_export_options_ms','Waiting for the report download');
       await frame.getByRole('button', { name: 'Ok', exact: true }).click();
+      stage='wait_report_download';
       const dl = await download.promise;
       update('Receiving report file');
       if (await dl.failure()) fail('DOWNLOAD_FAILED', 'PCNX or Chrome blocked the download. Check the report window.', 502);
@@ -447,6 +471,7 @@ export class Runner {
       const file = path.join(this.dir, name);
       await dl.saveAs(`${file}.partial`);
       mark('report_download_ms','Validating downloaded report');
+      stage='validate_report';
       const {bytes,csv} = await readExport(`${file}.partial`, v.format, spec);
       await rename(`${file}.partial`, file);
       if (spec.history && csv && !headerMatches(csv.rows.slice(0,csv.header < 0 ? undefined : csv.header).flat().join(' '),v)) fail('REPORT_MISMATCH','Source CSV parameters did not confirm the requested dates and basis.',502);
@@ -468,25 +493,32 @@ export class Runner {
       mark('report_validate_ms','Report validated; returning to Home');
       return result;
     } catch (e) {
-      if (e instanceof ReportError) throw e;
+      primary={primary_stage:stage,interrupted_stage:interruptedStage,confirmation_reason:confirmationReason,primary_code:reportCode(e instanceof ReportError?e.code:e.name==='TimeoutError'?'PCNX_TIMEOUT':'PCNX_ERROR')};
+      // Snapshot before cleanup can close a popup or change the owned page.
+      if(e.name==='TimeoutError'||e.code==='REPORT_DATE_REVIEW_REQUIRED'){
+        let ownedPopupCount;try{ownedPopupCount=task.ownedPopupCount?.();}catch{}
+        primary.surface=await reportSurface(p,{ownedPopupCount});
+      }
+      if (e instanceof ReportError) {e.report_failure=reportFailure(primary);throw e;}
       if (e.name === 'TimeoutError') {
         const source = String(e.stack || '').match(/report\.mjs:(\d+):(\d+)/)?.[0];
-        console.error(JSON.stringify({event:'pcnx_timeout',source,download:e.download_diagnostics}));
-        fail('PCNX_TIMEOUT', 'PCNX did not finish a step in time. Check the dedicated browser for a sign-in prompt, report error, or blocked download.', 502);
+        console.error(JSON.stringify({event:'pcnx_timeout',source,download:e.download_diagnostics,report_failure:reportFailure(primary)}));
+        throw Object.assign(new ReportError('PCNX_TIMEOUT', 'PCNX did not finish a step in time. Check the dedicated browser for a sign-in prompt, report error, or blocked download.', 502),{report_failure:reportFailure(primary)});
       }
       const source = String(e.stack || '').split('\n').find(line => /report\.mjs:\d+:\d+/.test(line))?.match(/report\.mjs:(\d+):(\d+)/)?.[0];
       const kind = /strict mode violation/i.test(e.message) ? 'ambiguous_control' : /detached/i.test(e.message) ? 'detached_frame' : /closed/i.test(e.message) ? 'closed_page' : 'other';
       console.error(JSON.stringify({ event: 'export_error', type: e.name || 'Error', kind, source }));
-      fail('PCNX_ERROR', 'The PCNX export stopped. Check the dedicated browser before trying again.', 502);
+      throw Object.assign(new ReportError('PCNX_ERROR', 'The PCNX export stopped. Check the dedicated browser before trying again.', 502),{report_failure:reportFailure(primary)});
     } finally {
       download?.dispose();
+      confirmation.dispose();
       // Keep the authenticated tab and context; restore Home after success or failure.
       let cleanup;
-      try{await viewer?.close();}catch{cleanup=new ReportError('REPORT_CLEANUP_FAILED','The owned report viewer could not close cleanly.',502);}
-      try{await task.release();}catch(e){cleanup=e;}finally{this.busy=false;}
+      try{if(!preserveSurface)await viewer?.close();}catch{cleanup=new ReportError('REPORT_CLEANUP_FAILED','The owned report viewer could not close cleanly.',502);}
+      try{await task.release({preserveSurface});}catch(e){cleanup=e;}finally{this.busy=false;}
       if(cleanup){
         if(result)result.cleanup_warning='The verified report was saved, but PCNX could not finish returning Home. The browser was kept open for review.';
-        else throw cleanup;
+        else {cleanup.report_failure=reportFailure({...primary,...(!primary?{primary_code:reportCode(cleanup.code),primary_stage:'report_cleanup'}:{}),cleanup_code:reportCode(cleanup.code)});throw cleanup;}
       }
       if(result&&!cleanup)mark('report_cleanup_ms','Report saved; PCNX returned to Home');
     }

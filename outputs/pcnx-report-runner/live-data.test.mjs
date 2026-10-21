@@ -126,7 +126,7 @@ test('queue completion waiting avoids periodic SQLite reads and releases all lis
 test('MCP exposes cached defaults, live report rows and bounded job paging; errors retain job IDs',async()=>{
   const f=await fixture(),c=new Client({name:'live-api-test',version:'1'}),transport=new StdioClientTransport({command:process.execPath,args:[path.join(root,'mcp.mjs')],env:{...process.env,PCNX_CONNECTION_FILE:path.join(f.stateDir,'private','connection.json')},stderr:'pipe'});
   try{
-    await c.connect(transport);const {tools}=await c.listTools();assert.equal(tools.length,36);assert.equal(tools.find(t=>t.name==='pcnx_refresh').inputSchema.properties.max_age_minutes.default,60);
+    await c.connect(transport);const {tools}=await c.listTools();assert.equal(tools.length,39);assert.equal(tools.find(t=>t.name==='pcnx_refresh').inputSchema.properties.max_age_minutes.default,60);
     const call=async(name,args)=>{const r=await c.callTool({name,arguments:args});assert.ok(!r.isError,JSON.stringify(r));return r.structuredContent;};
     const a=await call('pcnx_live_report',{...filters,limit:1});assert.equal(a.state,'complete');assert.equal(a.rows[0]['Patient ID'],'00123');
     const b=await call('pcnx_job',{id:a.id,rows:true,wait_ms:8000,offset:1,limit:2});assert.equal(b.rows.length,2);assert.equal(b.snapshot.id,a.id);assert.equal(f.ctl.calls,1);

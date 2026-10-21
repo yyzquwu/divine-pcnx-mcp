@@ -1,4 +1,4 @@
-import { patientCohort } from './patient-cohort.mjs';
+import { patientSources } from './source-context.mjs';
 import { savedDate } from './patient-data.mjs';
 import { ReportError } from './report.mjs';
 
@@ -14,7 +14,7 @@ export function patientActivity(store,v) {
   const selected=v.domains??domains,limit=v.limit??100,offset=v.offset??0;
   if(!Array.isArray(selected)||!selected.length||selected.some(d=>!domains.includes(d)))fail('Choose service-closed, service-submitted or progress-note evidence domains.');
   if(!Number.isSafeInteger(limit)||limit<1||limit>500||!Number.isSafeInteger(offset)||offset<0)fail('Use limit 1–500 and a nonnegative safe offset.');
-  const q=patientCohort(store,{patids:v.patids,domains:selected,snapshot_ids:v.snapshot_ids,rows_per_domain:1}),results={};
+  const q=patientSources(store,{patids:v.patids,domains:selected,snapshot_ids:v.snapshot_ids}),results={};
   for(const domain of selected) {
     const src=q.sources[domain];
     if(src.state!=='available'){results[domain]=empty(src.state);continue;}

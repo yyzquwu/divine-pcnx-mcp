@@ -1,4 +1,4 @@
-import {mkdir,readFile,writeFile,stat} from 'node:fs/promises';
+import {mkdir,readFile,writeFile,stat,realpath} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import path from 'node:path';
 import {ReportError} from './report.mjs';
@@ -46,8 +46,8 @@ export async function verifyLiveImages(content,verify,images){
 export async function verifyImages(dir,id,images){
  if(!Array.isArray(images)||!images.length||images.length>8)fail('SOURCE_CHANGED','Invalid saved preview image references.');
  let total=0;for(const [i,r]of images.entries()){
-  if(!r||r.image!==i+1||typeof r.source_file!=='string'||path.resolve(r.source_file)!==path.resolve(dir,`${id}.preview.${i+1}.png`)||!Number.isSafeInteger(r.bytes)||r.bytes<1||r.bytes>2*1024*1024||!['width','height','natural_width','natural_height'].every(k=>Number.isSafeInteger(r[k])&&r[k]>0)||r.width*r.height>20000000||!/^[a-f0-9]{64}$/.test(r.sha256||''))fail('SOURCE_CHANGED','Saved preview image metadata failed verification.');
-  let b;try{if((await stat(r.source_file)).size!==r.bytes)fail('SOURCE_CHANGED','Rendered preview image size changed.');b=await readFile(r.source_file);}catch(e){if(e instanceof ReportError)throw e;fail('SOURCE_UNAVAILABLE','The saved preview image could not be read.');}
+  if(!r||r.image!==i+1||typeof r.source_file!=='string'||path.basename(r.source_file)!==`${id}.preview.${i+1}.png`||!Number.isSafeInteger(r.bytes)||r.bytes<1||r.bytes>2*1024*1024||!['width','height','natural_width','natural_height'].every(k=>Number.isSafeInteger(r[k])&&r[k]>0)||r.width*r.height>20000000||!/^[a-f0-9]{64}$/.test(r.sha256||''))fail('SOURCE_CHANGED','Saved preview image metadata failed verification.');
+  let b;try{const base=await realpath(dir),file=await realpath(r.source_file);if(await realpath(path.dirname(r.source_file))!==base||file!==path.join(base,`${id}.preview.${i+1}.png`))fail('SOURCE_CHANGED','Saved image path is outside its private evidence directory.');if((await stat(file)).size!==r.bytes)fail('SOURCE_CHANGED','Rendered preview image size changed.');b=await readFile(file);}catch(e){if(e instanceof ReportError)throw e;fail('SOURCE_UNAVAILABLE','The saved preview image could not be read.');}
   if(b.length<24||b.length!==r.bytes||(total+=b.length)>8*1024*1024||hash(b)!==r.sha256||!b.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]))||b.readUInt32BE(16)!==r.width||b.readUInt32BE(20)!==r.height)fail('SOURCE_CHANGED','Rendered preview image failed its hash or format check.');
  }
 }

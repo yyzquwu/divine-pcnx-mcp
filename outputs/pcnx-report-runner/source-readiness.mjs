@@ -21,6 +21,7 @@ export function sourceReadiness(store, v) {
   if (new Set(filters.map(f=>f.report)).size!==filters.length) fail('Each report may appear only once; snapshot_ids are keyed by report.');
   const now = Date.now(), checked_at = new Date(now).toISOString(), snapshot_ids = {};
   const queue_waiting_sign_in = !!store.first('waiting_sign_in');
+  const queue_waiting_report_review=!!store.queueReview?.();
   const requests = filters.map((f,i)=>{
     const k = key(f), spec = reportById(f.report), reasons = [];
     const raw = store.stmt('SELECT d FROM jobs WHERE k=? ORDER BY rowid DESC LIMIT 1').get(k);
@@ -47,6 +48,7 @@ export function sourceReadiness(store, v) {
       state = signin?'waiting_sign_in':'pending'; recommended_action = signin?'connect':'wait';
       reasons.push(signin?'queue_requires_sign_in':'exact_refresh_pending');
     } else if (failed && last.code==='SIGN_IN_REQUIRED') { state='waiting_sign_in'; recommended_action='connect'; }
+    if(queue_waiting_report_review){state='review_required';recommended_action='review';reasons.push('queue_requires_report_review');}
     const ready = recommended_action==='reuse';
     if (ready) { snapshot_ids[f.report]=b.id; reasons.push(b.records===0?'validated_empty_source':'exact_source_within_max_age'); }
     const source = b ? {
@@ -62,5 +64,5 @@ export function sourceReadiness(store, v) {
       refresh_windows:exportWindows(refresh).map(f=>({...f,max_age_minutes:0}))};
   });
   const patient_snapshot_ids=Object.fromEntries(Object.entries(patientReports).filter(([,r])=>snapshot_ids[r]).map(([d,r])=>[d,snapshot_ids[r]]));
-  return {read_only:true,live_refresh_performed:false,checked_at,max_age_minutes:max,queue_waiting_sign_in,ready:requests.every(r=>r.ready),snapshot_ids,patient_snapshot_ids,requests,limitations:note};
+  return {read_only:true,live_refresh_performed:false,checked_at,max_age_minutes:max,queue_waiting_sign_in,queue_waiting_report_review,ready:requests.every(r=>r.ready),snapshot_ids,patient_snapshot_ids,requests,limitations:note};
 }

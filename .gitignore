@@ -6,6 +6,10 @@
 !/Start PCNX.cmd
 !/Update-PCNX.ps1
 !/Update PCNX.cmd
+!/Build-PCNX.ps1
+!/Verify-PCNXPackage.ps1
+!/Test-PCNXInstall.ps1
+!/OPTIMIZATION.md
 !/requirements.txt
 !/manifest.json
 !/outputs/

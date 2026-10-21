@@ -18,9 +18,11 @@ const iso = s => { const m = norm(s).match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:$|\
 const err = (code, message, status = 400) => { throw new ReportError(code, message, status); };
 
 export class Store {
-  constructor(file) {
-    this.db = new DatabaseSync(file);
+  constructor(file,{readOnly=false}={}) {
+    this.db = new DatabaseSync(file,{readOnly});
     this.stmts = new Map();
+    if(readOnly)this.db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
+    else {
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, k TEXT NOT NULL, state TEXT NOT NULL, d TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS jobs_k ON jobs(k,state);
@@ -28,7 +30,8 @@ export class Store {
       CREATE TABLE IF NOT EXISTS archive_outbox (snapshot_id TEXT PRIMARY KEY REFERENCES batches(id), state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0, receipt TEXT);
       CREATE INDEX IF NOT EXISTS archive_due ON archive_outbox(state,next_at);
       CREATE TRIGGER IF NOT EXISTS archive_capture AFTER INSERT ON batches BEGIN INSERT OR IGNORE INTO archive_outbox(snapshot_id) VALUES(NEW.id); END;
-      INSERT OR IGNORE INTO archive_outbox(snapshot_id) SELECT id FROM batches;
+      CREATE TABLE IF NOT EXISTS store_migrations (id TEXT PRIMARY KEY, applied_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS queue_review_hold (id INTEGER PRIMARY KEY CHECK(id=1));
       CREATE TABLE IF NOT EXISTS rows (batch TEXT NOT NULL REFERENCES batches(id), seq INTEGER NOT NULL, patid TEXT NOT NULL, site TEXT, status TEXT, loc TEXT, end_date TEXT, d TEXT NOT NULL, PRIMARY KEY(batch,seq));
       CREATE INDEX IF NOT EXISTS rows_lookup ON rows(batch,patid,site,status);
       CREATE TABLE IF NOT EXISTS history_entries (batch TEXT NOT NULL REFERENCES batches(id), seq INTEGER NOT NULL, slot INTEGER NOT NULL, patid TEXT NOT NULL, site TEXT, status TEXT, d TEXT NOT NULL, PRIMARY KEY(batch,seq,slot));
@@ -47,25 +50,65 @@ export class Store {
     // original filters, source metadata, IDs, rowids and evidence bytes are retained.
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      for(const table of ['jobs','batches']) {
-        const update=this.db.prepare(`UPDATE ${table} SET k=? WHERE id=?`);
-        for(const r of this.db.prepare(`SELECT id,k FROM ${table} ORDER BY rowid`).iterate()) {
-          const canonical=key(JSON.parse(r.k));if(canonical!==r.k)update.run(canonical,r.id);
+      const applied=this.db.prepare('SELECT 1 FROM store_migrations WHERE id=?'),mark=this.db.prepare('INSERT INTO store_migrations VALUES (?,?)');
+      if(!applied.get('canonical-request-keys-v1')) {
+        for(const table of ['jobs','batches']) {
+          const update=this.db.prepare(`UPDATE ${table} SET k=? WHERE id=?`);
+          for(const r of this.db.prepare(`SELECT id,k FROM ${table} ORDER BY rowid`).iterate()) {
+            const canonical=key(JSON.parse(r.k));if(canonical!==r.k)update.run(canonical,r.id);
+          }
         }
+        mark.run('canonical-request-keys-v1',now());
       }
+      if(!applied.get('initial-archive-outbox-v1')) {this.db.exec('INSERT OR IGNORE INTO archive_outbox(snapshot_id) SELECT id FROM batches');mark.run('initial-archive-outbox-v1',now());}
       this.db.exec('COMMIT');
-    } catch(e){this.db.exec('ROLLBACK');throw e;}
+    } catch(e){this.db.exec('ROLLBACK');this.db.close();throw e;}
+    }
+    this.calculations=new Map();this.calculationBytes=0;
+    this.cacheMaxBytes=64*1024*1024;this.cacheMaxEntries=64;this.cacheTtlMs=15*60000;
+    this.cacheStamp=this.dataStamp();
   }
-  close() { this.db.close(); }
+  close() { this.calculations.clear();this.db.close(); }
+  dataStamp() { return `${this.stmt('PRAGMA data_version').get().data_version}:${this.stmt('SELECT total_changes() n').get().n}`; }
+  sourceUnchanged(stamp) {
+    const current=this.dataStamp();
+    if(current!==stamp){this.calculations.clear();this.calculationBytes=0;this.cacheStamp=current;err('SOURCE_READ_FAILED','Saved source changed during calculation. Retry using the currently selected sources.');}
+  }
+  calculation(id,calculate) {
+    // Raw SQL and other connections are allowed: fail conservatively on any
+    // unrecognized mutation, even when source IDs/fingerprints did not change.
+    const stamp=this.dataStamp(),at=Date.now();
+    if(stamp!==this.cacheStamp){this.calculations.clear();this.calculationBytes=0;this.cacheStamp=stamp;}
+    for(const [k,c] of this.calculations)if(c.expires<=at){this.calculations.delete(k);this.calculationBytes-=c.bytes;}
+    let c=this.calculations.get(id);
+    if(c){this.calculations.delete(id);this.calculations.set(id,c);return c.value;}
+    const value=calculate(),bytes=Buffer.byteLength(id)+Buffer.byteLength(JSON.stringify(value));
+    this.sourceUnchanged(stamp);
+    // Never publish a failed or partial calculation. Oversized values are served
+    // once without retention; LRU and fixed expiry bound resident calculations.
+    if(bytes<=this.cacheMaxBytes&&this.cacheMaxEntries>0){
+      while(this.calculations.size>=this.cacheMaxEntries||this.calculationBytes+bytes>this.cacheMaxBytes){const k=this.calculations.keys().next().value;this.calculationBytes-=this.calculations.get(k).bytes;this.calculations.delete(k);}
+      c={value,bytes,expires:at+this.cacheTtlMs};this.calculations.set(id,c);this.calculationBytes+=bytes;
+    }
+    return value;
+  }
   stmt(sql) {
     if (!this.stmts.has(sql)) { if (this.stmts.size >= 64) this.stmts.delete(this.stmts.keys().next().value); this.stmts.set(sql,this.db.prepare(sql)); }
     return this.stmts.get(sql);
   }
   job(id) { const r = this.stmt('SELECT d FROM jobs WHERE id=?').get(id); return r ? JSON.parse(r.d) : null; }
+  queueReview(value) { if(value===true){this.reviewHold=true;this.stmt('INSERT OR IGNORE INTO queue_review_hold VALUES (1)').run();}else if(value===false){this.stmt('DELETE FROM queue_review_hold WHERE id=1').run();this.reviewHold=false;}return this.reviewHold||!!this.stmt('SELECT 1 FROM queue_review_hold WHERE id=1').get(); }
   jobs(v) { const ss=v===undefined?[]:states(v); return this.stmt(`SELECT d FROM jobs${v===undefined?'':` WHERE state IN (${ss.map(()=>'?').join(',')})`} ORDER BY rowid`).all(...ss).map(r=>JSON.parse(r.d)); }
   first(v) { const ss=states(v),r=this.stmt(`SELECT d FROM jobs WHERE state IN (${ss.map(()=>'?').join(',')}) ORDER BY rowid LIMIT 1`).get(...ss); return r ? JSON.parse(r.d) : undefined; }
   count(v) { const ss=states(v); return this.stmt(`SELECT COUNT(*) n FROM jobs WHERE state IN (${ss.map(()=>'?').join(',')})`).get(...ss).n; }
-  save(j) { this.stmt('INSERT INTO jobs VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET k=excluded.k,state=excluded.state,d=excluded.d').run(j.id, key(j.filters), j.state, JSON.stringify(j)); return j; }
+  save(j) {
+    const stamp=this.calculations.size?this.dataStamp():null;
+    this.stmt('INSERT INTO jobs VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET k=excluded.k,state=excluded.state,d=excluded.d').run(j.id, key(j.filters), j.state, JSON.stringify(j));
+    // A known metadata-only update preserves immutable calculations. Freshness
+    // is queried separately on every response, including continuation pages.
+    if(stamp){const after=this.dataStamp(),[dv,n]=stamp.split(':'),[nextDv,nextN]=after.split(':');if(stamp===this.cacheStamp&&dv===nextDv&&Number(nextN)===Number(n)+1)this.cacheStamp=after;}
+    return j;
+  }
   batch(id) { const r = this.stmt('SELECT d FROM batches WHERE id=?').get(id); return r ? JSON.parse(r.d) : null; }
   pending(f) { const r=this.stmt("SELECT d FROM jobs WHERE k=? AND state IN ('queued','running','waiting_sign_in') ORDER BY rowid LIMIT 1").get(key(f)); return r ? JSON.parse(r.d) : undefined; }
   cached(f, mins) {
@@ -136,17 +179,20 @@ export class Store {
     const limit = v.limit ?? 100, offset = v.offset ?? 0;
     if (!Number.isInteger(limit) || limit < 1 || limit > 500 || !Number.isInteger(offset) || offset < 0) err('INVALID_QUERY', 'Limit must be 1–500 and offset nonnegative.');
     // Default is the latest ALL-sites snapshot, never a later site-only sample.
-    const b = v.snapshot_id ? this.batch(v.snapshot_id) : this.latest(report);
+    const revision=this.dataStamp(),b = v.snapshot_id ? this.batch(v.snapshot_id) : this.latest(report);
     if (!b || b.report !== report) err('NO_SNAPSHOT', 'No matching validated snapshot. Refresh ALL sites or specify a snapshot_id.', 404);
     const w = ['batch=?'], args = [b.id];
     for (const [k,c] of [['patid','patid'],['site','site'],['status','status'],['level_of_care','loc']]) if (v[k]) { w.push(`${c}=? COLLATE NOCASE`); args.push(v[k].trim()); }
     if (v.end_from) { w.push('end_date>=?'); args.push(v.end_from); }
     if (v.end_to) { w.push('end_date<=?'); args.push(v.end_to); }
     const where = w.join(' AND ');
-    const totals = this.db.prepare(`SELECT COUNT(*) records,COUNT(DISTINCT patid) unique_clients FROM rows WHERE ${where}`).get(...args);
+    const summary=this.calculation(JSON.stringify(['query-summary-v1',b.id,b.sha256,where,args]),()=>({
+      totals:this.stmt(`SELECT COUNT(*) records,COUNT(DISTINCT patid) unique_clients FROM rows WHERE ${where}`).get(...args),
+      groups:this.stmt(`SELECT site,status,COUNT(*) records,COUNT(DISTINCT patid) unique_clients FROM rows WHERE ${where} GROUP BY site,status ORDER BY site,status`).all(...args)
+    })),{totals,groups}=summary;
     const rows = this.db.prepare(`SELECT d FROM rows WHERE ${where} ORDER BY seq LIMIT ? OFFSET ?`).all(...args,limit,offset).map(r => JSON.parse(r.d));
-    const groups = this.db.prepare(`SELECT site,status,COUNT(*) records,COUNT(DISTINCT patid) unique_clients FROM rows WHERE ${where} GROUP BY site,status ORDER BY site,status`).all(...args);
-    return { snapshot: this.fresh(b), filters: v, ...totals, groups, rows, offset, limit, next_offset: offset + rows.length < totals.records ? offset + rows.length : null };
+    const snapshot=this.fresh(b);this.sourceUnchanged(revision);
+    return { snapshot, filters: v, ...totals, groups:structuredClone(groups), rows, offset, limit, next_offset: offset + rows.length < totals.records ? offset + rows.length : null };
   }
   history(report,v={}) {
     const med=report==='medication-history', dates=med?['review_date','start_date','end_date']:['diagnosis_date','entry_date','submission_date','resolved_date'];
@@ -158,7 +204,7 @@ export class Store {
     if (v.date_field&&!dates.includes(v.date_field)||(v.date_from||v.date_to)&&!v.date_field) err('INVALID_QUERY','Select an explicit supported date_field.');
     for (const k of ['date_from','date_to']) if(v[k]&&(!/^\d{4}-\d{2}-\d{2}$/.test(v[k])||!Number.isFinite(Date.parse(v[k]))||new Date(v[k]).toISOString().slice(0,10)!==v[k])) err('INVALID_QUERY','Use valid YYYY-MM-DD dates.');
     if(v.date_from&&v.date_to&&v.date_from>v.date_to)err('INVALID_QUERY','Date range reversed.');
-    const b=v.snapshot_id?this.batch(v.snapshot_id):this.latest(report,true);
+    const revision=this.dataStamp(),b=v.snapshot_id?this.batch(v.snapshot_id):this.latest(report,true);
     if(!b||b.report!==report||!b.quality)err('NO_SNAPSHOT','Refresh this history report to create a validated snapshot.',404);
     const w=['batch=?'],args=[b.id];
     for(const k of fields.filter(k=>!['snapshot_id','limit','offset','date_field','date_from','date_to'].includes(k))) if(v[k]) {
@@ -167,8 +213,9 @@ export class Store {
     }
     if(v.date_from){w.push(`json_extract(d,'$.${v.date_field}')>=?`);args.push(v.date_from);}
     if(v.date_to){w.push(`json_extract(d,'$.${v.date_field}')<=?`);args.push(v.date_to);}
-    const where=w.join(' AND '),counts=this.db.prepare(`SELECT COUNT(*) records,COUNT(DISTINCT patid) unique_clients,COUNT(DISTINCT seq) source_rows FROM history_entries WHERE ${where}`).get(...args);
+    const where=w.join(' AND '),counts=this.calculation(JSON.stringify(['history-summary-v1',b.id,b.sha256,where,args]),()=>this.stmt(`SELECT COUNT(*) records,COUNT(DISTINCT patid) unique_clients,COUNT(DISTINCT seq) source_rows FROM history_entries WHERE ${where}`).get(...args));
     const rows=this.db.prepare(`SELECT d FROM history_entries WHERE ${where} ORDER BY seq,slot LIMIT ? OFFSET ?`).all(...args,limit,offset).map(r=>JSON.parse(r.d));
-    return {snapshot:this.fresh(b),filters:v,...counts,record_unit:med?'recorded medication slot; repeated form history retained':'source diagnosis row; repeated form history retained',rows,limit,offset,next_offset:offset+rows.length<counts.records?offset+rows.length:null,date_filter_note:'Inclusive filter on the selected recorded date. Missing/unreadable dates do not match. This is not an active-during-quarter calculation.'};
+    const snapshot=this.fresh(b);this.sourceUnchanged(revision);
+    return {snapshot,filters:v,...counts,record_unit:med?'recorded medication slot; repeated form history retained':'source diagnosis row; repeated form history retained',rows,limit,offset,next_offset:offset+rows.length<counts.records?offset+rows.length:null,date_filter_note:'Inclusive filter on the selected recorded date. Missing/unreadable dates do not match. This is not an active-during-quarter calculation.'};
   }
 }

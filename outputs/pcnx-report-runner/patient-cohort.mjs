@@ -1,6 +1,5 @@
-import { patientData, patientDomains } from './patient-data.mjs';
+import { patientSource, validatePatients, sourceMetadata, identityPolicy, selectionNote } from './source-context.mjs';
 import { ReportError } from './report.mjs';
-import { key } from './store.mjs';
 
 const defaults = ['admissions','authorizations','discharges','progress-notes'];
 const obj = v => v && typeof v === 'object' && !Array.isArray(v);
@@ -11,22 +10,12 @@ const empty = () => ({records:null,unique_clients:null,source_rows:null,patient_
 export function patientCohort(store,v) {
   if (!obj(v) || Object.keys(v).some(k=>!['patids','domains','snapshot_ids','rows_per_domain'].includes(k))) fail('Use supported cohort selectors.');
   const {patids}=v, domains=v.domains??defaults, limit=v.rows_per_domain??2, ids=v.snapshot_ids??{};
-  if (!Array.isArray(patids) || !patids.length || patids.length>50 || patids.some(id=>typeof id!=='string'||!/^\d{1,64}$/.test(id)) || new Set(patids).size!==patids.length) fail('Choose 1–50 distinct exact numeric-string PATIDs; preserve leading zeros.');
-  if (!Array.isArray(domains) || !domains.length || domains.some(d=>!patientDomains.includes(d)) || new Set(domains).size!==domains.length) fail('Choose distinct supported patient domains.');
+  validatePatients(patids,domains,ids);
   if (!Number.isSafeInteger(limit) || limit<0 || limit>10 || patids.length*domains.length*limit>1000) fail('Use 0–10 rows per patient/domain and at most 1,000 requested preview rows; zero returns counts only.');
-  if (!obj(ids) || Object.entries(ids).some(([d,id])=>!domains.includes(d)||typeof id!=='string'||!id.trim()||id.length>250)) fail('snapshot_ids must map selected domains to saved snapshot IDs.');
   const patients=patids.map(patid=>({patid,identity_verified:false,domains:{}})), sources={}, pinned={}, marks=patids.map(()=>'?').join(',');
-  let identity, selection;
+  const identity=identityPolicy, selection=selectionNote;
   for (const domain of domains) {
-    const q=patientData(store,{patid:patids[0],domain,limit:Math.max(1,limit),...(ids[domain]?{snapshot_id:ids[domain]}:{})});
-    identity=q.identity_policy; selection=q.selection_note;
-    let available=['available','empty'].includes(q.state);
-    if (available) try {
-      const b=q.snapshot, r=store.stmt('SELECT d FROM jobs WHERE k=? ORDER BY rowid DESC LIMIT 1').get(key(b.filters)), last=r?JSON.parse(r.d):null, age=(Date.now()-Date.parse(b.generated_at))/60000;
-      const failed=last && ['failed','waiting_sign_in'].includes(last.state) && last.id!==b.id && (!Number.isFinite(Date.parse(last.created_at||last.finished_at)) || Date.parse(last.created_at||last.finished_at)>=Date.parse(b.generated_at));
-      q.snapshot={...b,stale:!Number.isFinite(age)||age< -1||age>1440||!!failed,last_refresh:last?Object.fromEntries(['id','state','code','message'].filter(k=>last[k]!==undefined).map(k=>[k,last[k]])):null,freshness_scope:'exact_export_parameters',freshness_max_age_minutes:1440,report_scope_last_refresh:b.last_refresh};
-    } catch { available=false; q.state='error'; q.error={code:'SOURCE_READ_FAILED',message:'Saved source freshness could not be read. No absence conclusion can be drawn.'}; }
-    const src=sources[domain]={state:available?'available':q.state,report:q.report,snapshot:q.snapshot,source_selection:q.source_selection,all_sites:q.all_sites,snapshot_empty:q.snapshot_empty,field_map:q.field_map,field_map_kind:q.field_map_kind,record_unit:q.record_unit,supported_date_fields:q.supported_date_fields,interpretation:q.interpretation,...(q.error?{error:q.error}:{})};
+    const q=patientSource(store,domain,ids[domain],true),available=q.state==='available',src=sources[domain]=sourceMetadata(q);
     if (available) pinned[domain]=q.snapshot.id;
     let counts=new Map(), raw=new Map(), rows=new Map();
     if (available) try {

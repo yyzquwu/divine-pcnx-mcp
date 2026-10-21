@@ -1,5 +1,49 @@
 # PCNX Report Runner
 
+## Version 0.14.6: embedded signed-plan PDF and Netsmart image previews
+
+`pcnx_document_detail` also reads the exact Netsmart ContentAppsNX frame used by scanned signed plans. It waits for viewer initialization, scrolls each page image into view to finish loading, and captures all 1–8 stable native page images. The selected patient, unique document row, frame element/source/origin and image pixels are rechecked. No Save, annotation, clinical record, print dialog or hidden download control is used.
+
+These previews return private hashed PNG images through MCP, with text explicitly unavailable. Base page images exclude separate annotation overlays and are not represented as an original PDF download. Every saved image is verified by canonical private path, size, dimensions and hash, including reads after a release-directory junction changes. Unsupported, unloaded, changing or oversized images stop capture; full-chart completeness is never implied.
+
+`pcnx_document_detail` now accepts one embedded PDF data URL or a same-origin PDF blob inside the exact selected Console Widget Viewer preview. The existing patient, All Episodes, unique document metadata, selection, readiness and read-only checks still apply. It does not open a clinical record, use a print dialog, fetch arbitrary URLs, or depend on desktop mouse control.
+
+The tool saves the exact PDF privately as `<snapshot_id>.preview.pdf` and returns `source.document.preview_pdf` with its local path, SHA-256, byte size, page count and capture method. Saved reads recheck the canonical private path and file hash. Extracted lines include PDF page numbers. Image-only or partly scanned PDFs remain available for visual review; `text_available` and `all_pdf_pages_have_text` state the limitation. A saved preview does not prove original-chart completeness or establish a clinical discharge.
+
+Batch cleanup rechecks patient, selected document, read-only state and exact PDF bytes before closing its owned preview. Changed frames, unsupported remote/HTML frames, malformed PDFs, extraction failures and size limits stop acceptance. Existing text, paginated PDF and image-preview paths remain supported. No new MCP tool or input schema is required. The server must be updated while idle; a retained report-review hold must be resolved normally before live capture.
+
+## Version 0.14.7: submission transitions and MCP review diagnostics
+
+Version 0.14.7 lets the submission monitor observe a partly rendered dialog within the existing report-popup deadline without clicking it. An observed unknown dialog must disappear or pass the exact existing warning/completion checks before an early viewer can proceed; a persistent unknown still stops for review. Date-entry checks, retained dates, patient/provider/site scope, ownership, header and export validation remain mandatory. The race is reproduced with isolated synthetic pages; this is not a claim of live authorization acceptance. During a review hold, pcnx_status returns bounded read-only surface and strict Home verification metadata. Failures retain interrupted_stage separately from the review classification, using fixed values only. A fixed confirmation_reason distinguishes unknown dialogs, repeated warnings, ownership changes, verification failures, native prompts and probe timeouts without exposing page content.
+
+## Version 0.14.4: committed report dates and preserved document aliases
+
+Version 0.14.4 uses keyboard events for report dates, acknowledges the exact known future-authorization-end warning when its retained fields and ownership verify, and rechecks requested dates after program selection before Process. Date controls hidden from accessibility by the modal are read explicitly while CSS visibility, uniqueness, requested values and atomic ownership checks remain mandatory. All-patient reports require a unique blank patient field; date and patient controls are reselected and verified in the same browser turn as acknowledgement. A changed or unknown warning remains held. Saved document reads and cache reuse accept release-directory aliases only when both paths resolve to the same exact UUID file directly under the trusted canonical private evidence directory; hash, type, identity and size checks remain.
+
+## Version 0.14.3: exact future-date dialog layout
+
+Version 0.14.3 adds the observed future-date dialog layout: one isolated question mark followed by the exact warning, nested dialog/alertdialog roles and the exact enabled OK/Cancel control IDs. The same structure is checked again immediately before a single acknowledgement. Plain exact warnings retain their existing behavior; changed text, controls, scope, dates or ownership still stop for review. This is a correctness fix verified with isolated synthetic fixtures; a rendered report remains distinct from a validated export and PostgreSQL publication.
+
+## Version 0.14.2: delayed report viewer recovery
+
+During submission, PCNX can show its normal Form Return completion dialog before the report viewer's initial response arrives. The connector now recognizes that exact catalog completion only while waiting for the owned popup. It rechecks the same form, requested dates and basis, provider and program selection, leaves Yes/No untouched, and retains the existing viewer URL, header and downloaded-file validation. Completion during date entry, changed scope, extra or unknown dialogs and native browser prompts still retain a review hold. This fix does not change requested dates or make a rendered viewer a validated export.
+
+## Version 0.14.1: report confirmation and failure diagnosis
+
+Failed report attempts retain the original stage/code separately from any cleanup error. A cleanup sign-in requirement still pauses the queue. Timeout diagnostics inspect the owned page before cleanup for at most 500 ms and retain only fixed origin/route classes, booleans and capped counts. Page text, URLs, patient identifiers and authentication values are excluded. This improves diagnosis; it does not establish why a provider report failed or make an unverified session usable.
+
+The known future authorization-end date confirmation is accepted once only when the owned authorization report, requested date values, date basis and exact Okay/Cancel dialog all match. Unknown, native or repeated prompts retain a durable report-review hold, separately from sign-in. Restart and Connect preserve that hold until the owned authenticated Home page is verified with no open forms or prompts. Requested dates and source-header validation remain mandatory.
+
+## Version 0.14.0: saved-source and durable workflow optimization
+
+Activity and authorization calculations share source selection/freshness metadata without generating unused cohort previews or counts. Fully validated snapshot comparisons and filtered report summaries reuse bounded calculations. Comparison hashing runs on one worker with a read-only SQLite connection so HTTP and the owned PCNX session stay responsive. Unknown external database mutations invalidate retained calculations; a detected mutation during a response fails closed. Atomic migration markers avoid rescanning already-canonicalized history and already-backfilled archive receipts on every startup.
+
+`pcnx_source_set` preflights an entire multi-window request in one call, keeping each export, pending job, validated-empty state and archive acknowledgement distinct. It does not submit exports or combine overlapping clinical rows. `pcnx_workflow_status` and `pcnx_workflow` connect to the separate Divine database's existing leased Job/checkpoint engine. Workflow start requires a stable key; use that same key after a lost acknowledgement. Read/resume require the returned run ID. Database integration requires a separately staged, hash-verified workflow release and privately configured actor with current clinical/source permissions. The Windows MCP package contains no database credentials or patient data.
+
+Refreshes accept optional `priority`: `interactive` (default), `operational`, or `backfill`. Interactive work passes recent backfills; work waiting five minutes receives FIFO preference. Active browser captures are never preempted, and one owned session still has at most one active task.
+
+See the package's `OPTIMIZATION.md` for exact measurements, source limitations, verification, migration and rollback. Existing tool names, offset pagination, text/structured representations and clinical review boundaries remain compatible.
+
 ## PDF text dependency recovery
 
 The printout reader uses PyMuPDF when installed and falls back to the bundled `pypdf` reader when the `pymupdf` package is absent. Runtime updates can replace optional Python packages; printouts must not depend solely on a previously installed PyMuPDF. The fallback retains page order, the 200-page limit and the existing patient, provider, parameter and clinical-date acceptance checks. Malformed PDFs and unrelated dependency failures still fail explicitly. Regression coverage is in `pdf-text.test.mjs`.

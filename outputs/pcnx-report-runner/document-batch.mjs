@@ -6,6 +6,8 @@ import {guard,canon,nameKey} from './documents.mjs';
 import {resolveDocument,captureDetail,readPreview} from './document-detail.mjs';
 import {verifyCapturedPdfPreview} from './document-viewer.mjs';
 import {verifyLiveImages} from './document-images.mjs';
+import {verifyEmbeddedPdf} from './document-pdf.mjs';
+import {verifyWebnow} from './document-webnow.mjs';
 
 const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const hash=s=>createHash('sha256').update(s).digest('hex');
@@ -39,9 +41,9 @@ export async function closeVerifiedPreview(p,identity,entry,captured){
  const viewer=anchor.locator('xpath=ancestor::*[.//button[normalize-space(.)="Open Record"] and .//button[normalize-space(.)="Close All"] and .//button[normalize-space(.)="Print"]][1]');
  const escaped=entry.document_type.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'),content=viewer.getByRole('tabpanel',{name:new RegExp(`^${escaped}(?:\\s*[\\uE000-\\uF8FF]*)?$`)});
  if(await viewer.count()!==1||await viewer.getByRole('tabpanel',{includeHidden:true}).count()!==1||await content.count()!==1||!await content.isVisible())fail('DOCUMENT_CLEANUP_UNVERIFIED','The owned preview is missing, changed or accompanied by another panel.');
- const pdf=captured.source_extraction?.method==='verified_paginated_pdf_preview';
+ const pdf=captured.source_extraction?.method==='verified_paginated_pdf_preview',embedded=captured.source_extraction?.method==='verified_embedded_pdf',webnow=captured.source_extraction?.viewer_kind==='netsmart_contentapps';
  if(await content.evaluate(e=>e.isContentEditable)||await p.getByRole('button',{name:'Discard',exact:true}).isVisible())fail('DOCUMENT_CLEANUP_UNVERIFIED','An editable form prevents preview cleanup.');
- if(!pdf){const controls=await content.locator('*').evaluateAll(es=>({unsafe:es.length>4000||es.some(e=>!!e.getClientRects().length&&!['hidden','collapse'].includes(getComputedStyle(e).visibility)&&(e.isContentEditable||['IFRAME','FRAME'].includes(e.tagName)||e.matches('input,select,textarea')&&!e.disabled&&!e.readOnly))}));if(controls.unsafe)fail('DOCUMENT_CLEANUP_UNVERIFIED','An editable form, unverified frame or excessive structure prevents preview cleanup.');}
+ if(!pdf&&!embedded&&!webnow){const controls=await content.locator('*').evaluateAll(es=>({unsafe:es.length>4000||es.some(e=>!!e.getClientRects().length&&!['hidden','collapse'].includes(getComputedStyle(e).visibility)&&(e.isContentEditable||['IFRAME','FRAME'].includes(e.tagName)||e.matches('input,select,textarea')&&!e.disabled&&!e.readOnly))}));if(controls.unsafe)fail('DOCUMENT_CLEANUP_UNVERIFIED','An editable form, unverified frame or excessive structure prevents preview cleanup.');}
  const selection=async()=>{
   const panel=p.getByRole('tabpanel',{name:entry.category,exact:true});if(await panel.count()!==1)fail('DOCUMENT_CLEANUP_UNVERIFIED','The source category changed before cleanup.');
   const rows=await panel.locator('tr:not([role]),[role="row"]').evaluateAll(es=>es.filter(e=>!!e.getClientRects().length&&!e.closest('[hidden],[aria-hidden="true"]')).map(e=>({aria:e.getAttribute('aria-selected'),highlight:e.matches('.p-selectable-row.p-highlight'),cells:[...e.querySelectorAll('td:not([role]),[role="cell"]')].filter(c=>!!c.getClientRects().length&&!c.closest('[hidden],[aria-hidden="true"]')).map(c=>c.textContent.trim())})));
@@ -50,7 +52,15 @@ export async function closeVerifiedPreview(p,identity,entry,captured){
  };await selection();
  const close=viewer.getByRole('button',{name:'Close All',exact:true});if(await close.count()!==1||!await close.isEnabled())fail('DOCUMENT_CLEANUP_UNVERIFIED','One enabled owned preview close control is required.');
  await checkContext(p,identity);
- if(captured.rendered_images){
+ if(embedded){
+  const verify=async()=>{await checkContext(p,identity);await selection();const d=await content.evaluate(readPreview);if(await viewer.getByRole('tabpanel',{includeHidden:true}).count()!==1||!await content.isVisible()||!await viewer.getByRole('button',{name:'Print',exact:true}).isEnabled()||await viewer.getByRole('progressbar').count()||d.busy||d.editable||d.readonly_controls||d.extraction.native_controls_total||d.extraction.iframe_count!==1||d.extraction.limit_exceeded||await p.getByRole('button',{name:'Discard',exact:true}).isVisible())fail('DOCUMENT_CLEANUP_UNVERIFIED','Embedded PDF scope or readiness changed before cleanup.');};
+  await verifyEmbeddedPdf(content,verify,captured.preview_pdf);
+ }
+ if(webnow){
+  const verify=async()=>{await checkContext(p,identity);await selection();const d=await content.evaluate(readPreview);if(await viewer.getByRole('tabpanel',{includeHidden:true}).count()!==1||!await content.isVisible()||!await viewer.getByRole('button',{name:'Print',exact:true}).isEnabled()||await viewer.getByRole('progressbar').count()||d.busy||d.editable||d.readonly_controls||d.extraction.native_controls_total||d.extraction.iframe_count!==1||d.extraction.limit_exceeded)fail('DOCUMENT_CLEANUP_UNVERIFIED','Embedded image viewer changed before cleanup.');};
+  await verifyWebnow(content,verify,captured);
+ }
+ if(captured.rendered_images&&!webnow){
   const verify=async()=>{await checkContext(p,identity);await selection();const d=await content.evaluate(readPreview);if(await viewer.getByRole('tabpanel',{includeHidden:true}).count()!==1||!await content.isVisible()||!await viewer.getByRole('button',{name:'Print',exact:true}).isEnabled()||await viewer.getByRole('progressbar').count()||d.busy||d.editable||d.readonly_controls||d.extraction.iframe_count||d.extraction.limit_exceeded||hash(d.text)!==captured.text_sha256||await p.getByRole('button',{name:'Discard',exact:true}).isVisible())fail('DOCUMENT_CLEANUP_UNVERIFIED','Image preview scope or readiness changed before cleanup.');};
   await verifyLiveImages(content,verify,captured.rendered_images);
  }

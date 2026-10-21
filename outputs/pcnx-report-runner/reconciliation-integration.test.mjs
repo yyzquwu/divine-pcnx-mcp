@@ -22,7 +22,7 @@ test('reconciliation tools work over authenticated HTTP and real MCP without bro
   const post=(route,body,token=app.token)=>fetch(app.base+route,{method:'POST',headers:{'Content-Type':'application/json','X-PCNX-Token':token},body:JSON.stringify(body)});
   try {
     await client.connect(new StdioClientTransport({command:process.execPath,args:[path.join(root,'mcp.mjs')],env:{...process.env,PCNX_CONNECTION_FILE:path.join(stateDir,'private/connection.json')},stderr:'pipe'}));
-    const list=await client.listTools(); assert.equal(list.tools.length,36);
+    const list=await client.listTools(); assert.equal(list.tools.length,39);
     for(const name of ['pcnx_patient_cohort','pcnx_source_readiness','pcnx_jobs'])assert.equal(list.tools.find(t=>t.name===name).annotations.readOnlyHint,true);
     const req={requests:[{report:'census',start_date:filters.start_date,end_date:filters.end_date}],max_age_minutes:60};
     const pre=await client.callTool({name:'pcnx_source_readiness',arguments:req}); assert.ok(!pre.isError); assert.equal(pre.structuredContent.ready,true); assert.equal(pre.structuredContent.snapshot_ids.census,id);
