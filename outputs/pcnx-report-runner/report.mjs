@@ -20,7 +20,7 @@ import {loginTransition} from './login-transition.mjs';
 import {returnOwnedPrintout} from './printout-return.mjs';
 import {reloadLockedHome,lockedHome} from './idle-session.mjs';
 import {gatedBootstrap,routingAttempt,guardFor,isRefusal,noteRoutingFailure,routingFailure} from './auto-reconnect.mjs';
-import {readCatalogHeader,readControlDefaults,dateShapes,catalogDateParameters} from './report-header.mjs'; // workstream J
+import {readCatalogHeader,readControlDefaults,dateShapes} from './report-header.mjs'; // workstream J
 import {withTitleOverride} from './report-title-overrides.mjs'; // workstream J
 import {runStarted,viewerWaitState} from './report-viewer-wait.mjs'; // workstream J: blank-viewer diagnosis
 import {originalViewerPages,viewerUrl,wasReportViewer,watchReportViewer} from './report-viewer-proof.mjs';
@@ -148,10 +148,13 @@ export function validate(v) {
   return { report: v.report, start_date: v.start_date, end_date: v.end_date, programs: [...v.programs], format, ...(spec.date_bases ? { date_basis: v.date_basis } : {}) };
 }
 export const dateText = d => `${d.slice(5, 7)}/${d.slice(8, 10)}/${d.slice(0, 4)}`;
+export function headerBasisMatches(header, v) {
+  const basis = ({'diagnosis-date':'Diagnosis Date','diagnosis-entry':'Submission Date'})[v.date_basis] || reportById(v.report)?.date_bases?.[v.date_basis];
+  return !basis || header.replace(/\s+/g, ' ').includes(basis);
+}
 export function headerMatches(header, v) {
   const dates = (header.match(/\d{1,2}\/\d{1,2}\/\d{4}/g) || []).map(d => { const [m, day, y] = d.split('/'); return `${y}-${m.padStart(2, '0')}-${day.padStart(2, '0')}`; });
-  const basis = ({'diagnosis-date':'Diagnosis Date','diagnosis-entry':'Submission Date'})[v.date_basis] || reportById(v.report)?.date_bases?.[v.date_basis];
-  return dates.includes(v.start_date) && (dates.includes(v.end_date) || reportById(v.report)?.end === null) && (!basis || header.replace(/\s+/g, ' ').includes(basis));
+  return dates.includes(v.start_date) && (dates.includes(v.end_date) || reportById(v.report)?.end === null) && headerBasisMatches(header, v);
 }
 export function selectedMatches(actual, expected) {
   return actual.length === expected.length && expected.every(p => actual.includes(p));
@@ -1166,15 +1169,13 @@ export class Runner {
             {header:h.diagnostic,worker_review_required:true,review_reason:'catalog_result_mismatch'});
         }
       } else if (!spec.history || v.format === 'xlsx') {
-      const heading = content.getByText(spec.heading ? new RegExp(spec.heading, 'i') : spec.id === 'financial-eligibility-change' ? /Changes\s+for\s+/i : spec.id === 'census' ? /Provider\s+Site\s+Admission\s+Dates\s*:/i : ['discharge-reason','county-aid-code','diagnosis-history'].includes(spec.id) ? /Parameters\s+Selected\s*:/i : /Date\s*Range\s*:/i).first();
-      await heading.waitFor({ state: 'visible', timeout: 30000 });
-      const header = await (spec.header_parent || ['discharge-reason','county-aid-code','diagnosis-history'].includes(spec.id) ? heading.locator('..') : heading).innerText();
-      empty = await content.getByText('No Data Found for Selected Parameters', { exact: true }).count() > 0;
-      if (!headerMatches(header, v)||!catalogDateParameters(header,spec,v)) {
-        console.error(JSON.stringify({ event: 'date_header_mismatch', date_shapes:dateShapes(header), characters: header.length }));
-        throw Object.assign(new ReportError('REPORT_MISMATCH','The report header did not confirm the requested date range and basis.',502),
-          {worker_review_required:true,review_reason:'catalog_result_mismatch'});
-      }
+        const h = await readCatalogHeader(content, spec, v);
+        empty = h.empty;
+        if (!h.ok) {
+          console.error(JSON.stringify({ event: 'date_header_mismatch', date_shapes: dateShapes(h.text), characters: h.characters }));
+          throw Object.assign(new ReportError('REPORT_MISMATCH', 'The report header did not confirm the requested date range and basis.', 502),
+            {worker_review_required:true,review_reason:'catalog_result_mismatch'});
+        }
       }
       mark('report_render_ms','Opening report export options');
       stage='report_export_options';

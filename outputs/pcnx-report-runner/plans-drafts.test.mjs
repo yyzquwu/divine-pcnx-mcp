@@ -115,8 +115,8 @@ test('CSV: Problem List PATID rows and basis-specific date scope; Documents in D
   for (const t of ['Documents Requiring Co-Signature', 'Documents in Draft and for Co Signature Report']) assert.equal(inspectCsv(Buffer.from(draftCsv.replace('Documents Requiring Co_Signature', t)), d).records, 3);
   assert.throws(() => inspectCsv(Buffer.from(draftCsv.replace('Documents Requiring Co_Signature', 'Progress Note Status Report')), d), /Wrong report/);
   assert.throws(() => inspectCsv(Buffer.from(planCsv.replace('Problem List Reminder Report', 'Census Report')), p), /Wrong report/);
-  // A name without a trailing (digits) identifier is not a data row.
-  assert.equal(inspectCsv(Buffer.from(draftCsv.replace('(456)","2","Drug', '","2","Drug')), d).records, 2);
+  // Dropping an unidentified detail would make a partial report look complete.
+  assert.throws(() => inspectCsv(Buffer.from(draftCsv.replace('(456)","2","Drug', '","2","Drug')), d), /detail row has no verifiable identifier/);
   assert.equal(inspectCsv(Buffer.from('"Documents Requiring Co_Signature"\r\n"No Data Found for Selected Parameters"\r\n'), d).empty, true);
 });
 

@@ -1,20 +1,10 @@
-// Workstream J (Nov 12 2026): header verification and value-free header diagnostics for the catalog reports that opt in with
-// spec.header_combine (problem-list-reminder, documents-in-draft). Every other report keeps report.mjs's single-element check.
-//
-// Why: the first live Problem List Reminder export (0.18.46) reached the viewer and failed REPORT_MISMATCH with a 100-character
-// header and no M/D/YYYY date: .first() of the heading pattern (and its parent) was not the element holding the dates. Now:
-//   - every element matching spec.heading (at most MAX_MATCHES) is read, with its parent when spec.header_parent, and the distinct
-//     texts are combined before the check, so dates and basis may sit in different header lines;
-//   - the check stays exact and only gets stricter: headerMatches (report.mjs) must pass on the combined text, dates are the same
-//     M/D/YYYY form (the only form PCNX report headers are known to print in this codebase) but must also stand alone (no digit or
-//     slash glued on either side), the start date (and the end date when the form has one) must be the requested ones, and a report
-//     with spec.basis_header must show the basis as the labelled value (and must not also show the other basis that way);
-//   - on failure the job's report_failure.header carries a structure-only description (headerDiagnostic / headerShape) so the
-//     catalog entry can be fixed from one failed run without anyone looking at the PCNX window.
+// Catalog viewer proof uses the heading and its header region. Split headers
+// can share labels and values across DOM nodes. Failed checks retain only
+// structural diagnostics (headerDiagnostic / headerShape).
 // Masking: letters become A, digits 9, other printable ASCII is kept, anything else is '?'. Only whole words from HEADER_WORDS (fixed
 // report-parameter vocabulary, none of them a plausible personal name) survive, in our own spelling, and month names become
 // {Month} (several are given names). A patient name, identifier or date of birth therefore cannot appear, whatever the layout.
-import { headerMatches, programs as configuredPrograms } from './report.mjs';
+import { headerBasisMatches, headerMatches, programs as configuredPrograms } from './report.mjs';
 import { requiredColumns } from './catalog-plans-drafts.mjs';
 import { catalogColumnCaption, catalogIdentifierLabels, catalogPageNumber, catalogSectionRecord, catalogTitleQualifier, catalogTitles, catalogWorkbookIdentifiers, censusWorkbookNeighbors, scanCatalogSections } from './csv.mjs';
 import { workbookFormulaScope, workbookFormulaValue } from './ooxml.mjs';
@@ -118,41 +108,99 @@ function dateParameterMatches(label, value, spec, v, complete = true) {
     Object.values(spec.date_bases ?? {}).some(basis => equal(rest, basis) && equal(rest, spec.date_bases[v.date_basis]));
 }
 
-// Only a date attached to a parameter label can contradict the requested window.
-// The CSV's detail dates can legitimately extend beyond it (for example Census).
-function viewerDateValue(text) {
-  // The viewer exposes innerText for an entire header container, sometimes including
-  // a detail table. Keep wrapped dates and range continuations in the same field.
-  const valueLines = [];
-  let afterField = false;
-  for (const raw of text.trim().split(/\r\n|[\r\n]/)) {
-    const line = raw.trim();
+// Viewer text can be flattened across line and cell boundaries. A valid stamp
+// has exactly one value. A malformed stamp cannot conceal another date.
+const viewerPrint = /(?:^|[\s,])(?:date printed|print date(?:\/time)?|report date|run (?:date(?:\/time)?|time)|generated|as of|printed(?: on| date)?)(?:[ \t]*:[ \t]*|[ \t]+|$)/i;
+const viewerClock = /\b\d{1,2}:\d{2}/;
+const viewerRecord = /^(?:[\p{L}\p{M}.'’-]+(?: [\p{L}\p{M}.'’-]+)*,\s+[\p{L}\p{M}.'’ -]+[ \t]*\(\d+\)(?=\s|$)|\d+(?:-\d+)?[ \t]+[\p{L}\p{M}.'’ -]+,\s*[\p{L}\p{M}])/u;
+const viewerColumn = /^(?:(?:patient|client) (?:name|id|identifier)(?: \((?:pat)?id\))?|patid(?:[- ]ep| #)?|episode|form(?: name| status)?|(?:entry|note|site admission|discharge) date|last name)$/i;
+const viewerScopeLabel = /\b(?:report type|parameters selected|date selector|changes for)\b|(?:^|\s)(?:provider|program|document status|total records)(?:\(s\)|s)?\s*:/i;
+const viewerContinuation = /^[\s([{]*(?:(?:and|or|plus|either|alternatively|from|to|through|thru|also|another|additional|extend(?:s|ed)?|continuation|continued|until|ending|between)\b|[-–—+&,;])/i;
+const viewerDates = new RegExp(dateParameter.source + String.raw`|\b(from)\s*:`, 'gi');
+
+function viewerStamp(text) {
+  const stamp = printedDate(text);
+  if (!stamp || stamp.rest || !Number.isFinite(stamp.seconds)) return false;
+  const date = new Date(stamp.date);
+  return Number.isFinite(+date) && date.toISOString().slice(0, 10) === stamp.date;
+}
+
+function viewerDateValue(raw, spec) {
+  const rows = lines(raw.slice(0, MAX_TEXT)), kept = [], columns = columnLabels(spec);
+  let detail = false, invalid = raw.length > MAX_TEXT || rows.length > MAX_PARENT_LINES;
+  for (const row of rows.slice(0, MAX_PARENT_LINES)) {
+    let line = row.trim();
     if (!line) continue;
-    const footer = /(?:^|\s)(?:printed(?:\s+(?:on|date))?|run\s+date)\s*:/i.exec(line);
-    if (footer) {
-      const stamp = printedDate(line.slice(footer.index + footer[0].length).trim());
-      if (stamp && stamp.rest.search(DATE_LIKE) >= 0) return null;
+    const stamp = viewerPrint.exec(line);
+    if (stamp) {
+      if (!viewerStamp(line.slice(stamp.index + stamp[0].length))) invalid = true;
+      line = line.slice(0, stamp.index).trimEnd();
     }
-    if (valueLines.length && line.includes('\t') && !dateContinuation(line)) afterField = true;
-    if (afterField) {
-      if (continuedInterval.test(line) && line.search(DATE_LIKE) >= 0) return null;
+    const page = /(?:^|\s)page\s+(\d{1,7})\s+of\s+(\d{1,7})\s*$/i.exec(line);
+    if (page && +page[1] > 0 && +page[1] <= +page[2]) line = line.slice(0, page.index).trimEnd();
+    if (!line) continue;
+
+    const dates = [...line.matchAll(DATE_LIKE)];
+    const cells = line.split('\t').map(key).filter(Boolean);
+    const caption = dates.length === 0 && cells.length > 0 && cells.every(c => catalogColumnCaption.test(c)) &&
+      (columns.has(cells[0]) || cells.some(c => viewerColumn.test(c)));
+    const labelled = [...line.matchAll(viewerDates)].length > 0 || viewerScopeLabel.test(line);
+    const continuation = viewerContinuation.test(line) || cells.slice(1).some(c => viewerContinuation.test(c) &&
+      (c.search(DATE_LIKE) >= 0 || dates[0]?.index === 0));
+    const tabRow = cells.length > 1 && dates.length <= 1 && !/:\s*$/.test(cells[0]);
+    const record = !labelled && !continuation && dates.length <= 1 && (viewerRecord.test(line) || tabRow);
+    if (caption || record) { detail = true; continue; }
+    // Text after a detail boundary cannot add positive proof. Explicit scope
+    // and intervals there remain ambiguous when the DOM is unavailable.
+    if (detail) {
+      if (labelled || dates.length > 1 || continuation && dates.length || /^\d{1,2}:\d{2}/.test(line)) invalid = true;
       continue;
     }
-    valueLines.push(footer ? line.slice(0, footer.index) : line);
-    if (footer) afterField = true;
+
+    const last = dates.at(-1);
+    if (last) {
+      const prefix = line.slice(0, last.index), value = line.slice(last.index);
+      const previous = prefix.trim() || kept.at(-1) || '';
+      // A bare date/time can be a print stamp after a completed date value.
+      // Keep clocks on the parameter itself and after an open range connector.
+      if (viewerClock.test(value) && viewerStamp(value) && (!prefix.trim() || /\s$/.test(prefix))) {
+        const earlier = [...previous.matchAll(MDY)].at(-1);
+        if (earlier && viewerStamp(previous.slice(earlier.index))) line = prefix.trimEnd();
+      }
+    }
+    if (line) kept.push(line);
   }
-  return valueLines.join(' ').trim();
+  return { text: kept.join('\n'), invalid };
+}
+
+function viewerDateParameters(text, spec, v) {
+  let parameters = [...text.matchAll(viewerDates)].map(m => ({ label: m[1] ?? m[2], start: m.index + m[0].length, index: m.index }));
+  if (!parameters.length) {
+    // These legacy headings can print the interval without a separate Date Range label.
+    const heading = /\b(?:parameters selected\s*:|changes for\b)/i.exec(text);
+    const date = heading && text.slice(heading.index + heading[0].length).search(DATE_LIKE);
+    if (date >= 0 && heading) parameters = [{ label: 'Date Range', start: heading.index + heading[0].length + date }];
+  }
+  let start = false, end = false, valid = parameters.length > 0;
+  for (const [i, field] of parameters.entries()) {
+    const value = text.slice(field.start, parameters[i + 1]?.index).trim();
+    if (!value && isRange(field.label) && parameters[i + 1]) continue;
+    const [first, last] = rangeDates(value);
+    const ending = isEnd(field.label), range = isRange(field.label);
+    const mdy = /^\d{1,2}\/\d{1,2}\/\d{4}(?=T\d|[^\p{L}\d/]|$)/u;
+    const firstMdy = mdy.test(value.replace(/^from(?:\s*:\s*|\s+)/i, ''));
+    const lastMdy = first && mdy.test(first.rest.replace(toDate, ''));
+    start ||= !ending && firstMdy && first?.date === v.start_date;
+    end ||= (ending ? firstMdy && first?.date === v.end_date : range && lastMdy === true && last?.date === v.end_date);
+    valid &&= firstMdy && (!range || spec.end === null || lastMdy) && dateParameterMatches(field.label, value, spec, v, false);
+  }
+  return { valid: valid && start && (spec.end === null || end), start_date: start, end_date: spec.end === null ? null : end };
 }
 
 export function catalogDateParameters(text, spec, v) {
-  const parameters = [...text.matchAll(dateParameter)];
-  for (const [i, label] of parameters.entries()) {
-    const value = viewerDateValue(text.slice(label.index + label[0].length, parameters[i + 1]?.index));
-    if (value === null) return false;
-    if (!value && isRange(label[1]) && parameters[i + 1]) continue;
-    if (!dateParameterMatches(label[1], value, spec, v, false)) return false;
-  }
-  return !Object.entries(spec.basis_header ?? {}).some(([basis, rx]) => basis !== v.date_basis && new RegExp(rx, 'i').test(text));
+  const scoped = viewerDateValue(String(text ?? ''), spec);
+  return !scoped.invalid && viewerDateParameters(scoped.text, spec, v).valid &&
+    !Object.entries(spec.basis_header ?? {}).some(([basis, rx]) => basis !== v.date_basis && new RegExp(rx, 'i').test(scoped.text));
 }
 
 const normalize = s => s.replace(/\s+/g, ' ').trim();
@@ -210,7 +258,6 @@ export function catalogWorkbookMarkers(spec) {
 const otherField = /^[\p{L}][\w ()/#-]*:\s*/u;
 const intervalText = String.raw`\d{1,4}[./-]\d{1,2}[./-]\d{1,4}\b|\d{1,2}:\d{2}\b|${MONTH_RX}\.?\s+\d{1,2}\b`;
 const intervalJoin = String.raw`(?:and|or|plus|either|alternatively|from|to|through|thru|also|another|additional|extended|continuation|continued)\b`;
-const continuedInterval = new RegExp(String.raw`^(?:${intervalJoin}|[-–—+&])`, 'i');
 const dateFollow = new RegExp(String.raw`^\s*(?:${intervalText}|[-–—]|${intervalJoin}|[,;&+]\s*(?:${intervalText}|${intervalJoin}))`, 'i');
 const dateContinuation = text => text === workbookFormulaValue || text === workbookFormulaScope || dateFollow.test(text);
 const printLabel = String.raw`(?:printed(?:\s+(?:on|date))?|(?:print|run)\s+date)\s*:`;
@@ -453,16 +500,15 @@ export function inspectCatalogParameters(source, spec, v, { provider, programs, 
 }
 // The verdict on the combined header text and which part failed (booleans; null = not applicable to this report).
 export function headerChecks(text, v, spec) {
-  const t = String(text ?? '');
-  const dates = [...t.matchAll(MDY)].map(isoDate);
-  const start_date = dates.includes(v.start_date), end_date = spec.end === null ? null : dates.includes(v.end_date);
+  const { text: t, invalid } = viewerDateValue(String(text ?? ''), spec);
+  const { valid, start_date, end_date } = viewerDateParameters(t, spec, v);
   let basis = null;
   if (spec.date_bases && v.date_basis) {
     const want = spec.basis_header?.[v.date_basis];
     if (want) basis = new RegExp(want, 'i').test(t) && !Object.entries(spec.basis_header).some(([k, rx]) => k !== v.date_basis && new RegExp(rx, 'i').test(t));
-    else basis = t.replace(/\s+/g, ' ').includes(spec.date_bases[v.date_basis]);
+    else basis = headerBasisMatches(t, v);
   }
-  const ok = start_date && end_date !== false && basis !== false && headerMatches(t, v) && catalogDateParameters(t, spec, v);
+  const ok = !invalid && valid && basis !== false && headerMatches(t, v);
   return { ok, start_date, end_date, basis };
 }
 const block = (text, ownTemplate) => {
@@ -497,22 +543,84 @@ export function headerPart(text, spec) {
   const lines = String(text ?? '').slice(0, MAX_TEXT).split(/\r?\n/), cut = lines.findIndex(l => marks.has(l.replace(/\s+/g, ' ').trim().toLowerCase()));
   return (cut < 0 ? lines : lines.slice(0, cut)).slice(0, MAX_PARENT_LINES).join('\n');
 }
-// Reads the header region of the opened report viewer (content: the report iframe locator) and returns the verdict, the
-// legacy log fields and the raw diagnostic. Throws only on a Playwright failure (the caller's existing timeout handling applies).
+const viewerParent = spec => spec.header_parent || ['discharge-reason', 'county-aid-code', 'diagnosis-history'].includes(spec.id);
+const viewerHeading = spec => spec.heading ?? (spec.id === 'financial-eligibility-change' ? 'Changes\\s+for\\s+' :
+  spec.id === 'census' ? 'Provider\\s+Site\\s+Admission\\s+Dates\\s*:' :
+    viewerParent(spec) ? 'Parameters\\s+Selected\\s*:' : 'Date\\s*Range\\s*:');
+
+// A table may carry both the parameters and the details. Only rows above the
+// first detail row are eligible, even if a data cell matches the heading.
+function viewerDomHeader(el, { useParent, columns, columnPattern, recordPattern, continuationPattern, heading, maxText }) {
+  const rowSelector = 'tr,[role=row]', tableSelector = 'table,[role=table],[role=grid]';
+  const column = new RegExp(columnPattern, 'i'), record = new RegExp(recordPattern, 'u'), anchor = new RegExp(heading, 'i');
+  const continuation = new RegExp(continuationPattern, 'i');
+  const limit = s => s.slice(0, maxText + 1);
+  const read = node => node?.innerText ?? '';
+  const own = limit(read(el)), parent = useParent ? limit(read(el.parentElement)) : null;
+  if (!el.getClientRects().length) return { ignored: true };
+  const row = el.closest(rowSelector);
+  const table = row?.closest(tableSelector);
+  const split = getComputedStyle(el).display.startsWith('inline') ||
+    continuation.test(read(el.nextElementSibling).trim()) || !/\d{1,2}\/\d{1,2}\/\d{4}/.test(own);
+  const host = table ?? row ?? el.closest('header,[role=banner]') ??
+    ((useParent || split) ? el.parentElement : el) ?? el;
+  const isDetail = r => {
+    if (!r.getClientRects().length) return false;
+    const cells = [...r.children].filter(c => c.matches('td,th,[role=cell],[role=gridcell],[role=columnheader]'));
+    const first = read(cells[0]).replace(/\s+/g, ' ').trim();
+    const text = read(r);
+    return !!first && (columns.includes(first.toLowerCase()) || column.test(first) ||
+      (!anchor.test(text) && cells.some(c => c.matches('th,[role=columnheader]'))) ||
+      (cells.length > 1 && (record.test(text) || /^\d+(?:-\d+)?$/.test(first))));
+  };
+  const precedes = (a, b) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+  const boundary = [...host.querySelectorAll(rowSelector)].find(isDetail);
+  if ((row && isDetail(row)) || (boundary && (boundary.contains(el) || precedes(boundary, el))))
+    return { ignored: true };
+  // Preserve innerText for whole branches before the boundary without
+  // changing the viewer DOM. A table's rows retain their cell separators.
+  function before(node) {
+    if (!node.contains(boundary)) return read(node);
+    if (node.matches(tableSelector)) return [...node.querySelectorAll(rowSelector)]
+      .filter(r => r.closest(tableSelector) === node && precedes(r, boundary))
+      .map(read).join('\n');
+    const parts = [];
+    for (const child of node.childNodes) {
+      if (child === boundary) break;
+      if (child.nodeType === Node.TEXT_NODE) parts.push(child.textContent);
+      else if (child.nodeType === Node.ELEMENT_NODE && child.getClientRects().length) parts.push(before(child));
+      if (child.contains(boundary)) break;
+    }
+    return parts.join('\n');
+  }
+  return { own, parent, scope: limit(boundary ? before(host) : read(host)) };
+}
+
+// Read the opened report iframe. Return the verdict and masked diagnostic.
 export async function readCatalogHeader(content, spec, v, { emptyText = 'No Data Found for Selected Parameters', timeout = 30000 } = {}) {
-  const all = content.getByText(new RegExp(spec.heading, 'i'));
+  const heading = viewerHeading(spec), useParent = viewerParent(spec);
+  const found = content.getByText(new RegExp(heading, 'i'));
+  const all = typeof found.filter === 'function' ? found.filter({ visible: true }) : found;
   await all.first().waitFor({ state: 'visible', timeout });
   const count = await all.count(), matches = [];
+  const dom = { useParent, columns: [...columnLabels(spec)], columnPattern: viewerColumn.source, recordPattern: viewerRecord.source,
+    continuationPattern: viewerContinuation.source, heading, maxText: MAX_TEXT };
   for (let i = 0; i < Math.min(count, MAX_MATCHES); i++) {
     const el = all.nth(i);
-    const own = await el.innerText({ timeout: 5000 });
-    const parent = spec.header_parent ? await el.locator('..').innerText({ timeout: 5000 }) : null;
-    matches.push({ own, parent });
+    if (typeof el.evaluate === 'function') {
+      const candidate = await el.evaluate(viewerDomHeader, dom, { timeout: 5000 });
+      if (!candidate.ignored) matches.push(candidate);
+    } else {
+      const own = await el.innerText({ timeout: 5000 });
+      const parent = useParent ? await el.locator('..').innerText({ timeout: 5000 }) : null;
+      matches.push({ own, parent, scope: parent ?? own });
+    }
   }
-  const texts = [...new Set(matches.map(m => m.parent === null || m.parent === undefined ? String(m.own).slice(0, MAX_TEXT) : headerPart(m.parent, spec)))], text = texts.join('\n');
+  const text = [...new Set(matches.map(m => m.scope))].join('\n');
   const empty = await content.getByText(emptyText, { exact: true }).count() > 0;
   const checks = headerChecks(text, v, spec);
-  return { ok: checks.ok, empty, text, characters: text.length, diagnostic: checks.ok ? null : headerDiagnostic({ spec, count, matches, empty, checks: { start_date: checks.start_date, end_date: checks.end_date, basis: checks.basis } }) };
+  const ok = count <= MAX_MATCHES && checks.ok;
+  return { ok, empty, text, characters: text.length, diagnostic: ok ? null : headerDiagnostic({ spec, count, matches, empty, checks: { start_date: checks.start_date, end_date: checks.end_date, basis: checks.basis } }) };
 }
 
 // The value of a form control left at its PCNX default (spec.default_controls), as form vocabulary or withheld. Read before Process.

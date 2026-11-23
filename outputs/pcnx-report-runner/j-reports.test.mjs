@@ -65,14 +65,21 @@ test('header checks: exact dates (standalone M/D/YYYY), labelled basis, both bas
   assert.equal(headerChecks('Start Date: 1/1/2026', dv, drafts).ok, false);
   assert.deepEqual(headerChecks('Enter Start Date: 01/01/2026 Enter End Date: 11/10/2026', dv, drafts), { ok: true, start_date: true, end_date: true, basis: null });
   const dates = 'Enter Start Date: 01/01/2026\nEnter End Date: 11/10/2026';
-  for (const footer of [' Printed: 11/23/2026', '\nRun Date: 11/23/2026', '\nSynthetic row\t03/14/1961']) {
+  for (const footer of [' Printed: 11/23/2026', '\nPrint Date: 11/23/2026', '\nGenerated: 11/23/2026 09:15',
+    '\nRun Date/Time: 11/23/2026 9:15 AM', '\n11/23/2026 9:15 AM',
+    '\nSynthetic row\t03/14/1961', '\nZyxwvut, Qorbal (0045127)\n03/14/1961']) {
     assert.equal(headerChecks(dates + footer, dv, drafts).ok, true, footer);
   }
   assert.equal(headerChecks(dates + '\nand 01/01/2025 - 11/10/2025', dv, drafts).ok, false);
   for(const extra of [' Printed: 11/23/2026 and 01/01/2025 - 11/10/2025',
-    '\nSynthetic row\t03/14/1961\nand 01/01/2025 - 11/10/2025','\nPlus\t12/01/2026 - 12/31/2026']){
+    '\nPrinted: and 01/01/2025 - 11/10/2025', '\nReport Date: 02/31/2026', '\n11/23/2026', '\n12:00 PM',
+    '\nSynthetic row\t03/14/1961\nand 01/01/2025 - 11/10/2025', '\nSynthetic row\t03/14/1961\n, 12/31/2026',
+    '\nClient Name\nUnknown caption\tthrough 12/31/2026', '\nPlus\t12/01/2026 - 12/31/2026']){
     assert.equal(headerChecks(dates + extra,dv,drafts).ok,false,extra);
   }
+  assert.equal(headerChecks('Enter Start Date: 01/01/2026\nZyxwvut, Qorbal (0045127)\nEnd Date: 11/10/2026', dv, drafts).ok, false);
+  assert.equal(headerChecks(dates.replace('11/10/2026', '11/10/2026 11:59:59 PM'), dv, drafts).ok, true);
+  assert.equal(headerChecks(dates.replace('11/10/2026', '11/10/2026 12:00 PM'), dv, drafts).ok, false);
   // headerMatches for every other report is unchanged.
   assert.equal(headerMatches('Date Range: 1/1/2026 - 1/31/2026', { report: 'progress-note-status', start_date: '2026-01-01', end_date: '2026-01-31' }), true);
   assert.equal(headerMatches('Date Range: 1/1/2026', { report: 'progress-note-status', start_date: '2026-01-01', end_date: '2026-01-31' }), false);
@@ -98,8 +105,11 @@ test('diagnostic: built from hostile header texts it carries only templates, sha
 });
 
 async function browserPage(t, html) {
-  const browser = await chromium.launch({ channel: 'chrome', headless: true }); t.after(() => browser.close());
-  const page = await (await browser.newContext()).newPage(); await page.setContent(html); return page;
+  const ctx = await (await fixtureBrowser()).newContext();
+  t.after(() => ctx.close());
+  const page = await ctx.newPage();
+  await page.setContent(html);
+  return page;
 }
 // Invented report viewer layouts: the basis and the dates in different header lines, then a body with invented rows.
 const body = '<table><tr><td>PATID</td><td>Last Name</td><td>Next Review Date</td></tr><tr><td>0045127</td><td>Zyxwvut</td><td>10/15/2026</td></tr></table>';
@@ -125,6 +135,49 @@ test('browser: split header lines pass only when combined; .first()-only text wo
   const doc = await browserPage(t, '<div><div>Enter Start Date: 01/01/2026</div><div>Enter End Date: 11/10/2026</div></div>' + body);
   assert.equal((await readCatalogHeader(doc, drafts, dv, { timeout: 2000 })).ok, true);
   assert.equal((await readCatalogHeader(doc, drafts, { ...dv, start_date: '2026-01-02' }, { timeout: 2000 })).ok, false);
+
+  // Both label/value rows and the column/detail rows can share one table.
+  const draftRows = '<tr><td>Enter Start Date:</td><td>01/01/2026</td></tr><tr><td>Enter End Date:</td><td>11/10/2026</td></tr>';
+  const detailRows = '<tr><th>Unknown heading A</th><th>Unknown heading B</th></tr>' +
+    '<tr><td>Fictional detail</td><td>End Date: 11/09/2026</td></tr>';
+  const draftTable = async rows => {
+    await doc.setContent('<table>' + rows + detailRows + '</table>');
+    return (await readCatalogHeader(doc, drafts, dv, { timeout: 2000 })).ok;
+  };
+  assert.equal(await draftTable(draftRows), true);
+  assert.equal(await draftTable(draftRows.replace('11/10/2026', '')), false);
+  assert.equal(await draftTable(draftRows + '<tr><td>Additional</td><td>01/01/2025 – 02/01/2025</td></tr>'), false);
+
+  // The same viewer entry point handles the complete catalog, including the
+  // legacy parameter lines and every selectable date basis.
+  const us = '10/01/2026 - 10/02/2026';
+  const titles = {
+    'census': 'Provider Site Admission Dates: ',
+    'county-aid-code': 'Parameters Selected: PATID: N/A, Provider: Fictional, From: ',
+    'discharge-reason': 'Parameters Selected: PATID, ',
+    'financial-eligibility-change': 'Changes for ',
+  };
+  const diagnosticBasis = { 'diagnosis-date': 'Diagnosis Date', 'diagnosis-entry': 'Submission Date' };
+  for (const spec of reports) {
+    for (const basis of Object.keys(spec.date_bases ?? { '': '' })) {
+      const filters = validate({ ...pv, report: spec.id, end_date: '2026-10-02', date_basis: basis || undefined, format: spec.history ? 'xlsx' : 'csv' });
+      const choice = diagnosticBasis[basis] ?? spec.date_bases?.[basis];
+      const label = spec.id === 'diagnosis-history' ? 'Parameters Selected: ' + choice + ', ' :
+        spec.id === 'authorization-status' ? 'Date Selector: ' + choice + ', Date Range: ' :
+        spec.id === 'problem-list-reminder' ? 'Report Type: ' + choice + '<br>Date Range: ' : (titles[spec.id] ?? 'Date Range: ');
+      for (const [suffix, ok] of [
+        [' Print Date: 11/23/2026', true],
+        ['<br>Printed: and 01/01/2025 - 02/01/2025', false],
+        ['<br>Printed: 11/23/2026<br>and 01/01/2025 - 02/01/2025', false]
+      ]) {
+        await doc.setContent('<header><div>' + label + us + suffix + '</div></header>' + body);
+        assert.equal((await readCatalogHeader(doc, spec, filters, { timeout: 2000 })).ok, ok, spec.id + ' ' + basis + ' ' + suffix);
+      }
+    }
+  }
+  const notes = reportById('progress-note-status'), nv = { ...dv, report: notes.id, start_date: '2026-10-01', end_date: '2026-10-02' };
+  await doc.setContent('<div><span>Date Range: ' + us + '</span> <span>through 12/31/2026</span></div>' + body);
+  assert.equal((await readCatalogHeader(doc, notes, nv, { timeout: 2000 })).ok, false);
 });
 
 test('browser: Document Status left at its default is recorded as form vocabulary, or withheld / not found', async t => {
@@ -205,6 +258,9 @@ const draftWorkbook = zipWorkbook(referencedStyleParts, {compressed:true});
 const missingCellStyleWorkbook = zipWorkbook(missingCellStyleParts, {compressed:true});
 const damagedStylesWorkbook = zipWorkbook(brokenStylesParts, {compressed:true});
 let syntheticBrowser;
+const fixtureBrowser = () => syntheticBrowser ??= chromium.launch({
+  channel: 'chrome', headless: true, args: ['--proxy-server=http://127.0.0.1:9', '--host-resolver-rules=MAP * ~NOTFOUND']
+});
 after(async()=>{if(syntheticBrowser)await (await syntheticBrowser).close();});
 async function runFixture(t, heading, {popupUrl=`${vo}/AvatarNX-ReportViewer/View.aspx?synthetic`, onPage, xlsx=false,
   extraSelector='', onDownload, okScript, replaceWidth=false, guide=false, issuing='', returnExtra='', disabledOk=false, configure='', groupReset=false, bookBytes}={}) {
@@ -227,7 +283,7 @@ async function runFixture(t, heading, {popupUrl=`${vo}/AvatarNX-ReportViewer/Vie
   const action=okScript??(xlsx?"location.href='/download?width='+encodeURIComponent(Widths.value)":"location.href='/download'");
   const controls = `<button onclick="document.querySelector('#options').hidden=false">Export</button><iframe id="report_iframe" src="/heading"></iframe><div id="options" hidden><select id="FormatOptions"><option>${xlsx?'Microsoft Excel Record (XLSX)':'Separated Values (CSV)'}</option></select>${settings}${extraSelector}<button id="ok" ${disabledOk?'disabled':''} onclick="window.okClicks=(window.okClicks||0)+1;${action}">Ok</button></div><div id="warning" role="alertdialog" hidden>Verification required</div>`;
   const csv = `"${s.form}"\r\n"Enter Start Date: 1/1/2026","Enter End Date: 11/10/2026"\r\n"Patient Name (ID)","Episode","Form","Program","Form Status","Note Date"\r\n"Fictional,Ana (00123)","1","Progress Note","DIVI 1200 Walnut Ave","Draft","10/2/2026"\r\n`;
-  const browser=await (syntheticBrowser??=chromium.launch({channel:'chrome',headless:true,args:['--proxy-server=http://127.0.0.1:9','--host-resolver-rules=MAP * ~NOTFOUND']}));
+  const browser=await fixtureBrowser();
   const ctx=await browser.newContext({acceptDownloads:true}),dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-j-'));
   t.after(async()=>{await ctx.close();await rm(dir,{recursive:true,force:true});});
   await ctx.route('**/*', async route => { const u = new URL(route.request().url());
@@ -245,7 +301,7 @@ async function runFixture(t, heading, {popupUrl=`${vo}/AvatarNX-ReportViewer/Vie
 }
 const bodyRows = '<table><tr><td>Zyxwvut, Qorbal (0045127)</td><td>03/14/1961</td></tr></table>';
 test('run: Documents in Draft exports on the live form shape, records the Document Status default, and a header mismatch carries the masked diagnostic', async t => {
-  const r = await runFixture(t, '<div><div>Enter Start Date: 01/01/2026</div><div>Enter End Date: 11/10/2026</div></div>' + bodyRows);
+  const r = await runFixture(t, '<div><div>Enter Start Date: 01/01/2026</div><div>Enter End Date: 11/10/2026 Print Date: 11/23/2026</div>' + bodyRows + '</div>');
   const result = await r.run(dv, 'j-ok', () => {});
   assert.equal(result.records, 1);
   assert.deepEqual(result.form_defaults, { document_status: { state: 'read', kind: 'dropdown', label: 'All' } });
@@ -260,6 +316,12 @@ test('run: Documents in Draft exports on the live form shape, records the Docume
   for (const x of ['Zyxwvut', '0045127', '1961']) assert.equal(json.includes(x), false);
   assert.ok(h.elements.some(e => e.parent?.lines.includes('Enter Start Date: 99/99/9999')), json);
   assert.ok(h.elements.some(e => e.parent?.lines.includes('AA of 99/99/9999')), json);
+
+  const malformed = await runFixture(t, '<div><div>Enter Start Date: 01/01/2026</div><div>Enter End Date: 11/10/2026</div>' +
+    '<div>Printed: and 01/01/2025 - 02/01/2025</div>' + bodyRows + '</div>',
+    { onDownload: () => assert.fail('a contradictory viewer heading reached download') });
+  await assert.rejects(malformed.run(dv, 'j-extra-interval', () => {}), { code: 'REPORT_MISMATCH' });
+  assert.deepEqual(await readdir(malformed.dir), []);
 });
 // F: "+" is allowed in titles (typed with fill() and matched as exact text only, never in a selector or regex); brackets are not.
 test('title rule: + accepted for discovery and the override, brackets and other punctuation still refused', () => {
