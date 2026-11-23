@@ -120,10 +120,25 @@ function dateParameterMatches(label, value, spec, v, complete = true) {
 
 // Only a date attached to a parameter label can contradict the requested window.
 // The CSV's detail dates can legitimately extend beyond it (for example Census).
+function viewerDateValue(text) {
+  // The viewer exposes innerText for an entire header container, sometimes including
+  // a detail table. Keep wrapped dates and range continuations in the same field.
+  const valueLines = [];
+  for (const raw of text.trim().split(/\r\n|[\r\n]/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (valueLines.length && line.includes('\t') && !dateContinuation(line)) break;
+    const footer = /(?:^|\s)(?:printed(?:\s+(?:on|date))?|run\s+date)\s*:/i.exec(line);
+    valueLines.push(footer ? line.slice(0, footer.index) : line);
+    if (footer) break;
+  }
+  return valueLines.join(' ').trim();
+}
+
 export function catalogDateParameters(text, spec, v) {
   const parameters = [...text.matchAll(dateParameter)];
   for (const [i, label] of parameters.entries()) {
-    const value = text.slice(label.index + label[0].length, parameters[i + 1]?.index).trim();
+    const value = viewerDateValue(text.slice(label.index + label[0].length, parameters[i + 1]?.index));
     if (!value && isRange(label[1]) && parameters[i + 1]) continue;
     if (!dateParameterMatches(label[1], value, spec, v, false)) return false;
   }
