@@ -160,3 +160,33 @@ c.save()`,file],opts);
  assert.deepEqual(primary.map(p=>p.coverage),expected);
  assert.deepEqual((await read(file,'--inspect')).map(p=>p.coverage),expected);
 });
+
+test('both PDF backends prove detached rules and use the stroke width at paint time',async t=>{
+ const dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-pdf-margins-'));
+ t.after(()=>clean(dir));
+ const file=path.join(dir,'synthetic.pdf');
+ await run(py,['-c',`import sys
+from reportlab.pdfgen.canvas import Canvas
+c=Canvas(sys.argv[1])
+def body(font='Helvetica'):
+ c.setFont(font,10)
+ c.drawString(54,720,'SYNTHETIC REPORT')
+ c.drawString(54,702,'Date of Service: 07/08/2026')
+def stroke(commands):
+ c._code.append(commands)
+ c.showPage()
+body('Times-Roman'); stroke('54 712 m 550 712 l .5 w S')
+body(); stroke('54 712 m 550 712 l 2 w S')
+body(); stroke('54 708 m 550 708 l 2 w S')
+body(); stroke('40 680 m 40 740 l .5 w S')
+body(); stroke('40 680 m 40 740 l .5 w S 35 680 m 35 740 l S')
+body(); stroke('40 690 m 40 707 l .5 w S')
+body(); stroke('54 60 m 550 60 l .5 w S')
+body(); stroke('54 450 m 550 450 l .5 w S')
+body(); stroke('40 680 510 60 re .5 w h S')
+c.save()`,file],opts);
+ const expected=['text','text','uninspectable','text','uninspectable','uninspectable','text','uninspectable','text'];
+ const primary=JSON.parse((await run(pdfPython(),[script,file,'--inspect'],opts)).stdout.trim().slice('PCNX_PDF_JSON='.length));
+ assert.deepEqual(primary.map(p=>p.coverage),expected);
+ assert.deepEqual((await read(file,'--inspect')).map(p=>p.coverage),expected);
+});

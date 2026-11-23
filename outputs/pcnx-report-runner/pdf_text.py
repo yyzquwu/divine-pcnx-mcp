@@ -60,6 +60,7 @@ def grid_lines(marks, rows):
    neighbors = {j for j in pending if touches(lines[i],lines[j])}
    component.extend(neighbors)
    pending.difference_update(neighbors)
+  if len(component) == 1: continue  # A detached stroke needs separate margin proof.
   actual = {lines[i] for i in component}
   xs = sorted({x for x,_,r,_ in actual if x == r})
   ys = sorted({y for _,y,_,t in actual if y == t})
@@ -75,6 +76,16 @@ def grid_lines(marks, rows):
   if len(occupied) != (len(xs)-1)*(len(ys)-1): return None
   accepted.update(component)
  return accepted
+
+
+def margin_rule(kind, rect, body, bounds):
+ x,y,r,t = rect
+ left,bottom,right,top = body
+ if kind == 'vertical':
+  return y <= bottom and t >= top and (0 < left-x <= 36 or 0 < x-right <= 36)
+ if kind == 'line':
+  return y < bottom and y-bounds[1] <= min(72,(bounds[3]-bounds[1])/6) and x <= left+6 and r >= right
+ return False
 
 
 def decorations(raw, bounds, fonts):
@@ -127,7 +138,10 @@ def decorations(raw, bounds, fonts):
    descent = .31
    if plain:
     descent = .035 if re.fullmatch(rb'[A-PR-Z ]+',s) else .17 if re.fullmatch(rb'[A-PR-Za-fh-ik-or-xz0-9 .,:!]+',s) else .28
-   side, rise = (.12,.93) if plain else (.24,1.05)
+   side = .12 if plain else .24
+   # The supported core fonts' printable ASCII ink fits within 0.85 em
+   # above baseline. Accented WinAnsi glyphs retain the wider envelope.
+   rise = .85 if s.isascii() else 1.05
    # Allow for renderer rounding through the bounded translation stack.
    pad = .02 if shifts else 0
    box = (x-side*size-pad, y-descent*size-pad, x+advance+side*size+pad, y+rise*size+pad)
@@ -139,7 +153,8 @@ def decorations(raw, bounds, fonts):
    if op.isupper(): stroke = min(a)
    elif min(a) == max(a): fill = a[0]
    else: return False
-  elif op == b'w' and not bt and not path and n == 1 and nums and 0 < a[0] <= 2: width = a[0]
+  # Line width is graphics state at stroke time, including after m/l/re.
+  elif op == b'w' and not bt and n == 1 and nums and 0 < a[0] <= 2: width = a[0]
   elif op in (b'J', b'j') and not bt and not path and a in ([0],[1]): pass
   elif op == b'n' and not bt and not n and not path: pass
   elif op in (b'm', b're') and not bt and not path and nums and n == (2 if op == b'm' else 4): path = [a]
@@ -169,6 +184,9 @@ def decorations(raw, bounds, fonts):
 
  grid = grid_lines(marks,rows)
  if grid is None: return False
+ boxes = [box for _,_,_,box in rows]
+ body = tuple(f(b[i] for b in boxes) for i,f in enumerate((min,min,max,max)))
+ multiple_rows = len({base for _,_,base,_ in rows}) > 1
  used, occupied = set(), []
  for seq, kind, rect, half in marks:
   x,y,r,t = rect
@@ -189,11 +207,14 @@ def decorations(raw, bounds, fonts):
    if kind == 'line':
     anchors = [order for order,left,base,box in rows if x <= left+6 and box[2] <= r+6 and abs(y-base) <= 28]
     solid = (x-half,y-3,r+half,y+3)
+   elif kind == 'vertical':
+    anchors, solid = [], strips[0]
    else:
     anchors = [order for order,_,_,box in rows if contains(rect, box)]
     solid = rect
-  if not anchors or any(touches(solid, prior) for group,prior in occupied if group == kind): return False
-  anchor = min(anchors, key=lambda a: abs(a-seq))
+  if not anchors and not (multiple_rows and margin_rule(kind,rect,body,bounds)): return False
+  if any(touches(solid, prior) for group,prior in occupied if group == kind): return False
+  anchor = min(anchors, key=lambda a: abs(a-seq)) if anchors else None
   if (kind, anchor) in used: return False
   used.add((kind, anchor)); occupied.append((kind, solid))
  return True
