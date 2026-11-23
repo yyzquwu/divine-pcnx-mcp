@@ -9,6 +9,7 @@ import {catalogBrowser} from './catalog-browser.fixture.mjs';
 import {origin,provider,Runner} from './report.mjs';
 import {viewerOrigin} from './report-viewer-proof.mjs';
 import {createServer} from './server.mjs';
+import {readDocuments} from './document-store.mjs';
 import {inspectPrintout,maxPrintoutBytes} from './printout-io.mjs';
 import {verifyPrintout} from './document-printout.mjs';
 import {validateDocuments} from './documents.mjs';
@@ -238,7 +239,7 @@ test('public saved printout reads recheck digest-bound page coverage before and 
  const read=async(id,offset=0)=>{
   const response=await fetch(app.base+'/api/patient/documents/read',{method:'POST',
    headers:{'X-PCNX-Token':app.token,'Content-Type':'application/json'},body:JSON.stringify({snapshot_id:id,expected_action:'printout',offset,limit:1})});
-  return [response.status,await response.json()];
+  return [response.status,await response.json(),response.headers.get('Retry-After')];
  };
  browser=await catalogBrowser();
  const render=await browser.newPage(),pdfs={};
@@ -277,6 +278,22 @@ test('public saved printout reads recheck digest-bound page coverage before and 
   app.store.save({id,state:'complete',filters:validateDocuments(filters),result:{action:'printout',source_file:file,sha256:hash(evidence),identity,pdf:meta}});
  }
  for(let start=0;start<3;start++){
+  if(start===0){
+   const cold=await Promise.all(Array.from({length:12},()=>read(ids.text,1)));
+   assert.ok(cold.some(([status])=>status===503));
+   for(const [status,result,retry] of cold){
+    if(status===200)assert.equal(result.rows[0].page,2);
+    else assert.deepEqual([status,result.code,result.retry_after_seconds,retry],[503,'PDF_VALIDATION_UNAVAILABLE',2,'2']);
+   }
+   const args={snapshot_id:ids.text,expected_action:'printout',limit:1,offset:1};
+   const pending=Array.from({length:8},()=>readDocuments(app.store,privateDir,args));
+   await assert.rejects(readDocuments(app.store,privateDir,args),e=>
+    e.status===503&&e.code==='PDF_VALIDATION_UNAVAILABLE'&&e.retry_after_seconds===2);
+   const pages=await Promise.all(pending);
+   assert.ok(pages.every(p=>p.rows.length===1&&p.rows[0].page===2&&p.source.document_identity_verified===true));
+   const burst=await Promise.all(Array.from({length:8},()=>read(ids.text,1)));
+   assert.ok(burst.every(([status,result])=>status===200&&result.rows[0].page===2));
+  }
   for(const [kind,id] of Object.entries(ids)){
    const [status,res]=await read(id,1);
    if(kind==='text'||kind==='blank'){

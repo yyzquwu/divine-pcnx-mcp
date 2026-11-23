@@ -903,7 +903,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
       throw new ReportError('NOT_FOUND', 'Endpoint not found.', 404);
     } catch (e) {
       if(res.destroyed)return;
-      if(!res.headersSent && e.code==='CATALOG_VALIDATION_BUSY' && Number.isSafeInteger(e.retry_after_seconds)){
+      if(!res.headersSent && e.status===503 && Number.isSafeInteger(e.retry_after_seconds) && e.retry_after_seconds>0){
         res.setHeader('Retry-After',String(e.retry_after_seconds));
       }
       if (!res.headersSent) send(e.status || 500, { code: e.code || 'INTERNAL_ERROR', message: e instanceof ReportError ? e.message : 'The local runner could not finish this action. Check that Chrome is installed and restart the app.',...(e?.auto_reconnect_refusal?{auto_reconnect:reconnect.snapshot(),...(e.next_allowed_at?{next_allowed_at:e.next_allowed_at}:{})}:{}),...(e.session_reuse_auto_reconnect?{auto_reconnect:e.session_reuse_auto_reconnect}:{}),...(e.code==='BILLING_HOME_REVIEW_REQUIRED'&&e instanceof ReportError?{next_step:e.message}:{}),...(Number.isSafeInteger(e.retry_after_seconds)?{retry_after_seconds:e.retry_after_seconds}:{}),...(e.code==='BILLING_CAPTURE_REFUSED'&&Array.isArray(e.refused)?{refused:e.refused}:{}),...(acceptedId?{id:acceptedId,status_url:`/api/jobs/${acceptedId}`}:{}) });
