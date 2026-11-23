@@ -282,6 +282,8 @@ test('typed measurements, group numbers and timed activities stay distinct from 
  const body='The fictional note continued.';
  const check=(...rows)=>verifyPrintout([{text:first},{text:[...rows,body].join('\n')}],v,identity).identity_ok;
  for(const row of ['Heart Rate: 72','Oxygen Saturation: 98','Pain Level: 7','Session Duration: 60',
+  'Respiratory Rate: 16','Respiratory Rate 16','Respiratory Rate: 16 breaths per minute',
+  'Depression Score: 6','Fall Risk: 4','Recovery Capital: 32','Craving Score: 3','Fall Risk Score: 0',
   'Matrix Group #4','Seeking Safety #12','Step Study / 4','0930 Client arrived at group','0800 Vitals taken',
   '0900 Morning Group','[2026] Annual Review','Counselor ID: 44','Medication Chart 12','Divine Healthcare Services 8900',
   'Bellflower CA 90706','Payer Member ID: 12345678']){
@@ -290,7 +292,9 @@ test('typed measurements, group numbers and timed activities stay distinct from 
  }
  for(const row of ['Beta Other 999','Jane Example 12345','999 OTHER, BETA','BRAVO J EXAMPLE 999',
   'BRAVO EXAMPLE No. 999','EXAMPLE, BRAVO <000999>','BRAVO EXAMPLE (000999) Staff: Synthetic Staff',
-  'BRAVO EXAMPLE (000999) Residential','Member ID: 12345678','Patient: Heart Rate 72'])assert.equal(check(body,row),false,row);
+  'BRAVO EXAMPLE (000999) Residential','Member ID: 12345678','Patient: Heart Rate 72','Patient: Respiratory Rate 16',
+  'Respiratory Rate: 000999','Depression Score (6)','Craving Score #3',
+  'Respiratory Rate: 16 PATID: 000999'])assert.equal(check(body,row),false,row);
 });
 test('continuation headings verify the chart tuple beside independent episode fields',()=>{
  const first=[v.form.toUpperCase(),params,'Provider: '+provider,'Patient Name (PATID): '+patient,
@@ -298,14 +302,16 @@ test('continuation headings verify the chart tuple beside independent episode fi
  const check=(...rows)=>verifyPrintout([{text:first},{text:['Clinical Documentation - continued',...rows,
   'The fictional note continued.'].join('\n')}],v,identity).identity_ok;
  for(const suffix of [' Episode Number: 2',' (Episode No. 2) Page 2 of 2',' Episode #2',' Episode ID: 2',' Episode Number: (2)',
-  ' Episode Number: 2 DOB: 01/02/1988','\nEpisode Number: 2']){
+  ' Episode Number: 2 DOB: 01/02/1988','\nEpisode Number: 2',' - Episode Number: 2',' — Episode Number: 2',
+  ' / Episode Number: 2',' | Episode Number: 2',', Episode Number: 2','/Episode Number: 2',': (Episode 2)']){
   assert.equal(check(patient+suffix),true,suffix);
   assert.equal(check('BRAVO EXAMPLE (000999)'+suffix),false,suffix);
   assert.equal(check('ALPHA EXAMPLE (000999)'+suffix),false,suffix);
   assert.equal(check('BRAVO EXAMPLE (000123)'+suffix),false,suffix);
  }
  for(const suffix of [' Episode Number: 2 or 3',' Episode: 2 or 3',' Episode Number: 2 BRAVO EXAMPLE (000999)',
-  ' Section Reference: 7',' Episode Number: 2 Patient ID: 999'])assert.equal(check(patient+suffix),false,suffix);
+  ' Section Reference: 7',' Episode Number: 2 Patient ID: 999',' — Episode Number:',' / Episode 2 or 3',
+  ' - Episode Number: 2 Patient ID: 999'])assert.equal(check(patient+suffix),false,suffix);
  assert.equal(check('ALPHA EXAMPLE 000123 Episode Number: 2'),true);
  assert.equal(check('BRAVO EXAMPLE 000999 Episode Number: 2'),false);
  assert.equal(check('Episode Number: 2','Program: BRAVO EXAMPLE (000999)',

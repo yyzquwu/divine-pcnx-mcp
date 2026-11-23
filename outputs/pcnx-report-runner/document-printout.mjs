@@ -94,8 +94,11 @@ const staffTitle=/^(?:Dr\.|Counselor|Signed by)\s+/i;
 const episodeLabel=String.raw`Episode\s+(?:Number|No\.?|ID)`;
 const episodeField=new RegExp(String.raw`^\(?(?:${episodeLabel}(?=$|[\s:.=#])|Episode\s*[:=#])`,'i');
 const episodeValue=String.raw`(?:${episodeLabel}|Episode)(?:\s*[:=#]\s*|\s+)(?:\d+|\(\s*\d+\s*\)|\[\s*\d+\s*\])`;
-const episodeMetadata=new RegExp(String.raw`^(?:${episodeValue}|\(${episodeValue}\)|(?:${episodeLabel}|Episode)\s*[:=#])$`,'i');
-const headingAnnotation=new RegExp(String.raw`^(?:${pageNumberToken}|\(${episodeValue}\)|${episodeValue}|(?:[-–—]\s*)?(?:(?:Progress|Group|Individual) Note|Medication Review)(?:\s+Printout)?|Outpatient|Residential|Intake|Treatment Plan|(?:Group|Individual) Session|continued|cont\.?|(?:Female|Male)(?:\s+\d{1,3})?|\d{1,3}\s+yrs\.?|(?:Admit(?:ted| Date)?|Admission Date|Printed)\s*[:=]\s*${date}(?:\s+${time})?|\*)(?=$|[\s.,;|])`,'i');
+const episodeToken=String.raw`(?:\(${episodeValue}\)|${episodeValue})`;
+const annotationEnd=String.raw`(?=$|[\s.,;|])`;
+const episodeAnnotation=new RegExp(`^${episodeToken}${annotationEnd}`,'i');
+const episodeMetadata=new RegExp(String.raw`^(?:${episodeToken}|(?:${episodeLabel}|Episode)\s*[:=#])$`,'i');
+const headingAnnotation=new RegExp(String.raw`^(?:${pageNumberToken}|${episodeToken}|(?:[-–—]\s*)?(?:(?:Progress|Group|Individual) Note|Medication Review)(?:\s+Printout)?|Outpatient|Residential|Intake|Treatment Plan|(?:Group|Individual) Session|continued|cont\.?|(?:Female|Male)(?:\s+\d{1,3})?|\d{1,3}\s+yrs\.?|(?:Admit(?:ted| Date)?|Admission Date|Printed)\s*[:=]\s*${date}(?:\s+${time})?|\*)${annotationEnd}`,'i');
 const structuredHeadingTail=/^\p{Lu}[\p{L}\p{M} .\/-]{0,42}\s*[:=]/u;
 const headingLead=new RegExp(String.raw`^(?:(?:Name|Re|Chart|Patient)\s*[:=]\s*|${pageNumberToken}\s+)`,'i');
 const subjectLead=/^(?:Name|Chart|Patient)\s*[:=]/i;
@@ -110,6 +113,7 @@ const hhmm=/^(?:[01]\d|2[0-3])[0-5]\d$/;
 const timedAction=/\b(?:arrived|given|collected|checked in|next session|starts?|left group|dosed|administered)\b/i;
 const scheduledActivity=/^(?:(?:Morning|Afternoon|Evening) Group|Vitals (?:taken|checked|recorded))$/i;
 const numericMeasurement=/^(?:(?:Heart|Pulse) Rate|Oxygen Saturation|Blood (?:Glucose|Sugar)|Temperature|Weight|(?:Pain|Risk|ASAM) Level|Craving Scale|Mood Rating|Urine Result|Breathalyzer (?:Reading|Result))$/i;
+const observationLabel=/^(?:Respiratory Rate|Fall Risk|Recovery Capital|(?:Depression|Craving|Fall Risk|Recovery Capital) Score)$/i;
 const numericDetail=/^(?:(?:Session Duration|(?:Documentation|Face to Face|Travel|Start|End) Time)|(?:Diagnosis|Service|Procedure) Code|(?:Group Size|Number of Participants|Sessions Attended|Total Sessions|Billing Units|Step Number|Step Work)|(?:Days Sober|Sober Days|Clean Days|Clean Date|Last Drink|Monthly Income)|(?:at (?:least|most)|no (?:more|less) than))$/i;
 const numberedGroup=/^(?:[\p{L} -]+ Group|Relapse Prevention|Seeking Safety|Anger Management|Treatment Plan Goal|Step Study)$/iu;
 const numberedField=/^(?:(?:[\p{L} -]+ )?Dose|Blood Pressure|CPT(?: Code)?|Sober Date|Date of Last Use|Session Length|Time (?:In|Out)|(?:Group )?Room|(?:Bed|Unit|Case|Authorization|License|Session) Number|(?:Postal|Zip|Site) Code|Highway|(?:[\p{L} -]+ )?(?:Fax|Extension)|Tel|Medi-Cal CIN|Total Score|Form Version|Probation Officer(?: [\p{L} -]+)?)$/iu;
@@ -133,6 +137,12 @@ const pageSection=/^Clinical Documentation(?:\s+[-–]\s+continued)?$/i;
 const pageFurniture=line=>line===provider||pageChrome.test(line)||pageNumber.test(line)||pageSection.test(line)||printedAt.test(line);
 const formField=line=>!rescheduledDos.test(line)&&(pageField.test(line)||noteField.test(line)||patientDemographic.test(line)||episodeField.test(line)&&episodeMetadata.test(line)||otherHeaderId.test(line)||patientIdFields(line,true)[0]?.index===0);
 const pageLines=page=>[...page.matchAll(/[^\r\n]+/g)].map(m=>({at:m.index,line:m[0].trim().replace(/[^\S\r\n]+/g,' ')})).filter(l=>l.line);
+function headingTail(value){
+ const tail=value.replace(/^[\s.,;|]+/,'');
+ // Dash, slash and colon can separate a complete chart tuple from an episode.
+ const field=tail.replace(/^[\s:/\p{Pd}−]+/u,'');
+ return episodeField.test(field)||episodeAnnotation.test(field)?field:tail;
+}
 function chartTuple(line,headingPosition=false){
  let candidate=line,explicitSubject=false;
  while(demographicPrefix.test(candidate)||headingLead.test(candidate)){
@@ -152,12 +162,12 @@ function chartTuple(line,headingPosition=false){
   }
   if(!explicitSubject&&reportYear(name,id))return null;
  }
- let tail=rest.replace(/^[\s.,;|]+/,'');
+ let tail=headingTail(rest);
  const annotated=headingAnnotation.test(tail);
  let episode=false;
  while(headingAnnotation.test(tail)){
-  episode||=episodeField.test(tail);
-  tail=tail.replace(headingAnnotation,'').replace(/^[\s.,;|]+/,'');
+  episode||=episodeField.test(tail)||episodeAnnotation.test(tail);
+  tail=headingTail(tail.replace(headingAnnotation,''));
  }
  const unresolvedEpisode=episodeField.test(tail);
  const knownTail=!tail||!unresolvedEpisode&&(formField(tail)||headingField.test(tail)||standaloneDate.test(tail)||wrappedHeadingId.test(tail));
@@ -182,8 +192,9 @@ function patientHeading(line,headingPosition=false){
  if(bare){
   const california=/ CA$/i.test(name)&&/^9[0-6]\d{3}$/.test(id);
   const address=!marker&&(words.length>=3||name.includes(',')||california)&&postalNumber.test(line);
+  const observation=!context&&(!marker||marker===':')&&/^(?:0|[1-9]\d{0,2})$/.test(id)&&observationLabel.test(name);
   const otherNumber=numberedField.test(name)||administrativeNumber.test(name)||numericMeasurement.test(name)||numericDetail.test(name)||
-   reportYear(name,id)||name.toUpperCase()===providerLabel||headingPosition&&officeLocation.test(name)||
+   observation||reportYear(name,id)||name.toUpperCase()===providerLabel||headingPosition&&officeLocation.test(name)||
    (marker==='#'||marker==='/')&&/^[1-9]\d{0,2}$/.test(id)&&numberedGroup.test(name);
   if(!validPatid(id)||!subjectField&&(otherNumber||address)||
     !marker&&!context&&hhmm.test(id)&&!name.includes(',')&&!displayName.test(name)&&timedAction.test(name))return null;
