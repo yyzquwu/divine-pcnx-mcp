@@ -26,11 +26,22 @@ advances = {'Helvetica': helvetica,
  'Times-Roman': (250,333,408,500,500,833,778,180,333,333,500,564,250,333,250,278,500,500,500,500,500,500,500,500,500,500,278,278,564,564,564,444,
                  921,722,667,667,722,611,556,722,722,333,389,722,611,889,722,722,556,722,667,556,611,722,722,944,722,722,611,333,278,333,469,500,
                  333,444,500,444,500,444,333,500,500,278,278,500,278,778,500,500,500,500,333,389,278,500,500,722,500,500,444,480,200,480,541)}
-latin_faces = frozenset(advances)
-advances.update({'Helvetica-Oblique': helvetica, 'Helvetica-BoldOblique': advances['Helvetica-Bold'], 'Courier': (600,)*95,
+courier = (600,)*95
+advances.update({'Helvetica-Oblique': helvetica, 'Helvetica-BoldOblique': advances['Helvetica-Bold'],
+ 'Courier': courier, 'Courier-Bold': courier, 'Courier-Oblique': courier,
  'Times-Bold': (250,333,555,500,500,1000,833,278,333,333,500,570,250,333,250,278,500,500,500,500,500,500,500,500,500,500,333,333,570,570,570,500,
                 930,722,667,722,722,667,611,778,778,389,500,778,667,944,722,778,611,778,722,556,667,722,722,1000,722,722,667,333,278,333,581,500,
-                333,500,556,444,556,444,333,500,556,278,333,556,278,833,556,500,556,556,444,389,333,556,500,722,500,500,444,394,220,394,520)})
+                333,500,556,444,556,444,333,500,556,278,333,556,278,833,556,500,556,556,444,389,333,556,500,722,500,500,444,394,220,394,520),
+ 'Times-Italic': (250,333,420,500,500,833,778,214,333,333,500,675,250,333,250,278,500,500,500,500,500,500,500,500,500,500,333,333,675,675,675,500,
+                  920,611,611,667,722,611,611,722,722,333,444,667,556,833,667,722,611,722,611,500,556,722,611,833,611,556,556,389,278,389,422,500,
+                  333,500,500,444,500,444,278,500,500,278,278,444,278,722,500,500,500,500,389,389,278,500,444,667,444,444,389,400,275,400,541),
+ 'Times-BoldItalic': (250,389,555,500,500,833,778,278,333,333,500,570,250,333,250,278,500,500,500,500,500,500,500,500,500,500,333,333,570,570,570,500,
+                      832,667,667,667,722,667,667,722,778,389,500,667,611,889,722,722,611,722,667,556,611,722,667,889,667,611,611,333,278,333,570,500,
+                      333,500,500,444,500,444,333,500,556,278,278,500,278,778,556,500,500,500,389,389,278,556,444,667,500,444,389,348,220,348,570)})
+# StandardEncoding uses typographic quotes at the two ASCII quote positions.
+standard_advances = {face: w[:7]+(q,)+w[8:64]+(q,)+w[65:] for face,w in advances.items()
+                     if (q := 222 if face in ('Helvetica','Helvetica-Oblique') else
+                         278 if face.startswith('Helvetica') else 333 if face.startswith('Times') else None)}
 font_keys = {'BaseFont', 'Encoding', 'Name', 'Subtype', 'Type'}
 link_keys = {'A', 'Border', 'BS', 'Contents', 'Dest', 'F', 'H', 'M', 'NM', 'P', 'QuadPoints', 'Rect', 'StructParent', 'Subtype', 'Type'}
 link_actions = {'URI': {'S', 'Type', 'URI'}, 'GoTo': {'D', 'S', 'Type'}}
@@ -58,8 +69,8 @@ def literal_byte(match):
 
 
 def grid_lines(marks, rows):
- # Require a closed lattice. One blank body cell is allowed when the header
- # and at least one full body row still anchor the table.
+ # Require a closed lattice. A table with only outer vertical rules needs
+ # text in every row. Wider grids can have one blank cell below the header.
  # A vertical stroke or an incomplete network cannot qualify on its own.
  lines = {i:r for i,k,r,_ in marks if k in ('line','vertical')}
  pending, accepted = set(lines), set()
@@ -75,7 +86,7 @@ def grid_lines(marks, rows):
   actual = {lines[i] for i in component}
   xs = sorted({x for x,_,r,_ in actual if x == r})
   ys = sorted({y for _,y,_,t in actual if y == t})
-  if (len(xs) < 3 or len(ys) < 3 or any(b-a < 12 for axis in (xs,ys) for a,b in zip(axis,axis[1:]))
+  if (len(xs) < 2 or len(ys) < 3 or any(b-a < 12 for axis in (xs,ys) for a,b in zip(axis,axis[1:]))
       or len(component) != len(xs)+len(ys)): return None
   expected = {(x,ys[0],x,ys[-1]) for x in xs} | {(xs[0],y,xs[-1],y) for y in ys}
   cells = (len(xs)-1)*(len(ys)-1)
@@ -85,7 +96,7 @@ def grid_lines(marks, rows):
    col, row = bisect_right(xs,left)-1, bisect_right(ys,base)-1
    if 0 <= col < len(xs)-1 and 0 <= row < len(ys)-1 and contains((xs[col],ys[row],xs[col+1],ys[row+1]),box):
     occupied.add((col,row))
-  if len(occupied) != cells and (len(ys) < 4 or len(occupied) != cells-1 or
+  if len(occupied) != cells and (len(xs) < 3 or len(ys) < 4 or len(occupied) != cells-1 or
                                any((col,len(ys)-2) not in occupied for col in range(len(xs)-1))): return None
   accepted.update(component)
  return accepted
@@ -450,11 +461,13 @@ def decorations(raw, bounds, fonts):
    try: s = bytes.fromhex(value[1:-1].decode()) if value.startswith(b'<') else re.sub(escape, literal_byte, value[1:-1])
    except ValueError: return False
    face, latin = font
-   latin = latin and face in latin_faces
    if not s.strip() or any(not (32 <= c <= 126 or latin and 192 <= c <= 255 and c not in (215,247)) for c in s): return False
    x,y = pos[0]+tx,pos[1]+ty
    widths = advances[face]
-   advance = sum(widths[c-32] if c < 127 else 1200 for c in s)*size/1000
+   if not latin: widths = standard_advances.get(face,widths)
+   # Accented widths are conservatively bounded by 1.2 em, or by Courier's fixed advance.
+   high_width = 600 if widths is courier else 1200
+   advance = sum(widths[c-32] if c < 127 else high_width for c in s)*size/1000
    # The restricted Helvetica sets exclude descending letters. The wider
    # set includes comma (0.149 em below baseline), so needs more clearance.
    plain = face == 'Helvetica' and s.isascii()
@@ -462,9 +475,9 @@ def decorations(raw, bounds, fonts):
    if plain:
     descent = .035 if re.fullmatch(rb'[A-PR-Z ]+',s) else .17 if re.fullmatch(rb'[A-PR-Za-fh-ik-or-xz0-9 .,:!]+',s) else .28
    side = .12 if plain else .24
-   # The supported core fonts' printable ASCII ink fits within 0.85 em
-   # above baseline. Accented WinAnsi glyphs retain the wider envelope.
-   rise = .85 if s.isascii() else 1.05
+   # The tested Helvetica WinAnsi outlines peak below 0.79 em (including
+   # Arial substitution). The other core faces and accents keep wider bounds.
+   rise = .81 if plain and latin else .85 if s.isascii() else 1.05
    # Allow for renderer rounding through the bounded translation stack.
    pad = .02 if shifts else 0
    box = (x-side*size-pad, y-descent*size-pad, x+advance+side*size+pad, y+rise*size+pad)
@@ -497,6 +510,8 @@ def decorations(raw, bounds, fonts):
    else:
     if len(path[0]) != 4: return False
     x,y,w,h = path[0]
+    # Platypus can draw a light background from the top edge down.
+    if op != b'S' and h < 0: y,h = y+h,-h
     if h < 10: return False
     right,top = x+w,y+h
    rect = (x+tx,y+ty,right+tx,top+ty)

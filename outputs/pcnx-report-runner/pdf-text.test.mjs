@@ -143,20 +143,26 @@ c=Canvas(sys.argv[1])
 def grid(variant):
  c.saveState(); c.translate(90,700)
  c.setLineWidth(.5); c.setLineCap(1); c.setLineJoin(1)
+ def shade():
+  c.setFillGray(.9); c.rect(0,40,140,-20,stroke=0,fill=1); c.setFillGray(0)
+ if variant == 'shaded': shade()
  for y in (0,20,40): c.line(0,y,140,y)
  for x in (0,70,140):
-  if variant != 'open' or x != 140: c.line(x,0,x,40)
- for x,y,label in [(7,25,'Program'),(77,25,'Outpatient'),(7,5,'Location'),(77,5,'Office')]:
+  if variant == 'open' and x == 140 or variant in ('ruled','ruled-empty') and x == 70: continue
+  c.line(x,0,x,40)
+ for x,y,label in [(6,25,'Program'),(77,25,'Outpatient'),(6,5,'Location'),(77,5,'Office')]:
   if variant == 'empty' and label == 'Office': continue
+  if variant == 'ruled-empty' and y == 5: continue
   c.drawString(69 if variant == 'overlap' and label == 'Office' else x,y,label)
+ if variant == 'overpaint': shade()
  c.restoreState(); c.showPage()
-for variant in ('complete','open','empty','overlap'): grid(variant)
+for variant in ('complete','open','empty','overlap','ruled','ruled-empty','shaded','overpaint'): grid(variant)
 c.setFont('Helvetica-Bold',12); c.drawString(72,720,'SYNTHETIC TITLE')
 c.setFont('Times-Roman',12); c.drawString(72,704,'Narrative for Jos\\u00e9.')
 c.setLineWidth(2); c.setStrokeColorRGB(0,0,1); c.line(36,690,550,690); c.showPage()
 c.drawString(72,720,'Synthetic narrative.'); c.line(65,689,65,751); c.showPage()
 c.save()`,file],opts);
- const expected=['text','uninspectable','uninspectable','uninspectable','text','uninspectable'];
+ const expected=['text','uninspectable','uninspectable','uninspectable','text','uninspectable','text','uninspectable','text','uninspectable'];
  const primary=JSON.parse((await run(pdfPython(),[script,file,'--inspect'],opts)).stdout.trim().slice('PCNX_PDF_JSON='.length));
  assert.deepEqual(primary.map(p=>p.coverage),expected);
  assert.deepEqual((await read(file,'--inspect')).map(p=>p.coverage),expected);
@@ -213,6 +219,28 @@ for y,pattern in ((712,[3,2]),(706,[3,2]),(712,[3,2,4,2]),(60,[3,2])):
  c.setDash(pattern); c.setLineWidth(.5); c.line(54,y,550,y); c.showPage()
 c.save()`,file],opts);
  const expected=['text','uninspectable','uninspectable','text','uninspectable','uninspectable','uninspectable'];
+ const primary=JSON.parse((await run(pdfPython(),[script,file,'--inspect'],opts)).stdout.trim().slice('PCNX_PDF_JSON='.length));
+ assert.deepEqual(primary.map(p=>p.coverage),expected);
+ assert.deepEqual((await read(file,'--inspect')).map(p=>p.coverage),expected);
+});
+
+test('both PDF backends verify standard-font accents and nearby rules',async t=>{
+ const dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-pdf-standard-font-'));
+ t.after(()=>clean(dir));
+ const file=path.join(dir,'synthetic.pdf');
+ await run(py,['-c',`import sys
+from reportlab.pdfgen.canvas import Canvas
+c=Canvas(sys.argv[1])
+for font in ('Times-Italic','Times-BoldItalic','Times-Bold','Courier','Courier-Bold','Courier-Oblique','Helvetica-Oblique','Helvetica-BoldOblique'):
+ c.setFont(font,10); c.drawString(54,720,'Synthetic title'); c.drawString(54,700,'Narrative for Jos\\u00e9.')
+ c.setLineWidth(.5); c.line(54,712,558,712); c.showPage()
+for y in (712,709):
+ c.setFont('Helvetica',12); c.drawString(54,720,'SYNTHETIC TITLE'); c.drawString(54,702,'[Parameters] (synthetic)')
+ c.setLineWidth(.5); c.line(54,y,558,y); c.showPage()
+c.setFont('Times-Italic',10); c.drawString(54,720,'Synthetic title'); c.drawString(54,702,'\\u00c9pisode for Jos\\u00e9.')
+c.setLineWidth(.5); c.line(54,710,558,710); c.showPage()
+c.save()`,file],opts);
+ const expected=[...Array(9).fill('text'),'uninspectable','uninspectable'];
  const primary=JSON.parse((await run(pdfPython(),[script,file,'--inspect'],opts)).stdout.trim().slice('PCNX_PDF_JSON='.length));
  assert.deepEqual(primary.map(p=>p.coverage),expected);
  assert.deepEqual((await read(file,'--inspect')).map(p=>p.coverage),expected);
