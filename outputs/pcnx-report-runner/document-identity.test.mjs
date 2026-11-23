@@ -162,13 +162,20 @@ test('native printout headings are checked in the leading area of each page',()=
  for(const text of [
   '\r\n  ALPHA EXAMPLE ( 000123 )\r\nContinuation.',
   'ALPHA\u00a0EXAMPLE (\u00a0000123\u00a0)\nContinuation.',
+  'Alpha Example (000123)\nContinuation.',
+  'Page 2 of 2\nAlpha Example\n(000123)\nContinuation.',
+  'Alpha Example (\n000123)\nContinuation.',
   'Page 2 of 2\nEXAMPLE, ALPHA [00123]\nContinuation.',
   'Continuation.\nBRAVO EXAMPLE (000999)\nThe clinician discussed that name in the note.',
+  'Continuation.\nBravo Example\n(000999)\nThe clinician discussed that name in the note.',
   'Client: reported feeling better.\nBRAVO EXAMPLE (000999)\nThe clinician discussed that name in the note.',
   'Note: BRAVO EXAMPLE (000999)\nContinuation.'
  ])assert.equal(check(text),true,text);
  for(const text of [
   'BRAVO EXAMPLE (000999)\nDate of Service: 07/09/2026',
+  'Bravo Example (000999)\nDate of Service: 07/09/2026',
+  'BRAVO EXAMPLE\n(000999)\nDate of Service: 07/09/2026',
+  'Bravo Example\n[000123]\nDate of Service: 07/09/2026',
   'BRAVO\u00a0EXAMPLE (\u00a0000999\u00a0)',
   'Page 2 / 2\nPROGRESS NOTE PRINTOUT - Continued\nEXAMPLE, BRAVO (000123)',
   'ALPHA EXAMPLE (000123)\nProvider: '+provider+'\nBRAVO EXAMPLE [000999]',
@@ -230,7 +237,8 @@ test('all clinical-date labels are validated independently across both printout 
   for(const value of [
    '07/10/2026','','07/09/2026x','07/09/2026 - 07/10/2026','07/09/2026 – 07/10/2026',
    '07/09/2026 through 07/10/2026','07/08/2026 through 07/09/2026','07/09/2026 through',
-   '07/09/2026\nthrough 07/10/2026','07/09/2026\nthrough\n07/10/2026','07/09/2026\n07/10/2026'
+   '07/09/2026\nthrough 07/10/2026','07/09/2026\nthrough\n07/10/2026','07/09/2026\n07/10/2026',
+   '07/09/2026\nthrough July 10, 2026','07/09/2026\nJuly 10, 2026'
   ])assert.equal(check(field.toUpperCase()+': '+value).dates_ok,false,value);
  }
 });

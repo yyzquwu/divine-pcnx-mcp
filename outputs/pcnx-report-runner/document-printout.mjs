@@ -23,7 +23,8 @@ const medicationField=String.raw`Medication\s+Review\s+Date`;
 const clinicalField=`${serviceFields}|${medicationField}`;
 const fieldSeparator=String.raw`(?:\s*[:=#]|\s+[-\p{Pd}−](?=\s|$)|\s+(?=\d{1,4}[/.-]))`;
 const neighboringField=new RegExp(String.raw`[^\S\r\n]+(?=(?:${clinicalField}|Provider(?: Name)?|Program(?: Completing Form)?|DOB|Date of Birth|Age|Phone|Telephone|Service (?:Type|Start Time|End Time)|Note(?: Type)?|Chart(?=[ \t]*#))\b${fieldSeparator})`,'iu');
-const continuedDate=/^(?:(?:[-\p{Pd}−/,;|+&]|(?:to|through|thru|until|and|or)\b)(?:$|[^\S\r\n]*\d{1,4}[/.-])|\d{1,4}[/.-]\d{1,2}[/.-]\d{1,4}$)/iu;
+const namedDate=String.raw`(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?[ \t]+\d{1,2}\b`;
+const continuedDate=new RegExp(String.raw`^(?:(?:[-\p{Pd}−/,;|+&]|(?:to|through|thru|until|and|or)\b)(?:$|[ \t]*(?:\d{1,4}[/.-]|${namedDate}))|\d{1,4}[/.-]\d{1,2}[/.-]\d{1,4}$|${namedDate}(?:,?[ \t]+\d{4})?$)`,'iu');
 const rescheduledDos=new RegExp(String.raw`^DOS[ \t]+${date}[ \t]+was[ \t]+(?:rescheduled|canceled|cancelled)\b`,'i');
 function clinicalDateValue(tail){
  const [line,next='']=tail.trimStart().split(/\r?\n\s*/,2),neighbor=line.search(neighboringField);
@@ -45,8 +46,8 @@ export function legacyPrintoutDates(pages,field){
 }
 const matchingPatient=(text,identity)=>sameChartPatient(patientLabelIdentity(text),identity);
 const identityContinuation=/^\s*(?:[([]\s*(?:\d|PATID\b|MRN\b|ID\b)|ID\s*[:=#]|(?:DOB|Age|Phone|Telephone):)/i;
-const nativeIdentityLine=/^(?:[/|]\s*)?[\p{L}][\p{L}\p{M}.,'’ -]{1,100}\s+[([]\s*\d+[ \t]*[)\]]\s*$/u;
-const nativeHeading=line=>nativeIdentityLine.test(line)&&(line===line.toUpperCase()||line.includes(','));
+const nativeHeading=/^(?:[/|]\s*)?[\p{L}][\p{L}\p{M}.,'’ -]{1,100}\s+(?:\(\s*\d+\s*\)|\[\s*\d+\s*\])$/u;
+const wrappedHeadingId=/^(?:[([]\s*)?\d+\s*[)\]]$/;
 const shortNameLabel=/^(?:Patient|Client)\s*[:=]$/i;
 const displayName=/^\p{Lu}[\p{L}\p{M}.'’-]*(?:[ ,]+\p{Lu}[\p{L}\p{M}.'’-]*)*$/u;
 const adjacentDob=new RegExp(String.raw`^DOB:\s*(?:${date})?$`,'i');
@@ -56,14 +57,19 @@ function pageHeadings(page){
  const headings=[];
  // The leading header can repeat on any PDF page. Stop at the first body
  // line so standalone names quoted later in a note stay narrative.
- for(const raw of page.split(/\r?\n/)){
-  const line=raw.trim().replace(/[^\S\r\n]+/g,' ');
+ const lines=page.split(/\r?\n/).map(s=>s.trim().replace(/[^\S\r\n]+/g,' ')).filter(Boolean);
+ for(let i=0;i<lines.length;i++){
+  const line=lines[i];
   if(rescheduledDos.test(line))break;
-  if(!line||pageChrome.test(line)||pageField.test(line)||patientIdFields(line,true)[0]?.index===0)continue;
+  if(pageChrome.test(line)||pageField.test(line)||patientIdFields(line,true)[0]?.index===0)continue;
   const name=patientNameFields(line)[0];
-  if(name?.index===0&&(!shortNameLabel.test(name[0])||nativeHeading(line.slice(name[0].length).trim())))continue;
-  if(!nativeHeading(line))break;
-  headings.push(line);
+  if(name?.index===0&&(!shortNameLabel.test(name[0])||nativeHeading.test(line.slice(name[0].length).trim())))continue;
+  if(nativeHeading.test(line))headings.push(line);
+  else{
+   const next=lines[i+1]??'',wrapped=line+' '+next;
+   if(!wrappedHeadingId.test(next)||!nativeHeading.test(wrapped))break;
+   headings.push(wrapped);i++;
+  }
  }
  return headings;
 }
@@ -80,12 +86,12 @@ function printedPatients(page){
   const first=patient;
   while(next<lines.length){
    const line=lines[next].trim();
-   if(!identityContinuation.test(line)&&patientIdFields(line)[0]?.index!==0&&!nativeHeading(line))break;
+   if(!identityContinuation.test(line)&&patientIdFields(line)[0]?.index!==0&&!nativeHeading.test(line))break;
    patient+='\n'+line;next++;
   }
   // Bare Client/Patient labels also introduce quoted speech in note bodies.
   if(shortNameLabel.test(m[0])&&patient&&!displayName.test(first.split(/[([]/,1)[0].trim())&&
-   !nativeIdentityLine.test(first)&&!patientIdFields(patient).length)return [];
+   !nativeHeading.test(first)&&!patientIdFields(patient).length)return [];
   return [{patient,nameOnly:!m[0].includes('(')}];
  });
 }
@@ -103,10 +109,11 @@ export function verifyPrintout(pages,v,identity){
   return value.slice(0,next).trim();
  });
  const pageIdentity=pages.every(({text})=>explicitPatientIdsMatch(text,identity.patid)&&pageHeadings(text).every(heading=>matchingPatient(heading,identity)));
- const identity_ok=parameterPatient&&printed.some(p=>p.matches)&&printed.every(p=>p.matches||p.supplemental)&&pageIdentity&&providers.length>0&&providers.every(s=>s===provider)&&['Progress Note Printout','Patient Medications Printout'].includes(v.form)&&text.split(/\r?\n/).some(line=>line.trim()===v.form.toUpperCase());
+ const inspectable=pages.every(({text,coverage})=>text.trim()?coverage===undefined||coverage==='text':coverage==='blank');
+ const identity_ok=inspectable&&parameterPatient&&printed.some(p=>p.matches)&&printed.every(p=>p.matches||p.supplemental)&&pageIdentity&&providers.length>0&&providers.every(s=>s===provider)&&['Progress Note Printout','Patient Medications Printout'].includes(v.form)&&text.split(/\r?\n/).some(line=>line.trim()===v.form.toUpperCase());
  const ranges_ok=completeParams&&params.every(m=>iso(m[2])===v.start_date&&iso(m[3])===v.end_date);
  const field=dateField(v.form),dates=pages.flatMap(p=>clinicalDates(p.text,field)).map(value=>value&&iso(value));
- const dates_ok=ranges_ok&&dates.length>0&&dates.every(d=>d!==null&&Number.isFinite(Date.parse(d))&&new Date(d).toISOString().slice(0,10)===d&&d>=v.start_date&&d<=v.end_date);
+ const dates_ok=inspectable&&ranges_ok&&dates.length>0&&dates.every(d=>d!==null&&Number.isFinite(Date.parse(d))&&new Date(d).toISOString().slice(0,10)===d&&d>=v.start_date&&d<=v.end_date);
  return {identity_ok,dates_ok,date_field:field,document_dates:[...new Set(dates.filter(Boolean))],parameters_verified:parameterPatient&&ranges_ok,empty_marker:/No Data Found for Selected Parameters/i.test(text)};
 }
 export function describePrintout(pages,form,sha){
@@ -201,12 +208,15 @@ export async function printout(r,v,id,dir,identity,update,rememberInput,{acceptC
   },{validate:true});
   const python=pdfPython();
   let pages;
-  try{const {stdout}=await promisify(execFile)(python,[fileURLToPath(new URL('./pdf_text.py',import.meta.url)),file],{windowsHide:true,timeout:30000,maxBuffer:24*1024*1024});pages=JSON.parse(stdout.split('\n').find(s=>s.startsWith('PCNX_PDF_JSON='))?.slice(14)||'null');}catch{}
-  if(!Array.isArray(pages)||pages.some(p=>typeof p?.text!=='string'))throw new ReportError('PDF_TEXT_UNAVAILABLE','PDF text extraction failed; original retained.',502);
+  try{const {stdout}=await promisify(execFile)(python,[fileURLToPath(new URL('./pdf_text.py',import.meta.url)),file,'--inspect'],{windowsHide:true,timeout:30000,maxBuffer:24*1024*1024});pages=JSON.parse(stdout.split('\n').find(s=>s.startsWith('PCNX_PDF_JSON='))?.slice(14)||'null');}catch{}
+  if(!Array.isArray(pages)||!pages.length||pages.length>200||pages.some((p,i)=>p?.page!==i+1||typeof p.text!=='string'||!['text','blank','uninspectable'].includes(p.coverage))){
+   viewerGuard.retain('printout_text_unavailable');
+   throw new ReportError('PDF_TEXT_UNAVAILABLE','PDF text extraction failed; original retained.',502);
+  }
   const verification=verifyPrintout(pages,v,identity);
   const reviewFile=path.join(dir,`${id}.printout-review.json`);
   if(!verification.identity_ok||!verification.dates_ok||!verification.parameters_verified||verification.empty_marker){
-   viewerGuard.retain('catalog_result_mismatch');
+   viewerGuard.retain(pages.some(p=>p.coverage==='uninspectable')?'printout_page_uninspectable':'catalog_result_mismatch');
    await writeFile(reviewFile,JSON.stringify({code:'DOCUMENT_IDENTITY_REVIEW',document_identity_verified:verification.identity_ok,document_dates_verified:verification.dates_ok}),{flag:'wx'}).catch(()=>{});
    throw Object.assign(new ReportError('DOCUMENT_IDENTITY_REVIEW','PDF identity/date labels require review; the original is retained privately and has not been accepted as a verified document.',422),
     {worker_review_required:true,preserve_viewer:true});

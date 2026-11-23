@@ -127,7 +127,8 @@ export async function readDocuments(store,dir,v){
  for(const part of ['profile','document','chart_summary'])sameIdentity(d[part]?.identity,d.identity);
  if(action==='printout'){
   const {identity,request,verification}=d,f=j.filters,r=j.result;
-  const computed=Array.isArray(d.pages)?verifyPrintout(d.pages,f,identity):null;
+  if(!Array.isArray(d.pages)||d.pages.length>200||d.pages.some((p,i)=>!obj(p)||p.page!==i+1||typeof p.text!=='string'))invalid();
+  const computed=verifyPrintout(d.pages,f,identity);
   if(!validPatid(f.patid)||canon(f.patid)!==canon(identity.patid)||!savedChartIdentityMatches(identity,identity)||r.identity!==undefined&&!savedChartIdentityMatches(r.identity,identity)||!sameChartPatient(patientLabelIdentity(request?.patient),identity)||request.provider!==provider||request.verified_before_generation!==true)throw new ReportError('IDENTITY_MISMATCH','Saved printout request or patient verification evidence conflicts.',409);
   const agrees=k=>JSON.stringify(computed[k])===JSON.stringify(verification[k]);
   // A legacy receipt may list only the exact title-case date labels. Every
@@ -136,12 +137,16 @@ export async function readDocuments(store,dir,v){
   if(d.form!==f.form||request.start_date!==f.start_date||request.end_date!==f.end_date||!computed?.identity_ok||!computed?.dates_ok||!computed.parameters_verified||computed.empty_marker||d.document_identity_verified!==true||d.document_dates_verified!==true||['document_identity_verified','document_dates_verified'].some(k=>r[k]!==undefined&&r[k]!==true)||!obj(verification)||Object.keys(computed).some(k=>k!=='document_dates'&&!agrees(k))||!datesAgree())throw new ReportError('DOCUMENT_IDENTITY_REVIEW','Saved printout identity or date verification evidence conflicts.',409);
   d.verification={...verification,document_dates:computed.document_dates};
   if(Array.isArray(d.documents)){
-   const byFirstPage=new Map(describePrintout(d.pages,d.form,d.pdf?.sha256).map(doc=>[doc.first_page,doc]));
-   for(const doc of d.documents){
+   const source=describePrintout(d.pages,d.form,d.pdf?.sha256);
+   const conflict=()=>{throw new ReportError('DOCUMENT_IDENTITY_REVIEW','Saved document page spans, dates or signature metadata conflict with the original printout pages.',409);};
+   if(d.documents.length!==source.length)conflict();
+   for(const [i,doc] of d.documents.entries()){
     if(!obj(doc))invalid();
-    const source=byFirstPage.get(doc.first_page);
-    for(const field of ['document_date','service_date','date_basis']){
-     if(doc[field]!=null&&doc[field]!==source?.[field])throw new ReportError('DOCUMENT_IDENTITY_REVIEW','Saved document dates conflict with the original printout page.',409);
+    const page=source[i];
+    if(doc.first_page!==page.first_page||doc.last_page!==page.last_page)conflict();
+    for(const field of ['document_date','service_date','date_basis','status','finalized_date','finalized_time','finalized_by']){
+     if(doc[field]!=null&&doc[field]!==page[field])conflict();
+     doc[field]=page[field];
     }
    }
   }

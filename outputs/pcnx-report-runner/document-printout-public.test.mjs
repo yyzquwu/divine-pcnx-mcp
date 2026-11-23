@@ -1,8 +1,8 @@
 import './test-routing-exemption.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {access,mkdtemp,readFile,rm,stat,truncate} from 'node:fs/promises';
-import {randomUUID} from 'node:crypto';
+import {access,mkdtemp,readFile,rm,stat,truncate,writeFile} from 'node:fs/promises';
+import {createHash,randomUUID} from 'node:crypto';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {catalogBrowser} from './catalog-browser.fixture.mjs';
@@ -28,7 +28,8 @@ const toolbar=`<button onclick="opts.hidden=false">Export</button><div id="opts"
  <select id="FormatOptions"><option>Adobe Acrobat (PDF)</option></select><button onclick="location.href='/download'">Ok</button></div>`;
 const first=[filters.form.toUpperCase(),
  `Parameters Selected: Patient: ${patient}, Date Range: 7/8/2026 - 7/9/2026`,
- 'Provider: '+provider,'Patient Name (PATID): '+patient,'Date of Service: 07/08/2026','Invented entry'];
+ 'Provider: '+provider,'Patient Name (PATID): '+patient,'Date of Service: 07/08/2026',
+ 'Final - Electronically Signed: 07/11/2026; 09:30 AM Date/Time: SYNTHETIC SIGNER','Invented entry'];
 const paragraphs=lines=>lines.map(line=>`<p>${line}</p>`).join('');
 
 for(const [name,continuation,review] of [
@@ -37,7 +38,8 @@ for(const [name,continuation,review] of [
   ['DOS 07/01/2026 was rescheduled per client request.',other,'The name was quoted above.']
  ]],
  ['different patient heading',[[other,'Date of Service: 07/09/2026']],{identity:false,dates:true}],
- ['service interval through an outside date',[['Date of Service: 07/09/2026 through 07/10/2026']],{identity:true,dates:false}]
+ ['service interval through an outside date',[['Date of Service: 07/09/2026 through 07/10/2026']],{identity:true,dates:false}],
+ ['an image-only clinical page',[[other,'Date of Service: 07/10/2026']],{identity:false,dates:false,scan:true}]
 ])test('public multipage printout rejects or reads '+name,{timeout:120000},async t=>{
  const dir=await mkdtemp(path.join(tmpdir(),'pcnx-printout-public-'));
  let app,browser,ctx;
@@ -51,6 +53,13 @@ for(const [name,continuation,review] of [
  browser=await catalogBrowser();
  const render=await browser.newPage();
  await render.setContent(paragraphs(first)+continuation.map(lines=>`<div style="break-before:page">${paragraphs(lines)}</div>`).join(''));
+ if(review?.scan)await render.evaluate(lines=>{
+  const canvas=document.createElement('canvas'),drawing=canvas.getContext('2d');
+  canvas.width=600;canvas.height=120;
+  drawing.font='20px Arial';
+  lines.forEach((text,i)=>drawing.fillText(text,10,30+i*35));
+  document.querySelector('div').replaceChildren(canvas);
+ },continuation[0]);
  const pdf=await render.pdf();
  await render.close();
 
@@ -106,6 +115,33 @@ for(const [name,continuation,review] of [
   assert.equal(saved.data.records,3);
   assert.ok(saved.data.rows[1].text.includes(patient));
   assert.ok(saved.data.rows[2].text.includes('The name was quoted above.'));
+  const captured=JSON.parse(await readFile(evidence+'.json','utf8'));
+  const save=async change=>{
+   const legacy=structuredClone(captured);
+   legacy.pages.forEach(page=>delete page.coverage);
+   change(legacy);
+   const bytes=JSON.stringify(legacy);
+   await writeFile(evidence+'.json',bytes);
+   app.store.save({...job,result:{...job.result,sha256:createHash('sha256').update(bytes).digest('hex')}});
+  };
+  const readPage=offset=>post('/api/patient/documents/read',{snapshot_id:job.id,expected_action:'printout',offset,limit:1});
+  for(const change of [
+   d=>{d.documents=[{...d.documents[0],last_page:3}];},
+   d=>{d.documents[1].first_page=3;delete d.documents[1].document_date;delete d.documents[1].service_date;delete d.documents[1].date_basis;},
+   d=>{d.documents[0].finalized_date='2025-07-11';},
+   d=>{d.documents[0].status='Draft';}
+  ]){
+   await save(change);
+   const rejected=await readPage(2);
+   assert.deepEqual([rejected.status,rejected.data.code],[409,'DOCUMENT_IDENTITY_REVIEW']);
+  }
+  for(const change of [d=>delete d.documents,d=>{delete d.documents[1].service_date;}]){
+   await save(change);
+   const legacy=await readPage(2);
+   assert.equal(legacy.status,200);
+   const [note]=legacy.data.source.documents;
+   assert.deepEqual([note.first_page,note.last_page,note.service_date],[2,3,'2026-07-09']);
+  }
   await truncate(evidence+'.pdf',maxPrintoutBytes+1);
   const oversized=await post('/api/patient/documents/read',{snapshot_id:job.id,expected_action:'printout'});
   assert.deepEqual([oversized.status,oversized.data.code],[422,'SOURCE_TOO_LARGE']);
