@@ -103,10 +103,12 @@ test('an expired Microsoft rejection or MFA prompt is unchanged: no exception, n
   assert.equal((await r.open({interactive:false})).state,'sign_in_required');assert.match(r.authMessage,/rejected the saved login/);assert.equal(logged.mock.calls.length,0);
 });
 
-// 0.18.43: this was "manual attempt plus two automatic attempts". The first failure now latches, so recovery never routes again.
 test('non-interactive connect with an unexpected sign-in failure starts the hold, counts one failure, and automatic recovery retries only after the backoff',async t=>{
-  const logged=t.mock.method(console,'error',()=>{});let loads=0;
-  const r=stuckRunner(async(name,pg)=>{if(++loads<3)throw leaky();pg.home=true;return {username:'synthetic.user@example.test',password:'synthetic-password'};});
+  const logged=t.mock.method(console,'error',()=>{});let attempts=0,loads=0;
+  const r=stuckRunner(async()=>{loads++;return null;});
+  r.auth.cfg.session_identifier_sha256='a'.repeat(64);
+  r.page.evaluate=async()=>false;
+  r.page.on=event=>{if(event==='popup'){attempts++;throw leaky();}};
   const stateDir=await mkdtemp(path.join(tmpdir(),'pcnx-signin-')),downloads=path.join(stateDir,'downloads');await mkdir(downloads);
   const app=await createServer({port:0,stateDir,downloads,runner:r,alertWebhook:'',autoRecoverDelays:[400,400,400],autoRecoverPollMs:10});
   try{
@@ -120,7 +122,8 @@ test('non-interactive connect with an unexpected sign-in failure starts the hold
     assert.doesNotMatch(s.message,/Signing in/);assert.match(s.message,/retries by itself/);assert.equal(s.auto_reconnect.stopped,false);assert.equal(s.auto_reconnect.last_failure_code,'exception');assert.ok(s.auto_reconnect.next_allowed_at);
     // 0.18.45 (H): not stopped; the next automatic attempt waits for the guard's first backoff step (5 minutes).
     await new Promise(x=>setTimeout(x,1200));s=await status();
-    assert.equal(s.hold.auto_recovery.stopped,null);assert.equal(s.hold.auto_recovery.attempts,0);assert.equal(app.queue.paused,true);assert.equal(loads,1,'nothing retried inside the backoff');
+    assert.equal(s.hold.auto_recovery.stopped,null);assert.equal(s.hold.auto_recovery.attempts,0);assert.equal(app.queue.paused,true);
+    assert.equal(attempts,1,'nothing retried inside the backoff');assert.equal(loads,0,'saved-session routing does not read a password');
     const lines=logged.mock.calls.map(c=>c.arguments[0]).filter(l=>typeof l==='string'&&l.includes('auto_sign_in_failed'));
     assert.equal(lines.length,1);for(const l of lines){assert.deepEqual(Object.keys(JSON.parse(l)),['event','step','code','origin']);assert.doesNotMatch(l,/https?:|SECRET|synthetic|password/i);}
   }finally{await app.close();await rm(stateDir,{recursive:true,force:true});}
