@@ -168,7 +168,10 @@ test('review fix 11: home_clean needs Logout and the Divine banner, not only the
   const ctx=await browser.newContext(),page=await ctx.newPage();await page.goto(origin+'/#/home');
   const r=new Runner(dir,{chromium:{launch:async()=>browser}});Object.assign(r,{ctx,page,browser,headless:true,auth:{cfg:{reuse_session:false,auto_sign_in:false,headless:true}}});r.open=async()=>r.status();r.connect=async()=>r.status();
   const app=await createServer({port:0,stateDir:dir,downloads:dir,runner:r,browserWorkers:4,alertWebhook:''});
-  t.after(async()=>{try{await app.close();}finally{await browser.close();}});
+  t.after(async()=>{
+    try{await app.close({forceWorkerReview:true});}
+    finally{await browser.close();if(app.server.listening)await app.close({forceWorkerReview:true});}
+  });
   // A chart page with text a person typed is not harmless: the window goes out of the pool, the queue keeps running.
   app.queue.documents=async(v,id,u,w)=>{await taskChart('<textarea>typed</textarea>')(w);return {verified:true};};
   const j=app.queue.submit(docs);await app.queue.wait(j.id);await until(()=>!app.queue.busy);

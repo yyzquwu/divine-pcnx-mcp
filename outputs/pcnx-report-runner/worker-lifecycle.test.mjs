@@ -27,7 +27,10 @@ async function fixture(t,{visible=false,...options}={}){
   const pw={chromium:{launch:async opts=>{assert.equal(opts.headless,false);launches++;if(!visible)return browser;workerBrowser=await chromium.launch(opts);configure(workerBrowser);return workerBrowser;}}};
   const r=new Runner(dir,pw);Object.assign(r,{ctx,page,browser,headless:true,auth:{cfg:{reuse_session:false,auto_sign_in:false,headless:true}}});r.open=async()=>r.status();
   const app=await createServer({port:0,stateDir:dir,downloads:dir,runner:r,browserWorkers:4,alertWebhook:'',...options});
-  t.after(async()=>{try{await app.close({forceWorkerReview:true});}finally{await workerBrowser?.close();await browser.close();}});
+  t.after(async()=>{
+    try{await app.close({forceWorkerReview:true});}
+    finally{await workerBrowser?.close();await browser.close();if(app.server.listening)await app.close({forceWorkerReview:true});}
+  });
   return {app,r,page,browser,dir,workerBrowser:()=>workerBrowser,launches:()=>launches};
 }
 test('a headless anchor uses a real visible original worker window that can be reviewed and resumed',async t=>{

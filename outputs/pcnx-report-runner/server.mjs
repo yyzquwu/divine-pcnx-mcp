@@ -96,7 +96,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   const reviewPaused=()=>queue.paused&&queue.pauseReason==='report_review';
   const billingReview=()=>reviewPaused()&&[...billingReportIds,'billing-auth-probe'].includes(store.queueHold()?.report);
   // 0.18.0: billing runs on the shared session, so its review hold is released like any report review: verified clean Home.
-  const billingReviewStep='Billing is held for review; no billing job is replayed. Call pcnx_connect to open the dedicated PCNX window, review PCNX server-side state without discarding or submitting anything, return the window to authenticated clean Home, then call pcnx_connect again (billing_recovery="catalog_only_after_review" is also accepted).';
+  const billingReviewStep='Billing is held for review. Use Connect PCNX on the control page to show the dedicated PCNX window. Review PCNX server-side state without discarding or submitting anything, return the window to authenticated clean Home, then call pcnx_connect (billing_recovery="catalog_only_after_review" is also accepted). Failed billing jobs are never replayed.';
   const pauseStatus=()=>({paused_for_sign_in:queue.paused&&!reviewPaused()||store.count(['waiting_sign_in'])>0,paused_for_report_review:reviewPaused()});
   const retainedWorkerReview=()=>!!(workers?.held.size&&(queue.workerHoldGlobal||!workers.outsLocal()));
   const workerReviewMessage='Use Connect PCNX on the control page to bring retained worker windows forward. Return those windows to authenticated Home, then use Connect PCNX again to verify the main session.';
@@ -105,7 +105,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
     if(store.queueHold()?.code==='REPORT_DATE_REVIEW_REQUIRED')return 'Review the report date warning in the dedicated PCNX window and return to Home before using Connect PCNX to resume queued reports.';
     return 'PCNX browser review is required. Review the dedicated PCNX window and return to clean authenticated Home before connecting again.';
   };
-  const nextSteps={report_review:'Open the visible PCNX window, resolve the dialog without discarding forms, return to Home, then call pcnx_connect.',sign_in:'In the dedicated PCNX window, complete sign-in and any verification prompt, then return to Home. The existing queue resumes automatically after clean authenticated Home is verified; use pcnx_connect if the window is not visible.',dialog_open:'A PCNX dialog is open on the signed-in dedicated page. Do not discard or submit anything: open the visible PCNX window, resolve the dialog, return to Home, then call pcnx_connect.'};
+  const nextSteps={report_review:'Open the dedicated PCNX window, resolve the dialog without discarding forms, return to Home, then call pcnx_connect.',sign_in:'Use Connect PCNX on the control page to show the dedicated PCNX window. Complete sign-in and any verification prompt, then return to Home. The existing queue resumes automatically after clean authenticated Home is verified.',dialog_open:'A PCNX dialog is open on the signed-in dedicated page. Use Connect PCNX on the control page to show the window. Review the dialog without discarding forms or submitting anything, return to Home, then call pcnx_connect.'};
   // Hold details are durable: report-date holds are stored with the hold row, sign-in holds on the waiting job.
   const holdStatus=(workerReview=lostReviewStatus(queue.workerReview.inspect()))=>{
     const p=pauseStatus();if(!p.paused_for_report_review&&!p.paused_for_sign_in)return null;
@@ -809,7 +809,8 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
         else queue.interruptActive();
         guard();
         await runner.close();
-        if(!queue.workerReview.inspect().lost.length)await billing.recover();
+        const review=queue.workerReview.inspect();
+        if(!review.fault&&!review.lost.length)await billing.recover();
       })().catch(e=>{
         abortWork=null;
         if(e.code==='WORKER_REVIEW_REQUIRED')refuseWorkerStop('worker_review_required');

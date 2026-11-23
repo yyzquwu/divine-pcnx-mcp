@@ -277,3 +277,24 @@ test('a stop during lost-worker verification prevents acknowledgment and keeps t
   assert.equal(hold.state,'acknowledgment_required');
   assert.notEqual(hold.generation,generation);
 });
+
+test('shutdown skips billing recovery when the worker journal fails while the owner closes',async t=>{
+  const f=await fixture(t),{runner}=mainRunner();
+  const entered=Promise.withResolvers(), finish=Promise.withResolvers();
+  runner.run=async()=>{entered.resolve();await finish.promise;return {verified:true};};
+  const {app}=await f.launch(runner,{shutdownGraceMs:0});
+  const journal=app.queue.workerReview,inspect=journal.inspect;
+  let fault=false,recoveries=0;
+  journal.inspect=()=>fault?{fault:true,lost:[]}:inspect();
+  runner.billingLifetime.recover=async()=>{recoveries++;};
+  runner.close=async()=>{fault=true;finish.resolve();};
+  const job=app.queue.submit(filters);
+  try{
+    await entered.promise;
+    await assert.rejects(app.close(),{code:'SHUTDOWN_WORKER_REVIEW_REQUIRED'});
+    assert.equal(recoveries,0);
+    assert.equal(app.store.job(job.id).code,'INTERRUPTED');
+    assert.equal(app.server.listening,true);
+    assert.equal(app.queue.closing,false);
+  }finally{journal.inspect=inspect;finish.resolve();}
+});
