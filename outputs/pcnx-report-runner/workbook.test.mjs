@@ -145,6 +145,8 @@ test('catalog checks actual worksheet and stylesheet references against the work
   }
   const cases = {
     'missing cell style': missingCellStyleParts,
+    'missing cell style beyond the extraction window': { ...missingCellStyleParts,
+      [sheetPath]: sheet.replace('<row r="1"', '<row r="41"').replace('r="A1"', 'r="A41"') },
     'metadata count cannot synthesize a style': { ...missingCellStyleParts, [stylesPath]: missingCellStyleParts[stylesPath].replace('<cellXfs count="1">', '<cellXfs count="2">') },
     'missing linked styles despite an unlinked part': { ...workbookParts, [sheetPath]: sheet, [stylesPath]: styles },
     'missing row style': { ...referencedStyleParts, [sheetPath]: sheet.replace('<row r="1"', '<row r="1" s="2" customFormat="1"') },
@@ -191,7 +193,8 @@ test('the worker extracts bounded literal worksheet cells across writers and ign
     [sheetPath]: `<worksheet xmlns="${main}"><sheetData>${Array.from({ length: 33 }, (_, i) =>
       `<row r="${i + 1}"><c t="s"><v>0</v></c></row>`).join('')}</sheetData></worksheet>`,
   };
-  for (const parts of [amplified, { ...base, [sst]: base[sst].replace('vider &amp; Site', 'x'.repeat(32768)) }]) {
+  const crowded = { ...base, [sheetPath]: `<worksheet xmlns="${main}"><sheetData><row>${'<c><v>1</v></c>'.repeat(8193)}</row></sheetData></worksheet>` };
+  for (const parts of [amplified, crowded, { ...base, [sst]: base[sst].replace('vider &amp; Site', 'x'.repeat(32768)) }]) {
     const bytes = zipWorkbook(parts, { compressed: true });
     assert.deepEqual(await workerRows(bytes), { valid: false, resourceLimited: true });
     assert.equal((await inspectExportAsync(bytes)).bytes, bytes.length);
@@ -201,8 +204,10 @@ test('the worker extracts bounded literal worksheet cells across writers and ign
 
 test('readable workbook package exceeding the independent metadata bound yields 503', async () => {
   const bytes = zipWorkbook({ ...workbookParts, 'xl/workbook.xml': workbookParts['xl/workbook.xml'] + ' '.repeat(4 * 1024 ** 2) }, { compressed: true });
+  const unavailable = { code: 'WORKBOOK_VALIDATION_UNAVAILABLE', status: 503 };
   assert.deepEqual(await workerRows(bytes), { valid: false, resourceLimited: true });
-  await assert.rejects(inspectExportAsync(bytes), { code: 'WORKBOOK_VALIDATION_UNAVAILABLE', status: 503 });
+  assert.throws(() => inspectExport(bytes), unavailable);
+  await assert.rejects(inspectExportAsync(bytes), unavailable);
 });
 
 test('catalog requires a readable workbook linked to a declared, well-formed worksheet', async t => {
