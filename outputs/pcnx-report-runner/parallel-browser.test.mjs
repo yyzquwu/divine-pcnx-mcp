@@ -65,11 +65,11 @@ test('a report warning preserves only its own context and requires every held wi
   await r[0].page.evaluate(()=>document.querySelector('[role="dialog"]').remove());assert.equal(await f.workers.reviewResolved(),true);assert.equal(f.workers.held.size,0);assert.deepEqual(f.browser.contexts(),[f.owner.ctx]);
 });
 test('failed worker bootstrap never reads credentials, writes the vault or closes the owner',async t=>{
-  const f=await fixture(t);f.owner.bootstrapTaskSession=async page=>{await page.setContent('<p>Sign in</p>');return {ready:false,popups:[],diagnostics:{reason:'mfa_required'}};};
+  const f=await fixture(t);f.owner.bootstrapTaskSession=async page=>{await page.setContent('<button id="app-login-niam-login-button">Login with Enterprise Credentials</button>');return {ready:false,popups:[],diagnostics:{reason:'timeout'}};};
   await assert.rejects(f.workers.acquire('failed'),e=>e.code==='SIGN_IN_REQUIRED');assert.deepEqual(f.browser.contexts(),[f.owner.ctx]);assert.equal(f.page.isClosed(),false);assert.equal(f.counts().saves,0);assert.equal(f.workers.active.size,0);
 });
 const workerHome=home.replace('<input aria-label','<input id="homeviewSearchText" type="text" placeholder="What can I help you find?" aria-label');
-test('worker startup keeps the sign-in classification when a spinner times out without a popup',async t=>{
+test('worker startup retains an unresolved login spinner in its original window',async t=>{
   const f=await fixture(t),id='starting-worker';
   f.owner.bootstrapTaskSession=async page=>{
     await page.setContent(workerHome+'<div role="dialog">Logging you in...</div>');
@@ -78,8 +78,8 @@ test('worker startup keeps the sign-in classification when a spinner times out w
     worker.openingOverlayWaitMs=100;
     return {ready:true,popups:[]};
   };
-  await assert.rejects(f.workers.acquire(id),{code:'SIGN_IN_REQUIRED',worker_auth_failed:true});
-  assert.equal(f.workers.held.size,0);assert.equal(f.workers.active.size,0);assert.equal(f.page.isClosed(),false);
+  await assert.rejects(f.workers.acquire(id),{code:'WORKER_REVIEW_REQUIRED',worker_review_required:true});
+  assert.equal(f.workers.held.size,1);assert.equal(f.workers.held.get(id).page.isClosed(),false);assert.equal(f.workers.active.size,0);assert.equal(f.page.isClosed(),false);
 });
 test('worker startup waits for the recognized Home overlay and its own auth popup to finish',async t=>{
   const f=await fixture(t),id='starting-worker';

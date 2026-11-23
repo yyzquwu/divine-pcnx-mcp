@@ -177,6 +177,9 @@ test('a row revision between cached summary and page retrieval cannot return mix
  assert.throws(()=>s.query('census',{snapshot_id:'b'}),e=>e.code==='SOURCE_READ_FAILED');assert.equal(s.calculations.size,0);assert.equal(s.query('census',{snapshot_id:'b'}).records,2);
 });
 
+const migrationIds=['active-worker-holds-v1','canonical-request-keys-v1','initial-archive-outbox-v1','worker-hold-attempts-v1'];
+const savedMigrationIds=s=>s.db.prepare('SELECT id FROM store_migrations ORDER BY id').all().map(row=>row.id);
+
 test('versioned migrations preserve evidence and archive retry state and do not rescan applied history',async t=>{
  const dir=await mkdtemp(path.join(tmpdir(),'pcnx-migrations-')),file=path.join(dir,'db.sqlite'),db=new DatabaseSync(file),rawKey=JSON.stringify({...f,programs:['Z','A']}),j=job('j'),b=batch('b');
  t.after(()=>rm(dir,{recursive:true,force:true}));
@@ -184,7 +187,7 @@ test('versioned migrations preserve evidence and archive retry state and do not 
  db.prepare('INSERT INTO jobs VALUES (?,?,?,?)').run(j.id,rawKey,j.state,JSON.stringify(j));db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)').run(b.id,b.report,rawKey,b.generated_at,JSON.stringify(b));db.close();
  let s=new Store(file);
  try {
-  assert.equal(s.db.prepare('SELECT COUNT(*) n FROM store_migrations').get().n,2);assert.equal(s.db.prepare('SELECT k FROM jobs').get().k,key(JSON.parse(rawKey)));assert.deepEqual(s.job('j'),j);assert.deepEqual(s.batch('b'),b);
+  assert.deepEqual(savedMigrationIds(s),migrationIds);assert.equal(s.db.prepare('SELECT k FROM jobs').get().k,key(JSON.parse(rawKey)));assert.deepEqual(s.job('j'),j);assert.deepEqual(s.batch('b'),b);
   assert.equal(s.db.prepare('SELECT state FROM archive_outbox WHERE snapshot_id=?').get('b').state,'pending');
   s.db.prepare('UPDATE archive_outbox SET state=?,attempts=?,next_at=?,receipt=? WHERE snapshot_id=?').run('retry',3,12345,'unchanged receipt','b');
   // This deliberately noncanonical raw key proves an applied migration is not rerun.
@@ -201,5 +204,5 @@ test('migration failure rolls back historical keys and applied markers together 
  db.prepare('INSERT INTO jobs VALUES (?,?,?,?)').run('j',rawKey,'queued',JSON.stringify(job('j')));db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)').run('b',b.report,JSON.stringify({...f,programs:1}),b.generated_at,JSON.stringify(b));db.close();
  assert.throws(()=>new Store(file));
  const check=new DatabaseSync(file);try{assert.equal(check.prepare('SELECT k FROM jobs').get().k,rawKey);assert.equal(check.prepare('SELECT COUNT(*) n FROM store_migrations').get().n,0);check.prepare('UPDATE batches SET k=?').run(rawKey);}finally{check.close();}
- const s=new Store(file);try{assert.equal(s.db.prepare('SELECT COUNT(*) n FROM store_migrations').get().n,2);assert.equal(s.db.prepare('SELECT k FROM jobs').get().k,key(JSON.parse(rawKey)));assert.equal(s.db.prepare('SELECT COUNT(*) n FROM archive_outbox').get().n,1);}finally{s.close();}
+ const s=new Store(file);try{assert.deepEqual(savedMigrationIds(s),migrationIds);assert.equal(s.db.prepare('SELECT k FROM jobs').get().k,key(JSON.parse(rawKey)));assert.equal(s.db.prepare('SELECT COUNT(*) n FROM archive_outbox').get().n,1);}finally{s.close();}
 });

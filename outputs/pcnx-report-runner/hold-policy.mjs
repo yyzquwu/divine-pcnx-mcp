@@ -12,16 +12,9 @@ import {alertHold} from './queue.mjs';
 import {randomUUID} from 'node:crypto';
 import {ReportError} from './report.mjs';
 
-export const lostWorkerReviewMessage='The original PCNX worker surface is unavailable. Review the affected work in PCNX, return the dedicated window to clean authenticated Home, then acknowledge the lost worker review in the PCNX control page.';
+export const lostWorkerReviewMessage='At least one original PCNX worker page is unavailable. Open PCNX for review, review the affected work, and return the dedicated window and any surviving worker pages to clean authenticated Home. Then acknowledge the lost worker review.';
 export const workerJournalError=()=>new ReportError('WORKER_HOLD_JOURNAL_UNAVAILABLE','The worker review journal is unavailable. Keep the service and its browser open for review.',503);
 export const lostWorkerReviewError=()=>new ReportError('WORKER_REVIEW_ACK_REQUIRED',lostWorkerReviewMessage,409);
-
-function originalClosed(r){
-  try{
-    const ctx=r?.ctx;
-    return !!ctx&&(ctx.browser?.()?.isConnected?.()===false||r.page?.isClosed()===true&&ctx.pages().length===0);
-  }catch{return false;}
-}
 
 // One checkpoint per opened worker context. A service instance can prove ownership of its
 // own live surfaces only. Checkpoints from an earlier process always need lost-surface review.
@@ -30,7 +23,7 @@ export function workerReviewJournal(queue){
   const enabled=typeof store.workerHolds==='function';
   let restored;
   try{restored=enabled?store.workerHolds():[];}catch{throw workerJournalError();}
-  if(restored.length)store.interruptWorkerJobs(restored);
+  if(restored.length)store.interruptWorkerJobs(restored,{legacy:true});
   let fault=false;
   const pause=()=>{queue.paused=true;queue.pauseReason='report_review';queue.holdAutoRelease=false;};
   const fail=()=>{
@@ -40,7 +33,7 @@ export function workerReviewJournal(queue){
   const write=fn=>{try{fn();return true;}catch{fail();return false;}};
   const begin=(jobId,phase)=>{
     const row={id:randomUUID(),job_id:jobId,hold_since:new Date().toISOString()};
-    store.beginWorkerHold(row.id,row.job_id,row.hold_since,phase);return row;
+    store.beginWorkerHold(row.id,row.job_id,row.hold_since,phase,{bindAttempt:true});return row;
   };
   const inspect=()=>{
     let lost=[];
@@ -49,7 +42,9 @@ export function workerReviewJournal(queue){
         const rows=store.workerHolds(),known=new Map([...pending.values(),...held.values()].map(row=>[row.id,row]));
         for(const row of rows){
           const live=known.get(row.id);
-          if(!live||Object.hasOwn(live,'key')&&(!workers.held.has(live.key)||originalClosed(live)))lost.push(row);
+          const retained=live&&Object.hasOwn(live,'key');
+          const surface=retained&&workers.heldSurface?.(live.key);
+          if(!live||retained&&(!workers.held.has(live.key)||surface?.loss))lost.push({...row,loss:surface?.loss??0});
           known.delete(row.id);
         }
         if(known.size)fail();
@@ -70,34 +65,34 @@ export function workerReviewJournal(queue){
       pending.delete(jobId);
       if(!closed)pause();
     };
-    workers.workerReviewKeep=(key,jobId,r)=>{
+    workers.workerReviewKeep=(key,jobId)=>{
       write(()=>{
         let row=pending.get(jobId);
         if(row){store.retainWorkerHold(row.id);pending.delete(jobId);}
         else row=begin(jobId,'held');
-        held.set(key,{...row,key,ctx:r?.ctx,page:r?.page});
+        held.set(key,{...row,key});
       });
     };
-    workers.workerReviewOwns=(key,r)=>{
-      const row=held.get(key);
-      return !fault&&!!row&&row.ctx===r?.ctx&&row.page===r?.page;
-    };
+    workers.workerReviewOwns=(key,r)=>!fault&&held.has(key)&&workers.held.get(key)===r;
     workers.workerReviewForget=(key,verified)=>{
       const row=held.get(key);
       if(!row)return;
-      if(verified)write(()=>store.settleWorkerHolds([row],{interrupt:true}));
+      if(verified)write(()=>store.settleWorkerHolds([row]));
       held.delete(key);
       if(!verified)pause();
     };
   }
-  const liveHeldKeys=lost=>{
-    const ids=new Set(lost.map(r=>r.id));
-    return !workers?[]:[...workers.held.keys()].filter(key=>!ids.has(held.get(key)?.id));
+  const liveHeldKeys=()=>!workers?[]:[...workers.held.keys()].filter(key=>!workers.heldSurface?.(key)?.gone);
+  const liveLost=(lost)=>{
+    const ids=new Map(lost.map(r=>[r.id,r.loss]));
+    return [...held.values()].filter(row=>ids.has(row.id)&&!workers.heldSurface?.(row.key)?.gone)
+      .map(row=>({key:row.key,loss:ids.get(row.id)}));
   };
   return {
-    inspect,liveHeldKeys,
+    inspect,liveHeldKeys,liveLost,
     requireAvailable(){const s=inspect();if(s.fault)throw workerJournalError();if(s.lost.length)throw lostWorkerReviewError();},
     acknowledge(lost){
+      if(liveLost(lost).length)throw new ReportError('WORKER_REVIEW_REQUIRED','Return every surviving worker page to clean authenticated Home.',409);
       if(!write(()=>store.settleWorkerHolds(lost,{interrupt:true})))throw workerJournalError();
       // Remove local bookkeeping for an original that is already conclusively gone.
       const ids=new Set(lost.map(r=>r.id));

@@ -13,10 +13,10 @@ test('standalone, titled parent and mask-parent exact owned confirmations comple
   for(const [name,body] of [['standalone',prompt()],['nested titled dialog',wrap(prompt())],['mask chain',`<div class="p-dialog-mask">${wrap(prompt())}</div>`],['observed question/title variant',wrap(prompt().replace('<p>','<span>?</span><h2>Form Return</h2><p>'))]])await t.test(name,async t=>{const f=await fixture(t,body);assert.ok(await f.page.locator(DIALOG_SELECTOR).count()>=1);await f.task.release({ownedForm:form,ownedSubmitId:submitId});assert.deepEqual(f.counts(),{yes:1,no:0});assert.equal(f.page.isClosed(),true);assert.equal(f.r.page,f.anchor);assert.equal(f.anchor.isClosed(),false);});
 });
 test('medications uses only its own exact completion prompt',async t=>{const f=await fixture(t,wrap(prompt('Patient Medications Printout')));await f.task.release({ownedForm:'Patient Medications Printout',ownedSubmitId:submitId});assert.deepEqual(f.counts(),{yes:1,no:0});assert.equal(f.page.isClosed(),true);});
-test('a failed foreign SSO/MFA bootstrap retains sign-in semantics before task acquisition',async t=>{
+test('a failed foreign SSO/MFA bootstrap retains the original task page',async t=>{
   const browser=await chromium.launch({channel:'chrome',headless:true}),ctx=await browser.newContext();t.after(()=>browser.close());await ctx.route('**/*',r=>r.fulfill({contentType:'text/html',body:home}));const anchor=await ctx.newPage();await anchor.goto(origin+'/#/home');let foreign;
   const r=new Runner('unused',null,{bootstrapTaskSession:async page=>{foreign=page;await page.goto('https://login.microsoftonline.com/fixture');await page.setContent('<p>Approve sign-in request</p>');return{ready:false,popups:[],diagnostics:{reason:'mfa_required'}};}});Object.assign(r,{browser,ctx,page:anchor,headless:true,preserveTaskReview:true,auth:{saved:false,cfg:{reuse_session:false}}});
-  await assert.rejects(r.acquireTaskPage(),e=>e.code==='SIGN_IN_REQUIRED'&&e.auth_diagnostics.reason==='mfa_required'&&!e.worker_review_required);assert.equal(foreign.isClosed(),true);assert.equal(r.page,anchor);assert.equal(anchor.isClosed(),false);
+  await assert.rejects(r.acquireTaskPage(),{code:'WORKER_REVIEW_REQUIRED',worker_review_required:true});assert.equal(foreign.isClosed(),false);assert.equal(r.page,foreign);assert.equal(anchor.isClosed(),false);
 });
 test('unknown, unrelated nested, warning and extra controls preserve the original page without clicks',async t=>{
   const cases=[

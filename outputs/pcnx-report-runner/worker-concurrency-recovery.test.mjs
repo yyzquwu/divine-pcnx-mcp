@@ -204,6 +204,8 @@ test('process death mid-wave keeps acquired catalog and document interrupted, an
   assert.equal((await after.request(reviewRoute, {body: acknowledge, sameOrigin: false})).status, 403);
   const stale = await after.request(reviewRoute, {body: {...acknowledge, generation: firstStatus.worker_review.generation}});
   assert.deepEqual([stale.status, stale.data.code], [409, 'WORKER_REVIEW_CHANGED']);
+  const opened = await after.request(reviewRoute, {body: {action: 'open', generation}});
+  assert.deepEqual([opened.status, opened.data.state], [200, 'worker_review_required']);
   await after.command('block-home');
   const dirty = await after.request(reviewRoute, {body: acknowledge});
   assert.deepEqual([dirty.status, dirty.data.code], [409, 'WORKER_REVIEW_HOME_REQUIRED']);

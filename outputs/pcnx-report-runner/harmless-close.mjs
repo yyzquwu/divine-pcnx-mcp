@@ -114,13 +114,13 @@ export async function classifyWorker(r,{job,error,budgetMs=4000}={}){
 // One attempt: classify, confirm the inventory did not change, close the worker's own window through its designed
 // teardown, then prove the window is gone and the main session is still at verified clean authenticated Home.
 // {closed:false} leaves the window exactly as it was (the caller keeps today's hold).
-export async function autoClose(r,{job,error,owner,budgetMs}={}){
+export async function autoClose(r,{job,error,owner,budgetMs,beforeClose=()=>true}={}){
   const ctx=r?.ctx,anchor=r?.page;
   const c=await classifyWorker(r,{job,error,budgetMs});
   if(!c.harmless)return {closed:false,reason:c.reason};
   try{
     const now=ctx.pages();
-    if(r.ctx!==ctx||r.page!==anchor||now.length!==c.pages.length||now.some(p=>!c.pages.includes(p)||p.isClosed()))return {closed:false,reason:'changed'};
+    if(r.ctx!==ctx||r.page!==anchor||now.length!==c.pages.length||now.some(p=>!c.pages.includes(p)||p.isClosed())||!beforeClose())return {closed:false,reason:'changed'};
   }catch{return {closed:false,reason:'changed'};}
   try{await r.close({context:ctx});}catch{return {closed:false,reason:'close_failed'};}
   const gone=r.ctx===null&&c.pages.every(p=>p.isClosed());

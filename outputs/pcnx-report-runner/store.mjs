@@ -16,6 +16,7 @@ const scopeCols = "json_extract(k,'$.report'),json_extract(k,'$.programs'),COALE
 const scopeWhere = "json_extract(k,'$.report')=? AND json_extract(k,'$.programs')=? AND COALESCE(json_extract(k,'$.date_basis'),'')=?";
 const states = v => Array.isArray(v) ? v : [v];
 const now = () => new Date().toISOString();
+const workerAttempt = j => j ? JSON.stringify([j.attempts??null,j.last_started_at??null,j.surface_requeues??0]) : '';
 const iso = s => { const m = norm(s).match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:$|\s)/); const d = m && `${m[3]}-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}`; return d && Number.isFinite(Date.parse(d)) && new Date(d).toISOString().startsWith(d) ? d : null; };
 const err = (code, message, status = 400) => { throw new ReportError(code, message, status); };
 
@@ -73,9 +74,17 @@ export class Store {
           hold_since TEXT NOT NULL, phase TEXT NOT NULL CHECK(phase IN ('pending','held'))) STRICT`);
         mark.run('active-worker-holds-v1',now());
       }
+      // Keep the v1 table compatible with releases using its four-value INSERT.
+      if(!applied.get('worker-hold-attempts-v1')){
+        this.db.exec(`CREATE TABLE worker_hold_attempts (
+          id TEXT PRIMARY KEY REFERENCES active_worker_holds(id) ON DELETE CASCADE,
+          attempt TEXT NOT NULL) STRICT`);
+        mark.run('worker-hold-attempts-v1',now());
+      }
       this.db.exec('COMMIT');
     } catch(e){this.db.exec('ROLLBACK');this.db.close();throw e;}
     }
+    this.hasWorkerAttempts=!readOnly||!!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_hold_attempts'").get();
     this.calculations=new Map();this.calculationBytes=0;
     this.cacheMaxBytes=64*1024*1024;this.cacheMaxEntries=64;this.cacheTtlMs=15*60000;
     this.cacheStamp=this.dataStamp();
@@ -113,26 +122,42 @@ export class Store {
   queueReview(value,meta) { if(value===true){this.reviewHold=true;const {changes}=this.stmt('INSERT OR IGNORE INTO queue_review_hold (id) VALUES (1)').run();if(changes&&meta)this.stmt('UPDATE queue_review_hold SET d=? WHERE id=1').run(JSON.stringify(meta));}else if(value===false){this.stmt('DELETE FROM queue_review_hold WHERE id=1').run();this.reviewHold=false;}return this.reviewHold||!!this.stmt('SELECT 1 FROM queue_review_hold WHERE id=1').get(); }
   // Metadata for an active report-date hold: { hold_since, code, job_id, report }. Null when no hold is recorded.
   queueHold() { try{const r=this.stmt('SELECT d FROM queue_review_hold WHERE id=1').get();return r?JSON.parse(r.d??'{}'):null;}catch{return null;} }
-  workerHolds() { return this.stmt('SELECT id,job_id,hold_since,phase FROM active_worker_holds ORDER BY rowid').all(); }
-  beginWorkerHold(id,jobId,since,phase='pending') {
-    this.stmt('INSERT INTO active_worker_holds VALUES (?,?,?,?)').run(id,jobId,since,phase);
+  workerHolds() {
+    return this.stmt(this.hasWorkerAttempts?
+      'SELECT h.*,a.attempt FROM active_worker_holds h LEFT JOIN worker_hold_attempts a ON a.id=h.id ORDER BY h.rowid':
+      'SELECT *,NULL AS attempt FROM active_worker_holds ORDER BY rowid').all();
+  }
+  beginWorkerHold(id,jobId,since,phase='pending',{bindAttempt=false}={}) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try{
+      this.stmt('INSERT INTO active_worker_holds VALUES (?,?,?,?)').run(id,jobId,since,phase);
+      if(bindAttempt)this.stmt('INSERT INTO worker_hold_attempts VALUES (?,?)').run(id,workerAttempt(this.job(jobId)));
+      this.db.exec('COMMIT');
+    }catch(e){this.db.exec('ROLLBACK');throw e;}
   }
   retainWorkerHold(id) {
     if(this.stmt("UPDATE active_worker_holds SET phase='held' WHERE id=? AND phase='pending'").run(id).changes!==1)throw Error('Worker hold checkpoint is missing.');
   }
-  interruptWorkerJobs(holds) {
-    for(const {job_id} of holds){
+  interruptWorkerJobs(holds,{legacy=false}={}) {
+    for(const {job_id,attempt} of holds){
       const j=this.job(job_id);
       if(!j||!['queued','running','waiting_sign_in'].includes(j.state))continue;
+      // A legacy checkpoint can block replay at startup. A live or acknowledged
+      // checkpoint needs an exact attempt match before changing any job state.
+      if(attempt===null?!legacy:attempt!==workerAttempt(j))continue;
       this.save({...j,state:'failed',code:'INTERRUPTED',message:'The worker surface required review before this request could finish. The service did not replay it.',finished_at:now()});
     }
   }
   settleWorkerHolds(holds,{interrupt=false}={}) {
     this.db.exec('BEGIN IMMEDIATE');
     try{
-      if(interrupt)this.interruptWorkerJobs(holds);
+      const read=this.stmt('SELECT h.job_id,a.attempt FROM active_worker_holds h LEFT JOIN worker_hold_attempts a ON a.id=h.id WHERE h.id=?');
       const remove=this.stmt('DELETE FROM active_worker_holds WHERE id=?');
-      for(const {id} of holds)if(remove.run(id).changes!==1)throw Error('Worker hold checkpoint is missing.');
+      for(const {id} of holds){
+        const row=interrupt?read.get(id):null;
+        if(remove.run(id).changes!==1)throw Error('Worker hold checkpoint is missing.');
+        if(interrupt)this.interruptWorkerJobs([row]);
+      }
       this.db.exec('COMMIT');
     }catch(e){this.db.exec('ROLLBACK');throw e;}
   }

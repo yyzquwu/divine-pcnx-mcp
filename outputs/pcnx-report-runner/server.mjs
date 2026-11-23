@@ -88,7 +88,8 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
     queue.startHold('report_review',{code:'INTERRUPTED',job:billingJob});
     if(!workerReviewBlocked)try{await billing.recover();}catch{/* Durable ownership and review remain; Connect can retry termination. */}
   }
-  const workerGeneration=lost=>createHash('sha256').update(JSON.stringify([lease.owner.instance,...lost.map(r=>r.id).sort()])).digest('hex');
+  const workerGeneration=lost=>createHash('sha256').update(JSON.stringify([lease.owner.instance,...lost.map(r=>`${r.id}:${r.loss}`).sort()])).digest('hex');
+  let presentedWorkerReview;
   const lostReviewStatus=({lost,fault})=>fault?{state:'journal_unavailable',message:workerJournalError().message}:lost.length?{
     state:'acknowledgment_required',generation:workerGeneration(lost),count:lost.length,hold_since:lost[0].hold_since,message:lostWorkerReviewMessage,
     jobs:[...new Set(lost.map(r=>r.job_id))].map(id=>({id,report:store.job(id)?.filters?.report??null}))
@@ -538,37 +539,72 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
           const lost=current();
           connecting=true;
           try{
+            const headed=()=>{
+              const {browser,ctx,page,headless}=runner;
+              return headless===false&&browser?.isConnected()&&ctx?.browser()===browser&&page&&!page.isClosed()&&ctx.pages().includes(page);
+            };
+            const presentError=()=>new ReportError('WORKER_REVIEW_WINDOW_REQUIRED','Open PCNX for review from the local control page and verify the dedicated headed window before acknowledging.',409);
             if(v.action==='open'){
-              const page=runner.page,ctx=runner.ctx,open=page&&!page.isClosed();
-              if(open&&runner.headless!==true)await page.bringToFront();
-              else if(!open||!await runner.reportReviewResolved?.()){
-                const keys=queue.workerReview.liveHeldKeys(lost);
-                if(keys.length){
-                  await workers.serial(async()=>{for(const key of keys)await workers.resolveOne(key);});
-                  if(queue.workerReview.liveHeldKeys(current()).length){
-                    await workers.showReview();
-                    throw new ReportError('WORKER_REVIEW_REQUIRED',workerReviewMessage,409);
-                  }
-                }
-                const clear=open? page.url()===origin+'/#/home'&&!runner.authPending&&!runner.passwordSubmission&&await runner.unattendedSurfaceClear?.():
-                  !ctx?.pages().some(p=>!p.isClosed());
-                if(!clear||page!==runner.page||ctx!==runner.ctx)throw new ReportError('WORKER_REVIEW_UNAVAILABLE','The dedicated PCNX browser still has an unverified surface. Preserve it and return it to Home.',409);
+              presentedWorkerReview=null;
+              await workers?.presentHeldReview(current);
+              current();
+              if(!headed()){
+                const {browser,ctx,page,headless}=runner;
+                const unavailable=()=>new ReportError('WORKER_REVIEW_UNAVAILABLE','The dedicated PCNX browser still has an unverified surface. Preserve it and return it to Home.',409);
+                // Runner.open reuses an authenticated headless page. Prove
+                // the exact main context safe to retire before opening headed.
+                const same=()=>runner.browser===browser&&runner.ctx===ctx&&runner.page===page&&runner.headless===headless&&
+                  (!browser?.isConnected()||browser.contexts().every(c=>c===ctx));
+                if(!same())throw unavailable();
+                if(page&&!page.isClosed()){
+                  if(headless!==true||!browser?.isConnected()||ctx?.browser()!==browser||runner.authPending||runner.passwordSubmission)throw unavailable();
+                  const proof=await runner.attendedHomeProof?.({liveAuth:true});
+                  try{
+                    if(!proof||!await proof.refresh()||!proof.valid()||!same())throw unavailable();
+                    current();
+                    await runner.saveSession?.();
+                    if(!await proof.refresh()||!proof.valid()||!same())throw unavailable();
+                    current();
+                    await browser.close();
+                  }finally{await proof?.dispose();}
+                  if(runner.browser!==browser||(runner.ctx&&runner.ctx!==ctx)||(runner.page&&runner.page!==page)||browser.isConnected())throw unavailable();
+                  Object.assign(runner,{browser:null,ctx:null,page:null,taskSeed:null});
+                }else if(ctx?.pages().some(p=>!p.isClosed()))throw unavailable();
                 current();
                 const authority=reconnect.beginAttended();
-                authority.bound=()=>!queue.closing&&lease?.valid?.()===true&&authority.page===runner.page&&authority.ctx===runner.ctx;
+                authority.bound=()=>{
+                  current();
+                  return authority.page===runner.page&&authority.ctx===runner.ctx;
+                };
                 try{await runner.open({interactive:true,attended:authority});}
                 finally{reconnect.endAttended(authority);}
               }
+              if(!headed())throw presentError();
+              const {page,ctx}=runner;
+              await page.bringToFront();
               current();
+              if(!headed()||runner.page!==page||runner.ctx!==ctx)throw presentError();
+              presentedWorkerReview={generation:v.generation,page,ctx};
               return {state:'worker_review_required',message:lostWorkerReviewMessage};
             }
+            const presented=()=>headed()&&presentedWorkerReview?.generation===v.generation&&
+              presentedWorkerReview.page===runner.page&&presentedWorkerReview.ctx===runner.ctx;
+            if(!presented())throw presentError();
             const proof=await runner.attendedHomeProof?.({liveAuth:true});
             try{
               if(!proof||!await proof.refresh()||!proof.valid())throw new ReportError('WORKER_REVIEW_HOME_REQUIRED','Verify clean authenticated PCNX Home before acknowledging the lost worker review.',409);
+              const guarded=()=>{current();return presented()&&proof.valid();};
+              const survivors=queue.workerReview.liveLost(lost);
+              if(survivors.length){
+                const verified=await workers.resolveLost(survivors,guarded);
+                current();
+                if(!verified)throw new ReportError('WORKER_REVIEW_REQUIRED','Return every surviving original worker page to clean authenticated Home before acknowledging.',409);
+              }
+              if((survivors.length&&!await proof.refresh())||!guarded())throw new ReportError('WORKER_REVIEW_HOME_REQUIRED','The PCNX Home surface changed during verification. Check Home and retry.',409);
               const readyToClear=current();
-              if(!proof.valid())throw new ReportError('WORKER_REVIEW_HOME_REQUIRED','The PCNX Home surface changed during verification. Check Home and retry.',409);
               const review=store.queueReview();
               queue.workerReview.acknowledge(readyToClear);
+              presentedWorkerReview=null;
               alertHold(alerts,{event:'pcnx_worker_review_acknowledged',code:'WORKER_REVIEW_ACKNOWLEDGED',since:readyToClear[0].hold_since,count:readyToClear.length});
               if(!review&&billing.unresolved())queue.startHold('report_review',{code:'INTERRUPTED',job:billingJob});
               else if(!review){
@@ -788,10 +824,11 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   server.headersTimeout = 15000;
   const base = `http://127.0.0.1:${server.address().port}`;
   await writeFile(path.join(privateDir, 'connection.json'), JSON.stringify({ base, token, pid: process.pid }), { mode: 0o600 });
-  let abortWork,browserCloseWork;
+  let abortWork,browserCloseWork,resumeWorkers;
   const drain=async ms=>{const end=Date.now()+ms;while((connecting||queue.busy)&&Date.now()<end)await new Promise(r=>setTimeout(r,10));return !connecting&&!queue.busy;};
   const boundedClose=async fn=>{let timer;try{const done=await Promise.race([Promise.resolve().then(fn).then(()=>true),new Promise(resolve=>{timer=setTimeout(()=>resolve(false),shutdownAbortMs);})]);if(!done)throw new ReportError('SHUTDOWN_INCOMPLETE','Browser shutdown did not settle in time. The service remains closed to new work and retains its database and ownership lease.',503);}finally{clearTimeout(timer);}};
   const refuseWorkerStop=reason=>{
+    resumeWorkers?.();resumeWorkers=null;abortWork=null;
     queue.closing=false;
     scheduleRecover();
     if(runner.authPending&&!reviewPaused())watchVerification();
@@ -800,12 +837,13 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   };
   app = { server, runner, store, queue, workers, archive, workflows, comparisons, token, base, autoReconnect: reconnect, keepAlive, close: ({forceWorkerReview=false}={}) => closing ??= (async () => {
     const guard=()=>{const reason=workerStopRefusal(forceWorkerReview);if(reason)refuseWorkerStop(reason);};
-    guard();queue.closing=true;
+    // A retry after timeout must join cancellation before it can reopen admission.
     if(abortWork)await boundedClose(()=>abortWork);
+    if(!browserCloseWork)guard();queue.closing=true;
     if(!await drain(shutdownGraceMs)){
       guard();
       abortWork ||= (async()=>{
-        if(workers)await workers.cancel(()=>queue.interruptActive());
+        if(workers)resumeWorkers=await workers.cancel(()=>{guard();queue.interruptActive();});
         else queue.interruptActive();
         guard();
         await runner.close();
@@ -819,7 +857,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
       await boundedClose(()=>abortWork);
       if(!await drain(shutdownAbortMs))throw new ReportError('SHUTDOWN_INCOMPLETE','Browser shutdown did not settle in time. The service remains closed to new work and retains its database and ownership lease.',503);
     }
-    guard();clearTimeout(verificationTimer);clearTimeout(recoverTimer);keepAlive.stop();holdWatch.stop();lockRepair.stop();
+    if(!browserCloseWork)guard();clearTimeout(verificationTimer);clearTimeout(recoverTimer);keepAlive.stop();holdWatch.stop();lockRepair.stop();
     browserCloseWork ||= Promise.resolve().then(async()=>{if(workers)await workers.serial(()=>workers.close());await runner.close();}).catch(e=>{browserCloseWork=null;throw e;});
     await boundedClose(()=>browserCloseWork);await workflows?.close();await comparisons.close();server.closeAllConnections();await new Promise(r=>server.close(r));await archive?.close();store.close();await lease.release();uninstallReconnect();
   })().catch(e=>{closing=null;throw e;}) };

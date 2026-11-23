@@ -45,8 +45,8 @@ test('restart distinguishes active checkpoints from verified teardown, queued wo
   assert.equal(q.paused,false);
   assert.deepEqual(store.workerHolds(),[]);
   for(const [id,state] of [['pending-result','complete'],['running-worker','running'],['waiting-worker','waiting_sign_in'],['cleaned','complete']]){
-    pool.workerReviewBegin(id);
     store.save(job(id,state,state==='complete'?{result:{verified:true}}:{}));
+    pool.workerReviewBegin(id);
   }
   pool.workerReviewRelease('cleaned',true);
   pool.keep('waiting-worker',{},'preserved');
@@ -72,7 +72,7 @@ test('restart distinguishes active checkpoints from verified teardown, queued wo
 
 function mainRunner({ready=true}={}){
   let proofValid=ready;
-  const state={ready,connects:0,opens:0,loseProof:false};
+  const state={ready,connects:0,opens:0,loseProof:false,presented:0,closes:0};
   const runner={
     status:async()=>({state:state.ready?'ready':'closed'}),
     reportReviewResolved:async()=>state.ready,
@@ -83,10 +83,18 @@ function mainRunner({ready=true}={}){
       return {refresh:async()=>{if(state.loseProof)proofValid=false;return true;},valid:()=>proofValid,dispose:async()=>{}};
     },
     connect:async()=>{state.connects++;return runner.status();},
-    open:async options=>{assert.equal(options.interactive,true);assert.ok(options.attended);state.opens++;return runner.status();},
+    open:async function(options){assert.equal(options.interactive,true);assert.ok(options.attended);state.opens++;installMainWindow(this,state,false);return this.status();},
     close:async()=>{},shutdownSurface:async()=>({safe:true})
   };
   return {runner,state};
+}
+
+function installMainWindow(runner,state,headless){
+  let connected=true;
+  const page={url:()=>origin+'/#/home',isClosed:()=>!connected,bringToFront:async()=>{assert.equal(headless,false);state.presented++;}};
+  const ctx={browser:()=>browser,pages:()=>connected?[page]:[]};
+  const browser={isConnected:()=>connected,contexts:()=>connected?[ctx]:[],close:async()=>{connected=false;state.closes++;}};
+  Object.assign(runner,{page,ctx,browser,headless});
 }
 
 test('lost surface requires current attended acknowledgment and a stable Home, with chart and billing review separate',async t=>{
@@ -118,6 +126,7 @@ test('lost surface requires current attended acknowledgment and a stable Home, w
   api.app.store.beginWorkerHold(randomUUID(),'second',at(),'held');
   assert.equal((await request('acknowledge')).data.code,'WORKER_REVIEW_CHANGED');
   const current=(await api.status()).worker_review.generation;
+  assert.equal((await request('open',current)).status,200);
   const acknowledged=await request('acknowledge',current);
   assert.equal(acknowledged.status,200);
   assert.equal(acknowledged.data.paused_for_report_review,true);
@@ -137,6 +146,280 @@ function syntheticSurface(){
   const r={page,ctx,workerTeardownHome:async()=>home,close:async()=>{closed=true;r.ctx=null;r.page=null;}};
   return {r,toHome:()=>{home=true;},closeOriginal:()=>{closed=true;},closed:()=>closed};
 }
+
+function multiSurface(count=2){
+  const state={home:true,closes:0,shown:0,beforeProof:null,beforeClose:null};
+  const pages=Array.from({length:count},()=>{
+    let closed=false;
+    return {url:()=>origin+'/#/home',isClosed:()=>closed,remove:()=>{closed=true;},
+      evaluate:async()=>({home:state.home,logout:true,divine:true,clear:state.home}),
+      bringToFront:async()=>{assert.equal(closed,false);state.shown++;}};
+  });
+  const ctx={pages:()=>pages.filter(p=>!p.isClosed())};
+  const r={ctx,page:pages[0],headless:false,workerTeardownHome:async function(options){
+    assert.ok(options.allowedPages.includes(this.page));
+    assert.ok(!this.page.isClosed());
+    await state.beforeProof?.();
+    return state.home;
+  },close:async({context=ctx}={})=>{
+    assert.equal(context,ctx);state.closes++;
+    await state.beforeClose?.();
+    for(const page of pages)page.remove();
+    r.ctx=null;r.page=null;
+  }};
+  return {r,pages,state};
+}
+
+const review=(api,action,generation)=>api.request('/api/session/worker-review',{action,generation},{attended:true});
+
+for(const [index,kind] of ['anchor','popup'].entries()){
+  test(`loss of the original ${kind} requires acknowledgment and proof of the survivor`,async t=>{
+    const f=await fixture(t),main=Object.assign(new Runner(f.file),mainRunner().runner);
+    const api=await f.launch(main),{app}=api,surface=multiSurface();
+    app.store.save(job('partial','waiting_sign_in'));
+    app.workers.workerReviewBegin('partial');
+    const key=app.workers.keep('partial',surface.r,'preserved');
+    app.workers.markOut(key,{job_id:'partial',since:at()});
+    surface.pages[index].remove();
+    assert.equal(await app.workers.resolveOuts(),0);
+    assert.equal(await app.workers.reviewResolved(),false);
+    assert.equal((await app.workers.autoCloseHeld(key)).reason,'changed');
+    assert.equal(surface.state.closes,0);
+    assert.equal(app.workers.capacity(),3);
+    await assert.rejects(app.close(),{code:'SHUTDOWN_WORKER_REVIEW_REQUIRED'});
+    assert.equal(surface.pages[1-index].isClosed(),false);
+    const {generation}=(await api.status()).worker_review;
+    assert.equal((await review(api,'open',generation)).status,200);
+    assert.equal(surface.state.shown,1);
+    surface.state.home=false;
+    assert.equal((await review(api,'acknowledge',generation)).data.code,'WORKER_REVIEW_REQUIRED');
+    assert.equal(app.store.workerHolds().length,1);
+    assert.equal(surface.state.closes,0);
+    surface.state.home=true;
+    assert.equal((await review(api,'acknowledge',generation)).status,200);
+    assert.equal(surface.state.closes,1);
+    assert.equal(surface.pages[1-index].isClosed(),true);
+    assert.equal(app.store.job('partial').code,'INTERRUPTED');
+    assert.equal(app.workers.capacity(),4);
+    assert.deepEqual(app.store.workerHolds(),[]);
+  });
+}
+
+test('a second vanished original changes the acknowledgment generation during proof',async t=>{
+  const f=await fixture(t),main=Object.assign(new Runner(f.file),mainRunner().runner);
+  const api=await f.launch(main),{app}=api,surface=multiSurface(3);
+  app.workers.keep('changed',surface.r,'preserved');
+  surface.pages[1].remove();
+  const {generation}=(await api.status()).worker_review;
+  assert.equal((await review(api,'open',generation)).status,200);
+  const inside=Promise.withResolvers(),finish=Promise.withResolvers();
+  surface.state.beforeProof=async()=>{inside.resolve();await finish.promise;};
+  const pending=review(api,'acknowledge',generation);
+  await inside.promise;
+  surface.pages[2].remove();
+  finish.resolve();
+  assert.equal((await pending).data.code,'WORKER_REVIEW_CHANGED');
+  assert.equal(surface.state.closes,0);
+  assert.equal(surface.pages[0].isClosed(),false);
+  const latest=(await api.status()).worker_review.generation;
+  assert.notEqual(latest,generation);
+  assert.equal((await review(api,'acknowledge',latest)).data.code,'WORKER_REVIEW_WINDOW_REQUIRED');
+  assert.equal((await review(api,'open',latest)).status,200);
+  assert.equal((await review(api,'acknowledge',latest)).status,200);
+});
+
+test('a foreign page in the retained inventory cannot pass teardown by reaching Home',async()=>{
+  const pool=new BrowserWorkers({},4),surface=multiSurface();
+  surface.r.ownedPages=new Set([surface.pages[0]]);
+  const key=pool.keep('foreign',surface.r,'preserved');
+  pool.markOut(key,{job_id:'foreign',since:at()});
+  assert.equal(await pool.resolveOuts(),0);
+  assert.equal(await pool.reviewResolved(),false);
+  assert.equal(surface.state.closes,0);
+});
+
+test('a changed second worker during the first close leaves a recoverable acknowledgment batch',async t=>{
+  const f=await fixture(t),main=Object.assign(new Runner(f.file),mainRunner().runner);
+  const api=await f.launch(main),{app}=api,a=multiSurface(),b=multiSurface();
+  app.workers.keep('first',a.r,'preserved');
+  app.workers.keep('second',b.r,'preserved');
+  a.pages[0].remove();b.pages[1].remove();
+  const {generation}=(await api.status()).worker_review;
+  assert.equal((await review(api,'open',generation)).status,200);
+  a.state.beforeClose=()=>{b.state.home=false;};
+  assert.equal((await review(api,'acknowledge',generation)).data.code,'WORKER_REVIEW_REQUIRED');
+  assert.equal(a.state.closes,1);
+  assert.equal(b.state.closes,0);
+  assert.equal(app.store.workerHolds().length,2);
+  assert.equal((await api.status()).worker_review.generation,generation);
+  b.state.home=true;
+  assert.equal((await review(api,'acknowledge',generation)).status,200);
+  assert.equal(a.state.closes,1);
+  assert.equal(b.state.closes,1);
+  assert.deepEqual(app.store.workerHolds(),[]);
+});
+
+test('verified live teardown preserves waiting and queued coalescing and a running retry that starts during proof',async t=>{
+  const store=new Store(':memory:');
+  t.after(()=>store.close());
+  const pool=new BrowserWorkers({},4),queue=new Queue(store,{},'.',null,{workers:pool});
+  queue.pump=async()=>{};
+  for(const [index,state] of ['waiting_sign_in','queued','running'].entries()){
+    const id=`coalesced-${state}`,scope={...filters,start_date:`2026-11-0${index+1}`},surface=multiSurface();
+    const earlier=job(id,'waiting_sign_in',{filters:scope,last_started_at:at()});
+    store.save(earlier);
+    pool.workerReviewBegin(id);
+    const key=pool.keep(id,surface.r,'preserved');
+    pool.markOut(key,{job_id:id,since:at()});
+    const inside=Promise.withResolvers(),finish=Promise.withResolvers();
+    surface.state.beforeProof=async()=>{inside.resolve();await finish.promise;};
+    const settling=pool.resolveOuts();
+    await inside.promise;
+    const current={...earlier,state,attempts:state==='running'?2:1};
+    if(state==='running')pool.workerReviewBegin((store.save(current)).id);
+    else store.save(current);
+    const row=state==='running'?store.workerHolds().at(-1):null;
+    assert.equal(queue.submit(scope).id,id);
+    const joining=state==='waiting_sign_in'?null:queue.wait(id);
+    finish.resolve();
+    assert.equal(await settling,1);
+    assert.deepEqual([store.job(id).state,store.job(id).attempts],[state,current.attempts]);
+    assert.deepEqual(store.workerHolds(),row?[row]:[]);
+    assert.equal(queue.submit(scope).id,id);
+    if(row)pool.workerReviewRelease(id,true);
+    store.save({...current,state:'complete',result:{verified:true}});
+    queue.notify(id);
+    if(joining)assert.deepEqual((await joining).result,{verified:true});
+  }
+});
+
+test('loss acknowledgment and crash interruption only apply to their bound attempt, including v1 import',async t=>{
+  const f=await fixture(t),main=Object.assign(new Runner(f.file),mainRunner().runner);
+  const api=await f.launch(main),{app}=api,surface=multiSurface();
+  app.store.save(job('newer','waiting_sign_in'));
+  app.workers.workerReviewBegin('newer');
+  app.workers.keep('newer',surface.r,'preserved');
+  app.store.save(job('newer','waiting_sign_in',{attempts:2,last_started_at:at()}));
+  surface.pages[0].remove();
+  const {generation}=(await api.status()).worker_review;
+  assert.equal((await review(api,'open',generation)).status,200);
+  assert.equal((await review(api,'acknowledge',generation)).status,200);
+  assert.deepEqual([app.store.job('newer').state,app.store.job('newer').attempts],['waiting_sign_in',2]);
+  assert.equal(app.queue.submit(filters).id,'newer');
+
+  await app.close({forceWorkerReview:true});
+  let store=f.open();
+  const pool=new BrowserWorkers({},4);
+  new Queue(store,{},'.',null,{workers:pool});
+  for(const id of ['stale-only','latest-pending']){
+    store.save(job(id,'waiting_sign_in'));
+    pool.workerReviewBegin(id);
+    pool.keep(id,multiSurface().r,'preserved');
+    store.save(job(id,id==='stale-only'?'queued':'running',{attempts:2,last_started_at:at()}));
+    if(id==='latest-pending')pool.workerReviewBegin(id);
+  }
+  store.close();
+  store=f.open();
+  new Queue(store,{},'.');
+  assert.equal(store.job('stale-only').state,'queued');
+  assert.equal(store.job('latest-pending').code,'INTERRUPTED');
+  store.settleWorkerHolds(store.workerHolds());
+  store.db.exec("DROP TABLE worker_hold_attempts; DELETE FROM store_migrations WHERE id='worker-hold-attempts-v1'");
+  store.db.prepare('INSERT INTO active_worker_holds VALUES (?,?,?,?)').run('legacy-row','legacy',at(),'held');
+  store.save(job('legacy','waiting_sign_in'));
+  store.close();
+  store=f.open();
+  try{
+    new Queue(store,{},'.');
+    assert.equal(store.workerHolds()[0].attempt,null);
+    assert.equal(store.job('legacy').code,'INTERRUPTED');
+  }finally{store.close();}
+});
+
+test('a partially lost worker remains gated after restart and its bound attempt is never replayed',async t=>{
+  const f=await fixture(t),main=Object.assign(new Runner(f.file),mainRunner().runner);
+  const before=await f.launch(main),surface=multiSurface();
+  before.app.store.save(job('partial-restart','waiting_sign_in'));
+  before.app.workers.workerReviewBegin('partial-restart');
+  before.app.workers.keep('partial-restart',surface.r,'preserved');
+  surface.pages[0].remove();
+  const old=(await before.status()).worker_review.generation;
+  await before.app.close({forceWorkerReview:true});
+  const after=await f.launch(mainRunner().runner);
+  const {generation}= (await after.status()).worker_review;
+  assert.notEqual(generation,old);
+  assert.equal(after.app.store.job('partial-restart').code,'INTERRUPTED');
+  assert.equal((await review(after,'acknowledge',old)).data.code,'WORKER_REVIEW_CHANGED');
+  assert.equal((await review(after,'open',generation)).status,200);
+  assert.equal((await review(after,'acknowledge',generation)).status,200);
+  assert.equal(after.app.store.job('partial-restart').attempts,1);
+  assert.equal(after.app.store.job('partial-restart').code,'INTERRUPTED');
+  assert.deepEqual(after.app.store.workerHolds(),[]);
+});
+
+test('a healthy headless Home must give way to a presented headed Home before acknowledgment',async t=>{
+  const f=await fixture(t),seed=f.open();
+  seed.beginWorkerHold(randomUUID(),'lost',at(),'held');seed.close();
+  const {runner,state}=mainRunner();
+  installMainWindow(runner,state,true);
+  const api=await f.launch(runner);
+  const {generation}=(await api.status()).worker_review;
+  const headless=runner.page;
+  assert.equal((await review(api,'acknowledge',generation)).data.code,'WORKER_REVIEW_WINDOW_REQUIRED');
+  assert.equal(api.app.store.workerHolds().length,1);
+  state.loseProof=true;
+  assert.equal((await review(api,'open',generation)).data.code,'WORKER_REVIEW_UNAVAILABLE');
+  assert.equal(runner.page,headless);
+  assert.equal(state.closes,0);
+  state.loseProof=false;
+  assert.equal((await review(api,'open',generation)).status,200);
+  assert.deepEqual([state.closes,state.opens,state.presented,runner.headless],[1,1,1,false]);
+  assert.notEqual(runner.page,headless);
+  assert.equal((await review(api,'acknowledge',generation)).status,200);
+});
+
+test('native Chrome presents a headed local fixture before accepting lost-worker review',{skip:process.platform!=='win32',timeout:60000},async t=>{
+  const f=await fixture(t),seed=f.open(),{chromium}=await import('playwright');
+  seed.beginWorkerHold(randomUUID(),'lost',at(),'held');seed.close();
+  const browsers=[],modes=[];
+  t.after(async()=>{for(const browser of browsers)await browser.close();});
+  const launch=async options=>{
+    const browser=await chromium.launch({...options,args:['--disable-background-networking','--disable-component-update','--disable-sync','--no-pings',
+      '--disable-quic','--proxy-server=http://127.0.0.1:9','--host-resolver-rules=MAP * ~NOTFOUND']});
+    modes.push(options.headless);browsers.push(browser);
+    const newContext=browser.newContext.bind(browser);
+    browser.newContext=async opts=>{
+      const ctx=await newContext({...opts,serviceWorkers:'block'});
+      await ctx.routeWebSocket('**/*',ws=>ws.close());
+      await ctx.route('**/*',route=>route.request().url()===origin+'/'
+        ?route.fulfill({contentType:'text/html',body:'<!doctype html><div>AVPM | DIVI | Synthetic</div><button>Logout</button>'})
+        :route.abort('blockedbyclient'));
+      return ctx;
+    };
+    return browser;
+  };
+  const runner=new Runner(f.file,{chromium:{launch}});
+  const hidden=await launch({channel:'chrome',headless:true});
+  const ctx=await hidden.newContext(),page=await ctx.newPage();
+  await page.goto(origin+'/#/home');
+  Object.assign(runner,{browser:hidden,ctx,page,headless:true,auth:{
+    cfg:{reuse_session:false,auto_sign_in:false,headless:true},session:{cookies:[],origins:[]}
+  }});
+  const api=await f.launch(runner);
+  const {generation}=(await api.status()).worker_review;
+  assert.equal((await review(api,'acknowledge',generation)).data.code,'WORKER_REVIEW_WINDOW_REQUIRED');
+  assert.equal((await review(api,'open',generation)).status,200);
+  assert.deepEqual(modes,[true,false]);
+  assert.equal(hidden.isConnected(),false);
+  assert.equal(runner.headless,false);
+  const cdp=await runner.ctx.newCDPSession(runner.page);
+  try{
+    const {windowId,bounds}=await cdp.send('Browser.getWindowForTarget');
+    assert.ok(windowId>0&&bounds.width>0&&bounds.height>0);
+    assert.notEqual(bounds.windowState,'minimized');
+  }finally{await cdp.detach();}
+  assert.equal((await review(api,'acknowledge',generation)).status,200);
+});
 
 test('graceful stop refuses a live local review and ordinary worker Home can still clear it',async t=>{
   const f=await fixture(t),main=Object.assign(new Runner(f.file),mainRunner().runner);
@@ -173,6 +456,7 @@ test('an externally closed original cannot pass the live Home check',async t=>{
   assert.equal(await app.workers.resolveOuts(),0);
   assert.equal(await app.workers.reviewResolved(),false);
   const {generation}=(await api.status()).worker_review;
+  assert.equal((await api.request('/api/session/worker-review',{action:'open',generation},{attended:true})).status,200);
   assert.equal((await api.request('/api/session/worker-review',{action:'acknowledge',generation},{attended:true})).status,200);
   assert.equal(app.workers.held.size,0);
   assert.deepEqual(app.store.workerHolds(),[]);
@@ -228,6 +512,7 @@ test('a lost worker blocks startup billing recovery and acknowledgment leaves bi
   const api=await f.launch(runner,{ownershipKernel:{lease:async()=>({owner,valid:()=>true,release:async()=>{}})}});
   assert.deepEqual([cleanups,recoveries],[0,0]);
   const {generation}=(await api.status()).worker_review;
+  assert.equal((await api.request('/api/session/worker-review',{action:'open',generation},{attended:true})).status,200);
   assert.equal((await api.request('/api/session/worker-review',{action:'acknowledge',generation},{attended:true})).status,200);
   assert.equal(api.app.store.queueHold().report,'eob-summary');
   assert.deepEqual([cleanups,recoveries],[0,0]);
@@ -255,6 +540,19 @@ test('a damaged journal fails startup instead of looking like an empty review li
   await assert.rejects(f.launch(mainRunner().runner),{code:'WORKER_HOLD_JOURNAL_UNAVAILABLE'});
 });
 
+test('a damaged attempt journal cannot turn a bound checkpoint into a legacy interruption',async t=>{
+  const f=await fixture(t),seed=f.open();
+  seed.save(job('retry','waiting_sign_in'));
+  seed.beginWorkerHold(randomUUID(),'retry',at(),'held',{bindAttempt:true});
+  seed.save(job('retry','waiting_sign_in',{attempts:2}));
+  seed.db.exec('DROP TABLE worker_hold_attempts');
+  seed.close();
+  await assert.rejects(f.launch(mainRunner().runner),{code:'WORKER_HOLD_JOURNAL_UNAVAILABLE'});
+  const check=f.open();
+  try{assert.deepEqual([check.job('retry').state,check.job('retry').attempts],['waiting_sign_in',2]);}
+  finally{check.close();}
+});
+
 test('a stop during lost-worker verification prevents acknowledgment and keeps the row on restart',async t=>{
   const f=await fixture(t),seed=f.open();
   seed.beginWorkerHold(randomUUID(),'lost',at(),'held');seed.close();
@@ -266,6 +564,7 @@ test('a stop during lost-worker verification prevents acknowledgment and keeps t
   });
   const api=await f.launch(runner),{app}=api;
   const {generation}=(await api.status()).worker_review;
+  assert.equal((await api.request('/api/session/worker-review',{action:'open',generation},{attended:true})).status,200);
   const acknowledgment=api.request('/api/session/worker-review',{action:'acknowledge',generation},{attended:true});
   await proofEntered.promise;
   const stopped=app.close();

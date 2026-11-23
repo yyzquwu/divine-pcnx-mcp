@@ -44,6 +44,18 @@ test('own_report_form: this job\'s catalog form, pinned by its Process id with b
   const s=f.workers.status();assert.equal(s.auto_close.closed,2);assert.equal(s.auto_close.last.rule,'own_report_form');assert.equal(s.auto_close.last.home_verified,true);
   assert.deepEqual(Object.keys(s.auto_close.last).sort(),['at','code','home_verified','report','rule']);
 });
+test('a matching catalog form from an unsafe startup requires manual review',async t=>{
+  const f=await fixture(t);
+  const {r,key}=await f.retain('unsafe-startup',async r=>{
+    await r.page.setContent(form());
+    r.requiresManualStartupReview=true;
+  });
+  const job={id:'unsafe-startup',filters:census};
+  assert.equal((await classifyWorker(r,{job})).harmless,true);
+  assert.deepEqual(await f.workers.autoCloseHeld(key,{job}),{closed:false,reason:'manual_startup_review'});
+  assert.equal(r.page.isClosed(),false);
+  assert.equal(f.workers.held.get(key),r);
+});
 for(const [name,html,filters] of [
   ['another report\'s form',form('USER_Report124'),census],
   ['other dates in the form',form('USER_Report133','09/01/2026','09/30/2026'),census],

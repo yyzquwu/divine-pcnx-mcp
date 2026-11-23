@@ -28,6 +28,7 @@ export const origin = 'https://lasapcpcnx.netsmartcloud.com';
 // Any visible dialog, modal or overlay on a PCNX page.
 export const DIALOG_SELECTOR = '[role="dialog"]:visible,[role="alertdialog"]:visible,dialog[open],.p-dialog:visible,.p-dialog-mask:visible,.p-confirm-dialog:visible,.modal.show:visible';
 export const AUTH_INPUT_SELECTOR = 'input[type="password"]:visible,input[autocomplete="one-time-code"]:visible';
+export const TASK_AUTH_INPUT_SELECTOR = `${AUTH_INPUT_SELECTOR},input[type="email"]:visible,input[autocomplete~="username" i]:visible,input[autocomplete~="one-time-code" i]:visible,input[autocomplete~="current-password" i]:visible,input[autocomplete~="new-password" i]:visible,#idp-discovery-username:visible`;
 export const provider = 'DIVINE HEALTHCARE SERVICES, INC.';
 export const programs = [
   'DIVI 1200 Walnut Ave', 'DIVI 17303 Bixby Ave', 'DIVI 2211 Cherry Ave',
@@ -260,31 +261,70 @@ export class Runner {
   async acquireTaskPage(){
     try{await this.background();}catch(e){throw this.preserveTaskReview?e:mainSurface(e);} // 0.18.45: main window not clean before this task opened anything
     const context=this.ctx,anchor=this.page;
-    if(!context||!await this.isAuthenticated(anchor))fail('SIGN_IN_REQUIRED','PCNX sign-in is required before opening a task page.',409);
-    const baseline={...this.auth?.session?.session_storage,...await sessionStorage(context,anchor,{pages:[]})},seed=this.mergeTaskSeed(baseline,anchor,context),page=await context.newPage();let released=false,acquired=false,preserved=false,popups=[];
-    this.authStats.task_pages++;
+    const worker=this.preserveTaskReview;
+    let page,baseline,seed,released=false,acquired=false,preserved=false,popups=[],signedOut=false;
+    const inventory=(allowBlankPopup=false)=>{
+      if(this.ctx!==context||!context||!anchor||anchor.isClosed()||page?.isClosed())return false;
+      const expected=page?[anchor,page]:[anchor],pages=context.pages();
+      return new Set(pages).size===pages.length&&expected.every(p=>pages.includes(p))&&pages.every(p=>expected.includes(p)||allowBlankPopup&&!p.isClosed()&&p.url()==='about:blank');
+    };
+    const owns=allowBlankPopup=>this.page===(page??anchor)&&inventory(allowBlankPopup);
+    const authFields=p=>p.locator(TASK_AUTH_INPUT_SELECTOR).count();
+    const hold=({issue,message='The document task surface requires review in its original window.',allowBlankPopup=false}={})=>{
+      preserved=true;
+      if(worker){
+        if(!acquired&&!allowBlankPopup)this.requiresManualStartupReview=true;
+        const pages=new Set([anchor,page].filter(Boolean));
+        try{for(const p of context.pages())pages.add(p);}catch{}
+        this.taskReviewOrigin={ctx:context,page:page??anchor,pages:[...pages]};
+      }
+      return Object.assign(issue??new ReportError('WORKER_REVIEW_REQUIRED',message,409),{worker_review_required:true});
+    };
+    const signedOutHome=async p=>p.url()===`${origin}/#/home`&&await p.locator('#app-login-niam-login-button:visible').count()===1&&await p.evaluate(lockedHome,{idleLogin:true});
+    const taskSignIn=diagnostics=>{
+      this.noteAuth('task_session_failed');
+      return Object.assign(new ReportError('SIGN_IN_REQUIRED','The owned task page could not reuse the verified PCNX session.',409),{auth_diagnostics:diagnostics});
+    };
+    const formControls='[id^="nxSubmitButton_"]:visible';
+    const discard=p=>p.getByRole('button',{name:'Discard',exact:true}).isVisible();
+    const anchorClear=async()=>anchor.url()===`${origin}/#/home`&&!await anchor.locator(`${DIALOG_SELECTOR},${TASK_AUTH_INPUT_SELECTOR},${formControls},form:visible`).count()&&!await discard(anchor);
     const reviewError=async({finish=false,ownedSubmitId,requiredHome=false}={})=>{
+      if(worker&&!owns(!acquired))return hold();
       if(page.isClosed())return null;
-      if(requiredHome){
-        let safe=false;
-        try{safe=page.url()===`${origin}/#/home`&&await this.isAuthenticated(page)&&await page.getByRole('textbox',{name:'What can I help you find?',exact:true}).isVisible()&&!await page.locator(DIALOG_SELECTOR).count()&&!await page.getByRole('button',{name:'Discard',exact:true}).isVisible()&&!await page.locator('[id^="nxSubmitButton_"]:visible').count()&&context.pages().every(p=>p===anchor||p===page||p.isClosed());}catch{/* An unreadable owned surface must be retained for review. */}
-        if(!safe){const e=new ReportError('WORKER_REVIEW_REQUIRED','The owned read-only task did not return to clean Home; its original window was preserved.',409);e.worker_review_required=true;return e;}
-      }
-      if(!this.preserveTaskReview)return null;
-      const modal=await this.modalError(page),authenticated=await this.isAuthenticated(page);
-      const submits=await page.locator('[id^="nxSubmitButton_"]:visible').evaluateAll(es=>es.map(e=>e.id)),ownedForm=finish&&ownedSubmitId&&submits.length===1&&submits[0]===ownedSubmitId;
-      if(finish&&acquired&&new URL(page.url()).origin!==origin||modal&&modal.code!=='SIGN_IN_REQUIRED'||!ownedForm&&(await page.getByRole('button',{name:'Discard',exact:true}).isVisible()||submits.length)||!finish&&authenticated&&page.url()!==`${origin}/#/home`||context.pages().some(p=>p!==anchor&&p!==page&&!p.isClosed())){
-        const e=modal&&modal.code!=='SIGN_IN_REQUIRED'?modal:new ReportError('WORKER_REVIEW_REQUIRED','The document task opened an unexpected form or popup. Review its original window before continuing.',409);e.worker_review_required=true;return e;
-      }
-      return null;
+      try{
+        if(requiredHome&&!(owns()&&page.url()===`${origin}/#/home`&&await this.isAuthenticated(page)&&await page.getByRole('textbox',{name:'What can I help you find?',exact:true}).isVisible()&&!await page.locator(`${DIALOG_SELECTOR},${formControls}`).count()&&!await discard(page)&&owns())){
+          return hold({message:'The owned read-only task did not return to clean Home; its original window was preserved.'});
+        }
+        if(!worker)return null;
+        const url=page.url(),startup=!acquired;
+        if((startup?url!==`${origin}/#/home`:new URL(url).origin!==origin)||!await this.isAuthenticated(anchor)||!await anchorClear())return hold();
+        const modal=await this.modalError(page);
+        const submits=await page.locator(formControls).evaluateAll(es=>es.map(e=>e.id));
+        const ownedForm=finish&&ownedSubmitId&&submits.length===1&&submits[0]===ownedSubmitId;
+        const authenticated=await this.isAuthenticated(page);
+        if(modal||await page.locator(`${DIALOG_SELECTOR},${TASK_AUTH_INPUT_SELECTOR}`).count())return hold({issue:modal?.code==='SIGN_IN_REQUIRED'?null:modal});
+        if(!ownedForm&&(submits.length||await discard(page)||startup&&await page.locator('form:visible').count()))return hold();
+        signedOut=!authenticated&&await signedOutHome(page);
+        const enterprise=page.getByRole('button',{name:'Login with Enterprise Credentials',exact:true});
+        if((signedOut||authenticated&&!await enterprise.isVisible())&&owns(startup)&&page.url()===url){
+          if(!owns())return hold({allowBlankPopup:authenticated&&startup});
+          return null;
+        }
+      }catch{/* An unreadable surface requires review. */}
+      return hold();
     };
     const release=async({ownedSubmitId,ownedForm,requiredHome=false}={})=>{
-      if(released||preserved)return;released=true;
-      if(this.preserveTaskReview&&this.ctx===context&&this.page===page&&context.pages().every(p=>p===anchor||p===page||p.isClosed())&&await returnOwnedPrintout(page,DIALOG_SELECTOR,origin,{form:ownedForm,submitId:ownedSubmitId})&&!await this.waitAuthenticated(page))fail('SIGN_IN_REQUIRED','The owned printout page did not return to its authenticated state.',409);
-      const review=await reviewError({finish:true,ownedSubmitId,requiredHome});if(review){released=false;preserved=true;throw review;}
+      if(released||preserved)return;
+      released=true;
       try{
+        if(worker&&acquired&&ownedSubmitId){
+          if(!owns()||await authFields(page)||!await anchorClear()||!owns())throw hold();
+          if(await returnOwnedPrintout(page,DIALOG_SELECTOR,origin,{form:ownedForm,submitId:ownedSubmitId})&&!await this.waitAuthenticated(page))throw hold();
+        }
+        const options={finish:true,ownedSubmitId,requiredHome};
+        const review=await reviewError(options);if(review)throw review;
+        let candidate=null,authLost=false;
         if(this.ctx===context){
-          let candidate=null,authLost=false;
           if(acquired&&await this.isAuthenticated(page)){
             try{
               const pages=[...popups,anchor],latest={...seed,...await sessionStorage(context,page,{pages})};
@@ -294,27 +334,63 @@ export class Runner {
               }
             }catch{/* An incomplete session read must not replace the last verified seed. */}
           }
-          if(this.ctx===context){
-            if(!acquired||authLost||!await this.isAuthenticated(page)){this.taskAuthInvalid={context,anchor};this.authMessage='The task lost its PCNX session. The connector will verify the dedicated Home session before the next live request.';}
-            else if(candidate)this.taskSeed=candidate;
-          }
+          authLost||=!acquired||!await this.isAuthenticated(page);
         }
-      }finally{
-        if(this.page===page)this.page=anchor&&!anchor.isClosed()?anchor:null;
-        for(const popup of popups)await popup.close().catch(()=>{});
-        await page.close().catch(()=>{});
+        if(worker){
+          const final=await reviewError(options);if(final)throw final;
+          if(!owns())throw hold();
+          await page.close();
+          if(this.ctx!==context||this.page!==page||anchor.isClosed()||context.pages().length!==1||context.pages()[0]!==anchor)throw hold();
+          this.page=anchor;
+        }
+        if(this.ctx===context){
+          if(authLost||signedOut){this.taskAuthInvalid={context,anchor};this.authMessage='The task lost its PCNX session. The connector will verify the dedicated Home session before the next live request.';}
+          else if(candidate)this.taskSeed=candidate;
+        }
+      }catch(e){if(worker&&!e?.worker_review_required)throw hold();throw e;}
+      finally{
+        if(!worker&&!preserved){
+          if(this.page===page)this.page=anchor&&!anchor.isClosed()?anchor:null;
+          for(const popup of popups)await popup.close().catch(()=>{});
+          await page.close().catch(()=>{});
+        }
       }
     };
     try{
-      await installSessionStorage(page,seed,{replace:true});this.page=page;
+      if(worker&&(!owns()||!await anchorClear()))throw hold();
+      if(!context||!await this.isAuthenticated(anchor)){
+        if(worker){
+          if(!owns()||!await signedOutHome(anchor)||!owns())throw hold();
+          signedOut=true;
+        }
+        fail('SIGN_IN_REQUIRED','PCNX sign-in is required before opening a task page.',409);
+      }
+      baseline={...this.auth?.session?.session_storage,...await sessionStorage(context,anchor,{pages:[]})};seed=this.mergeTaskSeed(baseline,anchor,context);
+      if(worker&&(!owns()||!await anchorClear()||!owns()))throw hold();
+      page=await context.newPage();
+      if(worker&&(this.page!==anchor||!inventory()))throw hold();
+      if(worker)this.page=page;
+      this.authStats.task_pages++;
+      await installSessionStorage(page,seed,{replace:true});
+      if(worker&&!owns())throw hold();
+      this.page=page;
       await page.goto(`${origin}/#/home`,{waitUntil:'domcontentloaded'});
       // Propagation: the anchor was verified authenticated above; this routes a new owned tab of the same context.
-      const result=await this.bootstrapTaskSession(page,()=>this.isAuthenticated(page),{propagate:true,allowedPages:[anchor]});popups=result.popups;this.taskAuthDiagnostics=result.diagnostics;
-      const review=await reviewError();if(review){preserved=true;throw review;}
-      if(!result.ready){this.noteAuth('task_session_failed');this.taskAuthInvalid={context,anchor};this.authMessage='The task could not reuse the PCNX session. Check pcnx_status for retry timing or a verification prompt.';const error=new ReportError('SIGN_IN_REQUIRED','The owned task page could not reuse the verified PCNX session.',409);error.auth_diagnostics=result.diagnostics;throw error;}
+      const canContinue=()=>!worker||this.ctx===context&&this.page===page&&!page.isClosed()&&!anchor.isClosed()&&context.pages().includes(anchor)&&context.pages().includes(page);
+      const result=await this.bootstrapTaskSession(page,()=>this.isAuthenticated(page),{propagate:true,allowedPages:[anchor],canContinue});popups=result.popups??[];this.taskAuthDiagnostics=result.diagnostics;
+      const review=await reviewError();if(review)throw review;
+      if(worker&&!result.ready&&!signedOut)throw hold();
+      if(!result.ready||signedOut)throw taskSignIn(result.diagnostics);
       acquired=true;this.noteAuth('task_session_restored');
       return {page,release};
-    }catch(e){const review=await reviewError().catch(()=>null);if(review){preserved=true;e=review;}await release();throw e;}
+    }catch(e){
+      if(preserved)throw e;
+      if(page){
+        await release();
+        if(worker&&signedOut&&e?.code!=='SIGN_IN_REQUIRED')throw taskSignIn();
+      }else if(worker&&!signedOut)throw hold();
+      throw e;
+    }
   }
   // 0.18.43: unattended routing never starts over a visible PCNX form, dialog or extra page, even on a locked page or with
   // the anchor on an identity-provider origin. Read-only. The routing loop repeats this before every action.

@@ -36,7 +36,18 @@ runner.page = await runner.ctx.newPage();
 await runner.page.goto(`${origin}/#/home`);
 runner.auth = {cfg: {reuse_session: false, auto_sign_in: false, headless: true}};
 runner.headless = true;
-runner.open = () => runner.status();
+runner.open = async ({interactive} = {}) => {
+  if (scenario === 'recovery' && interactive) {
+    // Simulate the headed presentation signal on the shared test browser.
+    // The local headed regression exercises actual Chrome presentation.
+    runner.browser = await connectBrowser();
+    runner.ctx = await runner.browser.newContext();
+    runner.page = await runner.ctx.newPage();
+    await runner.page.goto(`${origin}/#/home`);
+    runner.headless = false;
+  }
+  return runner.status();
+};
 runner.background = async () => {};
 runner.connect = () => runner.status();
 
