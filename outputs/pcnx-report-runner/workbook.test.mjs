@@ -308,6 +308,17 @@ test('catalog scope checks vertical native dates and report titles and refuses f
   }
 });
 
+test('catalog workbook validates each table and every contiguous part of a date field', async () => {
+  const filters = { report: 'documents-in-draft', start_date: '2026-01-01', end_date: '2026-11-10', programs: ['ALL'], format: 'xlsx' };
+  for (const mode of ['serialMidnight', 'splitRange', 'serialEndOfDay', 'printedEndOfDay']) {
+    await inspectCatalogResult(catalogFormulaWorkbook(mode), filters);
+  }
+  for (const mode of ['serialNoon', 'isoNoon', 'printedNoon', 'serialSubsecond',
+    'serialEndBeforeClose', 'extendedRange', 'inlineExtendedRange', 'combinedExtendedRange', 'formulaExtendedRange', 'foreignTable']) {
+    await assert.rejects(inspectCatalogResult(catalogFormulaWorkbook(mode), filters), { code: 'REPORT_MISMATCH' }, mode);
+  }
+});
+
 test('Census layout needs a bound table and physical neighbors before body labels can be treated as detail', async () => {
   const filters = {report:'census',start_date:'2026-10-01',end_date:'2026-10-31',programs:['ALL']};
   const provider = 'DIVINE HEALTHCARE SERVICES, INC.';

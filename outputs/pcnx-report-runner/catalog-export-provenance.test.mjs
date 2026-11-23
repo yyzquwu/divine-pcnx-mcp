@@ -241,11 +241,15 @@ test('catalog scope recognizes formatted selections while refusing explicit conf
 test('catalog scope consumes adjacent fields without borrowing values from detail rows',async()=>{
   const verify=metadata=>inspectCatalogResult(Buffer.from(csv.replace('\r\n','\r\n'+metadata+'\r\n')),filters);
   await verify('"Start Date","End Date"\r\n"10/01/2026","10/02/2026"');
+  await verify('"Date Range"\r\n"From: 10/01/2026"\r\n"To: 10/02/2026"');
   await verify(`"Provider","Program(s)"\r\n"${provider}","All"`);
   for(const fields of [
     '"Start Date","End Date"\r\n"10/01/2026"',
     '"Date Range: 10/01/2026 - 10/02/2026","and 10/05/2026 - 10/08/2026"',
     '"Date Range: 10/01/2026 - 10/02/2026"\r\n"through 10/08/2026"',
+    '"Date Range"\r\n"From: 10/01/2026"\r\n"To: 10/02/2026"\r\n"Additional Range: 10/05/2026 to 10/08/2026"',
+    '"Date Range: 10/01/2026 - 10/02/2026, Program(s): All"\r\n"and 10/05/2026 - 10/08/2026"',
+    '"Start Date: 10/01/2026","12:00 PM"\r\n"End Date: 10/02/2026"',
     `"Provider"\r\n"${provider}","Fictional Other Provider"`,
     '"Provider"'
   ]) await assert.rejects(verify(fields),{code:'REPORT_MISMATCH'});

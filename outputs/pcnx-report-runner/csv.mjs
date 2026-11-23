@@ -48,6 +48,7 @@ export function catalogRecordIdentifier(spec) {
   if (spec?.id_in_parens || ['financial-eligibility-change', 'diagnosis-history'].includes(spec?.id)) return /\(\d+\)$/;
   return spec?.id === 'county-aid-code' ? /^\d+-\d+$/ : /^\d+$/;
 }
+export const catalogSectionRecord = spec => new RegExp(catalogRecordIdentifier(spec).source + String.raw`|^\d+(?:-\d+)?$`);
 const reportTitles = spec => spec.csv_titles ?? [spec.id === 'census' ? 'Census Report' : spec.form];
 const titleKey = s => norm(s).replace(/ report$/, '');
 const titles = new Set(reports.flatMap(reportTitles).map(titleKey));
@@ -60,14 +61,17 @@ const countyParameters = /^parameters?\s+selected(?:\s*:|\s*$)/i;
 const censusColumns = ['Patient ID', 'Program', 'Patient Status', 'Site Admission Date', 'Date of Discharge'];
 const censusKeys = censusColumns.map(norm);
 export const censusProgramLine = /^\s*program\s*:\s*([^\r\n]+?)\s*$/i;
+export const catalogColumnCaption = /^\s*[\p{L}][\p{L}\p{M}\p{N} ._()/&#?%'\u2019-]*\s*$/u;
 const summaryName = /^[^:\r\n]+$/;
+const censusSummaryRow = (row, program, clients) =>
+  row.filter(cell => cell.trim()).length === 2 && summaryName.test(row[program]?.trim() ?? '') &&
+  /^\d+$/.test(row[clients]?.trim() ?? '');
 
 function censusSummaryHeader(names, next = []) {
   const named = names.flatMap((name, index) => name ? [index] : []);
   const [program, clients] = named;
-  return named.length === 2 && names[program] === 'program' && names[clients] === 'clients' &&
-    next.filter(cell => cell.trim()).length === 2 && summaryName.test(next[program]?.trim() ?? '') &&
-    /^\d+$/.test(next[clients]?.trim() ?? '');
+  if (named.length === 2 && names[program] === 'program' && names[clients] === 'clients' &&
+    censusSummaryRow(next, program, clients)) return named;
 }
 
 // The active Census schema binds the group's label to the next record and a
@@ -76,14 +80,15 @@ function censusGroupProgram(rows, at, { width, id, program, status }, workbook) 
   const row = rows[at];
   const populated = row.flatMap((cell, index) => cell.trim() ? [index] : []);
   if (populated.length !== 1) return;
-  const [atColumn] = populated, match = censusProgramLine.exec(row[atColumn]);
-  if (!match || /[\r\n]/.test(row[atColumn]) || /[:;,]/.test(match[1])) return;
+  const [atColumn] = populated, text = row[atColumn], match = censusProgramLine.exec(text);
+  const name = match?.[1] ?? text;
+  if (/[\r\n]/.test(text) || /[:;,]/.test(name)) return;
   const record = r => r && (workbook ? r.length <= width : r.length === width) &&
     /^\d+$/.test(r[id]?.trim() ?? '') && r[program]?.trim() && r[status]?.trim();
-  const next = rows[at + 1], previous = rows[at - 1], label = norm(match[1]);
+  const next = rows[at + 1], previous = rows[at - 1], label = norm(name);
   if (!record(next)) return;
   if (atColumn === 0 && row.length < width && norm(next[program]) === label) return label;
-  if (atColumn === program && (workbook || row.length === width) && record(previous) && norm(previous[program]) === label) return label;
+  if (match && atColumn === program && (workbook || row.length === width) && record(previous) && norm(previous[program]) === label) return label;
 }
 
 // Catalog metadata and detail tables share one row stream. A repeated heading
@@ -92,15 +97,20 @@ export function scanCatalogSections(rows, spec, workbook = false) {
   const ownTitles = new Set(reportTitles(spec).map(titleKey));
   const ids = new Set((workbook ? workbookIds(spec) : catalogIdentifierLabels(spec)).map(norm));
   const recordId = catalogRecordIdentifier(spec);
+  const sectionRecord = catalogSectionRecord(spec);
   const sections = [], details = [], summaryHeaders = new Set(), groupPrograms = new Map();
   const census = spec.id === 'census';
   let section = { title: false, rows: [] }, canonical, columns, order, id = -1, header = -1, sawTitle = false;
-  let censusTable, censusRecords = false;
+  let censusTable, summary, censusRecords = false, unbound = false;
   const finish = () => {
     if (section.rows.length || section.table) sections.push(section);
     section = { title: false, rows: [] };
   };
   for (const [i, row] of rows.entries()) {
+    if (summary && censusSummaryRow(row, ...summary)) continue;
+    if ((unbound || summary) && row.some(cell => sectionRecord.test(cell.trim()))) {
+      throw new CatalogSectionMismatch('Catalog data followed an unrecognized table header.');
+    }
     if (id >= 0 && recordId.test((row[id] ?? '').trim())) {
       if (section.rows.length) {
         if (section.title) throw new CsvSchemaError('A report section has no column header.');
@@ -149,6 +159,8 @@ export function scanCatalogSections(rows, spec, workbook = false) {
         order = canonical.every((name, index) => name === names[index]) ? null : canonical.map(name => position.get(name));
       }
       id = indices[0];
+      unbound = false;
+      summary = undefined;
       if (header < 0) header = i;
       columns = names;
       censusTable = census && censusKeys.every(name => names.includes(name)) ?
@@ -164,11 +176,27 @@ export function scanCatalogSections(rows, spec, workbook = false) {
       throw new CsvSchemaError('Financial eligibility audit row has an invalid client identifier.');
     }
     if (census && !section.title) {
-      if (censusSummaryHeader(names, rows[i + 1])) summaryHeaders.add(row);
+      const aggregate = censusSummaryHeader(names, rows[i + 1]);
+      if (aggregate) {
+        summaryHeaders.add(row);
+        // This two-column aggregate has its own layout. A later detail table
+        // must supply an identifier header before it can produce more rows.
+        id = -1;
+        censusTable = null;
+        summary = aggregate;
+      }
       if (censusTable) {
         const program = censusGroupProgram(rows, i, censusTable, workbook);
         if (program) groupPrograms.set(row, program);
       }
+    }
+    const populated = row.filter(cell => cell.trim());
+    if (!summaryHeaders.has(row) && (populated.length > 1 && populated.every(cell => catalogColumnCaption.test(cell)) ||
+      populated.length === 1 && /\b(?:report|table)\s*$/i.test(populated[0].trim()) && !rowTitles.length)) {
+      unbound = true;
+      id = -1;
+      censusTable = null;
+      summary = undefined;
     }
     section.rows.push(row);
   }

@@ -16,7 +16,7 @@
 // {Month} (several are given names). A patient name, identifier or date of birth therefore cannot appear, whatever the layout.
 import { headerMatches } from './report.mjs';
 import { requiredColumns } from './catalog-plans-drafts.mjs';
-import { catalogTitles, catalogWorkbookIdentifiers, censusProgramLine, scanCatalogSections } from './csv.mjs';
+import { catalogColumnCaption, catalogSectionRecord, catalogTitles, catalogWorkbookIdentifiers, censusProgramLine, scanCatalogSections } from './csv.mjs';
 import { workbookFormulaScope, workbookFormulaValue } from './ooxml.mjs';
 import { isBlankProgramRequest } from './program-scope.mjs';
 
@@ -82,10 +82,10 @@ const dateLabel = String.raw`(?:(?:enter|data entry)\s+)?(?:start|begin|end)\s+d
 const dateParameter = new RegExp(String.raw`\b(${dateLabel})\s*:`, 'gi');
 const dateValue = /^(?:(\d{1,2})\/(\d{1,2})\/(\d{4})(?![\d/])|(\d{4}-\d{2}-\d{2})(?![\d-]))/;
 const namedDate = new RegExp(String.raw`^(${MONTH_RX})\.?\s+(\d{1,2}),?\s+(\d{4})(?!\d)`, 'i');
-const printedClock = /^(?:T|\s+)(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*(am|pm))?(?![\d:a-z]|\.\d|[+-]\d\d:)/i;
+const printedClock = /^(?:T|\s+)(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:\s*(am|pm))?(?![\d:a-z]|\.\d|[+-]\d\d:)/i;
 const isRange = label => /range|admission|^from$/i.test(label);
 const isEnd = label => /\bend\s+date$/i.test(label);
-const toDate = /^(?:[-–—]|to\b|through\b|thru\b)\s*/i;
+const toDate = /^(?:[-–—]|(?:to|through|thru)\b\s*:?)\s*/i;
 
 function printedDate(text) {
   const numeric = text.match(dateValue), named = !numeric && text.match(namedDate);
@@ -94,15 +94,15 @@ function printedDate(text) {
   const date = numeric ? numeric[4] || isoDate(numeric) : `${named[3]}-${String(month).padStart(2, '0')}-${named[2].padStart(2, '0')}`;
   const suffix = text.slice((numeric || named)[0].length), clock = suffix.match(printedClock);
   if (!clock) return /^(?:T(?!o\b)|\s+\d{1,2}:)/i.test(suffix) ? null : { date, seconds: 0, rest: suffix.trim() };
-  const [, hour, minute, second = '0', meridiem] = clock;
+  const [, hour, minute, second = '0', fraction = '', meridiem] = clock;
   const h = Number(hour), m = Number(minute), s = Number(second);
   if (m > 59 || s > 59 || (meridiem ? h < 1 || h > 12 : h > 23)) return null;
   const hours = meridiem ? h % 12 + (meridiem.toLowerCase() === 'pm' ? 12 : 0) : h;
-  return { date, seconds: hours * 3600 + m * 60 + s, rest: suffix.slice(clock[0].length).trim() };
+  return { date, seconds: /[1-9]/.test(fraction) ? NaN : hours * 3600 + m * 60 + s, rest: suffix.slice(clock[0].length).trim() };
 }
 
 function rangeDates(value) {
-  const first = printedDate(value.replace(/^from\s+/i, ''));
+  const first = printedDate(value.replace(/^from(?:\s*:\s*|\s+)/i, ''));
   return [first, first && printedDate(first.rest.replace(toDate, ''))];
 }
 
@@ -168,15 +168,20 @@ export function catalogWorkbookMarkers(spec) {
   return {
     marker: new RegExp(String.raw`^\s*(?:(?:${labels})(?=\s*(?::|$))|(?:${headings})\s*$|${envelopeLabel}${basis ? '|' + basis : ''})`, 'im'),
     continuation: new RegExp(String.raw`^\s*(?:${labels})[\t ]*:?\s*$`, 'im'),
+    dateFields: new RegExp(String.raw`(?<![\w/])(?:${dateLabels(spec)})(?=[\t ]*(?::|$))`, 'im'),
+    dateFollow,
+    recordId: catalogSectionRecord(spec),
+    columnCaption: catalogColumnCaption,
     ...(spec.id === 'census' ? { neighbors: censusProgramLine } : {})
   };
 }
 
 const otherField = /^[\p{L}][\w ()/#-]*:\s*/u;
-const dateContinuation = text => printedDate(text) || /^(?:and\b|[-–—]|to\b|through\b|thru\b)/i.test(text);
+const dateFollow = new RegExp(String.raw`^\s*(?:\d{1,4}[./-]\d{1,2}[./-]\d{1,4}\b|\d{1,2}:\d{2}\b|${MONTH_RX}\.?\s+\d{1,2}\b|[-–—]|(?:and|from|to|through|thru|also|additional|extended|continuation)\b)`, 'i');
+const dateContinuation = text => text === workbookFormulaValue || text === workbookFormulaScope || dateFollow.test(text);
 const trimValue = value => value.trim().replace(/[,;]\s*$/, '');
 
-function* printedFields(rows, bare, inline, plainBasis, dateName, workbook) {
+function* printedFields(rows, bare, inline, plainBasis, dateName) {
   const read = (row = []) => row.flatMap((cell, column) => lines(cell).map(line => {
     const text = normalize(plainBasis ? line.replace(plainBasis, '$1: ') : line);
     if (bare.test(text)) return { column, text, fields: [{ label: key(text), value: '' }] };
@@ -187,36 +192,41 @@ function* printedFields(rows, bare, inline, plainBasis, dateName, workbook) {
   }));
   const values = list => list.filter(cell => cell.text);
   const boundary = cell => cell.fields.length || otherField.test(cell.text);
+  const dateBoundary = cell => cell.fields.length || otherField.test(cell.text) && !dateContinuation(cell.text);
   let row = read(rows[0]);
   for (let at = 0; at < rows.length; at++) {
     const next = read(rows[at + 1]);
     for (const [i, { fields, column }] of row.entries()) {
       for (const [j, field] of fields.entries()) {
         let { label, value } = field;
-        if (j + 1 < fields.length) { yield field; continue; }
         const date = dateName.test(label), range = date && isRange(label);
+        const last = j + 1 === fields.length, stops = date ? dateBoundary : boundary;
+        if (!last && !date) { yield field; continue; }
         const separator = programNames.has(label) ? '\n' : ' ';
         let valueColumn = value ? column : null;
-        for (const cell of values(row.slice(i + 1))) {
-          if (boundary(cell)) break;
+        for (const cell of last ? values(row.slice(i + 1)) : []) {
+          if (stops(cell)) break;
           if (value && cell.column !== valueColumn && !(date && (range && !rangeDates(value)[1] || dateContinuation(cell.text)))) break;
           value = value ? value + separator + cell.text : cell.text;
           valueColumn ??= cell.column;
         }
-        if (!value || date && (!workbook || range && !rangeDates(value)[1])) {
-          const following = values(next);
+        if (!value || date) {
           const nextLabel = row.slice(i + 1).find(cell => cell.column > column && boundary(cell));
-          const anchored = row.some(cell => cell.column < column && boundary(cell)) ||
-            nextLabel || following.some(cell => cell.column === column);
-          const candidates = [];
-          for (const cell of following) {
-            if (cell.column < column && anchored) continue;
-            if (cell.column >= (nextLabel?.column ?? Infinity) || boundary(cell)) break;
-            candidates.push(cell.text);
-          }
-          if (candidates.length && (!value || dateContinuation(candidates[0]))) {
+          const leftLabel = row.some(cell => cell.column < column && boundary(cell));
+          for (let k = at + 1, following = values(next); k < rows.length; following = values(read(rows[++k]))) {
+            const anchored = leftLabel || nextLabel || following.some(cell => cell.column === column);
+            const candidates = [];
+            let stopped = false;
+            for (const cell of following) {
+              if (cell.column < column && anchored) continue;
+              if (cell.column >= (nextLabel?.column ?? Infinity) || stops(cell)) { stopped = true; break; }
+              if (date && (!last || value || candidates.length) && !dateContinuation(cell.text)) { stopped = true; break; }
+              candidates.push(cell.text);
+            }
+            if (!candidates.length) break;
             const more = candidates.join(separator);
-            value = value ? value + ' ' + more : more;
+            value = value ? value + separator + more : more;
+            if (!date || stopped) break;
           }
         }
         yield { label, value: trimValue(value) };
@@ -288,7 +298,7 @@ export function inspectCatalogParameters(source, spec, v, { provider, programs, 
         const group = layout.groupPrograms.get(row);
         return group && printedPrograms && (groupScope.has('all') || groupScope.has(group)) ? [] : row;
       }) : rows;
-      for (const { label, value } of printedFields(metadata, bare, inline, plainBasis, dateName, workbook)) {
+      for (const { label, value } of printedFields(metadata, bare, inline, plainBasis, dateName)) {
         if (workbook && value.includes(workbookFormulaValue)) return { matches: false };
         if (dateName.test(label)) {
           if (!value && isRange(label)) { rangeHeading = true; continue; }

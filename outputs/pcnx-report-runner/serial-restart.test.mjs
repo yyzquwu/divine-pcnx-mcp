@@ -772,6 +772,53 @@ test('linked styles are checked during recovery and before serving legacy catalo
   }
 });
 
+test('catalog section and window conflicts are refused on recovery and legacy download', async t=>{
+  const f=await fixture(t),seed=f.open();
+  const csvFilters={...report,format:'csv'};
+  const bookFilters={report:'documents-in-draft',start_date:'2026-01-01',end_date:'2026-11-10',programs:['ALL'],format:'xlsx'};
+  const body=csv.toString();
+  const bounds='"Date Range"\r\n"10/1/2026 - 10/31/2026"\r\n';
+  const csvWith=fields=>Buffer.from(body.replace('\r\n','\r\n'+fields));
+  const samples=[
+    ['csv-valid',csvFilters,csvWith(bounds),1,true],
+    ['csv-extended',csvFilters,csvWith(bounds+'"and 11/1/2026 - 11/7/2026"\r\n')],
+    ['csv-foreign',csvFilters,Buffer.from(body+'"Referral Number","Referral Reason","Disposition","Closed On"\r\n'+
+      '"00456","Transportation","Declined","10/8/2026"\r\n'),2],
+    ...['serialMidnight','serialNoon','extendedRange','formulaExtendedRange','foreignTable'].map(mode=>
+      [mode,bookFilters,catalogFormulaWorkbook(mode),undefined,mode==='serialMidnight'])
+  ];
+  const seeded=[];
+  for(const [name,filters,bytes,records,valid] of samples){
+    const pending=job(randomUUID(),filters),legacy=job(randomUUID(),filters);
+    seed.save(pending);
+    await publish(f,pending,bytes,{records});
+    const file=fileFor(f,legacy);
+    await writeFile(file,bytes);
+    seed.save({...legacy,state:'complete',result:{name:path.basename(file),bytes:bytes.length,format:filters.format},finished_at:at()});
+    seeded.push({name,pending,legacy,bytes,valid});
+  }
+  seed.close();
+  for(let pass=0;pass<2;pass++){
+    const fake=syntheticRunner(),{app}=await f.launch(fake.runner);
+    const get=id=>fetch(app.base+'/api/jobs/'+id+'/download',{headers:{'X-PCNX-Token':app.token}});
+    for(const {name,pending,legacy,bytes,valid} of seeded){
+      const saved=app.store.job(pending.id);
+      assert.deepEqual([saved.state,saved.code],valid?['complete',undefined]:['failed','REPORT_MISMATCH'],name);
+      for(const j of [pending,legacy]){
+        const response=await get(j.id);
+        assert.equal(response.status,valid?200:j===legacy?502:409,name);
+        if(valid) assert.deepEqual(Buffer.from(await response.arrayBuffer()),bytes,j.id);
+        else assert.equal(response.headers.get('content-disposition'),null,j.id);
+        assert.deepEqual(await readFile(fileFor(f,j)),bytes,j.id);
+      }
+    }
+    assert.deepEqual(app.store.snapshots().map(s=>s.id),[seeded[0].pending.id]);
+    assert.equal(app.store.db.prepare('SELECT COUNT(*) n FROM archive_outbox').get().n,1);
+    assert.deepEqual(fake.state.runs,[]);
+    await app.close();
+  }
+});
+
 test('County and Aid Code captures the packaged From header and verifies each saved read', {timeout:240000}, async t=>{
   const f=await fixture(t), browser=await catalogBrowser(), spec=reportById('county-aid-code');
   t.after(()=>browser.close());

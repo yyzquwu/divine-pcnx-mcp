@@ -505,17 +505,34 @@ function formatCalendarDate(date) {
     ? `${date.getUTCMonth() + 1}/${date.getUTCDate()}/${String(year).padStart(4, '0')}` : undefined;
 }
 
+function wholeSerial(value) {
+  if (/^[+-]?\d+$/.test(value)) return true;
+  const [mantissa, exponent = '0'] = value.trim().replace(/^[+-]/, '').toLowerCase().split('e');
+  const [integer, fraction = ''] = mantissa.split('.');
+  return !/[1-9]/.test((integer + fraction).slice(Math.max(0, integer.length + Number(exponent))));
+}
+
 function dateCell(value, type, style, evidence) {
   if (type === 'd') {
     const iso = isoDateCell.exec(value)?.[1];
     const date = new Date(iso + 'T00:00:00Z');
-    if (iso && Number.isFinite(+date) && date.toISOString().startsWith(iso)) return formatCalendarDate(date);
+    if (iso && Number.isFinite(+date) && date.toISOString().startsWith(iso)) {
+      const day = formatCalendarDate(date), time = value.slice(iso.length);
+      return day && day + (/^T00:00:00(?:\.0+)?$/.test(time) ? '' : time);
+    }
     return;
   } else if ((type === undefined || type === 'n') && evidence.calendarStyles.has(style) && decimal(value)) {
-    const day = Math.floor(Number(value));
+    const serial = Number(value), day = Math.floor(serial), daySeconds = dayMs / 1000;
     if (day >= (evidence.date1904 ? 0 : 1) && day <= 2958465 && (evidence.date1904 || day !== 60)) {
       const epoch = evidence.date1904 ? Date.UTC(1904, 0, 1) : Date.UTC(1899, 11, day < 60 ? 31 : 30);
-      return formatCalendarDate(new Date(epoch + day * dayMs)) ?? value;
+      const date = formatCalendarDate(new Date(epoch + day * dayMs));
+      if (!date) return value;
+      if (serial === day) return wholeSerial(value) ? date : date + 'T?';
+      const seconds = Math.round((serial - day) * daySeconds);
+      // A whole second rarely has an exact binary day fraction. Accept only
+      // its nearest representable serial, never round a timestamp to midnight.
+      if (seconds < 1 || seconds >= daySeconds || serial !== day + seconds / daySeconds) return date + 'T?';
+      return date + ' ' + new Date(seconds * 1000).toISOString().slice(11, 19);
     }
   }
   return value;
@@ -534,9 +551,9 @@ function retainRow(row, rows, evidence) {
 }
 
 function sheetProof(part, refs, rows, evidence) {
-  let sheetData = 0, rowNumber = 0, nextContextRow = 0, previousRow, lastRetained = 0;
+  let sheetData = 0, rowNumber = 0, nextContextRow = 0, dateContext = 0, previousRow, lastRetained = 0;
   const keep = (row, number) => {
-    if (evidence.neighbors && lastRetained && number > lastRetained + 1) rows.push([]);
+    if ((evidence.neighbors || evidence.dateFields) && lastRetained && number > lastRetained + 1) rows.push([]);
     lastRetained = number;
     return retainRow(row, rows, evidence);
   };
@@ -558,13 +575,17 @@ function sheetProof(part, refs, rows, evidence) {
       e.row = { column: 0, width: 0, chars: 0, inferRow: explicit === undefined, cells: [], match: !evidence.marker };
       e.end = () => {
         const row = e.row, context = nextContextRow === rowNumber;
+        const followsDate = dateContext === rowNumber && (row.dateFollow || row.formula);
+        const tableBoundary = evidence.columnCaption && row.fields === row.captions && (row.fields > 1 || row.title);
+        const firstRecord = row.identifier && !previousRow?.row.identifier;
         // An empty boundary keeps a later retained row from becoming an unrelated label's value.
-        if (!evidence.neighbors && nextContextRow && rowNumber > nextContextRow) rows.push([]);
+        if (!evidence.neighbors && !evidence.dateFields && nextContextRow && rowNumber > nextContextRow) rows.push([]);
         if (row.neighbors && previousRow?.number === rowNumber - 1 && previousRow.number > lastRetained &&
           keep(previousRow.row, previousRow.number) === false) return false;
         nextContextRow = row.continuation ? rowNumber + 1 : 0;
-        if (evidence.neighbors) previousRow = { row, number: rowNumber };
-        if (context || row.match && row.width) return keep(row, rowNumber);
+        dateContext = row.dateField || followsDate ? rowNumber + 1 : 0;
+        if (evidence.neighbors || evidence.recordId) previousRow = { row, number: rowNumber };
+        if (context || followsDate || tableBoundary || firstRecord || row.match && row.width) return keep(row, rowNumber);
       };
       return;
     }
@@ -604,20 +625,28 @@ function sheetProof(part, refs, rows, evidence) {
             .some(([, text]) => evidence.marker.test(text.replaceAll('""', '"')));
           value = cachedScope || literalScope ? workbookFormulaScope : workbookFormulaValue;
           if (cachedScope || literalScope) row.row.match = true;
+          row.row.formula = true;
         }
         if (evidence && (!cell.formula || evidence.marker) && value !== '') {
           const r = row.row;
-          if (!cell.formula && evidence.marker && (!r.match || evidence.continuation && !r.continuation || evidence.neighbors && !r.neighbors)) {
-            const flags = shared ? evidence.sharedFlags(value) : evidence.textFlags(value);
-            r.match ||= !!flags;
-            r.continuation ||= !!(flags & 2);
-            r.neighbors ||= !!(flags & 4);
-          }
           if (cell.formula) r.chars += value.length;
           else if (!shared) {
             value = dateCell(value, type, style === undefined ? 0 : unsigned(style), evidence);
             if (value === undefined) return false;
             r.chars += value.length;
+          }
+          r.fields = (r.fields ?? 0) + 1;
+          if (!cell.formula && evidence.marker && (evidence.columnCaption || !r.match || evidence.continuation && !r.continuation ||
+            evidence.neighbors && !r.neighbors || evidence.dateFields && (!r.dateField || !r.dateFollow))) {
+            const flags = shared ? evidence.sharedFlags(value) : evidence.textFlags(value);
+            r.match ||= !!(flags & 1);
+            r.continuation ||= !!(flags & 2);
+            r.neighbors ||= !!(flags & 4);
+            r.dateField ||= !!(flags & 8);
+            r.dateFollow ||= !!(flags & 16);
+            r.identifier ||= !!(flags & 32);
+            if (flags & 64) r.captions = (r.captions ?? 0) + 1;
+            r.title ||= !!(flags & 128);
           }
           r.width = Math.max(r.width, column);
           // A wide detail row may be scanned without being retained. A matching row must fit the evidence bounds.
@@ -673,8 +702,12 @@ function makeEvidence(collectRows) {
   const marker = stateless(collectRows instanceof RegExp ? collectRows : collectRows.marker);
   const continuation = stateless(collectRows.continuation);
   const neighbors = stateless(collectRows.neighbors);
-  const textFlags = value => neighbors?.test(value) ? 7 : continuation?.test(value) ? 3 : +marker.test(value);
-  return { marker, continuation, neighbors, textFlags, needed: new Set(), strings: new Map(), calendarFormats: new Set(),
+  const dateFields = stateless(collectRows.dateFields), dateFollow = stateless(collectRows.dateFollow);
+  const recordId = stateless(collectRows.recordId), columnCaption = stateless(collectRows.columnCaption);
+  const textFlags = value => (neighbors?.test(value) ? 7 : continuation?.test(value) ? 3 : +marker.test(value)) |
+    (dateFields?.test(value) ? 8 : 0) | (dateFollow?.test(value) ? 16 : 0) | (recordId?.test(value.trim()) ? 32 : 0) |
+    (columnCaption?.test(value) ? /\b(?:report|table)\s*$/i.test(value) ? 192 : 64 : 0);
+  return { marker, continuation, neighbors, dateFields, recordId, columnCaption, textFlags, needed: new Set(), strings: new Map(), calendarFormats: new Set(),
     baseCalendarStyles: new Set(), calendarStyles: new Set(), cells: 0, chars: 0, sharedFlags: () => 0,
     addChars(n) { if ((this.chars += n) > MiB) throw new WorkbookLimit(); } };
 }
@@ -734,7 +767,7 @@ function packageProof(data, entries, collectRows) {
     if (!part) return false;
     if (evidence?.marker) {
       // Use a bounded bitset for marker kinds. Keep string text only for cells in retained rows.
-      const bits = evidence.neighbors ? 4 : evidence.continuation ? 2 : 1, perByte = 8 / bits, mask = (1 << bits) - 1;
+      const bits = evidence.dateFields ? 8 : evidence.neighbors ? 4 : evidence.continuation ? 2 : 1, perByte = 8 / bits, mask = (1 << bits) - 1;
       const markers = Buffer.alloc(Math.ceil(part.length / (5 * perByte)));
       evidence.sharedFlags = index => markers[Math.floor(index / perByte)] >> (index % perByte * bits) & mask;
       if (!sharedStringsProof(part, counts, () => true, (index, value) => {

@@ -66,10 +66,32 @@ export function catalogFormulaWorkbook(mode = 'detail') {
     formulaBelow: dateBelow(formula('A42', 'DATE(2026,1,1)', '46023')),
     dateBelow: dateBelow('<c r="A42" t="d"><v>2025-01-01</v></c>'),
     matchingDateBelow: dateBelow('<c r="A42" t="d"><v>2026-01-01</v></c>'),
+    serialMidnight: dateBelow('<c r="A42" s="1"><v>46023</v></c>'),
+    serialNoon: dateBelow('<c r="A42" s="1"><v>46023.5</v></c>'),
+    serialSubsecond: dateBelow('<c r="A42" s="1"><v>46023.00000001</v></c>'),
+    isoNoon: dateBelow('<c r="A42" t="d"><v>2026-01-01T12:00:00</v></c>'),
+    printedNoon: dateBelow(str('A42', '1/1/2026 12:00 PM')),
+    serialEndOfDay: row(41, str('A41', 'Enter End Date')) +
+      row(42, '<c r="A42" s="1"><v>46336.99998842592</v></c>'),
+    serialEndBeforeClose: row(41, str('A41', 'Enter End Date')) +
+      row(42, '<c r="A42" s="1"><v>46336.99998</v></c>'),
+    printedEndOfDay: row(41, str('A41', 'Enter End Date: 11/10/2026 11:59:59 PM')),
+    splitRange: row(41, str('A41', 'Date Range')) + row(42, str('A42', '1/1/2026')) + row(43, str('A43', 'To: 11/10/2026')),
+    extendedRange: row(41, str('A41', 'Date Range')) + row(42, str('A42', '1/1/2026 - 11/10/2026')) +
+      row(43, str('A43', 'and 12/1/2026 - 12/7/2026')),
+    inlineExtendedRange: row(41, str('A41', 'Date Range: 1/1/2026 - 11/10/2026')) +
+      row(42, str('B42', 'Additional Range: 12/1/2026 - 12/7/2026')),
+    combinedExtendedRange: row(41, str('A41', 'Date Range: 1/1/2026 - 11/10/2026, Program(s): All')) +
+      row(42, str('A42', 'and 12/1/2026 - 12/7/2026')),
+    formulaExtendedRange: row(41, str('A41', 'Date Range')) + row(42, str('A42', '1/1/2026 - 11/10/2026')) +
+      row(43, formula('A43', '"and 12/1/2026 - 12/7/2026"', 'and 12/1/2026 - 12/7/2026', true)),
+    foreignTable: row(41, str('A41', 'Referral Number'), str('B41', 'Referral Reason'), str('C41', 'Disposition')) +
+      row(42, str('A42', '00456'), str('B42', 'Transportation'), str('C42', 'Declined')),
     foreignTitle: row(41, str('A41', 'Discharge Reason Report')),
   };
   const late = parameters[mode] ?? row(41, formula('A41', '1+1', '2'));
-  return zipWorkbook({ ...workbookParts,
+  return zipWorkbook({ ...referencedStyleParts,
+    [stylesPath]: referencedStyleParts[stylesPath].replace('numFmtId="2"', 'numFmtId="22"'),
     [sheetPath]: `<worksheet xmlns="${main}"><sheetData>${heading}${detail}${late}</sheetData></worksheet>` }, { compressed: true });
 }
 
