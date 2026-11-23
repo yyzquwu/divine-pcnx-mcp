@@ -17,6 +17,7 @@
 import { headerMatches } from './report.mjs';
 import { requiredColumns } from './catalog-plans-drafts.mjs';
 import { catalogIdentifierColumn } from './csv.mjs';
+import { isBlankProgramRequest } from './program-scope.mjs';
 
 export const MAX_MATCHES = 8, MAX_TEXT = 4000, MAX_TEMPLATE = 120, MAX_LINES = 12, MAX_SHAPES = 8;
 export const HEADER_WORDS = ['Date', 'Dates', 'Range', 'Report', 'Reports', 'Type', 'Review', 'Update', 'Begin', 'End', 'Start', 'Enter',
@@ -132,7 +133,9 @@ export function catalogParametersMatch(rows, spec, v, {provider, programs, defau
     return (!required||found.length>0)&&found.every(expected);
   };
   if(!matches(['Provider','Providers','Provider(s)'],value=>same(value,provider)))return false;
+  const blankFilter=isBlankProgramRequest(v.report,v.programs)||spec.all_blank&&v.programs?.[0]==='ALL';
   if(spec.program&&!matches(['Program','Programs','Program(s)'],value=>{
+    if(blankFilter)return !value||same(value,'Blank')||same(value,'All');
     if(v.programs?.[0]==='ALL'&&same(value,'All'))return true;
     const names=value.split(/[,;]/).map(s=>s.trim());
     return names.length===programs?.length&&programs.every(name=>names.some(s=>same(s,name)));

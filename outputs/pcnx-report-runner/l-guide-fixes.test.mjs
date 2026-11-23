@@ -3,7 +3,8 @@
 import './test-routing-exemption.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,readFile,rm} from 'node:fs/promises';
+import {mkdir,mkdtemp,readFile,rm} from 'node:fs/promises';
+import {randomUUID} from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import {chromium} from 'playwright';
@@ -16,6 +17,8 @@ import {savedChanges,volatileColumns} from './saved-changes.mjs';
 import {worklist} from './worklists.mjs';
 import {addBusinessDays,businessDaysBetween,authorizationGroup,problemListGroup,submissionWindow} from './worklist-rules.mjs';
 import {patientSource} from './source-context.mjs';
+import {createServer} from './server.mjs';
+import {sheetPath,workbookParts,zipWorkbook} from './workbook-fixture.mjs';
 
 const at='2026-11-12T16:00:00.000Z';
 let n=0;
@@ -44,23 +47,39 @@ const shell='<div>AVPM | DIVI | Fictional provider</div><button>Logout</button>'
 const home=shell+`<input aria-label="What can I help you find?"><div role="row"><button>Undock ${spec.form}</button><span onclick="window.form()">${spec.form}</span></div>`;
 const opts=programs.slice(0,2).map(p=>`<div role="option" class="">${p}</div>`).join('');
 const form=shell+`<button onclick="window.home()">Discard</button><button id="nxSubmitButton_${spec.form_id}" onclick="window.run()">Process</button><button>${spec.provider} Clear</button><div role="option" class="ui-state-highlight">${provider}</div>${opts}<input aria-label="${spec.patient}"><input aria-label="${spec.start}"><input aria-label="${spec.end}">`
-  +`<div class="p-dropdown"><input role="combobox" aria-label="Date Selector"><span class="p-dropdown-label">Data Entry Date</span><button aria-label="dropdown trigger">v</button></div><div role="option" class="" onclick="document.querySelector('.p-dropdown-label').textContent=this.textContent">End Date of Auth</div>`
+  +`<div class="p-dropdown"><input role="combobox" aria-label="Date Selector"><span class="p-dropdown-label">Data Entry Date</span>
+    <button aria-label="dropdown trigger" onclick="basisOption.hidden=false">v</button>
+    <div id="basisOption" role="option" hidden onclick="document.querySelector('.p-dropdown-label').textContent=this.textContent;this.hidden=true">End Date of Auth</div></div>`
   +`<button>${spec.program} Clear</button><button onclick="window.allClicked=(window.allClicked||0)+1;document.querySelectorAll('[role=option]').forEach(o=>{if(o.textContent.startsWith('DIVI '))o.className='ui-state-highlight'})">${spec.program} All</button>`;
 const dialog=`<div role="alertdialog" aria-label="Form Return"><p>${spec.form} has completed. Do you wish to return to form?</p><button onclick="window.form()">Yes</button></div>`;
 const main=`<script>window.home=()=>{location.hash='/home';document.body.innerHTML=${JSON.stringify(home)}};window.form=()=>{location.hash='/form/report';document.body.innerHTML=${JSON.stringify(form)}};window.run=()=>{window.ranWith=[...document.querySelectorAll('[role=option].ui-state-highlight')].map(o=>o.textContent);document.body.innerHTML=${JSON.stringify(dialog)};window.open('${vo}/AvatarNX-ReportViewer/View.aspx?synthetic')};onload=home;</script>`;
 const controls='<button onclick="document.querySelector(\'#options\').hidden=false">Export</button><iframe id="report_iframe" src="/heading"></iframe><div id="options" hidden><select id="FormatOptions"><option>Separated Values (CSV)</option></select><input id="Delimiter"><input id="Separator"><label><input type="radio">Isolate Page/Report Sections</label><label><input type="radio">Isolate Group Sections</label><label><input type="checkbox">Preserve Date Formatting</label><label><input type="checkbox">Preserve Number Formatting</label><button onclick="location.href=\'/download\'">Ok</button></div>';
-async function exportFixture(t){
-  const browser=await chromium.launch({channel:'chrome',headless:true}),ctx=await browser.newContext({acceptDownloads:true});t.after(()=>browser.close());
+const xlsxControls=`<button onclick="options.hidden=false">Export</button><iframe id="report_iframe" src="/heading"></iframe>
+  <div id="options" hidden><select id="FormatOptions"><option>Microsoft Excel Record (XLSX)</option></select>
+  <select id="Widths"><option>Details</option><option>Page Header</option></select>
+  <label><input type="checkbox">Export object formatting</label>
+  <label><input type="checkbox">Maintain relative object position</label>
+  <label><input type="checkbox">Maintain column alignment</label>
+  <button onclick="location.href='/download'">Ok</button></div>`;
+async function exportFixture(t,{format='csv',download=()=>authCsv}={}){
+  const browser=await chromium.launch({channel:'chrome',headless:true,args:['--disable-background-networking',
+    '--proxy-server=http://127.0.0.1:9','--host-resolver-rules=MAP * ~NOTFOUND']});
+  t.after(()=>browser.close());
+  const ctx=await browser.newContext({acceptDownloads:true,serviceWorkers:'block'});
+  const xlsx=format==='xlsx';
+  await ctx.routeWebSocket('**/*',ws=>ws.close());
   await ctx.route('**/*',route=>{const u=new URL(route.request().url());
-    if(u.pathname==='/download')return route.fulfill({contentType:'text/csv',headers:{'Content-Disposition':'attachment; filename="synthetic.csv"'},body:authCsv});
-    return route.fulfill({contentType:'text/html',body:u.origin===origin?main:u.pathname==='/controls'?controls:u.pathname==='/heading'?'<p>Date Range: 10/01/2026 - 10/02/2026 End Date of Auth</p>':'<iframe id="Viewer" src="/controls"></iframe>'});});
+    if(u.pathname==='/download')return route.fulfill({contentType:xlsx?'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet':'text/csv',
+      headers:{'Content-Disposition':`attachment; filename="synthetic.${format}"`},body:download()});
+    return route.fulfill({contentType:'text/html',body:u.origin===origin?main:u.pathname==='/controls'?(xlsx?xlsxControls:controls):u.pathname==='/heading'?'<p>Date Range: 10/01/2026 - 10/02/2026 End Date of Auth</p>':'<iframe id="Viewer" src="/controls"></iframe>'});});
   const p=await ctx.newPage();await p.goto(origin+'/#/home');await p.getByRole('button',{name:'Logout',exact:true}).waitFor();
   const dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-l-'));t.after(()=>rm(dir,{recursive:true,force:true}));
   const r=new Runner(dir);Object.assign(r,{ctx,page:p,browser,headless:true,auth:{saved:false,cfg:{reuse_session:true},vault:{save:async()=>{}}}});
   return {r,p,dir};
 }
 test('export: BLANK leaves the Program control empty (All never clicked); ALL still clicks All; saved scopes stay separate', async t => {
-  const f=await exportFixture(t),store=new Store(':memory:'),q=new Queue(store,f.r,f.dir);
+  const f=await exportFixture(t,{download:()=>authCsv.replace('\r\n','\r\n"Program(s): All"\r\n')}),
+    store=new Store(':memory:'),q=new Queue(store,f.r,f.dir);
   t.after(async()=>{q.closing=true;while(q.busy)await new Promise(r=>setTimeout(r,10));store.close();});
   const blankJob=q.submit(validate({...auth,programs:['BLANK']})),blank=await q.wait(blankJob.id);
   assert.equal(blank.state,'complete',blank.message);
@@ -75,6 +94,58 @@ test('export: BLANK leaves the Program control empty (All never clicked); ALL st
   assert.equal(all.state,'complete',all.message);assert.equal(await f.p.evaluate(()=>window.allClicked??0),1);
   assert.equal(store.latest('authorization-status').id,all.result.snapshot_id);
   assert.equal(store.cached(validate({...auth,programs:['BLANK']}),60).id,blank.id);
+  assert.equal(store.cached(validate({...auth,programs:['ALL']}),60).id,all.id);
+  assert.notEqual(blank.id,all.id);
+});
+
+test('blank-program XLSX uses the captured job scope in restart and completed-file read', {timeout:90000}, async t=>{
+  let label='All';
+  const output=value=>zipWorkbook({...workbookParts,[sheetPath]:workbookParts[sheetPath].replace('Synthetic &amp; small',`Program(s): ${value}`)});
+  const {r,dir}=await exportFixture(t,{format:'xlsx',download:()=>output(label)});
+  const store=new Store(':memory:'),q=new Queue(store,r,dir),captured=new Map(),run=r.run.bind(r);
+  t.after(()=>store.close());
+  r.run=(filters,id,...args)=>{captured.set(id,structuredClone(store.job(id)));return run(filters,id,...args);};
+  const request=programs_=>({...auth,format:'xlsx',programs:programs_});
+  const blank=await q.wait(q.submit(request(['BLANK'])).id,{timeoutMs:20000});
+  const all=await q.wait(q.submit(request(['ALL'])).id,{timeoutMs:20000});
+  for(const j of [blank,all])assert.equal(j.state,'complete',JSON.stringify(j.report_failure));
+  assert.deepEqual(blank.result.programs,['BLANK']);
+  assert.notEqual(blank.id,all.id);
+
+  const privateDir=path.join(dir,'private');
+  await mkdir(privateDir);
+  const open=()=>new Store(path.join(privateDir,'reports.sqlite'));
+  const seed=rows=>{const s=open();try{rows.forEach(j=>s.save(j));}finally{s.close();}};
+  const read=async ids=>{
+    const replays=[];
+    const runner={status:async()=>({state:'ready'}),close:async()=>{},run:async(_,id)=>{replays.push(id);}};
+    const ownershipKernel={lease:async()=>({owner:{instance:randomUUID()},valid:()=>true,release:async()=>{}})};
+    const app=await createServer({port:0,stateDir:dir,downloads:dir,runner,ownershipKernel,browserWorkers:1,
+      alertWebhook:'',workflowBridge:{close:async()=>{}}});
+    try{
+      const rows=[];
+      for(const id of ids){
+        const job=app.store.job(id),res=await fetch(app.base+`/api/jobs/${id}/download`,{headers:{'X-PCNX-Token':app.token}});
+        rows.push({state:job.state,code:job.code??null,http:res.status,exact:Buffer.from(await res.arrayBuffer()).equals(output('All'))});
+      }
+      assert.deepEqual(replays,[]);
+      return rows;
+    }finally{await app.close({forceWorkerReview:true});}
+  };
+  seed([blank,all]);
+  const completed=await read([blank.id,all.id]);
+  seed([captured.get(blank.id),captured.get(all.id)]);
+  const recovered=await read([blank.id,all.id]),again=await read([blank.id,all.id]);
+  t.diagnostic(JSON.stringify({capture:[blank.state,all.state],completed,recovered,again}));
+  const complete={state:'complete',code:null,http:200,exact:true};
+  for(const pair of [completed,recovered,again])assert.deepEqual(pair,[complete,complete]);
+
+  label='Fictional Other Program';
+  const badStore=new Store(':memory:'),other=new Queue(badStore,r,dir);
+  t.after(()=>badStore.close());
+  const bad=await other.wait(other.submit(request(['BLANK'])).id,{timeoutMs:20000});
+  assert.equal(bad.code,'REPORT_MISMATCH');
+  assert.equal(bad.result,undefined);
 });
 
 test('authorizationScope reports counts only: rows, distinct numbers, only-in-blank and their empty Program', () => {

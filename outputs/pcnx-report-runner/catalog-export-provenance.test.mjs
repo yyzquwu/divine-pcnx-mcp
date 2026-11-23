@@ -5,7 +5,8 @@ import {readFile,readdir} from 'node:fs/promises';
 import path from 'node:path';
 import {catalogBrowser,fixture,csv,filters} from './catalog-browser.fixture.mjs';
 import {catalogCaptureProof} from './catalog-evidence.mjs';
-import {origin,provider} from './report.mjs';
+import {inspectCatalogResult,origin,provider} from './report.mjs';
+import {reportById} from './catalog.mjs';
 import {originalViewerPages,reportViewerCurrent} from './report-viewer-proof.mjs';
 import {Queue} from './queue.mjs';
 import {Store} from './store.mjs';
@@ -129,4 +130,17 @@ test('interrupting the current catalog attempt before admission saves no file or
   assert.deepEqual(await files(r),[]);
   assert.deepEqual(store.snapshots(),[]);
   assert.equal(outbox(store),0);
+});
+
+test('blank-program authorization output agrees across capture and saved revalidation',async()=>{
+  const report='authorization-status',spec=reportById(report);
+  const blank={...filters,report,date_basis:'authorization-end',programs:['BLANK']};
+  const all={...blank,programs:['ALL']};
+  const output=value=>Buffer.from(scoped(2026,value).replace(reportById(filters.report).form,spec.form));
+  for(const value of ['All','Blank','']){
+    await inspectCatalogResult(output(value),all,{...spec,all_blank:true});
+    await inspectCatalogResult(output(value),blank);
+  }
+  await assert.rejects(inspectCatalogResult(output('Previous Program'),blank),{code:'REPORT_MISMATCH'});
+  await assert.rejects(inspectCatalogResult(output(''),all),{code:'REPORT_MISMATCH'});
 });
