@@ -179,6 +179,7 @@ function viewerDateValue(raw, spec, structural = false) {
   const maxText = structural ? VIEWER_DOM_TEXT : MAX_TEXT, maxLines = structural ? VIEWER_DOM_LINES : MAX_PARENT_LINES;
   const rows = lines(raw.slice(0, maxText)), kept = [], columns = columnLabels(spec);
   const checkPatientScope = hasCatalogPatientScope(spec.id);
+  const supplementalPair = checkPatientScope && supplementalPatientPair(spec);
   let detail = false, afterPair = false, patientParameters = false, invalid = raw.length > maxText || rows.length > maxLines;
   for (const [i, row] of rows.slice(0, maxLines).entries()) {
     let line = withoutViewerPageSuffix(row.trim());
@@ -196,7 +197,9 @@ function viewerDateValue(raw, spec, structural = false) {
 
     const dates = [...line.matchAll(DATE_LIKE)];
     const cells = line.split('\t').map(key).filter(Boolean);
-    const pair = cells.length === 2 && viewerPairLabel.test(cells[0]) && !columns.has(cells[1]) && !viewerColumn.test(cells[1]);
+    const pair = cells.length === 2 && (supplementalPair && supplementalPair.test(cells[0]) ||
+      (viewerPairLabel.test(cells[0]) || spec.id === 'discharge-reason' && cells[0] === 'discharge reason') &&
+      !columns.has(cells[1]) && !viewerColumn.test(cells[1]));
     patientParameters ||= checkPatientScope && patientParameterEnvelope.test(line);
     const patientField = checkPatientScope && !cells.slice(1).some(c => columns.has(c) || viewerColumn.test(c)) &&
       (patientSelectorStart.test(line) || unpunctuatedPatientSelector.test(line) || catalogPatientNames.has(cells[0]) || unprovedPatientLabel.test(cells[0] ?? '') ||
@@ -289,6 +292,14 @@ const providerLabels = ['Provider', 'Providers', 'Provider(s)', 'Select Provider
 const catalogPatientLabels = ['PATID #', 'PATID(s)', 'PATID', 'Select PATID', 'Patient ID(s)', 'Patient ID', 'Client ID', 'Select Client ID'];
 const catalogPatientNames = new Set(catalogPatientLabels.map(key));
 const patientLabelsFor = spec => hasCatalogPatientScope(spec.id) ? catalogPatientLabels : [];
+const patientAdminLabels = ['Sort By', 'User', 'Prepared By'];
+const patientAdminNames = new Set(patientAdminLabels.map(key));
+const dischargeReasonLabels = ['Select Discharge Reason', 'Discharge Reason'];
+const dischargeReasonNames = new Set(dischargeReasonLabels.map(key));
+// The picker is cleared on submission. The report may print a blank value or All.
+const allDischargeReasons = value => value === '' || equal(value, 'All');
+const supplementalPatientLabels = spec => hasCatalogPatientScope(spec.id) ?
+  [...patientAdminLabels, ...(spec.id === 'discharge-reason' ? dischargeReasonLabels : [])] : [];
 // These captions may identify a patient, but do not attest the all-patient picker.
 const unprovedPatientName = String.raw`(?:(?:select )?(?:patient|client|member)(?: (?:name|number|identifier|no\.?))?(?:\(s\))?|member id|mrn|medical record(?: number)?)`;
 const unprovedPatientLabel = new RegExp('^' + unprovedPatientName + '\\s*:?$', 'i');
@@ -304,6 +315,13 @@ const choicesFor = spec => [
 const basisLabel = spec => spec.basis_label ?? 'Date Selector';
 const basisLabels = spec => spec.id === 'diagnosis-history' ? [basisLabel(spec), 'Date'] : [basisLabel(spec)];
 const literal = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
+// Discharge Reason is also a detail caption. Require its delimiter when the
+// other cell could itself be a detail column.
+const supplementalPatientPair = spec => {
+  const labels = [...patientAdminLabels, ...(spec.id === 'discharge-reason' ? ['Select Discharge Reason'] : [])].map(literal).join('|');
+  const reason = spec.id === 'discharge-reason' ? String.raw`|Discharge Reason\s*[:=]` : '';
+  return new RegExp(String.raw`^(?:(?:${labels})\s*[:=]?${reason})$`, 'i');
+};
 const envelopeLabel = String.raw`(?:parameters?\s+selected|date)\s*:`;
 const envelope = new RegExp('^' + envelopeLabel, 'i');
 const dischargePositionalRange = new RegExp(String.raw`(^${envelopeLabel}\s*|[,;]\s*)(?=${DATE_LIKE.source})`, 'giu');
@@ -324,7 +342,7 @@ const catalogStartPhrase = new RegExp(String.raw`^\s*(?:starting|beginning)\s+(?
 const unpunctuatedBasis = spec => spec.basis_header ? String.raw`(${literal(basisLabel(spec))})\s+(?=[^:\s])` : '';
 
 function parameterLabels(spec) {
-  return [...providerLabels, ...patientLabelsFor(spec), ...(spec.program ? programLabels : []), ...(spec.status ? ['Batch Status'] : []),
+  return [...providerLabels, ...patientLabelsFor(spec), ...supplementalPatientLabels(spec), ...(spec.program ? programLabels : []), ...(spec.status ? ['Batch Status'] : []),
     ...(spec.date_bases ? basisLabels(spec) : []), ...choicesFor(spec).map(([name]) => name),
     ...Object.values(spec.default_controls ?? {})];
 }
@@ -483,25 +501,39 @@ function* printedFields(rows, bare, inline, plainBasis, dateName, patientNames, 
 
 function parameterPatterns(spec) {
   const dates = dateLabels(spec), labels = [...parameterLabels(spec).map(literal), dates].join('|');
+  const extra = supplementalPatientLabels(spec).map(literal);
+  const fields = extra.length ? String.raw`(?:${extra.join('|')})|(?:${labels})(?=\s*:)` : labels;
   return {
     bare: new RegExp(String.raw`^(?:${labels})$`, 'i'),
-    inline: new RegExp(String.raw`(?<![\w/])(${labels})\s*:`, 'gi'),
+    inline: new RegExp(String.raw`(?<![\w/])(${fields})\s*${extra.length ? '[:=]' : ':'}`, 'gi'),
     dateName: new RegExp(String.raw`^(?:${dates})$`, 'i')
   };
 }
 
 function hasUnsupportedPatientParameter(rows, knownLabel) {
-  let parameters = false;
+  let parameters = false, previousBlankField = false;
   const unsupported = text => {
-    for (const [, label] of text.matchAll(namedPatientParameter)) {
+    const fields = [...text.matchAll(namedPatientParameter)];
+    for (const [i, field] of fields.entries()) {
+      const [, label] = field;
       const name = key(label);
       if (!knownLabel.test(name) && !patientReportPrintMetadata.test(name) && (parameters || unprovedPatientLabel.test(name))) return true;
+      // A comma-separated sort key or user value could be a bare PATID caption.
+      if (patientAdminNames.has(name) &&
+          text.slice(field.index + field[0].length, fields[i + 1]?.index).split(/[,;]/).slice(1).some(part => catalogPatientNames.has(key(part)))) return true;
     }
     return false;
   };
   for (const row of rows) {
     const cells = row.flatMap(lines).map(normalize).filter(Boolean);
-    for (const text of cells) {
+    if (!cells.length) previousBlankField = false;
+    for (const [i, text] of cells.entries()) {
+      const name = key(text), label = key(text.replace(/[:=]$/, ''));
+      if (previousBlankField && (catalogPatientNames.has(name) || dischargeReasonNames.has(name))) {
+        // A new two-cell field owns its value even after a blank field above it.
+        if (i !== 0 || cells.length !== 2 || knownLabel.test(cells[1]) || patientParameterStart.test(cells[1])) return true;
+      }
+      previousBlankField = patientAdminNames.has(label) || dischargeReasonNames.has(label) && knownLabel.test(label);
       const start = patientParameterEnvelope.exec(text);
       parameters ||= !!start;
       const body = text.slice(start?.[0].length ?? 0).trimStart();
@@ -515,7 +547,9 @@ function hasUnsupportedPatientParameter(rows, knownLabel) {
           if (end?.rest && unsupported(end.rest)) return true;
         }
       }
-      if (unprovedPatientLabel.test(text) && !knownLabel.test(text.replace(/\s*:\s*$/, '')) &&
+      const sortCaption = i === 1 && cells.length === 2 && key(cells[0].replace(/[:=]$/, '')) === 'sort by' &&
+        (name === 'patient name' || name === 'client name');
+      if (!sortCaption && unprovedPatientLabel.test(text) && !knownLabel.test(text.replace(/\s*:\s*$/, '')) &&
           (parameters || cells.length > 1)) return true;
     }
   }
@@ -528,6 +562,7 @@ function viewerPatientSelector(text, spec) {
   if (hasUnsupportedPatientParameter(rows, bare)) return 'conflict';
   let state = 'omitted';
   for (const { label, value } of printedFields(rows, bare, inline, null, dateName, catalogPatientNames, spec)) {
+    if (spec.id === 'discharge-reason' && dischargeReasonNames.has(label) && !allDischargeReasons(value)) return 'conflict';
     if (!catalogPatientNames.has(label)) continue;
     if (!allCatalogPatients(value)) return 'conflict';
     state = 'all';
@@ -564,6 +599,8 @@ export function inspectCatalogParameters(source, spec, v, { provider, programs, 
   // Some editions omit the selector. Every explicit selector must agree,
   // regardless of how many patients appear in the detail rows.
   if (patientLabels.length) add(patientLabels, allCatalogPatients, false);
+  if (patientLabels.length) add(patientAdminLabels, () => true, false);
+  if (spec.id === 'discharge-reason') add(dischargeReasonLabels, allDischargeReasons, false);
   const blank = isBlankProgramRequest(v.report, v.programs) || spec.all_blank && v.programs?.[0] === 'ALL';
   const expectedPrograms = v.programs?.[0] === 'ALL' ? programs : v.programs;
   const resolveProgram = spec.id === 'census' && censusProgramScope(expectedPrograms, programs);
@@ -719,8 +756,9 @@ const viewerBannerSelector = 'header,[role=banner]';
 
 // Inspect one snapshot of the visible matches. Cache work by DOM container,
 // then deduplicate equal scope text only after inspecting the elements.
-function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern, captionPattern, pairPattern, datePattern, recordPattern,
-  heading, continuationPattern, dateFragment, numberedPageSelector, headerSelector, maxText, maxScope, maxHeadings, maxRows }) {
+function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern, flatColumnPattern, captionPattern, pairPattern, supplementalPairPattern,
+  datePattern, recordPattern, heading, continuationPattern, dateFragment, printPattern, numberedPageSelector, headerSelector,
+  maxText, maxScope, maxHeadings, maxRows }) {
   const count = elements.length, scopes = new Map(), hosts = new WeakMap(), pageTables = new WeakMap(), boundaries = new WeakMap();
   if (count > maxHeadings) return { count, examined: 0, limited: true, matches: [] };
   const rowSelector = 'tr,[role=row]', tableSelector = 'table,[role=table],[role=grid]';
@@ -730,7 +768,13 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
   const pageMarkers = new RegExp(pageNumber.source, 'gi');
   const column = new RegExp(columnPattern, 'i'), record = new RegExp(recordPattern, 'u'), anchor = new RegExp(heading, 'i');
   const pair = new RegExp(pairPattern, 'iu'), date = new RegExp(datePattern, 'i');
+  const supplementalPair = supplementalPairPattern && new RegExp(supplementalPairPattern, 'iu');
   const caption = new RegExp(captionPattern, 'u');
+  const flatColumns = new RegExp(flatColumnPattern, 'i'), dateLike = new RegExp(dateFragment, 'iu');
+  const printLabel = new RegExp('^(?:' + printPattern + ')', 'i');
+  const idColumn = /^(?:(?:patient|client) (?:id|identifier)(?: \((?:pat)?id\))?|patid(?:[- ]ep| #)?)$/i;
+  const idValue = /^\d+(?:-\d+)?$/;
+  const bodySummary = /^(?:total records\s*:\s*\d+|no records for this program\.?)$/i;
   const headingStart = new RegExp('^(?:' + heading + ')', 'i');
   const headingLabel = new RegExp('^(?:' + heading + ')\\s*$', 'i');
   const intervalTail = new RegExp('(?:' + continuationPattern + ')\\s*(?:' + dateFragment + ')', 'iu');
@@ -743,17 +787,20 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
   const isColumnHeader = c => c.matches('th[scope=col],[role=columnheader]');
   const isColumn = label => columns.includes(label) || column.test(label);
   const spansColumns = c => c.colSpan > 1 || +c.getAttribute('aria-colspan') > 1;
-  const isRecord = (cells, text, first) => cells.length > 1 && (record.test(text) || /^\d+(?:-\d+)?$/.test(first));
+  const isRecord = (cells, text, first) => cells.length > 1 && (record.test(text) || idValue.test(first));
   const notesGrid = labels => labels[0] === 'client' && labels.length >= 3 &&
     labels.some(label => /^(?:service|date of service)$/.test(label)) && labels.some(label => /^(?:signed|signed date)$/.test(label)) ||
     labels[0] === 'name' && labels.includes('dos') && labels.includes('signature');
-  const isPageBanner = r => {
+  const isPageBanner = (r, cells) => {
     if (!r?.getClientRects().length) return false;
-    const cells = visibleCells(r);
+    cells ??= visibleCells(r);
     const c = cells[0];
     if (!c || cells.some(isColumnHeader)) return false;
-    if (cells.length === 2) return headingLabel.test(cellKey(c));
-    return cells.length === 1 && (titles.includes(cellKey(c)) || headingStart.test(read(c).trim()) ||
+    if (cells.length === 3) return r.children.length === 3 && headingStart.test(read(c).trim()) &&
+      printLabel.test(read(cells[1]).trim()) && pageNumber.test(read(cells[2]).trim());
+    if (cells.length === 2) return r.children.length === 2 && headingLabel.test(cellKey(c));
+    return cells.length === 1 && (r.children.length === 1 || spansColumns(c)) &&
+      (titles.includes(cellKey(c)) || headingStart.test(read(c).trim()) ||
       spansColumns(c) && anchor.test(read(c)));
   };
   // Separate row groups count as pages only when each has its own banner.
@@ -781,7 +828,7 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
     // A scope=col header or a known detail caption still marks the grid.
     if (cells.length === 1 && (titles.includes(first) ||
       (!columnHeader && !isColumn(first) && spansColumns(cells[0])))) return false;
-    if (!columnHeader && cells.length === 2 && pair.test(first) && !isColumn(second) &&
+    if (!columnHeader && cells.length === 2 && (supplementalPair && supplementalPair.test(first) || pair.test(first) && !isColumn(second)) &&
       !cells[1].matches('th:not([role=cell],[role=gridcell]),[role=rowheader]')) return false;
     // The Crystal notes grid can abbreviate its captions without changing
     // the columns. Require the schema's client, service and signature cells.
@@ -803,6 +850,19 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
     }
     return parts.join('\n');
   }
+  const flatBoundary = line => line.matches('div,p') && line.getClientRects().length &&
+    flatColumns.test(read(line).trim()) && line.nextElementSibling?.getClientRects().length &&
+    record.test(read(line.nextElementSibling).trim());
+  function inFlatRecord(el) {
+    const line = el.closest('div,p');
+    if (!line || !record.test(read(line).trim())) return false;
+    for (let previous = line.previousElementSibling; previous; previous = previous.previousElementSibling) {
+      if (remaining-- <= 0) break;
+      if (flatBoundary(previous)) return true;
+      if (!record.test(read(previous).trim())) break;
+    }
+    return false;
+  }
   function firstDetail(node) {
     if (boundaries.has(node)) return boundaries.get(node);
     let boundary = node.matches(rowSelector) && isDetail(node) ? node : null;
@@ -810,13 +870,22 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
       if (remaining-- <= 0) break;
       if (isDetail(r)) { boundary = r; break; }
     }
+    // Some rendered reports print the caption and first record as sibling
+    // lines. Require both before treating the caption as a grid boundary.
+    if (!boundary && !node.closest(tableSelector)) {
+      if (flatBoundary(node)) boundary = node;
+      else for (const child of node.children) {
+        if (remaining-- <= 0) break;
+        if (flatBoundary(child)) { boundary = child; break; }
+      }
+    }
     boundaries.set(node, boundary);
     return boundary;
   }
   const repeatingTables = new WeakMap(), addedTables = new WeakSet();
   const headerRowsByTable = new Map();
-  // A single native table can contain several complete page grids. Require
-  // a banner, matching column captions and detail in each repeated section.
+  // Captions may describe the entire table row group. Every printed page
+  // still supplies its own parameters and identifiable body or summary.
   function repeatedTable(table) {
     if (repeatingTables.has(table)) return repeatingTables.get(table);
     const result = table.rows ? partitionTable(table) : null;
@@ -827,7 +896,8 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
     const firstGrid = firstDetail(table);
     if (!firstGrid || firstGrid.closest(tableSelector) !== table) return null;
     const matchedRows = headerRowsByTable.get(table);
-    let late = [...matchedRows].find(row => precedes(firstGrid, row) && isPageBanner(row));
+    const leadingHeading = row => headingStart.test(read(visibleCells(row)[0]).trim());
+    let late = [...matchedRows].find(row => precedes(firstGrid, row) && (isPageBanner(row) || leadingHeading(row)));
     for (const cell of table.querySelectorAll('tr > :only-child,td[colspan],th[colspan],[aria-colspan]')) {
       if (remaining-- <= 0) return null;
       const row = cell.parentElement;
@@ -838,18 +908,29 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
     if (!late) return null;
 
     const pages = [], headers = new Map(), footer = [];
-    let rows = [], grid = null, signature = null, hasRecord = false, banner = null;
-    const addPage = (rows, banner) => {
-      const scope = limitScope(rows.map(read).join('\n'));
+    let rows = [], captions = null, lastBodyGroup = null, localCaptions = false, body = false, banner = null, external = '';
+    const addPage = (rows, banner, external = '') => {
+      const scope = limitScope([external, ...rows.map(read)].filter(Boolean).join('\n'));
       const matched = rows.find(row => matchedRows.has(row));
-      pages.push({ own: limit(read(matched ?? banner)), parent: useParent ? limit(scope) : null, scope, matched });
+      pages.push({ own: limit(read(matched ?? banner) || external), parent: useParent ? limit(scope) : null, scope, matched });
       for (const row of rows) headers.set(row, pages.length - 1);
     };
     const finish = () => {
-      if (!banner || !grid || !hasRecord) return false;
-      addPage(rows, banner);
+      if (!(banner || external) || !body) return false;
+      addPage(rows, banner, external);
       return true;
     };
+    function bodyRow(row, cells, labels) {
+      if (!captions) return false;
+      if (cells.length === 1 && bodySummary.test(labels[0]) &&
+          (cells[0].colSpan >= captions.length || row.cells.length === 1)) return true;
+      if (row.cells.length !== captions.length) return false;
+      if (isRecord(cells, read(row), labels[0])) return true;
+      const values = [...row.cells].map(cellKey);
+      if (captions.some((c, i) => idColumn.test(c) && idValue.test(values[i]))) return true;
+      return captions.some((c, i) => /^(?:patient|client) name$/.test(c) && record.test(values[i])) &&
+        captions.some((c, i) => /\bdate\b/.test(c) && dateLike.test(values[i]));
+    }
     for (const row of table.rows) {
       if (remaining-- <= 0) return { late };
       if (!row.getClientRects().length) continue;
@@ -861,26 +942,38 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
         footer.push(row);
         continue;
       }
-      const pageBanner = isPageBanner(row);
-      if (grid && pageBanner) {
+      const evidence = bodyRow(row, cells, labels);
+      const pageBanner = !evidence && isPageBanner(row, cells);
+      if (body && pageBanner) {
         if (!finish()) return { late };
         rows = [];
-        grid = null;
-        hasRecord = false;
+        localCaptions = false;
+        body = false;
         banner = null;
+        external = '';
       }
-      if (grid) {
-        hasRecord ||= isRecord(cells, read(row), labels[0]);
+      if (evidence) {
+        if (!body && !localCaptions && row.parentElement !== lastBodyGroup) return { late };
+        body = true;
+        lastBodyGroup = row.parentElement;
+        continue;
+      }
+      if (body) {
+        if (matchedRows.has(row) && leadingHeading(row)) return { late: row };
         continue;
       }
       if (row.querySelector(tableSelector)) return { late };
       if (isDetail(row)) {
         const captionRow = labels.length > 1 && labels.every(label => isColumn(label) || caption.test(label)) &&
           (labels.some(isColumn) || notesGrid(labels) || cells.every(c => c.matches('th,[role=columnheader]')));
-        if (!captionRow || !banner) return { late };
-        grid = labels.join('\t');
-        signature ??= grid;
-        if (grid !== signature) return { late };
+        if (!captionRow || captions && (labels.length !== captions.length || labels.some((label, i) => label !== captions[i]))) return { late };
+        if (!banner && !captions) {
+          const previous = table.previousElementSibling;
+          external = previous?.matches(headerSelector) && !firstDetail(previous) ? read(previous) : adjacent(table, '', true);
+          if (!anchor.test(external)) return { late };
+        }
+        captions = labels;
+        localCaptions = true;
       } else {
         if (pageBanner) banner ??= row;
         rows.push(row);
@@ -892,7 +985,7 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
       if (footer.some(row => isDetail(row) || row.querySelector(tableSelector))) return { late };
       addPage(footer, footerHeading);
     }
-    return pages.length > 1 ? { pages, headers } : { late };
+    return pages.length > 1 ? { pages, headers } : null;
   }
   // Unmarked layout blocks can share a header until a real grid or a marked
   // page delimits the flow. A split parameter can use only that local run.
@@ -990,6 +1083,7 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
   }
   for (const el of elements) {
     const own = limit(read(el)), row = el.closest(rowSelector);
+    if (!row && inFlatRecord(el)) { examined++; continue; }
     const table = row?.closest(tableSelector);
     const repeat = table && !pageGroup(table, row) ? repeatedTable(table) : null;
     if (repeat?.pages) {
@@ -1059,11 +1153,13 @@ export async function readCatalogHeader(content, spec, v, { emptyText = 'No Data
     all.or(content.locator(viewerPageSelector + ',' + viewerBannerSelector + ',section,article,[role=region]')
       .getByText(alternate).filter({ visible: true })) : all;
   await ready.first().waitFor({ state: 'visible', timeout });
-  const pairPattern = viewerPairLabel.source + (checkPatientScope ? '|^(?:' + catalogPatientLabels.map(literal).join('|') +
+  const pairPattern = viewerPairLabel.source + (checkPatientScope ? '|^(?:' +
+    [...catalogPatientLabels, ...supplementalPatientLabels(spec)].map(literal).join('|') +
     ')\\s*:?$|' + patientReportMetadataField.source : '');
   const dom = { useParent, columns: [...columnLabels(spec)], titles: [spec.form, spec.title, ...(spec.csv_titles ?? [])].filter(Boolean).map(key),
-    columnPattern: viewerColumn.source, captionPattern: catalogColumnCaption.source, pairPattern, datePattern: viewerDates.source,
-    recordPattern: viewerRecord.source, heading, continuationPattern: viewerContinuation.source, dateFragment: DATE_LIKE.source,
+    columnPattern: viewerColumn.source, flatColumnPattern: viewerFlatColumns.source, captionPattern: catalogColumnCaption.source, pairPattern,
+    supplementalPairPattern: checkPatientScope ? supplementalPatientPair(spec).source : null, datePattern: viewerDates.source,
+    recordPattern: viewerRecord.source, heading, continuationPattern: viewerContinuation.source, dateFragment: DATE_LIKE.source, printPattern: viewerPrint.source,
     numberedPageSelector: viewerPageSelector, headerSelector: viewerBannerSelector,
     maxText: MAX_TEXT, maxScope: VIEWER_DOM_TEXT,
     maxHeadings: MAX_VIEWER_HEADINGS, maxRows: MAX_VIEWER_ROWS };

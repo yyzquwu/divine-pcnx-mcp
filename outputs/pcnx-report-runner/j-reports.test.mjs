@@ -321,9 +321,80 @@ test('browser: repeated page headings confirm the request only when every scope 
   assert.deepEqual([capped.diagnostic.matches, capped.diagnostic.examined, capped.diagnostic.scan_limited], [513, 0, true]);
 });
 
+test('browser: printed table pages reuse captions without borrowing parameters', async t => {
+  const spec = reportById('progress-note-status');
+  const v = { ...dv, report: spec.id, start_date: '2026-10-01', end_date: '2026-10-02' };
+  const range = 'Date Range: 10/01/2026 - 10/02/2026', other = range.replace('10/02/2026', '10/09/2026');
+  const page = await browserPage(t, '');
+  const read = async html => {
+    await page.setContent(html);
+    return readCatalogHeader(page, spec, v, { timeout: 3000 });
+  };
+  const row = (...cells) => '<tr>' + cells.map(c => '<td>' + c + '</td>').join('') + '</tr>';
+  const spanning = text => '<tr><td colspan="3">' + text + '</td></tr>';
+  const caption = row('Patient Name', 'PATID', 'Date of Service');
+  const detail = row('Example Person', '000123', '10/01/2026');
+  const first = spanning(range) + caption + detail;
+  const table = html => '<table>' + html + '</table>';
+  for (const later of [detail, spanning('Total Records: 1'), caption + spanning('No records for this program')]) {
+    assert.equal((await read(table(first + spanning(range) + later))).ok, true);
+    assert.equal((await read(table(first + spanning(other) + later))).ok, false);
+  }
+  assert.equal((await read(table(first + spanning(range)))).ok, false);
+  assert.equal((await read('<header><div>' + range + '</div></header>' + table(caption + detail + first))).ok, true);
+  assert.equal((await read(table(caption + detail + first))).ok, false);
+  const stamped = (i, date) => row(date, 'Printed: 11/23/2026 9:15 AM', 'Page ' + i + ' of 2') + caption + detail;
+  assert.equal((await read(table(stamped(1, range) + stamped(2, range)))).ok, true);
+  const late = await read(table(stamped(1, range) + stamped(2, other)));
+  assert.equal(late.ok, false);
+  assert.equal(late.diagnostic.checks.end_date, false);
+  assert.doesNotMatch(JSON.stringify(reportFailure({ header: late.diagnostic })), /10\/09\/2026|000123/);
+  assert.equal((await read(table(first + row(other, 'Unexplained text', 'Page 2 of 2') + detail))).ok, false);
+  assert.equal((await read(table(first + row(other, '000123', '10/01/2026')))).ok, true);
+  const flat = '<div>Patient Name Date of Service Note Type Status Signed Date</div>' +
+    '<div>EXAMPLE, ALPHA (000123) 10/01/2026 Individual Final 10/02/2026 ' + other + '</div>';
+  assert.equal((await read('<div><div>' + range + '</div>' + flat + '</div>')).ok, true);
+});
+
 const draftStart = 'Enter Start Date: 01/01/2026', draftEnd = 'Enter End Date: 11/10/2026';
 const draftPage = (i, ...fields) => '<section><header>' + fields.map(f => '<p>' + f + '</p>').join('') +
   '<p>Page ' + i + ' of 2</p></header>' + body + '</section>';
+
+test('browser: Discharge Reason parameters preserve the patient selector and reject a narrowed reason', async t => {
+  const report = 'discharge-reason', spec = reportById(report);
+  const v = { report, start_date:'2026-09-01', end_date:'2026-09-21', programs:['ALL'], format:'csv' };
+  const date = '9/1/2026 to 9/21/2026', page = await browserPage(t,'');
+  const parameters = (...fields) => '<p>Parameters Selected: '+[...fields,date].join(', ')+'</p>';
+  const field = (label, value) => `<tr><th scope="row">${label}</th><td>${value}</td></tr>`;
+  const details = '<table><tr><th>PATID</th><th>Patient Name</th><th>Date of Discharge</th><th>Discharge Reason</th></tr>'+
+    '<tr><td>00123</td><td>Synthetic Person</td><td>9/3/2026</td><td>Voluntary</td></tr></table>';
+  const read = async fields => {
+    await page.setContent('<section><header><p>Discharge Reason Report</p>'+fields+'</header>'+details+'</section>');
+    return readCatalogHeader(page,spec,v,{timeout:3000});
+  };
+  const sorting = '<table>'+field('Sort By','Patient Name')+field('User:','Synthetic Operator')+'</table>';
+  for (const fields of [
+    parameters('PATID ','Discharge Reason: All')+sorting,
+    parameters('PATID: All','Select Discharge Reason=')+sorting,
+    parameters('PATID: All')+sorting+'<table>'+field('Discharge Reason','All')+'</table>',
+    parameters()+'<table>'+field('Select Discharge Reason:','')+field('PATID','All')+'</table>'
+  ]) {
+    const h = await read(fields);
+    assert.deepEqual([h.ok,h.patient_selector],[true,'all'],h.text);
+  }
+  const omitted = await read(parameters('Discharge Reason: All')+sorting);
+  assert.deepEqual([omitted.ok,omitted.patient_selector],[true,'omitted']);
+  assert.equal((await read(parameters('Sort By: PATID'))).patient_selector,'omitted');
+  for (const fields of [
+    parameters('PATID ','Discharge Reason: Voluntary')+sorting,
+    parameters('PATID: All','Discharge Reason=Voluntary')+sorting,
+    parameters('PATID: All')+sorting+'<table>'+field('Discharge Reason','Voluntary')+'</table>',
+    parameters('PATID: 00123','Discharge Reason: All')+sorting,
+    parameters('PATID: All','Discharge Reason: All','Lookup Token: 00123')+sorting,
+    parameters('Sort By: Name, PATID'),
+    parameters('Discharge Reason: All')+'<table>'+field('Sort By:','PATID')+'</table>'
+  ]) assert.equal((await read(fields)).ok,false,fields);
+});
 
 test('browser: a logical page reads parameter siblings and verifies its own complete window', async t => {
   const notes = reportById('progress-note-status');

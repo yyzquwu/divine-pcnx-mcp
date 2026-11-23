@@ -401,6 +401,52 @@ test('Discharge Reason separates the blank patient parameter and the printed int
   }
 });
 
+test('Scoped catalog files distinguish administrative fields and the optional Discharge Reason selector', async () => {
+  const discharge = { report:'discharge-reason', start_date:'2026-09-01', end_date:'2026-09-21', programs:['ALL'] };
+  const date = '9/1/2026 to 9/21/2026';
+  const columns = ['PATID','Patient Name','Program','Date of Discharge','Discharge Reason'];
+  const detail = ['00123','Synthetic Person','Synthetic Site','9/3/2026','Voluntary'];
+  const county = { report:'county-aid-code', start_date:'2026-09-01', end_date:'2026-09-21', programs:['ALL'] };
+  const aidColumn = ['Patid-Ep','271 Posted Date','Eligibility Period','Eligibilty Info'];
+  const aidDetail = ['00123-1','9/3/2026','09/01/2026 - 09/30/2026','Active Coverage'];
+  for (const [format, encode] of [['csv',csvRows],['xlsx',workbookRows]]) {
+    const verify = (...headers) => inspectCatalogResult(encode([['Discharge Reason Report'], ...headers, columns, detail]), {...discharge,format});
+    const parameters = (...fields) => ['Parameters Selected: '+[...fields,date].join(', ')];
+    for (const fields of [
+      [parameters('PATID ','Discharge Reason: All','Sort By: Patient Name'),['User:','Synthetic Operator'],['Prepared By: Synthetic Operator']],
+      [parameters('PATID: All','Select Discharge Reason:','User=Synthetic Operator')],
+      [parameters('PATID: N/A'),['Discharge Reason','All'],['Sort By','Patient Name']],
+      [parameters(),['Select Discharge Reason:'],['PATID','All']]
+    ]) {
+      const result = await verify(...fields);
+      assert.equal(result.patientSelector,'all',format);
+      if (result.csv) assert.equal(result.csv.records,1);
+    }
+    assert.equal((await verify(parameters('Discharge Reason: All','Sort By: PATID'),['User: Synthetic Operator'])).patientSelector,'omitted',format);
+    for (const headers of [
+      [parameters('PATID ','Discharge Reason: Voluntary')],
+      [parameters('PATID ','Select Discharge Reason = Voluntary','Sort By: Name')],
+      [parameters('PATID ','Discharge Reason: None')],
+      [parameters('PATID ','Discharge Reason: All','Discharge Reason: Voluntary')],
+      [parameters('PATID '),['Select Discharge Reason:'],['Voluntary']],
+      [parameters('PATID '),['Discharge Reason','Voluntary']],
+      [parameters('PATID: 00123','User: Synthetic Operator','Discharge Reason: All')],
+      [parameters('PATID: All','User: Synthetic Operator','Unverified Selector: All')],
+      [parameters('PATID: All','Sort By: Name','Report Type: Summary')],
+      [parameters('Sort By: Name, PATID')],
+      [parameters('PATID '),['Discharge Reason:','Discharge Reason']],
+    ]) await assert.rejects(verify(...headers),{code:'REPORT_MISMATCH'},`${format} ${headers}`);
+
+    const eligibility = extra => inspectCatalogResult(encode([
+      ['Parameters Selected: PATID: All, Provider: DIVINE HEALTHCARE SERVICES, INC., From: '+date],
+      ['Sort By','Name'],['User: Synthetic Operator'], ...extra, aidColumn, aidDetail
+    ]), {...county,format});
+    assert.equal((await eligibility([])).patientSelector,'all',format);
+    for (const field of ['Discharge Reason: All','Program: All','MRN: 00123'])
+      await assert.rejects(eligibility([[field]]),{code:'REPORT_MISMATCH'},`${format} ${field}`);
+  }
+});
+
 test('catalog title and date annotations preserve only explicit boundaries', async () => {
   for (const [format, encode] of [['csv',csvRows],['xlsx',workbookRows]]) {
     const report='progress-note-status', title='Progress Note Status Report';
