@@ -5,10 +5,11 @@ import {randomUUID,createHash} from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import {chromium} from 'playwright';
-import {captureEmbeddedPdf,verifyEmbeddedPdf,verifySavedPdf,pdfPython} from './document-pdf.mjs';
+import {captureEmbeddedPdf,verifySavedPdf,pdfPython} from './document-pdf.mjs';
 import {captureDetail} from './document-detail.mjs';
 import {closeVerifiedPreview} from './document-batch.mjs';
 import {readDocuments} from './document-store.mjs';
+import {Store} from './store.mjs';
 
 const hash=b=>createHash('sha256').update(b).digest('hex');
 const identity={patid:'123',name:'ALPHA EXAMPLE',episode_scope:'All Episodes',verified_in_chart_header:true};
@@ -22,7 +23,7 @@ async function setup(browser,pdf,kind='data'){
  await p.evaluate(({pdf,kind})=>{
   window.forbidden=0;window.closes=0;
   const src=kind==='blob'?URL.createObjectURL(new Blob([Uint8Array.from(atob(pdf),c=>c.charCodeAt(0))],{type:'application/pdf'})):'data:application/pdf;base64,'+pdf;
-  document.getElementById('row').onclick=()=>{document.getElementById('row').setAttribute('aria-selected','true');document.getElementById('preview').innerHTML='<div role="tabpanel" aria-label="Problem List/Treatment Plan"><iframe style="width:300px;height:300px"></iframe></div>';document.querySelector('iframe').src=src;document.getElementById('print').disabled=false;};
+  document.getElementById('row').onclick=()=>{document.getElementById('row').setAttribute('aria-selected','true');document.getElementById('preview').innerHTML='<div role="tabpanel" aria-label="Problem List/Treatment Plan"><iframe style="width:300px;height:300px"></iframe></div>';document.querySelector('iframe').src=src;document.getElementById('print').disabled=!!window.holdReady;};
  },{pdf:pdf.toString('base64'),kind});return p;
 }
 
@@ -32,14 +33,62 @@ test('embedded signed-plan PDF capture, MCP saved reading, and cleanup preserve 
  for(const kind of ['data','blob'])await t.test(kind,async()=>{
   const p=await setup(b,pdf,kind),dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-embedded-pdf-')),id=randomUUID();
   try{
+   if(kind==='blob')await p.evaluate(()=>{window.fetch=()=>{throw Error('Page fetch must not supply evidence bytes');};});
    const d=await captureDetail(p,identity,entry,()=>{},{timeout:2000,settleMs:20,initialMs:20,pollMs:10,image_dir:dir,image_id:id});
    assert.equal(d.source_extraction.method,'verified_embedded_pdf');assert.equal(d.preview_pdf.pages,2);assert.equal(d.preview_pdf.sha256,hash(pdf));assert.deepEqual(await readFile(d.preview_pdf.source_file),pdf);assert.match(d.lines.map(l=>l.text).join('\n'),/Second page/);assert.deepEqual([...new Set(d.lines.map(l=>l.page))],[1,2]);assert.equal(d.changed_clinical_records,false);assert.equal(d.coverage.full_document_completeness,false);
    await verifySavedPdf(dir,id,d.preview_pdf);
    const parent=entry.document_id.split(':')[0],raw={action:'document',identity,identity_verified:true,document:d,index_snapshot_id:parent,document_id:entry.document_id,parent_sha256:'a'.repeat(64),changed_clinical_records:false},file=path.join(dir,id+'.json'),bytes=JSON.stringify(raw);await writeFile(file,bytes);
-   const job={id,state:'complete',filters:{report:'patient-documents',action:'document',index_snapshot_id:parent,document_id:entry.document_id},result:{source_file:file,sha256:hash(bytes),identity}},store={job:key=>key===id?job:null};
+   const job={id,state:'complete',filters:{report:'patient-documents',action:'document',index_snapshot_id:parent,document_id:entry.document_id},result:{source_file:file,sha256:hash(bytes),identity}},db=path.join(dir,'snapshot.sqlite');
+   const original=new Store(db);original.save(job);original.close();
+   const store=new Store(db);
+   try{
    const out=await readDocuments(store,dir,{snapshot_id:id,expected_action:'document',limit:1});assert.equal(out.records,d.lines.length);assert.equal(out.source.document.preview_pdf.sha256,hash(pdf));assert.equal(out.next_offset,1);
    await closeVerifiedPreview(p,identity,entry,d);assert.equal(await p.evaluate(()=>closes),1);assert.equal(await p.evaluate(()=>forbidden),0);
    await writeFile(d.preview_pdf.source_file,Buffer.concat([pdf,Buffer.from('tamper')]));await assert.rejects(readDocuments(store,dir,{snapshot_id:id,expected_action:'document'}),e=>e.code==='SOURCE_CHANGED');
+   }finally{store.close();}
+  }finally{await p.close();}
+ });
+ await t.test('same iframe with unchanged src cannot substitute a display before readiness',async()=>{
+  for(const [kind,restore] of [['data',false],['blob',true]]){
+   const p=await setup(b,pdf,kind),dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-embedded-early-change-')),id=randomUUID();
+   try{
+    await p.evaluate(()=>{window.holdReady=true;});
+    const loaded=p.waitForEvent('framenavigated',{predicate:f=>f.parentFrame()===p.mainFrame()&&/^(data:application\/pdf|blob:)/.test(f.url()),timeout:5000});
+    const capture=captureDetail(p,identity,entry,()=>{},{timeout:5000,settleMs:20,initialMs:20,pollMs:10,image_dir:dir,image_id:id});
+    const rejected=assert.rejects(capture,{code:'DOCUMENT_SOURCE_CHANGED'});
+    const frame=await loaded,src=frame.url(),element=await p.locator('iframe').elementHandle(),prompt='data:text/html,'+encodeURIComponent('<p>Different displayed document</p>');
+    const change=async url=>{
+     const ready=p.waitForEvent('framenavigated',{predicate:f=>f===frame&&f.url()===new URL(url).href,timeout:5000});
+     await element.evaluate((e,url)=>{e.contentWindow.location=url;},url);await ready;
+     assert.equal(await element.getAttribute('src'),src);
+     assert.equal(await element.contentFrame(),frame);
+    };
+    await change(prompt);
+    if(restore)await change(src);
+    await p.locator('#print').evaluate(e=>e.disabled=false);
+    await rejected;
+    await assert.rejects(readFile(path.join(dir,`${id}.preview.pdf`)),{code:'ENOENT'});
+    assert.equal(await p.evaluate(()=>closes),0);
+   }finally{await p.close();}
+  }
+ });
+ await t.test('a display change at final capture verification prevents writing the PDF',async()=>{
+  const p=await setup(b,pdf),dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-embedded-final-change-')),id=randomUUID();
+  try{
+   await p.locator('#row').click();
+   const iframe=await p.locator('iframe').elementHandle(),src=await iframe.getAttribute('src');let checks=0,mutated=false;
+   const verify=async()=>{
+    if(++checks!==2)return;
+    const frame=await iframe.contentFrame(),url='data:text/html,'+encodeURIComponent('<p>Different displayed document</p>');
+    assert.equal(frame.url(),src);
+    const changed=p.waitForEvent('framenavigated',{predicate:f=>f===frame&&f.url()===url,timeout:2000});
+    await iframe.evaluate((e,url)=>{e.contentWindow.location=url;},url);await changed;
+    assert.equal(await iframe.getAttribute('src'),src);
+    mutated=true;
+   };
+   await assert.rejects(captureEmbeddedPdf({content:p.locator('#preview [role=tabpanel]'),verify,dir,id}),{code:'DOCUMENT_SOURCE_CHANGED'});
+   assert.equal(checks,2);assert.equal(mutated,true);
+   await assert.rejects(readFile(path.join(dir,`${id}.preview.pdf`)),{code:'ENOENT'});
   }finally{await p.close();}
  });
  await t.test('replacement frame and changed patient stop cleanup without Close All',async()=>{

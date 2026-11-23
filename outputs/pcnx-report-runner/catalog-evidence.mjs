@@ -1,0 +1,66 @@
+import { createHash } from 'node:crypto';
+import { lstatSync } from 'node:fs';
+import { link, open, readFile, unlink } from 'node:fs/promises';
+import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+
+export const jobAttempt = j => j ? JSON.stringify([j.attempts??null,j.last_started_at??null,j.surface_requeues??0]) : '';
+export const catalogEvidenceCode = 'CATALOG_EVIDENCE_REVIEW_REQUIRED';
+export const catalogEvidenceMessage = 'Saved catalog evidence requires review. The original files are retained and this request will not run again.';
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+export function catalogName(f,id){
+  if(typeof id!=='string'||!/^[a-z0-9-]+$/i.test(id)||!/^[a-z0-9-]+$/.test(f.report)||f.date_basis&&!/^[a-z0-9-]+$/.test(f.date_basis)||
+    ![f.start_date,f.end_date].every(d=>/^\d{4}-\d{2}-\d{2}$/.test(d))||!['csv','xlsx'].includes(f.format))return null;
+  return `${f.report}${f.date_basis?`_${f.date_basis}`:''}_${f.start_date}_${f.end_date}_${id}.${f.format}`;
+}
+const entries = file => [file,`${file}.json`,`${file}.partial`,`${file}.json.partial`];
+const entry = file => {
+  try{return lstatSync(file,{bigint:true});}
+  catch(e){return e.code==='ENOENT'?null:false;}
+};
+export const hasCatalogEvidence = file => entries(file).some(f=>entry(f)!==null);
+
+// Staging filenames are reserved before a download can write to them. A same-ID
+// collision can never replace a published file, even if it arrives after the check.
+export async function stageCatalog(file,save){
+  if(hasCatalogEvidence(file))throw Object.assign(new Error(catalogEvidenceMessage),{code:'EEXIST'});
+  const partial=`${file}.partial`;
+  await (await open(partial,'wx',0o600)).close();
+  await save(partial);
+  const handle=await open(partial,'r+');
+  try{const data=await handle.readFile();await handle.sync();return data;}
+  finally{await handle.close();}
+}
+
+export async function publishCatalog(file,data,meta,{id,attempt,filters,result}){
+  const [artifact,sidecar,partial,metaPartial]=entries(file);
+  const handle=await open(metaPartial,'wx',0o600);
+  try{
+    const capture={id,attempt,filters,result,sha256:sha256(data)};
+    await handle.writeFile(JSON.stringify({...meta,catalog_capture:capture},null,2));
+    await handle.sync();
+  }finally{await handle.close();}
+  await link(partial,artifact);
+  await link(metaPartial,sidecar);
+  // A crash after either link leaves the original intact. Recovery accepts
+  // surplus staging names only when they name the same finalized files.
+  await unlink(partial);
+  await unlink(metaPartial);
+}
+
+export async function readCatalogEvidence(file,j,provider,inspect){
+  const [artifact,sidecar,partial,metaPartial]=entries(file).map(entry);
+  const same=(st,final)=>st===null||st?.isFile?.()&&st.dev===final.dev&&st.ino===final.ino;
+  if(!artifact?.isFile?.()||!sidecar?.isFile?.()||!same(partial,artifact)||!same(metaPartial,sidecar))return null;
+  const [data,meta]=await Promise.all([readFile(file),readFile(`${file}.json`,'utf8').then(JSON.parse)]);
+  const {report,start_date,end_date,format}=j.filters,c=meta?.catalog_capture,r=c?.result;
+  const generated=Date.parse(meta?.generated_at);
+  if(c?.id!==j.id||c.attempt!==jobAttempt(j)||!isDeepStrictEqual(c.filters,j.filters)||!r||
+    meta.report!==report||meta.start_date!==start_date||meta.end_date!==end_date||meta.format!==format||meta.provider!==provider||
+    r.name!==path.basename(file)||r.format!==format||r.bytes!==data.length||typeof r.empty!=='boolean'||
+    !Object.entries(r).every(([k,v])=>isDeepStrictEqual(v,meta[k]))||c.sha256!==sha256(data)||
+    !Number.isFinite(generated)||generated>Date.now()+60000||generated<Date.parse(j.last_started_at))return null;
+  const {csv}=inspect(data);
+  if(csv&&(r.records!==csv.records||meta.records!==csv.records||r.empty!==csv.empty))return null;
+  return {data,meta,result:r};
+}

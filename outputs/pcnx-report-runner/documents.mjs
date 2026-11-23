@@ -1,7 +1,7 @@
 import {mkdir,writeFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import path from 'node:path';
-import {ReportError,origin,HOME_URL,DOCUMENT_CHART_URL,DIALOG_SELECTOR,homeDomVerified,taskChoiceClear} from './report.mjs';
+import {ReportError,origin,HOME_URL,DOCUMENT_CHART_URL,DIALOG_SELECTOR,homeDomVerified,ownedSearchReceipt,rememberOwnedSearch,taskChoiceClear} from './report.mjs';
 import {validateSageRequest as validateSage} from './sage-client-search.mjs';
 
 export function guard(p){if(new URL(p.url()).origin!==origin)throw new ReportError('UNVERIFIED_ORIGIN','Document access stopped: the browser is not on the approved PCNX origin.',403);}
@@ -61,15 +61,22 @@ export async function documents(r,v,id,dir,update,store){
  mark('preflight_ms','Preparing a dedicated PCNX page');
  const task=await r.acquireTaskPage({documentTask:true}),p=task.page,ownedInputs=[],handles=[];
  let identity=null,chartSummary=null,preserveSurface=false,completedCapture,headerEpisode;
- const previewGuard={ownedInputs,owns:()=>task.owns()&&[HOME_URL,DOCUMENT_CHART_URL].includes(p.url()),choicesClear:()=>task.choicesClear(ownedInputs)};
  const cleanupReview=()=>{
    preserveSurface=true;
    Object.assign(completedCapture,{review_required:true,cleanup_warning:'The document results were saved. Review the original task window before more work starts.'});
  };
  const review=()=>{
    preserveSurface=true;
-   throw Object.assign(new ReportError('WORKER_REVIEW_REQUIRED','The original document page contains an unverified field and was preserved for review.',409),{worker_review_required:true});
+   throw Object.assign(new ReportError('WORKER_REVIEW_REQUIRED','The original document page could not be verified for capture and was preserved for review.',409),{worker_review_required:true});
  };
+ const acceptCapture=async(options={})=>{
+   let clear;
+   try{clear=await task.captureClear({ownedInputs,...options});}
+   catch(e){if(e?.worker_review_required||e?.code==='SIGN_IN_REQUIRED')throw e;}
+   if(!clear)review();
+ };
+ const acceptChart=(options={})=>acceptCapture({...options,requiredInputs:[headerEpisode.element,...(options.requiredInputs??[])]});
+ const previewGuard={ownedInputs,acceptCapture:acceptChart,owns:()=>task.owns()&&[HOME_URL,DOCUMENT_CHART_URL].includes(p.url()),choicesClear:()=>task.choicesClear(ownedInputs)};
  const pin=async locator=>{
    const element=await locator.elementHandle({timeout:3000});handles.push(element);return element;
  };
@@ -78,7 +85,7 @@ export async function documents(r,v,id,dir,update,store){
    ownedInputs.push({element,value});
    return element;
  };
- const fillSearch=async(search,value)=>{
+ const fillSearch=async(search,value,globalSearch=true)=>{
    if(task.owns?.()===false)review();
    const previous=ownedInputs.findLast(field=>typeof field.value==='string');
    const element=await rememberInput(search,value);
@@ -86,6 +93,7 @@ export async function documents(r,v,id,dir,update,store){
    const retained=previous&&await previous.element.evaluate(e=>e.isConnected).catch(()=>false)?previous:null;
    if(!await element.evaluate((e,prior)=>e.isConnected&&(e.value===''||e===prior?.element&&e.value===prior.value),retained))review();
    await element.fill(value);
+   if(globalSearch)await rememberOwnedSearch(p,element,value,'document');
  };
  const bindForm=async()=>{
    const process=p.getByRole('button',{name:'Process',exact:true}),visibleSubmit=p.locator('[id^="nxSubmitButton_"]:visible');
@@ -98,12 +106,12 @@ export async function documents(r,v,id,dir,update,store){
    if(!task.owns()||!await visibleSubmit.evaluate((e,expected)=>e===expected,submit)||!task.owns()||p.url()!==href)review();
    ownedSubmitId=await submit.getAttribute('id');formProof={submit,discard,href};
  };
- const rememberScope=async summary=>{
-   const {chart_view,header}=summary.actual_scope;
-   await rememberInput(p.getByRole('combobox',{name:'Chart View Episode',exact:true}),[chart_view.value]);
-   ownedInputs.at(-1).labels=[chart_view.label];
+ const rememberScope=async({chart_view,header},chartEpisode)=>{
+   if(!ownedInputs.some(field=>field.element===chartEpisode))ownedInputs.push({element:chartEpisode,value:[chart_view.value],labels:[chart_view.label]});
    Object.assign(headerEpisode,{value:[header.value],labels:[header.label]});
+   await acceptChart({requiredInputs:[chartEpisode]});
  };
+ const locOptions={pinEpisode:pin,acceptScope:rememberScope};
  r.busy=true;
  try{
   mark('task_page_ms','Inspecting approved PCNX document controls');
@@ -114,15 +122,22 @@ export async function documents(r,v,id,dir,update,store){
    const query=v.patid||v.query,search=p.getByRole('textbox',{name:'What can I help you find?',exact:true});
    if(await search.inputValue()!=='')review();
    await p.getByRole('row').filter({hasText:/\(\d+\)/}).first().waitFor({state:'hidden'});await fillSearch(search,query);
+   const searchElement=ownedInputs.at(-1).element,assertSearch=async()=>{
+    const searchReceipt=await ownedSearchReceipt(p);
+    await acceptCapture({requiredInputs:[searchElement],searchReceipt});
+    if(!searchReceipt||p.url()!==HOME_URL||!await search.evaluate((e,element)=>e===element,searchElement,{timeout:1000}).catch(()=>false))review();
+   };
+   await assertSearch();
    const resultPattern=v.patid?new RegExp(`\\(0*${canon(v.patid)}\\)`):/\(\d+\)/;
    await p.getByRole('row').filter({hasText:resultPattern}).first().waitFor({state:'visible',timeout:30000}).catch(()=>{});
-   guard(p);if(await search.inputValue()!==query)throw new ReportError('SEARCH_CHANGED','Patient search changed before results were captured.',409);
+   await assertSearch();
    const rr=await p.getByRole('row').allTextContents(),candidates=rr.filter(s=>/\(\d+\)/.test(s)).map(s=>({patid:canon(s.match(/\((\d+)\)/)[1]),source_patid:s.match(/\((\d+)\)/)[1],name:s.split('\n').map(s=>s.trim()).find(s=>/\(\d+\)/.test(s))?.replace(/\s*\(\d+\).*$/,''),source_text:s.replace(/\s+/g,' ').trim()}));
+   await assertSearch();
    mark('patient_search_ms','Patient search completed');
    if(v.action!=='lookup'){
     const hit=resolvePatient(candidates,v);
     if(!hit){
-     const data={action:'lookup',request:v,state:'needs_selection',candidates,identity_verified:false,generated_at:new Date().toISOString(),coverage:{longitudinal_completeness:false,limitations:['No unique exact patient/name match. Review candidates and use a confirmed patient ID.']}},file=path.join(dir,`${id}.json`),b=JSON.stringify(data,null,2);await mkdir(dir,{recursive:true});await writeFile(file,b,{flag:'wx'});return completedCapture={snapshot_id:id,source_file:file,sha256:createHash('sha256').update(b).digest('hex'),...data};
+     const data={action:'lookup',request:v,state:'needs_selection',candidates,identity_verified:false,generated_at:new Date().toISOString(),coverage:{longitudinal_completeness:false,limitations:['No unique exact patient/name match. Review candidates and use a confirmed patient ID.']}},file=path.join(dir,`${id}.json`),b=JSON.stringify(data,null,2);await mkdir(dir,{recursive:true});await assertSearch();await writeFile(file,b,{flag:'wx'});return completedCapture={snapshot_id:id,source_file:file,sha256:createHash('sha256').update(b).digest('hex'),...data};
     }
     const target=hit.patid,row=p.getByRole('row').filter({hasText:new RegExp(`\\(0*${target}\\)`) });guard(p);await row.click();
     await p.getByRole('link',{name:'Client Name',exact:true}).filter({hasText:new RegExp(`\\(0*${target}\\)`)}).waitFor({state:'visible',timeout:15000});guard(p);
@@ -132,33 +147,34 @@ export async function documents(r,v,id,dir,update,store){
     headerEpisode=ownedInputs.at(-1);headerEpisode.value=await episodeControl.selectOption({label:'All Episodes'});headerEpisode.labels=['All Episodes'];
     const episode_scope=(await ep.locator('option:checked').innerText()).trim();if(episode_scope!=='All Episodes')throw new ReportError('SCOPE_MISMATCH','All Episodes was not retained.',409);
     identity={...hit,name:header.replace(/\s*\(\d+\).*$/,''),search_name:hit.name,header,episode_scope,verified_in_chart_header:true,...(v.expected_name?{expected_name:v.expected_name,expected_name_verified:true}:{})};
+    await acceptChart();
     mark('chart_selection_ms','Opening read-only chart controls');
     if(['index','profile','document','documents','loc','chart'].includes(v.action)){const at=Date.now();guard(p);await (await import('./chart-navigation.mjs')).openDocumentChart(p,identity);const timing=await (await import('./chart-ready.mjs')).waitChartReady(p,identity);update('Reading chart evidence',{...timing,chart_navigation_ms:Math.max(0,Date.now()-at)});}
    }
    if(v.action==='chart'){
     const {captureChartBundle,saveChartBundle}=await import('./chart-bundle.mjs');
-    const children=await captureChartBundle(p,identity,update,{loc_episode:v.loc_episode});
-    await rememberScope(children.find(child=>child.data.action==='loc').data.chart_summary);
+    const children=await captureChartBundle(p,identity,update,{loc_episode:v.loc_episode,acceptCapture:acceptChart,locOptions});
     return completedCapture=await saveChartBundle(store,dir,id,identity,children);
    }
    if(v.action==='documents'){
     const data=await (await import('./document-batch.mjs')).captureDocumentBatch(store,dir,id,p,identity,parent,update,undefined,previewGuard),file=path.join(dir,`${id}.json`),b=JSON.stringify(data,null,2);
     await mkdir(dir,{recursive:true});await writeFile(file,b,{flag:'wx'});
     completedCapture={snapshot_id:id,action:'documents',identity,identity_verified:true,batch_status:data.batch_status,records:data.items.length,coverage:data.coverage,generated_at:data.generated_at,source_file:file,sha256:createHash('sha256').update(b).digest('hex')};
-    if(data.stop_error?.phase==='cleanup')cleanupReview();
+    if(preserveSurface||data.stop_error?.review_required||data.stop_error?.phase==='cleanup')cleanupReview();
     return completedCapture;
    }
    if(v.action==='loc'){
     update('Reading patient ASAM records in the requested episode scope');
-    const chart_summary=await (await import('./chart-summary.mjs')).captureChartSummary(p,identity,{episode:v.episode}),data={action:'loc',identity,identity_verified:true,chart_summary,generated_at:new Date().toISOString(),changed_clinical_records:false};
-    await rememberScope(chart_summary);
+    await acceptChart();
+    const chart_summary=await (await import('./chart-summary.mjs')).captureChartSummary(p,identity,{episode:v.episode},locOptions),data={action:'loc',identity,identity_verified:true,chart_summary,generated_at:new Date().toISOString(),changed_clinical_records:false};
     await mkdir(dir,{recursive:true});const file=path.join(dir,`${id}.json`),b=JSON.stringify(data,null,2);await writeFile(file,b,{flag:'wx'});
     return completedCapture={snapshot_id:id,source_file:file,sha256:createHash('sha256').update(b).digest('hex'),action:'loc',identity,identity_verified:true,generated_at:data.generated_at,records:chart_summary.records,coverage:chart_summary.coverage};
    }
    if(['profile','document'].includes(v.action)){
+    await acceptChart();
     update(v.action==='profile'?'Reading labeled patient information and all visible episodes':'Reading the selected chart document preview');
-    const data={action:v.action,identity,identity_verified:true,...(v.action==='profile'?{profile:await (await import('./patient-profile.mjs')).captureProfile(p,identity)}:{document:await (await import('./document-detail.mjs')).captureDetail(p,identity,parent.entry,update,{image_dir:dir,image_id:id}),index_snapshot_id:v.index_snapshot_id,document_id:v.document_id,parent_sha256:parent.source.sha256}),generated_at:new Date().toISOString(),changed_clinical_records:false};
-    await mkdir(dir,{recursive:true});const file=path.join(dir,`${id}.json`),b=JSON.stringify(data,null,2);await writeFile(file,b,{flag:'wx'});
+    const data={action:v.action,identity,identity_verified:true,...(v.action==='profile'?{profile:await (await import('./patient-profile.mjs')).captureProfile(p,identity)}:{document:await (await import('./document-detail.mjs')).captureDetail(p,identity,parent.entry,update,{image_dir:dir,image_id:id,acceptCapture:acceptChart}),index_snapshot_id:v.index_snapshot_id,document_id:v.document_id,parent_sha256:parent.source.sha256}),generated_at:new Date().toISOString(),changed_clinical_records:false};
+    await mkdir(dir,{recursive:true});const file=path.join(dir,`${id}.json`),b=JSON.stringify(data,null,2);if(v.action==='profile')await acceptChart();await writeFile(file,b,{flag:'wx'});
     const result={snapshot_id:id,source_file:file,sha256:createHash('sha256').update(b).digest('hex'),action:v.action,identity,identity_verified:true,generated_at:data.generated_at,records:v.action==='profile'?data.profile.episodes.length:data.document.rendered_images?.length??data.document.lines.length,coverage:(data.profile||data.document).coverage};
     completedCapture=result;
     if(v.action==='document'){
@@ -169,11 +185,11 @@ export async function documents(r,v,id,dir,update,store){
     }
     return result;
    }
-   if(v.action==='discover'&&v.patid&&!v.form){update('Reading patient-specific ASAM chart summary');chartSummary=await (await import('./chart-summary.mjs')).captureChartSummary(p,identity);await rememberScope(chartSummary);}
+   if(v.action==='discover'&&v.patid&&!v.form){update('Reading patient-specific ASAM chart summary');chartSummary=await (await import('./chart-summary.mjs')).captureChartSummary(p,identity,{},locOptions);}
    const index=v.action==='index'?await (await import('./document-index.mjs')).captureIndex(p,identity,id,update):{};
    if(['lookup','index'].includes(v.action)){
     const data={action:v.action,url:p.url(),candidates,identity,identity_verified:!!identity,...index,controls:await p.locator('body').ariaSnapshot(),generated_at:new Date().toISOString(),changed_clinical_records:false};
-    await mkdir(dir,{recursive:true});const file=path.join(dir,`${id}.json`),b=JSON.stringify(data,null,2);await writeFile(file,b,{flag:'wx'});
+    await mkdir(dir,{recursive:true});const file=path.join(dir,`${id}.json`),b=JSON.stringify(data,null,2);await (identity?acceptChart():assertSearch());await writeFile(file,b,{flag:'wx'});
     return completedCapture={snapshot_id:id,source_file:file,sha256:createHash('sha256').update(b).digest('hex'),url:data.url,generated_at:data.generated_at,candidates,identity,identity_verified:data.identity_verified,records:data.entries?.length,coverage:data.coverage||{longitudinal_completeness:false,limitations:['Search candidates only; no chart selected. Search completeness is not established.']}};
    }
   }
@@ -183,7 +199,7 @@ export async function documents(r,v,id,dir,update,store){
    guard(p);if(!task.owns()||await discard.isVisible()||await p.locator(`${DIALOG_SELECTOR},[id^="nxSubmitButton_"]:visible`).count())review();
    await row.getByText(v.form,{exact:true}).click();await bindForm();
    if(v.patid&&await p.getByRole('textbox',{name:'Select Client',exact:true}).isVisible()){
-    const field=p.getByRole('textbox',{name:'Select Client',exact:true});guard(p);await fillSearch(field,v.patid);
+    const field=p.getByRole('textbox',{name:'Select Client',exact:true});guard(p);await fillSearch(field,v.patid,false);
     const hit=p.getByRole('row').filter({hasText:new RegExp(`\\(0*${canon(v.patid)}\\)`)});await hit.first().waitFor({state:'visible'});
     if(await hit.count()!==1)throw new ReportError('PATIENT_AMBIGUOUS','Patient ID is not unique in the live selection.',409);
     guard(p);await hit.click();await p.getByRole('button',{name:'OK',exact:true}).click();await p.waitForLoadState('networkidle',{timeout:10000}).catch(()=>{});
@@ -199,7 +215,7 @@ export async function documents(r,v,id,dir,update,store){
   }
   if(v.action==='printout'){
    const {printout}=await import('./document-printout.mjs');let data;
-   try{data=await printout(r,v,id,dir,identity,update,rememberInput);}
+   try{data=await printout(r,v,id,dir,identity,update,rememberInput,{pinInput:pin,acceptCapture:requiredInputs=>acceptCapture({ownedSubmitId,ownedForm:v.form,formProof,requiredInputs})});}
    catch(e){
     if(!e?.worker_review_required||e.verifiedPrintout?.document_identity_verified!==true||e.verifiedPrintout?.document_dates_verified!==true)throw e;
     data=e.verifiedPrintout;preserveSurface=true;
@@ -209,8 +225,9 @@ export async function documents(r,v,id,dir,update,store){
    if(preserveSurface)cleanupReview();
    return completedCapture;
   }
-  guard(p);const data={url:p.url(),form:v.form||null,identity,...(chartSummary?{chart_summary:chartSummary}:{}),controls:await p.locator('body').ariaSnapshot(),generated_at:new Date().toISOString(),changed_clinical_records:false};
-  await mkdir(dir,{recursive:true});const file=path.join(dir,`${id}.json`),b=JSON.stringify(data,null,2);await writeFile(file,b,{flag:'wx'});
+  const acceptDiscovery=()=>v.form?acceptCapture({ownedSubmitId,ownedForm:v.form,formProof}):identity?acceptChart():acceptCapture();
+  await acceptDiscovery();const data={url:p.url(),form:v.form||null,identity,...(chartSummary?{chart_summary:chartSummary}:{}),controls:await p.locator('body').ariaSnapshot(),generated_at:new Date().toISOString(),changed_clinical_records:false};
+  await mkdir(dir,{recursive:true});const file=path.join(dir,`${id}.json`),b=JSON.stringify(data,null,2);await acceptDiscovery();await writeFile(file,b,{flag:'wx'});
   return completedCapture={source_file:file,sha256:createHash('sha256').update(b).digest('hex'),url:data.url,generated_at:data.generated_at,identity,form:data.form,...(chartSummary?{chart_summary:chartSummary}:{})};
  }catch(e){
   if(e.preserve_viewer)preserveSurface=true;

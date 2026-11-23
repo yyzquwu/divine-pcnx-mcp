@@ -57,26 +57,29 @@ export async function openPrintoutViewer(p,{timeout=120000}={}){
  await p.getByRole('button',{name:'Process',exact:true}).click();
  return await popup;
 }
-export async function printout(r,v,id,dir,identity,update,rememberInput){
+export async function printout(r,v,id,dir,identity,update,rememberInput,{acceptCapture,pinInput}={}){
  const p=r.page,med=v.form==='Patient Medications Printout',field=p.getByRole('textbox',{name:med?'Patient Name (PATID) search':'PATID search',exact:true});
  guard(p);const patient=await field.inputValue();
  if(canon(patient.match(/\((\d+)\)/)?.[1]||'')!==identity.patid)throw new ReportError('IDENTITY_MISMATCH','Printout patient differs from the verified chart.',409);
+ const patientInput=await pinInput?.(field);
  await p.getByRole('button',{name:`${med?'Provider':'Select Provider(s)'} Clear`,exact:true}).click();
  await p.getByRole('option',{name:provider,exact:true}).click();
  const selected=await p.getByRole('option').evaluateAll(es=>es.filter(e=>e.classList.contains('ui-state-highlight')).map(e=>e.textContent.trim()));
  if(selected.length!==1||selected[0]!==provider)throw new ReportError('SCOPE_MISMATCH','Printout provider did not match Divine.',409);
  const start=p.getByRole('textbox',{name:'Start Date date',exact:true}),end=p.getByRole('textbox',{name:'End Date date',exact:true});
- await setInquiryDates(p,start,end,v.start_date,v.end_date);
- guard(p);if(await field.inputValue()!==patient)throw new ReportError('IDENTITY_MISMATCH','Printout patient changed before generation.',409);
- if(rememberInput){await rememberInput(field,patient);await rememberInput(start,dateText(v.start_date));await rememberInput(end,dateText(v.end_date));}
+ const startInput=await pinInput?.(start),endInput=await pinInput?.(end);
+ await setInquiryDates(p,startInput??start,endInput??end,v.start_date,v.end_date);
  guard(p);if(await field.inputValue()!==patient)throw new ReportError('IDENTITY_MISMATCH','Printout patient changed before generation.',409);
  if(await start.inputValue()!==dateText(v.start_date)||await end.inputValue()!==dateText(v.end_date))throw new ReportError('FILTER_MISMATCH','Printout dates changed before generation.',409);
+ if(rememberInput){await rememberInput(field,patient);await rememberInput(start,dateText(v.start_date));await rememberInput(end,dateText(v.end_date));}
  update('Generating the patient-specific source printout');
+ await acceptCapture?.([patientInput,startInput,endInput].filter(Boolean));
  const viewerGuard=watchReportViewer(r,p,'patient-documents',HOME_BLOCKERS);
  let received=false,verifiedPrintout;
  const review=()=>Object.assign(new ReportError('WORKER_REVIEW_REQUIRED',received
   ?'The verified printout download is retained privately. Its original viewer requires review before cleanup.'
-  :'The printout viewer requires review in its original window before a download can be accepted.',409),{worker_review_required:true,preserve_viewer:true});
+  :'The printout viewer requires review in its original window before a download can be accepted.',409),
+  {worker_review_required:true,preserve_viewer:true,review_reason:viewerGuard.refusal()??'viewer_surface_unverified'});
  const requireViewer=async()=>{if(!await viewerGuard.clear())throw review();};
  try{
   const viewer=await viewerGuard.wait(openPrintoutViewer(p));
@@ -84,7 +87,7 @@ export async function printout(r,v,id,dir,identity,update,rememberInput){
   const frame=await viewerGuard.waitForControls(viewer,180000);if(!frame)throw review();
   await openExportDialog(frame,requireViewer);
   if(!await viewerGuard.selectFormat('Adobe Acrobat (PDF)'))throw review();
-  const dl=await viewerGuard.receive(120000,()=>frame.getByRole('button',{name:'Ok',exact:true}).click());
+  const dl=await viewerGuard.receive(120000);
   if(!dl)throw review();
   await mkdir(dir,{recursive:true});const file=path.join(dir,`${id}.pdf`);await dl.saveAs(file);received=true;const b=await readFile(file);
   if(b.length<100||b.length>20*1024*1024||b.subarray(0,5).toString()!=='%PDF-')throw new ReportError('INVALID_DOWNLOAD','Printout was not a supported PDF.',502);

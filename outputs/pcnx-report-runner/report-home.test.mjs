@@ -112,7 +112,7 @@ test('changed clinical form or unmatched return dialog is never discarded by cle
  for(const body of [auth+'<button onclick="window.discarded=true">Discard</button><button id="nxSubmitButton_clinical">Submit</button>',dialog.replace(spec.form,'Unrelated form')]){
   await f.p.evaluate(()=>window.home());const task=await f.r.acquireReportPage(spec);
   await f.p.evaluate(body=>{location.hash='/form/changed';document.body.innerHTML=body;},body);
-  await assert.rejects(task.release(),e=>['UNEXPECTED_OPEN_FORM','REPORT_RETURN_MISMATCH'].includes(e.code));
+  await assert.rejects(task.release(),{code:'WORKER_REVIEW_REQUIRED',review_reason:'catalog_form_unverified'});
   assert.equal(await f.p.evaluate(()=>!!window.discarded),false);assert.equal(await f.p.locator('body').innerHTML(),body);assert.equal(f.p.isClosed(),false);
  }
 });

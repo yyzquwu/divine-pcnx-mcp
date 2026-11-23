@@ -106,6 +106,20 @@ test('document discovery releases a proven form without Discard and retains chan
  });
 });
 
+test('discovery whose bound form leaves before capture preserves the task without publishing evidence',async t=>{
+ const f=await fixture(t),acquire=f.r.acquireTaskPage,id=randomUUID();let checks=0;
+ f.r.acquireTaskPage=async options=>{
+  const task=await acquire(options);
+  return {...task,captureClear:async proof=>{
+   if(proof.formProof&&++checks===2)await task.page.evaluate(()=>{document.querySelector('form').remove();location.hash='/home';});
+   return task.captureClear(proof);
+  }};
+ };
+ await assert.rejects(documents(f.r,validateDocuments({action:'discover',form:'Progress Note Printout'}),id,f.dir,()=>{}),{code:'WORKER_REVIEW_REQUIRED'});
+ await assert.rejects(readFile(path.join(f.dir,`${id}.json`)),{code:'ENOENT'});
+ assert.equal(checks,2);assert.equal(f.tasks[0].isClosed(),false);assert.equal(f.r.taskReviewOrigin.serial,true);
+});
+
 test('serial chart release accepts owned All Episodes and retains late edits at Home or on the chart',async t=>{
  for(const mode of ['normal','home edit','chart edit','redirect home replacement','closed authority'])await t.test(mode,async t=>{
   const f=await fixture(t),task=await f.r.acquireTaskPage({documentTask:true}),p=task.page;

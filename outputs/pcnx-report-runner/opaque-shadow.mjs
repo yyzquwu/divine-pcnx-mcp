@@ -44,8 +44,11 @@ function clear(result,loaderId){
 // A short, read-only proof over Playwright's existing private connection. At most
 // one scan can be in flight per page, even if its caller has already timed out.
 export async function opaqueShadowClear(page,{frameUrls,frameProbe,frameInputs}={}){
-  if(!page||page.isClosed())return false;
-  const ctx=page.context?.(),href=page.url();
+  let ctx,href;
+  try{
+    if(!page||page.isClosed())return false;
+    ctx=page.context?.();href=page.url();
+  }catch{return false;}
   if(typeof ctx?.newCDPSession!=='function')return false;
   let session,timer,expired=false;
   const started=performance.now();

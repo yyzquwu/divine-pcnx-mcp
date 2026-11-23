@@ -5,7 +5,7 @@ import {mkdtemp,readFile} from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import {chromium} from 'playwright';
-import {Runner,ReportError,origin,HOME_BLOCKERS} from './report.mjs';
+import {Runner,ReportError,origin,HOME_BLOCKERS,rememberOwnedSearch} from './report.mjs';
 import {BrowserWorkers} from './browser-workers.mjs';
 import {ALLOW_LIST,classifyWorker,pageKind} from './harmless-close.mjs';
 import {createServer} from './server.mjs';
@@ -122,6 +122,8 @@ test('own_chart_view: a read-only chart page of a document job only',async t=>{
   assert.equal((await f.workers.autoCloseHeld(report.key,{job:{id:'chart-census',filters:census}})).closed,false);
   const signedOut=await f.retain('chart-login',taskChart('<button>Login with Enterprise Credentials</button>'));
   assert.equal((await f.workers.autoCloseHeld(signedOut.key,{job:{id:'chart-login',filters:docs}})).closed,false);
+  const foreign=await f.retain('foreign-route',async r=>{const p=await chart(r);await p.evaluate(()=>{location.hash='/other';});});
+  assert.equal((await f.workers.autoCloseHeld(foreign.key,{job:{id:'foreign-route',filters:docs}})).closed,false);
   const formOpen=await f.retain('chart-form',async r=>{const p=await taskChart('<button>Discard</button>')(r);await p.evaluate(()=>{location.hash='/form/printout';});});
   assert.equal((await f.workers.autoCloseHeld(formOpen.key,{job:{id:'chart-form',filters:docs}})).closed,false);
 });
@@ -180,9 +182,16 @@ test('review fix 3: own_chart_view needs positive identification: no field holdi
     assert.equal((await f.workers.autoCloseHeld(key,{job:{id,filters:docs}})).closed,false,id);assert.equal(r.ctx.pages().length,2,id);
     await r.ctx.close();f.workers.forget(key); // free the slot for the next case
   }
-  // The global search box and read-only fields do not count.
+  // Only the original global query typed by this document job qualifies.
   const ok=await f.retain('search-only',taskChart('<input aria-label="Read only" value="x" readonly><input type="hidden" value="y">'));
-  await ok.r.ctx.pages()[1].getByRole('textbox',{name:'What can I help you find?'}).fill('00123');
+  const chart=ok.r.ctx.pages()[1],input=await chart.getByRole('textbox',{name:'What can I help you find?'}).elementHandle();
+  await input.fill('00123');
+  assert.equal(await pageKind(chart,{anchor:false,task:true,job:{filters:docs}}),'unknown');
+  await rememberOwnedSearch(chart,input,'00123','document');
+  await input.fill('replacement');await input.fill('00123');
+  assert.equal(await pageKind(chart,{anchor:false,task:true,job:{filters:docs}}),'unknown');
+  await rememberOwnedSearch(chart,input,'00123','document');
+  await input.dispose();
   assert.equal((await f.workers.autoCloseHeld(ok.key,{job:{id:'search-only',filters:docs}})).rule,'own_chart_view');
 });
 test('review fix 3: a chart view on the anchor, or on a page with an opener, is never own_chart_view',async t=>{

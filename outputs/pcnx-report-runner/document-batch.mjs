@@ -136,13 +136,16 @@ export async function captureDocumentBatch(store,dir,parentId,p,identity,resolve
   const id=randomUUID(),started=new Date().toISOString(),item=items[index],filters={report:'patient-documents',action:'document',index_snapshot_id:source.snapshot_id,document_id:entry.document_id,programs:['ALL'],format:'json'};
   update(`Reading document ${index+1} of ${items.length}`);let captured;
   try{
-   captured=await capture(p,identity,entry,update,{image_dir:dir,image_id:id});
+   captured=await capture(p,identity,entry,update,{image_dir:dir,image_id:id,acceptCapture:worker?.acceptCapture});
    if(captured?.source_selection_verified!==true||captured.preview_identity_context_verified!==true||!same(captured.identity,identity)||captured.document?.document_id!==entry.document_id||captured.document?.metadata_fingerprint!==entry.metadata_fingerprint||!Array.isArray(captured.lines))fail('DOCUMENT_CAPTURE_UNVERIFIED','The child capture did not preserve its verified document reference.');
    const records=captured.rendered_images?.length??captured.lines.length,record_unit=captured.rendered_images?'rendered preview images':'visible document text lines',generated_at=new Date().toISOString(),data={action:'document',identity,identity_verified:true,document:captured,index_snapshot_id:source.snapshot_id,document_id:entry.document_id,parent_sha256:source.sha256,parent_snapshot_id:parentId,generated_at,changed_clinical_records:false},source_file=path.resolve(dir,id+'.json'),b=JSON.stringify(data,null,2),result={snapshot_id:id,action:'document',source_file,sha256:hash(b),identity,identity_verified:true,index_snapshot_id:source.snapshot_id,document_id:entry.document_id,parent_sha256:source.sha256,parent_snapshot_id:parentId,generated_at,records,record_unit,coverage:captured.coverage};
    await writeFile(source_file,b,{flag:'wx'});store.save({id,parent_snapshot_id:parentId,filters,state:'complete',created_at:started,finished_at:generated_at,attempts:1,message:'Verified read-only preview captured by document batch.',result});
    Object.assign(item,{state:'preview_captured',snapshot_id:id,generated_at,records,record_unit,sha256:result.sha256,cleanup_state:!worker&&index===items.length-1?'not_needed_final_item':'pending'});
   }catch(e){
-   const error=safeError(e),finished_at=new Date().toISOString();store.save({id,parent_snapshot_id:parentId,filters,state:'failed',code:error.code,message:error.message,created_at:started,finished_at,attempts:1});Object.assign(item,{state:'failed',snapshot_id:id,failure_code:error.code,message:error.message});stop_error={...error,phase:'capture',document_id:entry.document_id};break;
+   const error=safeError(e),finished_at=new Date().toISOString();store.save({id,parent_snapshot_id:parentId,filters,state:'failed',code:error.code,message:error.message,created_at:started,finished_at,attempts:1});
+   const review_required=e?.worker_review_required===true||e?.preserve_viewer===true;
+   if(review_required&&index===0)throw e;
+   Object.assign(item,{state:'failed',snapshot_id:id,failure_code:error.code,message:error.message});stop_error={...error,phase:'capture',document_id:entry.document_id,...(review_required?{review_required}: {})};break;
   }
   if(item.cleanup_state==='pending')try{await closeVerifiedPreview(p,identity,entry,captured,worker);item.cleanup_state='closed';}catch(e){const error=safeError(e);item.cleanup_state='failed';item.cleanup_failure_code=error.code;stop_error={...error,phase:'cleanup',document_id:entry.document_id};break;}
  }

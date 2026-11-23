@@ -26,7 +26,7 @@ import {BillingKernel} from './billing-kernel.mjs';
 import {authTelemetry} from './billing-auth.mjs';
 import {BrowserWorkers,workerCount} from './browser-workers.mjs';
 import {startKeepAlive,keepAliveMinutes} from './keep-alive.mjs';
-import {holdPolicy,startHoldWatch,lostWorkerReviewMessage,lostWorkerReviewError,workerJournalError} from './hold-policy.mjs';
+import {holdPolicy,startHoldWatch,lostReviewMessage,serialReviewMessage,workerJournalError} from './hold-policy.mjs';
 import {startLockRepair,lockRepairEnabled,exclusiveConnectSlot} from './lock-repair.mjs';
 import {withCaller,takeBodyCaller,CALLER_HEADER} from './caller.mjs';
 import {configureFreshness,freshnessGlance,freshnessConfig} from './freshness.mjs';
@@ -74,6 +74,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   uninstallReconnect=installAutoReconnect(reconnect);
   if(runner&&typeof runner==='object'&&!runner.autoReconnect)runner.autoReconnect=reconnect;
   const queue = new Queue(store, runner, downloads, runInquiry, {workers,alerts,policy:holdPolicy(reconnectConfig)});
+  await queue.catalogRecovery;
   const archive = await openArchive(store,privateDir);
   const workflows = workflowBridge ?? await openWorkflows(privateDir);
   const comparisons = new ComparisonWorker(path.join(privateDir,'reports.sqlite'));
@@ -91,7 +92,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   const workerGeneration=lost=>createHash('sha256').update(JSON.stringify([lease.owner.instance,...lost.map(r=>`${r.id}:${r.loss}`).sort()])).digest('hex');
   let presentedWorkerReview;
   const lostReviewStatus=({lost,fault})=>fault?{state:'journal_unavailable',message:workerJournalError().message}:lost.length?{
-    state:'acknowledgment_required',generation:workerGeneration(lost),count:lost.length,hold_since:lost[0].hold_since,message:lostWorkerReviewMessage,
+    state:'acknowledgment_required',generation:workerGeneration(lost),count:lost.length,hold_since:lost[0].hold_since,message:lostReviewMessage(lost),
     jobs:[...new Set(lost.map(r=>r.job_id))].map(id=>({id,report:store.job(id)?.filters?.report??null}))
   }:null;
   const reviewPaused=()=>queue.paused&&queue.pauseReason==='report_review';
@@ -102,6 +103,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   const retainedWorkerReview=()=>!!(workers?.held.size&&(queue.workerHoldGlobal||!workers.outsLocal()));
   const workerReviewMessage='Use Connect PCNX on the control page to bring retained worker windows forward. Return those windows to authenticated Home, then use Connect PCNX again to verify the main session.';
   const reviewMessage=()=>{
+    if(queue.workerReview.liveSerial())return serialReviewMessage;
     if(retainedWorkerReview())return workerReviewMessage;
     if(store.queueHold()?.code==='REPORT_DATE_REVIEW_REQUIRED')return 'Review the report date warning in the dedicated PCNX window and return to Home before using Connect PCNX to resume queued reports.';
     return 'PCNX browser review is required. Review the dedicated PCNX window and return to clean authenticated Home before connecting again.';
@@ -110,11 +112,12 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   // Hold details are durable: report-date holds are stored with the hold row, sign-in holds on the waiting job.
   const holdStatus=(workerReview=lostReviewStatus(queue.workerReview.inspect()))=>{
     const p=pauseStatus();if(!p.paused_for_report_review&&!p.paused_for_sign_in)return null;
-    const review=p.paused_for_report_review,meta=review?(store.queueHold()??{}):{},waiting=review?undefined:store.first(['waiting_sign_in']);
+    const review=p.paused_for_report_review,serial=review&&queue.workerReview.liveSerial();
+    const meta=review?(store.queueHold()??(serial?{...serial.row,code:'WORKER_REVIEW_REQUIRED',report:'patient-documents'}:{})):{},waiting=review?undefined:store.first(['waiting_sign_in']);
     const dialogOpen = runner.modalHint && runner.modalHint !== 'login';
     const wait = recovery.hold === recoverHold() ? recovery.waiting : null;
     let nextStep = 'PCNX is watching for Home and retries automatically when eligible. Keep the existing request. It resumes after sign-in is verified.';
-    if (review) nextStep = workerReview?.message ?? (billingReview() ? billingReviewStep : retainedWorkerReview() ? workerReviewMessage : nextSteps.report_review);
+    if (review) nextStep = workerReview?.message ?? (serial ? serialReviewMessage : billingReview() ? billingReviewStep : retainedWorkerReview() ? workerReviewMessage : nextSteps.report_review);
     else if (dialogOpen || wait === 'unexpected_page') nextStep = nextSteps.dialog_open;
     else if (reconnect.snapshot().needs_person) nextStep = reconnect.statusMessage();
     else if (runner.authPending || runner.passwordSubmission || ['no_saved_login','verification_required','saved_login_rejected','credential_outcome_unknown','person_needed'].includes(wait)) nextStep = nextSteps.sign_in;
@@ -126,7 +129,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   // 0.18.45 (H): while a sign-in failure streak or a person-only prompt is waiting, status says so plainly (not over a
   // ready or running session, and not over a review hold's own message).
   const reconnectMessage=(state,current)=>!current&&!['ready','running','report_review_required'].includes(state)?reconnect.statusMessage():null;
-  const resumeVerified=async({probeBilling=false,reviewRecovery=null}={})=>{
+  const resumeVerified=async({probeBilling=false,reviewRecovery=null,serialRecovery=null,authority=null}={})=>{
     queue.workerReview.requireAvailable();
     // 0.18.45: a worker window that is out of the pool (not under a global hold) does not block the resume.
     if(workers&&!await workers.reviewResolved()&&(queue.workerHoldGlobal||!workers.outsLocal()))throw new ReportError('WORKER_REVIEW_REQUIRED','Return every retained worker window to clean Home before resuming.',409);
@@ -136,7 +139,18 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
     if((reviewed||probeBilling)&&!await runner.reportReviewResolved?.())throw new ReportError(reviewed?(store.queueHold()?.code??'WORKER_REVIEW_REQUIRED'):'BILLING_HOME_REVIEW_REQUIRED',reviewed?reviewMessage():'Return the dedicated PCNX window to authenticated clean Home, then call pcnx_connect with billing_recovery="enable" again.',409);
     if(probeBilling&&(billing.state.disabled||billing.state.signinRejected||billing.state.signinHold)){Object.assign(billing.state,{disabled:false,signinRejected:false,signinHold:0});billing.save();} // history only; nothing reads it on the live path
     if(reviewRecovery&&(!await reviewRecovery.refresh()||!reviewRecovery.valid()))throw new ReportError('WORKER_REVIEW_REQUIRED',reviewMessage(),409);
-    queue.resume({reviewed});
+    if(serialRecovery){
+      const {original}=serialRecovery;
+      const current=()=>reconnect.attendedBound(authority)&&queue.workerReview.liveSerial()===serialRecovery&&
+        runner.page===original.page&&runner.ctx===original.ctx&&runner.browser===serialRecovery.browser&&
+        runner.headless===false&&!runner.taskReviewOrigin&&!runner.authPending&&!runner.passwordSubmission&&!billing.unresolved();
+      const proof=await runner.attendedHomeProof?.({liveAuth:true});
+      try{
+        if(!proof||!await proof.refresh()||!proof.valid()||!current())throw new ReportError('WORKER_REVIEW_REQUIRED',serialReviewMessage,409);
+        queue.workerReview.settleSerial(serialRecovery);
+        queue.resume({reviewed});
+      }finally{await proof?.dispose();}
+    }else queue.resume({reviewed});
     reviewRecovery?.commit();
   };
   queue.documents=(v,id,update,worker=runner)=>documents(worker,v,id,path.join(privateDir,'documents'),update,store);
@@ -302,7 +316,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   const workerStopRefusal=force=>{
     const review=queue.workerReview.inspect();
     if(review.fault)return 'worker_hold_journal_unavailable';
-    if(!force&&queue.workerReview.liveHeldKeys(review.lost).length)return 'worker_review_required';
+    if(!force&&(queue.workerReview.liveHeldKeys(review.lost).length||queue.workerReview.serialSurvivor()||runner.taskReviewOrigin?.serial))return 'worker_review_required';
     return null;
   };
   const shutdownVerdict = async ({ force = false } = {}) => {
@@ -548,6 +562,12 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
               presentedWorkerReview=null;
               await workers?.presentHeldReview(current);
               current();
+              const serial=queue.workerReview.serialSurvivor();
+              if(serial){
+                const {ctx,page,taskPage}=serial.original;
+                if(runner.browser!==serial.browser||runner.ctx!==ctx||runner.headless!==false)throw presentError();
+                if(runner.page===taskPage&&taskPage?.isClosed()&&!page.isClosed()&&ctx.pages().length===1&&ctx.pages()[0]===page)runner.page=page;
+              }
               if(!headed()){
                 const {browser,ctx,page,headless}=runner;
                 const unavailable=()=>new ReportError('WORKER_REVIEW_UNAVAILABLE','The dedicated PCNX browser still has an unverified surface. Preserve it and return it to Home.',409);
@@ -555,7 +575,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
                 // the exact main context safe to retire before opening headed.
                 const same=()=>runner.browser===browser&&runner.ctx===ctx&&runner.page===page&&runner.headless===headless&&
                   (!browser?.isConnected()||browser.contexts().every(c=>c===ctx));
-                if(!same())throw unavailable();
+                if(!same()||serial)throw unavailable();
                 if(page&&!page.isClosed()){
                   if(headless!==true||!browser?.isConnected()||ctx?.browser()!==browser||runner.authPending||runner.passwordSubmission)throw unavailable();
                   const proof=await runner.attendedHomeProof?.({liveAuth:true});
@@ -585,10 +605,13 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
               current();
               if(!headed()||runner.page!==page||runner.ctx!==ctx)throw presentError();
               presentedWorkerReview={generation:v.generation,page,ctx};
-              return {state:'worker_review_required',message:lostWorkerReviewMessage};
+              return {state:'worker_review_required',message:lostReviewMessage(lost)};
             }
-            const presented=()=>headed()&&presentedWorkerReview?.generation===v.generation&&
-              presentedWorkerReview.page===runner.page&&presentedWorkerReview.ctx===runner.ctx;
+            const presented=()=>{
+              const serial=queue.workerReview.serialSurvivor();
+              return headed()&&presentedWorkerReview?.generation===v.generation&&presentedWorkerReview.page===runner.page&&
+                presentedWorkerReview.ctx===runner.ctx&&(!serial||serial.original.ctx===runner.ctx&&serial.browser===runner.browser);
+            };
             if(!presented())throw presentError();
             const proof=await runner.attendedHomeProof?.({liveAuth:true});
             try{
@@ -602,8 +625,8 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
               }
               if((survivors.length&&!await proof.refresh())||!guarded())throw new ReportError('WORKER_REVIEW_HOME_REQUIRED','The PCNX Home surface changed during verification. Check Home and retry.',409);
               const readyToClear=current();
-              const review=store.queueReview();
               queue.workerReview.acknowledge(readyToClear);
+              const review=store.queueReview();
               presentedWorkerReview=null;
               alertHold(alerts,{event:'pcnx_worker_review_acknowledged',code:'WORKER_REVIEW_ACKNOWLEDGED',since:readyToClear[0].hold_since,count:readyToClear.length});
               if(!review&&billing.unresolved())queue.startHold('report_review',{code:'INTERRUPTED',job:billingJob});
@@ -631,6 +654,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
         // Checked synchronously with the slot claim below, so no shutdown can close the browser between the two.
         if (queue.closing) await refuseConnect(stoppingError());
         try{queue.workerReview.requireAvailable();}catch(e){await refuseConnect(e);}
+        if(queue.workerReview.liveSerial()&&(!attended||v.interactive===false||v.billing_recovery))await refuseConnect(new ReportError('WORKER_REVIEW_REQUIRED',serialReviewMessage,409));
         if (runner.sessionRestoreBrowser?.isConnected()) await refuseConnect(new ReportError('SESSION_REUSE_CLEANUP_UNVERIFIED','The owned session probe requires browser review.',409));
         // resumeVerified can wake the queue before this request finishes its journal and Home proof.
         // Keep browser ownership through that final cleanup as well.
@@ -642,7 +666,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
           connecting = true;
           queue.paused = true;
           // One request, one authority, captured at arrival: the current stop generation is the only one it can clear.
-          let authority = null, attendedCleared = false, reviewRecovery = null;
+          let authority = null, attendedCleared = false, reviewRecovery = null, serialRecovery = null;
           if (attended) {
             endAttended(); authority = reconnect.beginAttended();
             // Re-checked on every action of this request's routing pass, with the page and context routingAttempt binds.
@@ -651,6 +675,19 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
           }
           const noteAttended = async outcome => { if (authority && !authority.noted) { authority.noted = true; await reconnect.noteAttendedConnect(authority,{outcome,cleared:attendedCleared}); } };
           try {
+            queue.workerReview.requireAvailable();
+            const serial=queue.workerReview.liveSerial();
+            if(serial){
+              const mayReview=()=>authority?.active===true&&v.interactive!==false&&!v.billing_recovery&&!queue.closing&&lease?.valid?.()===true&&
+                recoverHold()===authority.hold&&reviewPaused()&&queue.workerReview.liveSerial()===serial&&
+                !runner.authPending&&!runner.passwordSubmission&&!workers?.held.size;
+              const page=runner.page;
+              if(!mayReview()||runner.headless!==false||!page?.bringToFront)throw new ReportError('WORKER_REVIEW_REQUIRED',serialReviewMessage,409);
+              await page.bringToFront();
+              if(!mayReview()||runner.page!==page)throw new ReportError('WORKER_REVIEW_REQUIRED',serialReviewMessage,409);
+              serialRecovery=serial;serial.recovering=true;
+              if(!await runner.recoverSerialTaskHome?.(mayReview))throw new ReportError('WORKER_REVIEW_REQUIRED',serialReviewMessage,409);
+            }
             await billing.recover(); // Orphaned isolated-billing Job Objects from older releases only; 0.18.0 starts none.
             queue.workerReview.requireAvailable();
             const workerReviewPending=workers?.held.size>0&&!await workers.reviewResolved();
@@ -661,8 +698,8 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
               if(present||queue.workerHoldGlobal||!workers.outsLocal())throw new ReportError('WORKER_REVIEW_REQUIRED',workerReviewMessage,409);
             }
             const mayReviewSerialTask=()=>authority?.active===true&&!queue.closing&&lease?.valid?.()===true&&recoverHold()===authority.hold&&reviewPaused()&&store.queueHold()?.code==='WORKER_REVIEW_REQUIRED'&&!workers?.held.size;
-            if(runner.taskReviewOrigin?.serial&&(!mayReviewSerialTask()||v.billing_recovery==='catalog_only_after_review'||!await runner.recoverSerialTaskHome?.(mayReviewSerialTask)))
-              throw new ReportError('WORKER_REVIEW_REQUIRED','Review the original document task and return the dedicated session to authenticated Home, then use attended Connect.',409);
+            if(!serial&&runner.taskReviewOrigin?.serial&&(!mayReviewSerialTask()||v.billing_recovery==='catalog_only_after_review'||!await runner.recoverSerialTaskHome?.(mayReviewSerialTask)))
+              throw new ReportError('WORKER_REVIEW_REQUIRED',serialReviewMessage,409);
             if(authority&&v.billing_recovery!=='catalog_only_after_review'&&runner instanceof Runner&&runner.taskAuthInvalid?.context===runner.ctx&&runner.taskAuthInvalid?.anchor===runner.page&&reviewPaused()&&store.queueHold()?.code==='WORKER_REVIEW_REQUIRED'&&!workers?.held.size){
               const hold=JSON.stringify(store.queueHold()),bound=authority.bound;
               authority.bound=()=>bound()&&reviewPaused()&&JSON.stringify(store.queueHold())===hold&&!workers?.held.size;
@@ -689,7 +726,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
             // surface (own stale popup without a prompt closed, own stuck sign-in Home reloaded), so its own popup cannot refuse it.
             if(!authority&&!reviewRecovery&&reconnect.failures&&!reconnect.check('sign_in',{explicit:true})){await restartOwnSignIn(runner).catch(()=>{});runner.idleReloadPage=null;}
             let s;
-            if(reviewRecovery)s=await runner.status();
+            if(reviewRecovery||serialRecovery)s=await runner.status();
             else try{s=await (authority?run():explicitRequest(run));}
             catch(e){if(authority||!isRefusal(e)||e.code!==RECONNECT.VERIFICATION)throw e;s={...await runner.status(),code:e.code,message:e.message,auto_reconnect:reconnect.snapshot()};}
             let attendedOutcome = 'not_ready';
@@ -704,7 +741,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
                 }
                 if (attendedOutcome !== 'verified_home') throw new ReportError('SIGN_IN_REQUIRED','Attended Home authority ended; the stop and idle claim remain held.',409);
               }
-              await resumeVerified({probeBilling:v.billing_recovery==='enable',reviewRecovery});
+              await resumeVerified({probeBilling:v.billing_recovery==='enable',reviewRecovery,serialRecovery,authority});
             }
             else {
               const since=new Date().toISOString(),j = store.first(['queued']);
@@ -734,7 +771,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
             if (e.code === 'REPORT_DATE_REVIEW_REQUIRED' && !reviewPaused()) queue.startHold('report_review', { code: e.code, job: store.first(['queued']) });
             if (!queue.paused) setImmediate(() => queue.pump());
             throw e;
-          } finally { try{await reviewRecovery?.dispose();}finally{connecting = false; if (authority && attendedAuthority !== authority) reconnect.endAttended(authority);} }
+          } finally { try{await reviewRecovery?.dispose();}finally{if(serialRecovery)serialRecovery.recovering=false;connecting = false; if (authority && attendedAuthority !== authority) reconnect.endAttended(authority);} }
         }
       }
       if (req.method === 'POST' && u.pathname === '/api/service/stop') {

@@ -60,7 +60,7 @@ test('one browser capture transitions from paginated All Doc through Historical 
  assert.equal(children[0].data.profile.episode_scope,'All Episodes');assert.equal(children[1].coverage.episode_scope,'All Episodes');assert.equal(children[2].actual_scope.header.label,label);
  const result=await saveChartBundle(store,dir,randomUUID(),identity,children),index=result.components[1],entry=children[1].data.entries[0];assert.equal(entry.document_id,index.snapshot_id+':1');
  const resolved=await resolveDocument(store,dir,index.snapshot_id,entry.document_id);assert.equal(resolved.entry.document_type,'Diagnosis');assert.equal((await readDocuments(store,dir,{snapshot_id:index.snapshot_id,expected_action:'index',limit:1})).next_offset,1);
- let opens=0,releases=0,closes=0;const runner={page:p,ctx:p.context(),guardReportForm:async()=>{},open:async()=>{opens++;},status:async()=>({state:'ready'}),acquireTaskPage:async()=>{await p.reload();return {page:p,release:async()=>{releases++;}};},close:async()=>{closes++;}};
+ let opens=0,releases=0,closes=0;const runner={page:p,ctx:p.context(),guardReportForm:async()=>{},open:async()=>{opens++;},status:async()=>({state:'ready'}),acquireTaskPage:async()=>{await p.reload();return {page:p,captureClear:async()=>true,release:async()=>{releases++;}};},close:async()=>{closes++;}};
  const combined=await documents(runner,validateDocuments({action:'chart',patid:'123',expected_name:'ALPHA EXAMPLE',loc_episode:'episode-2'}),randomUUID(),dir,()=>{},store);
  assert.equal(opens,1);assert.equal(releases,1);assert.equal(closes,0);assert.equal(runner.busy,false);assert.deepEqual(combined.components.map(c=>c.action),['profile','index','loc']);assert.equal(combined.components[1].records,2);
 });

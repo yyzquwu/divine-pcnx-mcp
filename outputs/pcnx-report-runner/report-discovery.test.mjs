@@ -1,22 +1,34 @@
+import {discoveryHome,discoverySearch} from './discovery-search.fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {chromium} from 'playwright';
-import {watchDiscoveryExit} from './discovery.mjs';
+import {watchDiscoveryExit,openForm} from './discovery.mjs';
 
 test('discovery pins Discard and blocks edits up to its final click',async t=>{
   const browser=await chromium.launch({channel:'chrome',headless:true,args:['--disable-background-networking','--host-resolver-rules=MAP * ~NOTFOUND']});
   t.after(()=>browser.close());
   const p=await browser.newPage();
-  for(const change of ['unchanged','replaced','before','after-arm']){
-    await p.setContent('<input aria-label="Draft"><button id="process">Process</button><button id="discard" onclick="document.body.dataset.clicked=1">Discard</button>');
+  await p.route('**/*',route=>route.fulfill({contentType:'text/html',body:'<div>AVPM | DIVI | Synthetic</div><button>Logout</button><input aria-label="What can I help you find?">'}));
+  await p.goto(origin+'/#/home');
+  const search=p.getByRole('textbox',{name:'What can I help you find?'});
+  await search.fill('Existing synthetic query');
+  await assert.rejects(openForm(p,'Synthetic report',{discovery:true}),e=>e.code==='REPORT_DATE_REVIEW_REQUIRED');
+  assert.equal(await search.inputValue(),'Existing synthetic query');
+  await search.fill('');
+  await p.evaluate(()=>{document.querySelector('input').addEventListener('input',()=>setTimeout(()=>{document.querySelector('input').value='Another synthetic query';},0),{once:true});});
+  await assert.rejects(openForm(p,'Synthetic report',{discovery:true}),e=>e.code==='REPORT_NOT_FOUND');
+  assert.equal(await search.inputValue(),'Another synthetic query');
+  for(const change of ['unchanged','replaced','before','after-arm','select-after-arm']){
+    await p.setContent('<input aria-label="Draft"><select><option>One</option><option>Two</option></select><button id="process">Process</button><button id="discard" onclick="document.body.dataset.clicked=1">Discard</button>');
     const discard=p.locator('#discard'),submit=await p.locator('#process').elementHandle(),button=await discard.elementHandle();
     const proof=await button.evaluateHandle(watchDiscoveryExit,submit);
     try{
       if(change==='replaced')await button.evaluate(e=>e.replaceWith(e.cloneNode(true)));
       if(change==='before')await p.getByLabel('Draft').fill('Existing synthetic edit');
       const armed=await discard.evaluate((e,s)=>s.arm(e),proof);
-      assert.equal(armed,change==='unchanged'||change==='after-arm');
+      assert.equal(armed,change==='unchanged'||change==='after-arm'||change==='select-after-arm');
       if(change==='after-arm')await p.getByLabel('Draft').fill('Late synthetic edit');
+      if(change==='select-after-arm')await p.locator('select').evaluate(e=>{e.selectedIndex=1;});
       if(armed)await button.click();
       assert.equal(await proof.evaluate(s=>s.sent()),change==='unchanged');
       assert.equal(await p.locator('body').getAttribute('data-clicked'),change==='unchanged'?'1':null);
@@ -72,11 +84,12 @@ function fixture({matches = 1, exact = 1, submitCount = 1, dropdowns = [], field
   const optionEls = () => (listOpen ? current : Array.from({ length: baselineOptions }, () => 'x')).map(s => ({ get textContent() { touched.textContent++; return s; } }));
   const root = { querySelectorAll: sel => (sel === 'label' ? labels.map(l => (typeof l === 'string' ? labelEl(l) : l)) : fields) };
   const page = {
+    ...discoveryHome,
     isClosed: () => false,
     url: () => origin + (opened && !routeHome ? '/#/form/report' : '/#/home'),
     waitForURL: async () => {},
     getByRole: (role, o = {}) => {
-      if (role === 'textbox') return { fill: async v => { filled.push(v); } };
+      if (role === 'textbox') return discoverySearch(v=>filled.push(v));
       if (role === 'row') return row;
       if (role === 'main') return { ariaSnapshot: async () => { touched.raw++; return rawOutline ?? PLANTED; } };
       if (role === 'option') return { count: async () => optionEls().length, allTextContents: async () => { touched.raw++; return current; }, evaluateAll: async (fn, max) => fn(optionEls(), max) };

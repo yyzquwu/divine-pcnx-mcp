@@ -14,10 +14,10 @@ import {csvFor, fixtureDelayMs, marker, startFixture, viewerOrigin, workload} fr
 const baseRef = '4df2a5f';
 const {values: options} = parseArgs({options: {
   'runner-root': {type: 'string'}, repeats: {type: 'string', default: '2'},
-  'baseline-only': {type: 'boolean'}, help: {type: 'boolean'},
+  'baseline-only': {type: 'boolean'}, 'headed-fixture': {type: 'boolean'}, help: {type: 'boolean'},
 }});
 if (options.help) {
-  console.log('node worker-throughput.bench.mjs --runner-root <runner source directory> [--repeats 1-4] [--baseline-only]');
+  console.log('node worker-throughput.bench.mjs --runner-root <runner source directory> [--repeats 1-4] [--baseline-only] [--headed-fixture]');
   process.exit(0);
 }
 assert(options['runner-root'], 'Supply --runner-root explicitly. Use --help for usage.');
@@ -34,7 +34,8 @@ const evidence = await realpath(await mkdtemp(path.join(os.tmpdir(), 'pcnx-worke
 const writeJson = (file, data) => writeFile(file, JSON.stringify(data, null, 2) + '\n');
 const baseline = path.join(evidence, 'published', 'outputs', 'pcnx-report-runner');
 const candidate = path.join(evidence, 'candidate');
-const config = {auto_sign_in: false, reuse_session: false, headless: true};
+const headedFixture=options['headed-fixture']===true;
+const config = {auto_sign_in: false, reuse_session: false, headless: !headedFixture};
 const runtimeAssets = ['package.json', 'package-lock.json', 'Vault.ps1', 'billing-kernel.ps1'];
 const sourceFiles = async root => (await readdir(root, {withFileTypes: true})).filter(entry =>
   entry.isFile() && (entry.name.endsWith('.mjs') || runtimeAssets.includes(entry.name)) &&
@@ -91,7 +92,7 @@ await writeJson(path.join(evidence, 'manifest.json'), {
     'The published and candidate service code run from isolated snapshots, with identical synthetic fixtures and freshly restored anonymous test sessions.',
     'Each batch starts with a warmed authenticated Home. A separate cold browser and restored session measurement starts each arm.',
     'Only the normal private connection file inside the unique temporary state is written. No install or launcher registration, production auth, archive/workflow bridges, or live session is used.',
-    'All launches are forced headless for safety. Requested options and effective mode are recorded separately. This changes the baseline headed worker launch.',
+    headedFixture ? 'The isolated synthetic service is configured with a headed owner. All browser launches honor the requested mode.' : 'All launches are forced headless. Requested options and effective mode are recorded separately.',
     'Page counts, browser launches, explicit Playwright bringToFront calls and document focus/visibility are observed. Native window visibility and OS foreground focus are not measured.',
     'Only verified synthetic report and lookup timings are representative of this batch. The fixture contains local delays and does not model live PCNX, MFA, or operator review.',
     'Queue wait uses persisted millisecond wall timestamps. Other timings use one monotonic clock per run. Setup is measured independently of timed batch throughput.',
@@ -122,13 +123,22 @@ function observeMethod(receiver, key, label, event, select = () => ({})) {
 
 function isolatedChromium(fixture, origin, event, browsers) {
   let contexts = 0, pages = 0, launches = 0;
-  async function configure(context) {
+  async function configure(context, launch) {
     const contextNumber = ++contexts;
     event('browser-context', {context: contextNumber});
     context.on('page', page => {
       const pageNumber = ++pages;
       event('page-open', {page: pageNumber, context: contextNumber});
       page.on('close', () => event('page-close', {page: pageNumber, context: contextNumber}));
+      if(headedFixture){
+        void (async()=>{
+          const session=await context.newCDPSession(page);
+          try{
+            const {windowId}=await session.send('Browser.getWindowForTarget');
+            if(!page.isClosed())event('window-observed',{launch,page:pageNumber,windowId});
+          }finally{await session.detach().catch(()=>{});}
+        })().catch(()=>event('window-unmeasured',{launch,page:pageNumber}));
+      }
       const bringToFront = page.bringToFront.bind(page);
       page.bringToFront = (...args) => {
         event('bring-to-front', {page: pageNumber, context: contextNumber});
@@ -161,7 +171,7 @@ function isolatedChromium(fixture, origin, event, browsers) {
   }
   return {launch: async request => {
     const launch = ++launches;
-    const actual = {...request, headless: true, timeout: 12000, proxy: {
+    const actual = {...request, headless: headedFixture ? request.headless !== false : true, timeout: 12000, proxy: {
       server: fixture.url, bypass: '<-loopback>',
     }, args: [...(request.args ?? []), '--enable-automation', '--disable-background-networking',
       '--disable-quic', '--webrtc-ip-handling-policy=disable_non_proxied_udp',
@@ -181,14 +191,14 @@ function isolatedChromium(fixture, origin, event, browsers) {
     try {
       const {arguments: args} = await protocol.send('Browser.getBrowserCommandLine');
       relevantFlags = args.filter(arg => /^--(?:headless|proxy-server|proxy-bypass-list|remote-debugging-|host-resolver-rules|disable-quic|webrtc-ip-handling-policy)/.test(arg));
-      assert(relevantFlags.some(arg => /^--headless(?:=|$)/.test(arg)), 'Chromium did not report a headless launch');
+      assert.equal(relevantFlags.some(arg => /^--headless(?:=|$)/.test(arg)), actual.headless, 'Chromium reported an unexpected launch mode');
       assert(relevantFlags.includes('--proxy-server=' + fixture.url), 'Chromium did not report the isolated loopback proxy');
       assert(relevantFlags.includes('--remote-debugging-pipe') && !relevantFlags.some(a => a.startsWith('--remote-debugging-port')),
         'Chromium debug transport was not isolated to its owned pipe');
     } finally { await protocol.detach(); }
     event('browser-launch-end', {launch, chromeVersion: browser.version(), relevantFlags});
     const newContext = browser.newContext.bind(browser);
-    browser.newContext = async options => configure(await newContext({...options, serviceWorkers: 'block'}));
+    browser.newContext = async options => configure(await newContext({...options, serviceWorkers: 'block'}),launch);
     return browser;
   }};
 }
@@ -234,6 +244,14 @@ function summarize(raw) {
     lookupPageStartupMs: diffs('task-page-start', 'task-page-end'),
   };
   const launches = events.filter(e => e.type === 'browser-launch-start');
+  const windows=new Set(),openPages=new Map();let peakWindows=0;
+  for(const e of events){
+    if(e.type==='window-observed'){
+      const id=e.launch+'-'+e.windowId;
+      windows.add(id);openPages.set(e.page,id);
+      peakWindows=Math.max(peakWindows,new Set(openPages.values()).size);
+    }else if(e.type==='page-close')openPages.delete(e.page);
+  }
   return {
     capacity, verified, errors: jobs.filter(j => !j.verified || j.code || j.cleanupWarning).map(j => ({
       key: j.key, state: j.state, code: j.code, validation: j.validation, cleanupWarning: j.cleanupWarning,
@@ -257,6 +275,9 @@ function summarize(raw) {
       blockedUnexpectedFixturePaths: events.filter(e => e.type === 'blocked-browser-request' && e.site === 'fixture' && e.path !== '/favicon.ico').length,
       unexpectedFixtureRequests: events.filter(e => e.type === 'unexpected-fixture-request').length,
       explicitBringToFrontCalls: events.filter(e => e.type === 'bring-to-front').length,
+      chromiumWindowSample:headedFixture?{distinct:windows.size,peak:peakWindows,
+        pagesMeasured:events.filter(e=>e.type==='window-observed').length,
+        pagesOpened:events.filter(e=>e.type==='page-open').length}:null,
       osForegroundFocus: 'unmeasured',
     },
   };
@@ -286,14 +307,15 @@ async function verify(job, expected, runDir) {
 async function measure(ref, capacity, repetition) {
   const dir = path.join(evidence, `${ref.label}-r${repetition}-w${capacity}`);
   await mkdir(path.join(dir, 'downloads'), {recursive: true});
-  const [{createServer}, {Runner, origin, provider, programs}, {reportById}, {closeVaultWorkers}] = await Promise.all(
-    ['server.mjs', 'report.mjs', 'catalog.mjs', 'vault.mjs'].map(file => readModule(ref.root, file)));
+  const [{createServer}, {Runner, origin, provider, programs}, {reportById}, {closeVaultWorkers}, {BillingKernel}] = await Promise.all(
+    ['server.mjs', 'report.mjs', 'catalog.mjs', 'vault.mjs', 'billing-kernel.mjs'].map(file => readModule(ref.root, file)));
   const events = [], jobs = [], browsers = new Set(), restores = [];
   const clock = performance.now();
   const event = (type, data = {}) => events.push({type, ms: elapsed(clock), ...data});
   const operationEvent = (type, data) => event(type, {...scope.getStore(), ...data});
   const fixture = await startFixture(event, reportById('progress-note-status'), provider, programs[0]);
   assert.notEqual(origin, viewerOrigin, 'Expected separate report application and viewer origins');
+  const ownershipKernel=new BillingKernel();
   let app, failure;
   try {
     const downloads = path.join(dir, 'downloads');
@@ -303,7 +325,7 @@ async function measure(ref, capacity, repetition) {
       localVault: async () => { throw Error('Synthetic run forbids credential or session vault access'); },
     });
     app = await createServer({
-      port: 0, stateDir: path.join(dir, 'state'), downloads, runner: owner, browserWorkers: capacity,
+      port: 0, stateDir: path.join(dir, 'state'), downloads, runner: owner, ownershipKernel, browserWorkers: capacity,
       alertWebhook: '', autoRecoverPollMs: 120000, autoRecoverDelays: [120000],
       inquiry: async () => { throw Error('Synthetic inquiry is disabled'); },
     });
@@ -390,7 +412,11 @@ async function measure(ref, capacity, repetition) {
         // Preserve both failures in the evidence, then dispose the benchmark's own
         // ephemeral listener so it cannot keep the command alive after the run.
         app.server.closeAllConnections();
-        app.server.close();
+        await new Promise(resolve=>app.server.close(resolve));
+        if(ownershipKernel.guardian&&!ownershipKernel.guardian.exited()){
+          try{await ownershipKernel.guardian.close();event('fixture-lease-released');}
+          catch(leaseError){event('fixture-lease-release-error',{code:leaseError.code??leaseError.name});}
+        }
       }
     }
     await closeOwnedBrowsers();
@@ -443,5 +469,6 @@ if (results.some(r => r.failure || r.verified !== workload.length || r.browser.b
     r.substantiveIntervals.length !== workload.length ||
     (r.capacity === 1 ? r.peakSubstantiveOverlap !== 1 || r.slowBypass.length : r.peakSubstantiveOverlap < 2 || !r.slowBypass.length))) {
   console.error('Verification failed. Inspect the raw evidence and summary.');
-  process.exitCode = 1;
+  // All raw and aggregate files have been flushed. A failed arm can leave a service timer alive.
+  process.exit(1);
 }

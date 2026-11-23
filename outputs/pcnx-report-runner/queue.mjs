@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { appendFileSync } from 'node:fs';
-import { ReportError } from './report.mjs';
+import path from 'node:path';
+import { ReportError, inspectExport, provider } from './report.mjs';
 import {reportById} from './catalog.mjs';
 import {jobTiming} from './job-timing.mjs';
 import {boundExport} from './export-policy.mjs';
@@ -9,7 +10,8 @@ import {billingReportIds} from './billing-expected.mjs';
 import {lifetimeError} from './billing-lifetime.mjs';
 import {parallelRead} from './browser-workers.mjs';
 import {isDocumentAction} from './documents.mjs';
-import {holdPolicy,settleWorkerHold,workerReviewJournal,MAX_SURFACE_REQUEUES} from './hold-policy.mjs';
+import {holdPolicy,settleWorkerHold,workerReviewJournal,serialReviewMessage,MAX_SURFACE_REQUEUES} from './hold-policy.mjs';
+import {catalogName,hasCatalogEvidence,readCatalogEvidence,jobAttempt,catalogEvidenceCode,catalogEvidenceMessage} from './catalog-evidence.mjs';
 import {savedSnapshot} from './freshness.mjs';
 import {callerSlug,currentCaller} from './caller.mjs';
 import {noteReuse,noteJoin,withCallers} from './usage.mjs';
@@ -47,6 +49,11 @@ export function alertHold(alerts = {}, {event, kind, code, since, report, count}
 // means no report was submitted or exported. Any later stage, or a mismatch with no stage, stays a single failure.
 const preSubmitFilterMismatch = e => e.code === 'FILTER_MISMATCH' && e.report_failure?.primary_stage === 'report_filters';
 const savedReference = f => f?.report==='patient-documents'&&['document','documents'].includes(f.action);
+const catalogFile=(dir,j)=>{
+  const {filters:f}=j;
+  const name=reportById(f?.report)&&!BILLING_REPORTS.has(f.report)&&catalogName(f,j.id);
+  return name?path.join(dir,name):null;
+};
 
 export class Queue {
   constructor(store, runner, dir, inquiry, {alerts = {},workers=null,policy} = {}) {
@@ -58,7 +65,13 @@ export class Queue {
     this.holdStats={expired:0,last_expired_at:null,surface_requeues:0,auto_closed:0,auto_released:0,last_auto_release_at:null,returned_to_pool:0};
     Object.assign(this, { store, runner, dir, inquiry, alerts, busy: false, paused: false, closing: false });
     this.workerReview=workerReviewJournal(this);
+    const evidence=new Map();
+    for(const j of store.jobs(['running','queued','waiting_sign_in'])){
+      const file=catalogFile(dir,j);
+      if(file&&hasCatalogEvidence(file))evidence.set(j.id,{j,file});
+    }
     for (const j of store.jobs(['running'])) {
+      if(evidence.has(j.id))continue;
       if(BILLING_REPORTS.has(j.filters?.report)){
         store.save({...j,state:'failed',code:'INTERRUPTED',process_outcome_unknown:true,message:'Service restarted during billing. Process may have been accepted. No replay; review the interrupted job and PCNX before resuming.',finished_at:new Date().toISOString()});
         this.startHold('report_review',{code:'INTERRUPTED',job:j});continue;
@@ -76,6 +89,29 @@ export class Queue {
     this.pauseReason=store.queueReview?.()?'report_review':this.paused?'sign_in':null;
     if(this.pauseReason==='report_review')this.paused=true;
     this.workerReview.inspect();
+    this.catalogRecovery=evidence.size?this.recoverCatalog(evidence.values()):null;
+  }
+  async recoverCatalog(entries){
+    for(const {j,file} of entries){
+      try{
+        const evidence=await readCatalogEvidence(file,j,provider,bytes=>inspectExport(bytes,j.filters.format,reportById(j.filters.report)));
+        if(evidence){
+          const recovered={...j,result:evidence.result,download_url:`/api/jobs/${j.id}/download`};
+          delete recovered.code;
+          delete recovered.hold_since;
+          delete recovered.auto_reconnect_code;
+          if(j.filters.format==='csv')await this.store.ingest(recovered,this.dir,evidence);
+          else this.store.save({...recovered,state:'complete',message:'Excel report recovered from verified local evidence.',finished_at:new Date().toISOString()});
+          continue;
+        }
+      }catch{/* Ambiguous evidence stays in place for attended review. */}
+      this.workerReview.reviewCatalog(j.id);
+      this.store.save({...j,state:'failed',code:catalogEvidenceCode,message:catalogEvidenceMessage,finished_at:new Date().toISOString()});
+    }
+    if(this.pauseReason==='sign_in'&&!this.store.count(['waiting_sign_in'])){
+      this.paused=false;
+      this.pauseReason=null;
+    }
   }
   get closing(){return this._closing;}
   // Local validations only count as busy during shutdown, when they may still need the Store.
@@ -128,6 +164,7 @@ export class Queue {
     return j;
   }
   async pump() {
+    if(this.catalogRecovery)await this.catalogRecovery;
     if (this._exclusive || this.paused || this.closing) return;
     try{this.workerReview.requireAvailable();}
     catch(error){
@@ -199,7 +236,7 @@ export class Queue {
     }
   }
   async execute(j,parallel,preflightFailure=null){
-    let worker=null,lastError,deferHold=false;delete j.deferred_since;
+    let worker=null,lastError,deferHold=false,retainedSerial=false;delete j.deferred_since;
     const interrupted=()=>this.active.get(j.id)?.interrupted;
     const checkInterrupt=()=>{if(interrupted())throw new ReportError('INTERRUPTED','The service interrupted this unfinished operation after its shutdown grace period.',503);};
     try {
@@ -241,9 +278,11 @@ export class Queue {
             break;
           }
           if(j.filters.report==='patient-documents'){
-            j.result=await this.documents(j.filters,j.id,(message,metrics)=>{j.message=message;j.performance={...j.performance,...jobTiming(metrics),attempt:j.attempts};this.store.save(j);},runner);
+            const checkpoint=!worker&&j.filters.action!=='sage_lookup'?this.workerReview.beginSerial(j.id):null;
+            try{j.result=await this.documents(j.filters,j.id,(message,metrics)=>{j.message=message;j.performance={...j.performance,...jobTiming(metrics),attempt:j.attempts};this.store.save(j);},runner);}
+            finally{retainedSerial=this.workerReview.finishSerial(checkpoint,runner.taskReviewOrigin);}
             checkInterrupt();
-            if(!worker&&j.result?.review_required)this.startHold('report_review',{code:'WORKER_REVIEW_REQUIRED',job:j});
+            if(!worker&&!retainedSerial&&j.result?.review_required)this.startHold('report_review',{code:'WORKER_REVIEW_REQUIRED',job:j});
             Object.assign(j,{state:'complete',message:'Read-only document request completed.',finished_at:new Date().toISOString()});this.store.save(j);break;
           }
           if (j.filters.report === 'historical-eligibility') {
@@ -252,7 +291,7 @@ export class Queue {
             checkInterrupt();
             Object.assign(j,{state:'complete',message:'Historical coverage response verified. Enrollment and billing qualification remain separate.',finished_at:new Date().toISOString()}); this.store.save(j); break;
           }
-          j.result = await runner.run(j.filters,j.id,(message,metrics) => { j.message = message;j.performance={...j.performance,...jobTiming(metrics),attempt:j.attempts};this.store.save(j); });
+          j.result = await runner.run(j.filters,j.id,(message,metrics) => { j.message = message;j.performance={...j.performance,...jobTiming(metrics),attempt:j.attempts};this.store.save(j); },{attempt:jobAttempt(j)});
           checkInterrupt();
           if(!worker&&j.result?.review_required)this.startHold('report_review',{code:'WORKER_REVIEW_REQUIRED',job:j});
           j.download_url = `/api/jobs/${j.id}/download`;
@@ -281,9 +320,15 @@ export class Queue {
           if(e.process_started&&BILLING_REPORTS.has(j.filters.report))j.process_started=true;
           if(e.process_outcome_unknown&&BILLING_REPORTS.has(j.filters.report))j.process_outcome_unknown=true; // the report's Process may have been accepted
           j.failed_step = j.message;
+          const file=catalogFile(this.dir,j);
           // Once a billing Process may have been accepted, a sign-in interruption ends the job: completing sign-in never re-runs the form.
           // Before any Process, a billing sign-in need is the ordinary sign-in hold below (auto-recovery, resume after Home).
-          if (e.code === 'SIGN_IN_REQUIRED' && BILLING_REPORTS.has(j.filters.report) && mayHaveProcessed(j)) { Object.assign(j,{ state: 'failed', code: 'INTERRUPTED', message: e.message, finished_at: new Date().toISOString() }); this.startHold('report_review',{code:'SIGN_IN_REQUIRED',job:j}); }
+          if(retainedSerial)Object.assign(j,{state:'failed',code:'WORKER_REVIEW_REQUIRED',message:serialReviewMessage,finished_at:new Date().toISOString()});
+          else if(e.code===catalogEvidenceCode||file&&hasCatalogEvidence(file)){
+            this.workerReview.reviewCatalog(j.id);
+            Object.assign(j,{state:'failed',code:catalogEvidenceCode,message:catalogEvidenceMessage,finished_at:new Date().toISOString()});
+          }
+          else if (e.code === 'SIGN_IN_REQUIRED' && BILLING_REPORTS.has(j.filters.report) && mayHaveProcessed(j)) { Object.assign(j,{ state: 'failed', code: 'INTERRUPTED', message: e.message, finished_at: new Date().toISOString() }); this.startHold('report_review',{code:'SIGN_IN_REQUIRED',job:j}); }
           else if (e.code === 'SIGN_IN_REQUIRED') {
             const since = new Date().toISOString();
             const message = e.auto_reconnect_code === 'AUTO_RECONNECT_VERIFICATION_PENDING'
@@ -328,6 +373,7 @@ export class Queue {
   resume({reviewed=false}={}) {
     if(this.active.size)throw new ReportError('BUSY','Wait for all active workers to finish before resuming.',409);
     this.workerReview.requireAvailable();
+    if(this.workerReview.liveSerial())throw new ReportError('WORKER_REVIEW_REQUIRED',serialReviewMessage,409);
     // 0.18.45: windows out of the pool do not block a resume; windows under a global review hold still do.
     if(this.workers?.held.size&&(this.workerHoldGlobal||!this.workers.outsLocal?.()))throw new ReportError('WORKER_REVIEW_REQUIRED','Return every retained worker window to Home before resuming.',409);
     if(this.runner.billingLifetime?.unresolved())throw lifetimeError();

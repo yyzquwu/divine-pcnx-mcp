@@ -1,4 +1,4 @@
-import { ReportError, origin, provider, DIALOG_SELECTOR } from './report.mjs';
+import { ReportError, origin, provider, DIALOG_SELECTOR, HOME_URL, homeDomVerified, ownedSearchReceipt, rememberOwnedSearch } from './report.mjs';
 import {reportById} from './catalog.mjs';
 import {BUTTONS, expectedFor, allowedOptions, normalize} from './discovery-expected.mjs';
 
@@ -86,6 +86,12 @@ export function watchDiscoveryExit(button,submit){
   const selector='input:not([type="hidden"]),textarea,select,[contenteditable]:not([contenteditable="false"])';
   const fields=()=>[...doc.querySelectorAll(selector)];
   const original=fields();
+  // Keep only control identities and selection flags in the renderer. No option text or entered values are read.
+  const choices=original.filter(el=>el.matches('select,input[type="radio"],input[type="checkbox"]')).map(el=>{
+    if(el.tagName!=='SELECT'){const checked=el.checked;return ()=>el.checked===checked;}
+    const options=[...el.options],selected=options.map(o=>o.selected);
+    return ()=>el.options.length===options.length&&options.every((o,i)=>el.options[i]===o&&o.selected===selected[i]);
+  });
   let edited=false,armed=false,sent=false;
   const edit=()=>{edited=true;};
   const changes=records=>records.some(record=>button.contains(record.target)||submit.contains(record.target)||record.target.isContentEditable||record.target.parentElement?.isContentEditable||record.type==='attributes'&&original.includes(record.target));
@@ -97,7 +103,7 @@ export function watchDiscoveryExit(button,submit){
     const blockers=doc.querySelectorAll('dialog[open],[role="dialog"],[role="alertdialog"],[aria-modal="true"],.p-dialog,.p-dialog-mask,.modal.show,iframe,frame,object,embed');
     if([...blockers].some(el=>el.matches('dialog[open]')||el.checkVisibility({visibilityProperty:true})&&el.getClientRects().length))return false;
     const current=fields();
-    return original.length<=4096&&current.length===original.length&&current.every((el,i)=>el===original[i]);
+    return choices.every(unchanged=>unchanged())&&original.length<=4096&&current.length===original.length&&current.every((el,i)=>el===original[i]);
   };
   const click=event=>{
     if(!armed||!event.composedPath().includes(button))return;
@@ -469,19 +475,29 @@ export const SUBMIT_ID = /^nxSubmitButton_(?:\[[A-Za-z]+\])?(?:[A-Za-z]+_)?[A-Za
 // Opens one report form from the PCNX Home search and pins its Process control. Billing and title forms (strict) must resolve to
 // exactly one search result whose text is the exact title; the form id of an unknown form is read from the single submit control
 // the opened form shows. Shared by report discovery and the billing exports. Throws before anything is opened if it cannot be sure.
-export async function openForm(p, form, { strict = true, form_id = null, rd = p => p } = {}) {
+export async function openForm(p, form, { strict = true, form_id = null, rd = p => p, discovery = false } = {}) {
   const search = p.getByRole('textbox',{name:'What can I help you find?',exact:true});
-  await search.fill(form);
+  if(discovery){
+    const input=await search.elementHandle(),prior=await ownedSearchReceipt(p);
+    try{
+      if(p.url()!==HOME_URL||!await homeDomVerified(p)||!await input.evaluate((e,receipt)=>e.isConnected&&(e.value===''||receipt?.owns(e)),prior))
+        throw reviewHold('The Home search already contains an unverified entry. It was preserved.');
+      await input.fill(form);
+      await rememberOwnedSearch(p,input,form,'discovery');
+    }finally{await input.dispose();}
+  }else await search.fill(form);
   const row = p.getByRole('row').filter({has:p.getByRole('button',{name:`Undock ${form}`,exact:true})});
   if (strict) {
     // Billing and title discovery must resolve to exactly one search result; otherwise nothing is opened.
     await row.first().waitFor({state:'visible',timeout:8000}).catch(() => {});
     const matches = await rd(row.count()), exact = matches === 1 ? await rd(row.getByText(form,{exact:true}).count()) : 0;
     if (matches !== 1 || exact !== 1) {
-      await search.fill('').catch(() => {});
+      if(!discovery)await search.fill('').catch(() => {});
       throw new ReportError(matches > 1 || exact > 1 ? 'REPORT_TITLE_AMBIGUOUS' : 'REPORT_NOT_FOUND', matches > 1 || exact > 1 ? 'More than one PCNX search result matches that report title. Nothing was opened.' : 'No PCNX search result matches that exact report title. Nothing was opened.', matches > 1 || exact > 1 ? 409 : 404);
     }
   }
+  if(discovery&&!await search.evaluate((e,receipt)=>receipt?.owns(e,'discovery')===true,await ownedSearchReceipt(p)))
+    throw reviewHold('The search changed before the report could be opened. The original entry was preserved.');
   await row.getByText(form,{exact:true}).click();
   const anySubmit = p.locator('[id^="nxSubmitButton_"]:visible');
   let process, submit_id = form_id ? `nxSubmitButton_${form_id}` : null;
@@ -534,7 +550,7 @@ export async function discover(r, name, title, { settleMs = 15000, pollMs = 250,
   let exitProof,processHandle,exitButton;
   try {
     const discard = p.getByRole('button',{name:'Discard',exact:true});
-    const { process, submit_id, anySubmit } = await openForm(p, form, { strict: target.strict, form_id: target.form_id });
+    const { process, submit_id, anySubmit } = await openForm(p, form, { strict: target.strict, form_id: target.form_id, discovery:true });
     const sameForm = await bindForm(process);
     processHandle=sameForm.handle;
     const own=async()=>{

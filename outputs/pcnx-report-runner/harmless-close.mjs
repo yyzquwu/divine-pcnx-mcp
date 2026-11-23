@@ -6,11 +6,12 @@
 // classified or closed here. The close is the worker's designed teardown (BrowserContext.close through the worker's own
 // Runner.close), one attempt only; nothing inside PCNX is clicked, answered, discarded or submitted. Results are fixed
 // enums: no page text, URL, control name or patient data leaves this module.
-import {origin,dateText,HOME_URL,HOME_BLOCKERS,homeDomVerified,homeSurfaceBlocked} from './report.mjs';
+import {origin,dateText,HOME_URL,DOCUMENT_CHART_URL,HOME_BLOCKERS,homeDomVerified,homeSurfaceBlocked,ownedSearchReceipt,taskChoiceClear} from './report.mjs';
 import {reportById} from './catalog.mjs';
 import {futureDateWarningShape} from './report-date-confirmation.mjs';
 import {opaqueShadowClear} from './opaque-shadow.mjs';
 import {VIEWER_URL,reportViewerClear,reportViewerCurrent,wasReportViewer} from './report-viewer-proof.mjs';
+import {catalogFormRetained} from './catalog-form-proof.mjs';
 
 export {VIEWER_URL} from './report-viewer-proof.mjs';
 // The named list. Each entry's identification rule is in pageKind below and in the release notes.
@@ -19,7 +20,7 @@ const ALLOWED=new Set([...ALLOW_LIST,'home_clean']);
 const DOC_ACTIONS=new Set(['lookup','index','document','documents','profile','loc','chart','printout','discover']);
 
 // Value-free in-page probe of a PCNX page: counts, ids of visible Process controls and booleans only.
-function probe({href,blockers}){
+function probe({href,blockers,search,chartUrl}){
   const visible=e=>{
     const s=getComputedStyle(e);
     if(s.visibility!=='visible')return false;
@@ -36,6 +37,7 @@ function probe({href,blockers}){
   const route=location.href===href,auth=q(blockers.auth+','+blockers.login+','+blockers.embedded).length>0||buttons.some(b=>label(b)==='Login with Enterprise Credentials');
   if(!route||auth)return {route,auth};
   const editable=all('input:not([type=hidden]):not([readonly]),textarea:not([readonly]),[contenteditable]:not([contenteditable="false"])').filter(e=>{
+    if(search?.owns(e,'document'))return false;
     const type=(e.getAttribute('type')||'').toLowerCase();if(['button','submit','reset','image'].includes(type))return false;
     if(['checkbox','radio'].includes(type))return e.checked;
     return e.isContentEditable&&e.tagName!=='INPUT'&&e.tagName!=='TEXTAREA'?!!e.textContent.trim():!!String(e.value??'').trim();
@@ -50,7 +52,7 @@ function probe({href,blockers}){
     forms:forms.length,
     foreign_form:forms.some(form=>!submits.some(e=>e.form===form||form.contains(e))),
     discard:buttons.some(b=>label(b)==='Discard'),
-    chart_route:!/^#\/(?:home|login)(?:[/?]|$)/.test(location.hash)
+    chart_route:location.href===chartUrl
   };
 }
 async function blank(p){return p.evaluate(blockers=>{
@@ -87,15 +89,15 @@ export async function pageKind(p,{anchor,task=false,job,error}){
   }
   const blankPopup=!anchor&&url==='about:blank';
   if(!blankPopup){let u;try{u=new URL(url);}catch{return 'unknown';}if(u.origin!==origin)return 'unknown';}
+  if(blankPopup)return await opaqueShadowClear(p)&&await blank(p)?'blank_popup':'unknown';
+  const s=await p.evaluate(probe,{href:url,chartUrl:DOCUMENT_CHART_URL,blockers:HOME_BLOCKERS,search:docs?await ownedSearchReceipt(p):null});
+  if(!s.route||s.auth)return 'unknown';
   if(url===HOME_URL&&!await homeSurfaceBlocked(p)&&await homeDomVerified(p))return 'home_clean';
   if(!await opaqueShadowClear(p)||p.url()!==url)return 'unknown';
-  // blank_popup: a page this job's context opened that never left about:blank and shows nothing.
-  if(blankPopup)return await blank(p)?'blank_popup':'unknown';
-  const s=await p.evaluate(probe,{href:url,blockers:HOME_BLOCKERS});
-  if(!s.route||s.auth)return 'unknown';
   // own_report_form / own_report_date_warning: the job's own catalog form on the worker's anchor page, pinned by
   // its exact Process id, with no other form and with dates that are blank or exactly the requested ones.
   if(anchor&&spec&&!s.foreign_form&&s.submits.length===1&&s.submits[0]===`nxSubmitButton_${spec.form_id}`){
+    if(catalogFormRetained(p)||error?.review_reason?.startsWith('catalog_'))return 'unknown';
     const dates=await formDates(p,spec,f);
     if(dates==='other')return 'unknown';
     if(!s.dialogs)return 'own_report_form';
@@ -108,7 +110,7 @@ export async function pageKind(p,{anchor,task=false,job,error}){
   // Only a page the connector itself created (the worker page or its task page): a popup PCNX opened is never a chart view.
   // Review fix 3: only the job's own task page (created by the connector, not the anchor, no opener), positively identified:
   // no field holding a value and no save/submit/sign/finalize/process/discard control.
-  if(docs&&task&&!anchor&&!s.dialogs&&!s.forms&&!s.submits.length&&!s.discard&&!s.editable_values&&!s.savers&&s.chart_route&&!await p.opener().catch(()=>true))return 'own_chart_view';
+  if(docs&&task&&!anchor&&!s.dialogs&&!s.forms&&!s.submits.length&&!s.discard&&!s.editable_values&&!s.savers&&s.chart_route&&await taskChoiceClear(p)&&!await p.opener().catch(()=>true))return 'own_chart_view';
   return 'unknown';
 }
 const bounded=(promise,ms)=>{let timer;return Promise.race([promise.catch(()=>null),new Promise(resolve=>{timer=setTimeout(()=>resolve(null),ms);})]).finally(()=>clearTimeout(timer));};

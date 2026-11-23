@@ -9,6 +9,7 @@ import { ReportError, provider, headerMatches } from './report.mjs';
 import { histId, histPid, entries, quality } from './history.mjs';
 import {chartRequestId} from './document-preflight.mjs';
 import {derivedValue, fallbackSql} from './derived-columns.mjs';
+import {jobAttempt,catalogEvidenceCode,catalogEvidenceMessage} from './catalog-evidence.mjs';
 
 export const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
 export const key = f => JSON.stringify(Object.fromEntries(Object.keys(f).sort().map(k=>[k,k==='programs'?[...f[k]].sort():f[k]])));
@@ -16,7 +17,6 @@ const scopeCols = "json_extract(k,'$.report'),json_extract(k,'$.programs'),COALE
 const scopeWhere = "json_extract(k,'$.report')=? AND json_extract(k,'$.programs')=? AND COALESCE(json_extract(k,'$.date_basis'),'')=?";
 const states = v => Array.isArray(v) ? v : [v];
 const now = () => new Date().toISOString();
-const workerAttempt = j => j ? JSON.stringify([j.attempts??null,j.last_started_at??null,j.surface_requeues??0]) : '';
 const iso = s => { const m = norm(s).match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:$|\s)/); const d = m && `${m[3]}-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}`; return d && Number.isFinite(Date.parse(d)) && new Date(d).toISOString().startsWith(d) ? d : null; };
 const err = (code, message, status = 400) => { throw new ReportError(code, message, status); };
 
@@ -81,10 +81,17 @@ export class Store {
           attempt TEXT NOT NULL) STRICT`);
         mark.run('worker-hold-attempts-v1',now());
       }
+      if(!applied.get('worker-hold-kind-v1')){
+        this.db.exec(`CREATE TABLE worker_hold_kinds (
+          id TEXT PRIMARY KEY REFERENCES active_worker_holds(id) ON DELETE CASCADE,
+          kind TEXT NOT NULL CHECK(kind IN ('serial','legacy_serial','catalog'))) STRICT`);
+        mark.run('worker-hold-kind-v1',now());
+      }
       this.db.exec('COMMIT');
     } catch(e){this.db.exec('ROLLBACK');this.db.close();throw e;}
     }
     this.hasWorkerAttempts=!readOnly||!!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_hold_attempts'").get();
+    this.hasWorkerHoldKind=!readOnly||!!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_hold_kinds'").get();
     this.calculations=new Map();this.calculationBytes=0;
     this.cacheMaxBytes=64*1024*1024;this.cacheMaxEntries=64;this.cacheTtlMs=15*60000;
     this.cacheStamp=this.dataStamp();
@@ -124,14 +131,15 @@ export class Store {
   queueHold() { try{const r=this.stmt('SELECT d FROM queue_review_hold WHERE id=1').get();return r?JSON.parse(r.d??'{}'):null;}catch{return null;} }
   workerHolds() {
     return this.stmt(this.hasWorkerAttempts?
-      'SELECT h.*,a.attempt FROM active_worker_holds h LEFT JOIN worker_hold_attempts a ON a.id=h.id ORDER BY h.rowid':
-      'SELECT *,NULL AS attempt FROM active_worker_holds ORDER BY rowid').all();
+      `SELECT h.*,a.attempt,${this.hasWorkerHoldKind?'k.kind':'NULL'} AS kind FROM active_worker_holds h LEFT JOIN worker_hold_attempts a ON a.id=h.id ${this.hasWorkerHoldKind?'LEFT JOIN worker_hold_kinds k ON k.id=h.id':''} ORDER BY h.rowid`:
+      'SELECT *,NULL AS attempt,NULL AS kind FROM active_worker_holds ORDER BY rowid').all();
   }
-  beginWorkerHold(id,jobId,since,phase='pending',{bindAttempt=false}={}) {
+  beginWorkerHold(id,jobId,since,phase='pending',{bindAttempt=false,kind=null}={}) {
     this.db.exec('BEGIN IMMEDIATE');
     try{
       this.stmt('INSERT INTO active_worker_holds VALUES (?,?,?,?)').run(id,jobId,since,phase);
-      if(bindAttempt)this.stmt('INSERT INTO worker_hold_attempts VALUES (?,?)').run(id,workerAttempt(this.job(jobId)));
+      if(bindAttempt||kind)this.stmt('INSERT INTO worker_hold_attempts VALUES (?,?)').run(id,bindAttempt?jobAttempt(this.job(jobId)):'');
+      if(kind)this.stmt('INSERT INTO worker_hold_kinds VALUES (?,?)').run(id,kind);
       this.db.exec('COMMIT');
     }catch(e){this.db.exec('ROLLBACK');throw e;}
   }
@@ -139,26 +147,30 @@ export class Store {
     if(this.stmt("UPDATE active_worker_holds SET phase='held' WHERE id=? AND phase='pending'").run(id).changes!==1)throw Error('Worker hold checkpoint is missing.');
   }
   interruptWorkerJobs(holds,{legacy=false}={}) {
-    for(const {job_id,attempt} of holds){
+    for(const {job_id,attempt,kind} of holds){
       const j=this.job(job_id);
       if(!j||!['queued','running','waiting_sign_in'].includes(j.state))continue;
       // A legacy checkpoint can block replay at startup. A live or acknowledged
       // checkpoint needs an exact attempt match before changing any job state.
-      if(attempt===null?!legacy:attempt!==workerAttempt(j))continue;
-      this.save({...j,state:'failed',code:'INTERRUPTED',message:'The worker surface required review before this request could finish. The service did not replay it.',finished_at:now()});
+      if(attempt===null?!legacy:attempt!==jobAttempt(j))continue;
+      const message=kind==='catalog'?catalogEvidenceMessage:kind==='serial'?'The original serial task required review before this request could finish. The service did not replay it.':'The worker surface required review before this request could finish. The service did not replay it.';
+      this.save({...j,state:'failed',code:kind==='catalog'?catalogEvidenceCode:'INTERRUPTED',message,finished_at:now()});
     }
   }
   settleWorkerHolds(holds,{interrupt=false}={}) {
     this.db.exec('BEGIN IMMEDIATE');
     try{
-      const read=this.stmt('SELECT h.job_id,a.attempt FROM active_worker_holds h LEFT JOIN worker_hold_attempts a ON a.id=h.id WHERE h.id=?');
+      const read=this.stmt('SELECT h.job_id,a.attempt,k.kind FROM active_worker_holds h LEFT JOIN worker_hold_attempts a ON a.id=h.id LEFT JOIN worker_hold_kinds k ON k.id=h.id WHERE h.id=?');
       const remove=this.stmt('DELETE FROM active_worker_holds WHERE id=?');
+      let clearedLegacy=false;
       for(const {id} of holds){
         const row=interrupt?read.get(id):null;
         if(remove.run(id).changes!==1)throw Error('Worker hold checkpoint is missing.');
         if(interrupt)this.interruptWorkerJobs([row]);
+        if(row?.kind==='legacy_serial')clearedLegacy=!!this.stmt("DELETE FROM queue_review_hold WHERE json_extract(d,'$.code')='WORKER_REVIEW_REQUIRED' AND json_extract(d,'$.job_id')=?").run(row.job_id).changes||clearedLegacy;
       }
       this.db.exec('COMMIT');
+      if(clearedLegacy)this.reviewHold=false;
     }catch(e){this.db.exec('ROLLBACK');throw e;}
   }
   jobs(v) { const ss=v===undefined?[]:states(v); return this.stmt(`SELECT d FROM jobs${v===undefined?'':` WHERE state IN (${ss.map(()=>'?').join(',')})`} ORDER BY rowid`).all(...ss).map(r=>JSON.parse(r.d)); }
@@ -191,10 +203,12 @@ export class Store {
     const failed = attempt && ['failed','waiting_sign_in'].includes(attempt.state) && attempt.id !== b.id;
     return { ...b, age_minutes: Math.round((Date.now() - Date.parse(b.generated_at)) / 60000), stale: Date.now() - Date.parse(b.generated_at) > 86400000 || !!failed, last_refresh: attempt ? { id: attempt.id, state: attempt.state, code: attempt.code, message: attempt.message } : null };
   }
-  async ingest(j, dir) {
+  async ingest(j, dir, evidence) {
     const f = path.join(dir, j.result.name);
     if (path.basename(j.result.name) !== j.result.name) err('INVALID_DOWNLOAD', 'Invalid report filename.');
-    const [bytes, meta] = await Promise.all([readFile(f), readFile(`${f}.json`, 'utf8').then(JSON.parse)]);
+    const [bytes, meta] = evidence?[evidence.data,evidence.meta]:await Promise.all([readFile(f), readFile(`${f}.json`, 'utf8').then(JSON.parse)]);
+    const sha256=createHash('sha256').update(bytes).digest('hex');
+    if(meta.catalog_capture&&meta.catalog_capture.sha256!==sha256)err('IMPORT_INVALID','Saved catalog evidence changed after publication.',502);
     const spec = reportById(j.filters.report), csv = inspectCsv(bytes, spec);
     const h = csv.header < 0 ? [] : csv.rows[csv.header].map(norm);
     if (h.length !== new Set(h).size || h.some(x => !x)) err('IMPORT_INVALID', 'Duplicate or blank report columns.', 502);
@@ -213,7 +227,7 @@ export class Store {
     if (!csv.records && !csv.empty_marker && !/no data found|no records found/i.test(csv.rows.flat().join(' '))) err('IMPORT_INVALID','Zero rows without an explicit PCNX empty-result marker. Previous data retained.',502);
     const data = csv.dataRows.map(r => Object.fromEntries(h.map((k,i) => [k, r[i]])));
     if (spec.history && data.some(r=>spec.agency_wide ? norm(r.Provider)!==provider : j.filters.programs[0]!=='ALL'&&!j.filters.programs.includes(norm(r.Program)))) err('IMPORT_INVALID','History provider or site identity differs from the request.',502);
-    const b = { id: j.id, report: j.filters.report, filters: j.filters, generated_at: meta.generated_at, imported_at: now(), coverage_start: meta.start_date, coverage_end: meta.end_date, date_basis: meta.date_basis, programs: meta.programs, records: data.length, unique_clients: new Set(csv.dataRows.map(pid)).size, columns: h, sha256: createHash('sha256').update(bytes).digest('hex'), source_file: f, warnings: meta.warnings || [], empty: csv.empty, interpretation: j.filters.report === 'census' ? 'PCNX admission records; Active is not confirmed housing occupancy.' : 'Source report records; preserve service, site and episode distinctions.' };
+    const b = { id: j.id, report: j.filters.report, filters: j.filters, generated_at: meta.generated_at, imported_at: now(), coverage_start: meta.start_date, coverage_end: meta.end_date, date_basis: meta.date_basis, programs: meta.programs, records: data.length, unique_clients: new Set(csv.dataRows.map(pid)).size, columns: h, sha256, source_file: f, warnings: meta.warnings || [], empty: csv.empty, interpretation: j.filters.report === 'census' ? 'PCNX admission records; Active is not confirmed housing occupancy.' : 'Source report records; preserve service, site and episode distinctions.' };
     if (spec.history) Object.assign(b,{date_scope:meta.date_scope,quality:quality(spec.id,data),source_layout:csv.source_layout,omitted_fields:csv.omitted_fields,available_programs:meta.available_programs,program_selection:meta.program_selection,interpretation:spec.purpose});
     this.db.exec('BEGIN IMMEDIATE');
     try {

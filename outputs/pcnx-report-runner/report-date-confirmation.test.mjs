@@ -8,6 +8,7 @@ import {reportById} from './catalog.mjs';
 import {Store} from './store.mjs';
 import {Queue} from './queue.mjs';
 import {jobsRead} from './jobs-read.mjs';
+import {shadowFreeContext} from './synthetic-shadow.fixture.mjs';
 
 const request={report:'authorization-status',date_basis:'authorization-end',start_date:'2026-10-20',end_date:'2026-11-19',programs:['ALL'],format:'csv'},spec=reportById(request.report),privateText='PRIVATE_PATIENT_TOKEN';
 const warning=(text='Future date entered',buttons='<button onclick="window.ack=(window.ack||0)+1;this.parentNode.remove()">Okay</button><button onclick="window.cancelled=true">Cancel</button>')=>`<div role="alertdialog"><p>${text}</p>${buttons}</div>`;
@@ -84,11 +85,23 @@ test('submission monitor handles a delayed exact DOM warning and stops observing
  const failure=Object.assign(Error('timeout'),{name:'TimeoutError'});await assert.rejects(waitReportPopup(Promise.reject(failure),f.make()),e=>e===failure);
 });
 test('review-required submission pauses without retry or cleanup clicks and persists only safe provenance',async t=>{
- const s=new Store(':memory:'),values=new Map(),state={runs:0,release:null},r=new Runner('unused'),controls={click:async()=>{},isVisible:async()=>true,waitFor:async()=>{},count:async()=>0};t.after(()=>s.close());
+ const s=new Store(':memory:'),values=new Map(),state={runs:0,release:null,home:true},r=new Runner('unused'),controls={click:async()=>{},isVisible:async()=>true,waitFor:async()=>{},count:async()=>0};t.after(()=>s.close());
  const dropdown={getByRole:()=>controls,locator:()=>({innerText:async()=>spec.date_bases[request.date_basis]})};
- const p={waitForTimeout:async()=>{},url:()=>origin+'/#/form/'+privateText,isClosed:()=>false,locator:selector=>({...controls,filter:()=>dropdown,count:async()=>selector.startsWith('[role')?1:0,evaluateAll:async()=>false}),getByRole:(role,{name}={})=>role==='textbox'?{click:async()=>{},fill:async v=>values.set(name,v),pressSequentially:async v=>values.set(name,v),press:async()=>{},count:async()=>1,isVisible:async()=>true,inputValue:async()=>values.get(name)}:role==='option'?{...controls,evaluateAll:async()=>[{name:provider,selected:true},{name:programs[0],selected:true}]}:controls};
- Object.assign(r,{ctx:{},page:p,status:async()=>({state:'ready'}),guardReportForm:async()=>{},acquireReportPage:async()=>({page:p,ownedPopupCount:()=>0,release:async opts=>{state.release=opts;}})});const run=r.run.bind(r);r.run=(...a)=>{state.runs++;return run(...a);};
- const q=new Queue(s,r,'unused');t.after(()=>{q.closing=true;});const j=await q.wait(q.submit({...request,start_date:'2099-01-01',end_date:'2099-01-31'}).id);assert.equal(j.state,'failed');assert.equal(j.code,'REPORT_DATE_REVIEW_REQUIRED');assert.equal(q.paused,true);assert.equal(state.runs,1);assert.deepEqual(state.release,{preserveSurface:true});assert.equal(j.report_failure.primary_stage,'report_date_confirmation');assert.equal(j.report_failure.interrupted_stage,'report_filters');assert.equal(j.report_failure.confirmation_reason,'unknown_dialog');assert.equal(j.report_failure.primary_code,'REPORT_DATE_REVIEW_REQUIRED');assert.deepEqual(jobsRead(s,{ids:[j.id]}).jobs[0].report_failure,j.report_failure);assert.ok(!JSON.stringify(j).includes(privateText));
+ const proof={evaluate:async()=>true,dispose:async()=>{}};
+ const search={evaluateHandle:async()=>({...proof,evaluateHandle:async()=>proof,fill:async()=>{},inputValue:async()=>''})};
+ const p={waitForTimeout:async()=>{},url:()=>origin+(state.home?'/#/home':'/#/form/'+privateText),isClosed:()=>false,
+  context:()=>shadowFreeContext,evaluate:async()=>({home:state.home,logout:true,divine:true,clear:true}),evaluateHandle:async()=>proof,
+  locator:selector=>({...controls,filter:()=>dropdown,count:async()=>selector.startsWith('[role')?1:0,evaluateAll:async()=>false}),
+  getByRole:(role,{name}={})=>{
+   if(role==='row')return {filter:()=>({getByText:()=>({click:async()=>{state.home=false;}})})};
+   if(name==='What can I help you find?')return search;
+   if(name==='Discard')return {isVisible:async()=>!state.home};
+   if(role==='textbox')return {click:async()=>{},fill:async v=>values.set(name,v),pressSequentially:async v=>values.set(name,v),press:async()=>{},count:async()=>1,isVisible:async()=>true,inputValue:async()=>values.get(name)};
+   if(role==='option')return {...controls,evaluateAll:async()=>[{name:provider,selected:true},{name:programs[0],selected:true}]};
+   return controls;
+  }};
+ Object.assign(r,{ctx:{pages:()=>[p]},page:p,isAuthenticated:async()=>true,status:async()=>({state:'ready'}),guardReportForm:async()=>{},acquireReportPage:async()=>({page:p,ownedPopupCount:()=>0,release:async opts=>{state.release=opts;}})});const run=r.run.bind(r);r.run=(...a)=>{state.runs++;return run(...a);};
+ const q=new Queue(s,r,'unused');t.after(()=>{q.closing=true;});const j=await q.wait(q.submit({...request,start_date:'2099-01-01',end_date:'2099-01-31'}).id);assert.equal(j.state,'failed');assert.equal(j.code,'REPORT_DATE_REVIEW_REQUIRED');assert.equal(q.paused,true);assert.equal(state.runs,1);assert.equal(state.release.preserveSurface,true);assert.equal(j.report_failure.primary_stage,'report_date_confirmation');assert.equal(j.report_failure.interrupted_stage,'report_filters');assert.equal(j.report_failure.confirmation_reason,'unknown_dialog');assert.equal(j.report_failure.primary_code,'REPORT_DATE_REVIEW_REQUIRED');assert.deepEqual(jobsRead(s,{ids:[j.id]}).jobs[0].report_failure,j.report_failure);assert.ok(!JSON.stringify(j).includes(privateText));
 });
 
 test('normal completion before a delayed viewer response is observed without clicking or holding',async t=>{

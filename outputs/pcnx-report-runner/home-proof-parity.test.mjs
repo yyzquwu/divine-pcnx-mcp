@@ -22,6 +22,8 @@ const prompts={
   otp:'<input autocomplete="section-login ONE-TIME-CODE" value="123456">',
   password:'<input autocomplete="section-login current-password">',
   newPassword:'<input autocomplete="section-reset new-password">',
+  changedSelection:'<select id="synthetic-choice"><option>One</option><option>Two</option></select><script>document.querySelector("#synthetic-choice").selectedIndex=1</script>',
+  changedCheckbox:'<input id="synthetic-check" type="checkbox" checked><script>document.querySelector("#synthetic-check").checked=false</script>',
   rolelessDialog:'<dialog open style="display:none">Synthetic review</dialog>',
   ariaModal:'<div aria-modal="true">Synthetic review</div>',
   modal:'<div class="p-dialog" style="display:contents"><span>Synthetic review</span></div>',

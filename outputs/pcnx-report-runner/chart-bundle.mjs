@@ -11,7 +11,9 @@ export async function captureChartBundle(p,identity,update=()=>{},options={},cap
  const children=[];
  for(const action of ['profile','index','loc']){
   const id=randomUUID(),started=Date.now();update(`Reading chart bundle: ${action}`);
-  const value=action==='profile'?await capture.profile(p,identity):action==='index'?await capture.index(p,identity,id,update):await capture.loc(p,identity,{episode:options.loc_episode});
+  await options.acceptCapture?.();
+  const value=action==='profile'?await capture.profile(p,identity):action==='index'?await capture.index(p,identity,id,update):await capture.loc(p,identity,{episode:options.loc_episode},options.locOptions);
+  if(action!=='loc')await options.acceptCapture?.();
   const data={action,identity,identity_verified:true,...(action==='profile'?{profile:value}:action==='index'?value:{chart_summary:value}),generated_at:new Date().toISOString(),changed_clinical_records:false};
   children.push({id,data,capture_started_at:new Date(started).toISOString(),capture_duration_ms:Date.now()-started,records:action==='profile'?value.episodes.length:action==='index'?value.entries.length:value.records,record_unit:action==='profile'?'visible episode options':action==='index'?'document index rows':'recorded ASAM assessment rows',actual_scope:action==='loc'?value.actual_scope:{header:{label:identity.episode_scope}},coverage:value.coverage});
  }

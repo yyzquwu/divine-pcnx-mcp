@@ -1,3 +1,5 @@
+import {discoveryHome,discoverySearch} from './discovery-search.fixture.mjs';
+import {shadowFreeContext} from './synthetic-shadow.fixture.mjs';
 import './test-routing-exemption.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -30,7 +32,11 @@ function discoveryFixture(change=false){
  let opened=false,discards=0,connections=0;
  const process={waitFor:async()=>{},count:async()=>change&&opened?0:+opened,elementHandle:async()=>({evaluate:async()=>true}),evaluate:async()=>true};
  const row={filter(){return this;},getByText:()=>({click:async()=>{opened=true;}})};
- const p={isClosed:()=>false,url:()=>origin+(opened?'/#/form/report':'/#/home'),waitForURL:async()=>{},getByRole:(role,{name}={})=>role==='row'?row:role==='main'?{ariaSnapshot:async()=> 'Fictional discovery controls'}:name==='Discard'?{count:async()=>+opened,click:async()=>{discards++;opened=false;}}:name==='What can I help you find?'?{fill:async()=>{}}:{},locator:s=>s.startsWith('[id="nxSubmitButton_')?process:s==='[id^="nxSubmitButton_"]:visible'?{count:async()=>+opened}:s.startsWith('[role="dialog"]')?{count:async()=>0}:s==='.p-dropdown'?{evaluateAll:async()=>[]}:s==='main'?{evaluate:async()=>({fields:[],seen:[],omitted:{fields:0,labels:0}})}:{evaluateAll:async()=>[]}};
+ const discard={count:async()=>+opened,evaluate:async()=>opened,elementHandle:async()=>({
+   click:async()=>{discards++;opened=false;},
+   evaluateHandle:async()=>({evaluate:async fn=>fn({sent:()=>discards===1,dispose(){}}),dispose:async()=>{}})
+ })};
+ const p={...discoveryHome,isClosed:()=>false,url:()=>origin+(opened?'/#/form/report':'/#/home'),waitForURL:async()=>{},getByRole:(role,{name}={})=>role==='row'?row:role==='main'?{ariaSnapshot:async()=> 'Fictional discovery controls'}:name==='Discard'?discard:name==='What can I help you find?'?discoverySearch():{},locator:s=>s.startsWith('[id="nxSubmitButton_')?process:s==='[id^="nxSubmitButton_"]:visible'?{count:async()=>+opened}:s.startsWith('[role="dialog"]')?{count:async()=>0}:s==='.p-dropdown'?{evaluateAll:async()=>[]}:s==='main'?{evaluate:async()=>({fields:[],seen:[],omitted:{fields:0,labels:0}})}:{evaluateAll:async()=>[]}};
  return {r:{page:p,open:async()=>{connections++;},status:async()=>({state:'ready'}),saveSession:async()=>{}},counts:()=>({discards,connections})};
 }
 
@@ -53,15 +59,24 @@ test('an unobserved Process popup cannot produce a result and Census criteria st
  const dir=await mkdtemp(path.join(tmpdir(),'pcnx-test-'));t.after(()=>rm(dir,{recursive:true,force:true}));
  const r=new Runner(dir),p=new EventEmitter(),ctx=new EventEmitter(),values=new Map(),choices=new Map(),anchor={url:()=>origin+'/#/home'};
  const criteria=reportById('census').reporting_criteria;
- let runs=0,closes=0,releases=0,processes=0,dropCriteria=false,openChoice;
+ let runs=0,closes=0,releases=0,processes=0,dropCriteria=false,openChoice,atHome=true;
  const simple={count:async()=>0,click:async()=>{},waitFor:async()=>{},check:async()=>{},uncheck:async()=>{},selectOption:async()=>{},fill:async()=>{},isVisible:async()=>true,filter(){return this;},getByRole(){return this;},locator(){return this;},innerText:async()=> 'Census Report'};
  const viewer=Object.assign(new EventEmitter(),{waitForURL:async()=>{},close:async()=>assert.fail('An unobserved popup cannot be closed')});
  const dropdowns={filter:({has})=>({
   getByRole:()=>({click:async()=>{openChoice=has.name;}}),
   locator:()=>({innerText:async()=>choices.get(has.name)??'Select'})
  })};
- Object.assign(p,{waitForTimeout:async()=>{},locator:s=>s==='.p-dropdown'?dropdowns:s.includes('nxSubmitButton_')?{...simple,click:async()=>{processes++;}}:simple,
+ const receipt={evaluate:async()=>true,dispose:async()=>{},getProperty:async()=>({
+  asElement:()=>({click:async()=>{processes++;},dispose:async()=>{}})
+ })};
+ const homeSearch={evaluateHandle:async()=>({evaluate:async()=>true,evaluateHandle:async()=>receipt,inputValue:async()=>'',fill:async()=>{},dispose:async()=>{}})};
+ Object.assign(p,{waitForTimeout:async()=>{},url:()=>origin+(atHome?'/#/home':'/#/form/report'),isClosed:()=>false,context:()=>shadowFreeContext,
+  evaluate:async()=>({home:atHome,logout:true,divine:true,clear:true}),evaluateHandle:async()=>receipt,
+  locator:s=>s==='.p-dropdown'?dropdowns:s.includes('nxSubmitButton_')?{...simple,click:async()=>{processes++;}}:simple,
   getByRole(role,{name}={}){
+   if(role==='row')return {...simple,getByText:()=>({click:async()=>{atHome=false;}})};
+   if(name==='What can I help you find?')return homeSearch;
+   if(name==='Discard')return {isVisible:async()=>!atHome};
    if(role==='textbox')return {click:async()=>{},fill:async s=>values.set(name,s),pressSequentially:async s=>values.set(name,s),press:async()=>{},count:async()=>1,isVisible:async()=>true,inputValue:async()=>values.get(name)};
    if(role==='combobox')return {name};
    if(role==='option')return {...simple,
@@ -71,7 +86,7 @@ test('an unobserved Process popup cannot produce a result and Census criteria st
    return simple;
   }
  });
- Object.assign(p,{waitForEvent:async event=>{assert.equal(event,'popup');return viewer;}});Object.assign(ctx,{pages:()=>[p],waitForEvent:async()=>{throw Error('Unowned context popup must not be used.');}});Object.assign(r,{page:anchor,ctx,headless:true,guardReportForm:async()=>{},waitAuthenticated:async()=>true,canAutoSignIn:async()=>false,status:async()=>({state:'ready'}),saveSession:async()=>{},close:async()=>{closes++;},acquireReportPage:async()=>{assert.equal(r.page,anchor);r.page=p;return {page:p,release:async()=>{releases++;r.page=anchor;}};}});
+ Object.assign(p,{waitForEvent:async event=>{assert.equal(event,'popup');return viewer;}});Object.assign(ctx,{pages:()=>[p],waitForEvent:async()=>{throw Error('Unowned context popup must not be used.');}});Object.assign(r,{page:anchor,ctx,headless:true,guardReportForm:async()=>{},isAuthenticated:async()=>true,waitAuthenticated:async()=>true,canAutoSignIn:async()=>false,status:async()=>({state:'ready'}),saveSession:async()=>{},close:async()=>{closes++;},acquireReportPage:async()=>{assert.equal(r.page,anchor);r.page=p;return {page:p,release:async()=>{releases++;atHome=true;r.page=anchor;}};}});
  const run=r.run.bind(r);r.run=async(...args)=>{runs++;return run(...args);};
  const jobs=new Map(),store={jobs:states=>[...jobs.values()].filter(j=>states.includes(j.state)),count:states=>[...jobs.values()].filter(j=>states.includes(j.state)).length,first:states=>[...jobs.values()].find(j=>states.includes(j.state)),job:id=>jobs.get(id),pending:()=>null,save:j=>(jobs.set(j.id,j),j)};
  const q=new Queue(store,r,dir),j=q.submit({report:'census',start_date:'2026-10-01',end_date:'2026-10-02',programs:['ALL'],format:'xlsx'});

@@ -190,21 +190,25 @@ import {Queue} from './queue.mjs';
 import {Store} from './store.mjs';
 import {BrowserWorkers} from './browser-workers.mjs';
 import {originalViewerPages} from './report-viewer-proof.mjs';
+import {pageKind} from './harmless-close.mjs';
 const vo = 'https://lasapcnx.netsmartcloud.com';
 let syntheticBrowser;
 after(async()=>{if(syntheticBrowser)await (await syntheticBrowser).close();});
 async function runFixture(t, heading, {popupUrl=`${vo}/AvatarNX-ReportViewer/View.aspx?synthetic`, onPage, xlsx=false,
-  extraSelector='', onDownload, okScript, replaceWidth=false}={}) {
+  extraSelector='', onDownload, okScript, replaceWidth=false, guide=false, issuing='', returnExtra='', disabledOk=false}={}) {
   const s = drafts, auth = '<div>AVPM | DIVI | Fictional provider</div><button>Logout</button>';
   const home = auth + `<input aria-label="What can I help you find?"><div role="row"><button>Undock ${s.form}</button><span onclick="window.form()">${s.form}</span></div>`;
-  const form = auth + `<button onclick="window.home()">Discard</button><button id="nxSubmitButton_${s.form_id}" onclick="window.run()">Process</button><button>${s.provider} Clear</button><div role="option" class="ui-state-highlight">${provider}</div><div role="option" class="ui-state-highlight">${programs[0]}</div><input aria-label="${s.start}"><input aria-label="${s.end}"><button>${s.program} Clear</button><button>${s.program} All</button><label id="ds">Document Status</label><div class="p-dropdown"><input role="combobox" aria-labelledby="ds"><span class="p-dropdown-label">All</span></div>`;
-  const dialog = `<div role="alertdialog" aria-label="Form Return"><p>${s.form} has completed. Do you wish to return to form?</p><button onclick="window.form()">Yes</button></div>`;
-  const main = `<script>window.home=()=>{location.hash='/home';document.body.innerHTML=${JSON.stringify(home)}};window.form=()=>{location.hash='/form/report';document.body.innerHTML=${JSON.stringify(form)}};window.run=()=>{window.processes=(window.processes||0)+1;document.body.innerHTML=${JSON.stringify(dialog)};window.open('${popupUrl}')};onload=home;</script>`;
+  const form = auth + `<button onclick="window.discards=(window.discards||0)+1;window.home()">Discard</button><button id="nxSubmitButton_${s.form_id}" onclick="window.run()">Process</button><button>${s.provider} Clear</button><div role="option" class="ui-state-highlight">${provider}</div><div role="option" class="ui-state-highlight">${programs[0]}</div><input aria-label="${s.start}"><input aria-label="${s.end}"><button>${s.program} Clear</button><button>${s.program} All</button><label id="ds">Document Status</label><div class="p-dropdown"><input role="combobox" aria-labelledby="ds"><span class="p-dropdown-label">All</span></div>`;
+  const dialog = `<div role="alertdialog" aria-label="Form Return"><p>${s.form} has completed. Do you wish to return to form?</p><button onclick="window.returns=(window.returns||0)+1;window.form()">Yes</button></div>`;
+  const main = `<script>window.home=()=>{location.hash='/home';document.body.innerHTML=${JSON.stringify(home)}};window.form=()=>{location.hash='/form/report';document.body.innerHTML=${JSON.stringify(form)}+(window.returns?${JSON.stringify(returnExtra)}:'')};window.run=()=>{window.processes=(window.processes||0)+1;${issuing||`document.body.innerHTML=${JSON.stringify(dialog)};`}window.open('${popupUrl}')};onload=home;</script>`;
+  const radios=guide
+    ? '<fieldset><legend>Report and Page Sections</legend><label><input type="radio" name="pages" value="yes">Export</label><label><input type="radio" name="pages" value="no" checked>Do Not Export</label><label><input type="radio" name="pages" value="isolate">Isolate Page/Report Sections</label></fieldset><fieldset aria-label="Group Sections"><label><input type="radio" name="groups" value="yes">Export</label><label><input type="radio" name="groups" value="no" checked>Do Not Export</label></fieldset>'
+    : '<label><input type="radio">Isolate Page/Report Sections</label><label><input type="radio">Isolate Group Sections</label>';
   const settings=xlsx
-    ? `<select id="Widths" ${replaceWidth?'onchange="this.replaceWith(this.cloneNode(true))"':''}><option>Details</option><option>Page Header</option></select><label><input type="checkbox">Export object formatting</label><label><input type="checkbox">Maintain relative object position</label><label><input type="checkbox">Maintain column alignment</label>`
-    : '<input id="Delimiter"><input id="Separator"><label><input type="radio">Isolate Page/Report Sections</label><label><input type="radio">Isolate Group Sections</label><label><input type="checkbox">Preserve Date Formatting</label><label><input type="checkbox">Preserve Number Formatting</label>';
+    ? `<select id="Widths" ${replaceWidth?'onchange="this.replaceWith(this.cloneNode(true))"':''}><option>Details</option><option>Page Header</option></select><label><input type="checkbox">Export object formatting</label>${guide?'<label><input type="checkbox" id="images">Export images</label>':''}<label><input type="checkbox">Maintain relative object position</label><label><input type="checkbox">Maintain column alignment</label>`
+    : `<input id="Delimiter"><input id="Separator">${radios}<label><input type="checkbox">Preserve Date Formatting</label><label><input type="checkbox">Preserve Number Formatting</label>`;
   const action=okScript??(xlsx?"location.href='/download?width='+encodeURIComponent(Widths.value)":"location.href='/download'");
-  const controls = `<button onclick="document.querySelector('#options').hidden=false">Export</button><iframe id="report_iframe" src="/heading"></iframe><div id="options" hidden><select id="FormatOptions"><option>${xlsx?'Microsoft Excel Record (XLSX)':'Separated Values (CSV)'}</option></select>${settings}${extraSelector}<button onclick="${action}">Ok</button></div><div id="warning" role="alertdialog" hidden>Verification required</div>`;
+  const controls = `<button onclick="document.querySelector('#options').hidden=false">Export</button><iframe id="report_iframe" src="/heading"></iframe><div id="options" hidden><select id="FormatOptions"><option>${xlsx?'Microsoft Excel Record (XLSX)':'Separated Values (CSV)'}</option></select>${settings}${extraSelector}<button id="ok" ${disabledOk?'disabled':''} onclick="window.okClicks=(window.okClicks||0)+1;${action}">Ok</button></div><div id="warning" role="alertdialog" hidden>Verification required</div>`;
   const csv = `"${s.form}"\r\n"Enter Start Date: 1/1/2026","Enter End Date: 11/10/2026"\r\n"Patient Name (ID)","Episode","Form","Program","Form Status","Note Date"\r\n"Fictional,Ana (00123)","1","Progress Note","DIVI 1200 Walnut Ave","Draft","10/2/2026"\r\n`;
   const browser=await (syntheticBrowser??=chromium.launch({channel:'chrome',headless:true,args:['--proxy-server=http://127.0.0.1:9','--host-resolver-rules=MAP * ~NOTFOUND']}));
   const ctx=await browser.newContext({acceptDownloads:true}),dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-j-'));
@@ -293,6 +297,74 @@ test('run: a warning after verified receipt retains the catalog file and origina
 });
 
 const exportedHeading='<div>Enter Start Date: 01/01/2026</div><div>Enter End Date: 11/10/2026</div>'+bodyRows;
+test('run: guide option controls are used only in their export section',async t=>{
+  for(const mode of ['csv','xlsx','unbound export radio','unknown editor'])await t.test(mode,async t=>{
+    const xlsx=mode==='xlsx',supported=['csv','xlsx'].includes(mode);
+    let viewer,requests=0,params;
+    const r=await runFixture(t,exportedHeading,{guide:true,xlsx,onPage:p=>{viewer=p;},
+      extraSelector:mode==='unbound export radio'?'<label><input name="foreign" type="radio">Export</label>':mode==='unknown editor'?'<input type="text" aria-label="Foreign editor">':'',
+      okScript:xlsx?"location.href='/download?images='+document.querySelector('#images').checked":
+        "location.href='/download?pages='+document.querySelector('[name=pages]:checked').value+'&groups='+document.querySelector('[name=groups]:checked').value",
+      onDownload:async (url,send)=>{
+        requests++;params=[...url.searchParams];
+        await send();
+      }
+    });
+    const run=r.run({...dv,format:xlsx?'xlsx':'csv'},'guide',()=>{});
+    if(supported){
+      const saved=await run;
+      assert.equal(saved.cleanup_warning,undefined);assert.equal(requests,1);
+      assert.deepEqual(params,xlsx?[['images','true']]:[['pages','isolate'],['groups','yes']]);
+      assert.ok((await readFile(path.join(r.dir,saved.name))).length>100);
+      assert.equal(viewer.isClosed(),true);assert.equal(r.page.url(),origin+'/#/home');
+    }else{
+      await assert.rejects(run,{code:'WORKER_REVIEW_REQUIRED',review_reason:'viewer_surface_unverified'});
+      assert.equal(requests,0);assert.deepEqual(await readdir(r.dir),[]);assert.equal(viewer.isClosed(),false);
+    }
+  });
+});
+
+test('run: a valid same-frame attachment before trusted OK dispatch is refused even when OK becomes enabled',async t=>{
+  let viewer,requests=0,trigger;
+  const r=await runFixture(t,exportedHeading,{disabledOk:true,onPage:p=>{viewer=p;},onDownload:async (_,send)=>{requests++;await send();}});
+  const run=r.run(dv,'early',message=>{
+    if(message!=='Waiting for the report download')return;
+    trigger=viewer.frameLocator('#Viewer').locator('#ok').evaluate(e=>{
+      setTimeout(()=>{location.href='/download';},300);
+      setTimeout(()=>{e.disabled=false;},900);
+    });
+  });
+  await assert.rejects(run,{code:'WORKER_REVIEW_REQUIRED',review_reason:'download_before_ok'});
+  await trigger;
+  assert.equal(requests,1);assert.deepEqual(await readdir(r.dir),[]);
+  assert.equal(viewer.isClosed(),false);
+  const control=viewer.frameLocator('#Viewer');
+  await control.locator('#ok:enabled').waitFor();
+  assert.equal(await control.locator('#ok').evaluate(()=>window.okClicks||0),0);
+  assert.equal(await r.page.evaluate(()=>window.discards||0),0);
+});
+
+test('run: edits on the issuing form or its authorized return preserve both the form and validated file',async t=>{
+  const draft='<input aria-label="Other work" value="SYNTHETIC_DRAFT">';
+  for(const mode of ['additional','edited','redraw'])await t.test(mode,async t=>{
+    let viewer;
+    const r=await runFixture(t,exportedHeading,{onPage:p=>{viewer=p;},
+      issuing:mode==='additional'?`document.body.insertAdjacentHTML('beforeend',${JSON.stringify(draft)});`:
+        mode==='edited'?`document.querySelector('input[aria-label="${drafts.start}"]').value='EDITED_DATE';`:'',
+      returnExtra:mode==='redraw'?draft:''
+    });
+    const result=await r.run(dv,'late-edit',()=>{});
+    assert.equal(result.records,1);assert.equal(result.review_required,true);assert.equal(result.review_reason,'catalog_form_changed');
+    assert.match(await readFile(path.join(r.dir,result.name),'utf8'),/Fictional,Ana/);
+    assert.equal(r.page.url(),origin+'/#/form/report');assert.equal(r.page.isClosed(),false);
+    assert.equal(await r.page.evaluate(()=>window.discards||0),0);
+    assert.equal(await pageKind(r.page,{anchor:true,job:{filters:dv}}),'unknown');
+    if(mode!=='redraw')assert.equal(viewer.isClosed(),false);
+    assert.equal(await r.page.getByRole('textbox',{name:mode==='edited'?drafts.start:'Other work',exact:true}).inputValue(),
+      mode==='edited'?'EDITED_DATE':'SYNTHETIC_DRAFT');
+  });
+});
+
 test('run: isolated XLSX selects the exact Page Header width and rejects unexpected or replaced controls',async t=>{
   for(const mode of ['supported','extra selector','replaced width']){
     await t.test(mode,async t=>{

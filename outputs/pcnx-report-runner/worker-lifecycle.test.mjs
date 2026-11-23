@@ -1,7 +1,8 @@
 import './test-routing-exemption.mjs';
 import test,{afterEach} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,mkdir} from 'node:fs/promises';
+import {mkdtemp,mkdir,readFile} from 'node:fs/promises';
+import {createHash} from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
 import {chromium} from 'playwright';
@@ -22,7 +23,7 @@ const filters={report:'patient-documents',action:'lookup',query:'SYNTHETIC',form
 const tick=()=>new Promise(r=>setTimeout(r,10));
 const deferred=()=>{let resolve;return {promise:new Promise(r=>resolve=r),resolve};};
 async function until(fn){const end=Date.now()+10000;while(Date.now()<end&&!fn())await tick();assert.ok(fn());}
-async function fixture(t,{visible=false,...options}={}){
+async function fixture(t,{visible=false,closeOwnerContext=false,...options}={}){
   const dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-worker-life-')),browser=await chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true});
   const route=r=>r.fulfill({contentType:'text/html',body:home});
   const configure=b=>{const nc=b.newContext.bind(b);b.newContext=async opts=>{const c=await nc(opts);await c.route('**/*',route);return c;};};configure(browser);
@@ -32,13 +33,16 @@ async function fixture(t,{visible=false,...options}={}){
   const r=new Runner(dir,pw);Object.assign(r,{ctx,page,browser,headless:true,auth:{cfg:{reuse_session:false,auto_sign_in:false,headless:true}}});r.open=async()=>r.status();
   const app=await createServer({port:0,stateDir:dir,downloads:dir,runner:r,browserWorkers:4,alertWebhook:'',...options});
   t.after(async()=>{
-    try{await app.close({forceWorkerReview:true});}
+    // These lookup fixtures assert the retained worker first. Retire the synthetic
+    // owner context before Chrome shutdown so Playwright can settle its close.
+    try{if(closeOwnerContext)await ctx.close();await app.close({forceWorkerReview:true});}
     catch(e){if(e.code!=='SHUTDOWN_INCOMPLETE')throw e;t.diagnostic('Fixture teardown is retrying after a bounded browser-close timeout.');}
     finally{
       try{await workerBrowser?.close();await browser.close();if(app.server.listening)await app.close({forceWorkerReview:true});}
       finally{if(app.server.listening){app.server.closeAllConnections();app.server.close();}}
     }
     assert.equal(app.server.listening,false);
+    if(closeOwnerContext)assert.equal(r.billingOwnership.valid(),false);
   });
   return {app,r,page,browser,dir,workerBrowser:()=>workerBrowser,launches:()=>launches};
 }
@@ -145,8 +149,8 @@ test('shutdown retry keeps prior in-flight billing teardown attached until it se
   const j=app.queue.submit(filters);await until(()=>entered);await assert.rejects(app.close(),e=>e.code==='SHUTDOWN_INCOMPLETE');body.resolve();await until(()=>!app.queue.busy);
   await assert.rejects(app.close(),e=>e.code==='SHUTDOWN_INCOMPLETE');assert.equal(settled,false);assert.equal(app.server.listening,true);assert.equal(app.store.job(j.id).code,'INTERRUPTED');billing.resolve();await app.close();assert.equal(settled,true);assert.equal(app.server.listening,false);
 });
-for(const kind of ['warning','popup','form','draft form','unowned input','replaced search','unverified frame'])test(`real document ${kind} appearing after startup is preserved during release`,async t=>{
-  const f=await fixture(t);const bootstrap=f.r.bootstrapTaskSession;let calls=0,anchor,task;
+for(const kind of ['warning','popup','form','draft form','unowned input','replaced search','unverified frame'])test(`real document ${kind} appearing after startup is preserved without publishing lookup evidence`,async t=>{
+  const f=await fixture(t,{closeOwnerContext:true});const bootstrap=f.r.bootstrapTaskSession;let calls=0,anchor,task;
   f.r.bootstrapTaskSession=async(p,ready,options)=>{
     const result=await bootstrap(p,ready,options);
     if(++calls===1)anchor=p;
@@ -172,7 +176,37 @@ for(const kind of ['warning','popup','form','draft form','unowned input','replac
     return result;
   };
   const j=f.app.queue.submit(filters),done=await f.app.queue.wait(j.id);await until(()=>!f.app.queue.busy);
+  await assert.rejects(readFile(path.join(f.dir,'private','documents',j.id+'.json')),{code:'ENOENT'});
   assert.equal(done.state,'failed');assert.equal(f.app.queue.pauseReason,null);assert.equal(f.app.workers.outs.size,1);assert.equal(f.app.workers.held.size,1);const held=[...f.app.workers.held.values()][0];assert.ok(held.page===anchor);assert.ok(anchor!==task);assert.equal(anchor.isClosed(),false);assert.ok(f.app.workers.heldSurface(f.app.workers.heldKey(j.id)).pages.includes(task));assert.equal(task.isClosed(),false);if(kind==='draft form')assert.equal(await task.locator('textarea').inputValue(),'Unsaved synthetic note');assert.equal(f.r.taskAuthInvalid,undefined);assert.equal(await f.app.workers.reviewResolved(),false);
+});
+test('a warning first appearing at lookup cleanup retains the original verified bytes and window',async t=>{
+  const f=await fixture(t,{closeOwnerContext:true}),acquire=f.app.workers.acquire.bind(f.app.workers);
+  let page,bytes,reads=0;
+  f.app.workers.acquire=async id=>{
+    const worker=await acquire(id),acquireTask=worker.acquireTaskPage.bind(worker);
+    worker.acquireTaskPage=async options=>{
+      const task=await acquireTask(options);page=task.page;reads++;
+      await page.locator('body').evaluate(e=>{
+        e.insertAdjacentHTML('beforeend','<table hidden><tr><td>SYNTHETIC EXAMPLE (00123)</td></tr></table>');
+        e.querySelector('input').addEventListener('input',()=>{e.querySelector('table').hidden=false;});
+      });
+      return {...task,release:async opts=>{
+        const file=path.join(f.dir,'private','documents',id+'.json');
+        if(!opts.preserveSurface){
+          bytes=await readFile(file);
+          await page.locator('body').evaluate(e=>e.insertAdjacentHTML('beforeend','<div role="dialog">Start Date missing</div>'));
+        }
+        await task.release(opts);
+      }};
+    };
+    return worker;
+  };
+  const j=f.app.queue.submit(filters),done=await f.app.queue.wait(j.id);await until(()=>!f.app.queue.busy);
+  assert.equal(done.state,'complete',JSON.stringify({code:done.code,message:done.message,reads,saved:!!bytes}));assert.equal(done.attempts,1);assert.equal(reads,1);assert.equal(done.result.review_required,true);
+  assert.deepEqual(await readFile(done.result.source_file),bytes);
+  assert.equal(done.result.sha256,createHash('sha256').update(bytes).digest('hex'));
+  assert.equal(JSON.parse(bytes).candidates.length,1);
+  assert.equal(page.isClosed(),false);assert.equal(f.app.store.workerHolds().length,1);
 });
 test('an owned printout submit cannot authorize closing a second form',async t=>{
   const f=await fixture(t);let page;

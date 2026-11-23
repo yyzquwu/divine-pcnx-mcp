@@ -11,18 +11,35 @@
 import {alertHold} from './queue.mjs';
 import {randomUUID} from 'node:crypto';
 import {ReportError} from './report.mjs';
+import {catalogEvidenceMessage} from './catalog-evidence.mjs';
 
 export const lostWorkerReviewMessage='At least one original PCNX worker page is unavailable. Open PCNX for review, review the affected work, and return the dedicated window and any surviving worker pages to clean authenticated Home. Then acknowledge the lost worker review.';
+export const serialReviewMessage='Review the original document task and return the dedicated session to authenticated Home, then use attended Connect.';
+export const lostReviewMessage=lost=>lost.every(r=>r.kind==='catalog')?
+  catalogEvidenceMessage+' Open PCNX for review and acknowledge once clean authenticated Home is verified.':
+  lost.some(r=>['serial','legacy_serial','catalog'].includes(r.kind))?
+    'An original PCNX task or its saved evidence requires review. Open PCNX for review, return the dedicated window and any surviving original pages to clean authenticated Home, then acknowledge the review.':
+    lostWorkerReviewMessage;
 export const workerJournalError=()=>new ReportError('WORKER_HOLD_JOURNAL_UNAVAILABLE','The worker review journal is unavailable. Keep the service and its browser open for review.',503);
-export const lostWorkerReviewError=()=>new ReportError('WORKER_REVIEW_ACK_REQUIRED',lostWorkerReviewMessage,409);
+export const lostWorkerReviewError=lost=>new ReportError('WORKER_REVIEW_ACK_REQUIRED',lost?lostReviewMessage(lost):lostWorkerReviewMessage,409);
 
 // One checkpoint per opened worker context. A service instance can prove ownership of its
 // own live surfaces only. Checkpoints from an earlier process always need lost-surface review.
 export function workerReviewJournal(queue){
-  const {store,workers}=queue,pending=new Map(),held=new Map();
+  const {store,workers,runner}=queue,pending=new Map(),held=new Map();
   const enabled=typeof store.workerHolds==='function';
-  let restored;
-  try{restored=enabled?store.workerHolds():[];}catch{throw workerJournalError();}
+  let restored,serial=null;
+  try{
+    restored=enabled?store.workerHolds():[];
+    const meta=enabled?store.queueHold():null;
+    // Earlier versions used only the queue hold for a serial document task.
+    // Its attempt is unknown. Preserve the review without binding a newer job.
+    if(meta?.code==='WORKER_REVIEW_REQUIRED'&&meta.report==='patient-documents'&&meta.job_id&&
+      !restored.some(r=>r.job_id===meta.job_id)){
+      store.beginWorkerHold(randomUUID(),meta.job_id,meta.hold_since??new Date().toISOString(),'held',{kind:'legacy_serial'});
+      restored=store.workerHolds();
+    }
+  }catch{throw workerJournalError();}
   if(restored.length)store.interruptWorkerJobs(restored,{legacy:true});
   let fault=false,lostNotified=false;
   const pause=()=>{queue.paused=true;queue.pauseReason='report_review';queue.holdAutoRelease=false;};
@@ -31,20 +48,35 @@ export function workerReviewJournal(queue){
     fault=true;pause();
   };
   const write=fn=>{try{fn();return true;}catch{fail();return false;}};
-  const begin=(jobId,phase)=>{
+  const begin=(jobId,phase,kind=null)=>{
     const row={id:randomUUID(),job_id:jobId,hold_since:new Date().toISOString()};
-    store.beginWorkerHold(row.id,row.job_id,row.hold_since,phase,{bindAttempt:true});return row;
+    store.beginWorkerHold(row.id,row.job_id,row.hold_since,phase,{bindAttempt:true,kind});return row;
+  };
+  const openIn=(p,ctx)=>!!p&&!p.isClosed()&&ctx.pages().includes(p);
+  const serialSurvivor=()=>{
+    try{return serial?.original&&serial.pages.some(p=>openIn(p,serial.original.ctx))?serial:null;}catch{return serial;}
+  };
+  const liveSerial=()=>{
+    if(!serial?.original)return null;
+    const {original,pages,recovering}=serial;
+    try{
+      if(recovering)return serial;
+      if(runner.taskReviewOrigin===original&&runner.browser===serial.browser&&runner.ctx===original.ctx&&pages.every(p=>openIn(p,original.ctx))&&
+        (runner.page===original.page||runner.page===original.taskPage))return serial;
+    }catch{/* Surface could not be verified. */}
+    return null;
   };
   const inspect=()=>{
     let lost=[];
     if(enabled&&!fault){
       try{
-        const rows=store.workerHolds(),known=new Map([...pending.values(),...held.values()].map(row=>[row.id,row]));
+        const serialLive=serial&&(!serial.original||liveSerial());
+        const rows=store.workerHolds(),known=new Map([...pending.values(),...held.values(),...(serial?[serial.row]:[])].map(row=>[row.id,row]));
         for(const row of rows){
           const live=known.get(row.id);
           const retained=live&&Object.hasOwn(live,'key');
           const surface=retained&&workers.heldSurface?.(live.key);
-          if(!live||retained&&(!workers.held.has(live.key)||surface?.loss))lost.push({...row,loss:surface?.loss??0});
+          if(!live||row.id===serial?.row.id&&!serialLive||retained&&(!workers.held.has(live.key)||surface?.loss))lost.push({...row,loss:surface?.loss??0});
           known.delete(row.id);
         }
         if(known.size)fail();
@@ -93,14 +125,45 @@ export function workerReviewJournal(queue){
       .map(row=>({key:row.key,loss:ids.get(row.id)}));
   };
   return {
-    inspect,liveHeldKeys,liveLost,
-    requireAvailable(){const s=inspect();if(s.fault)throw workerJournalError();if(s.lost.length)throw lostWorkerReviewError();},
+    inspect,liveHeldKeys,liveLost,liveSerial,serialSurvivor,
+    beginSerial(jobId){
+      if(!enabled)return null;
+      if(serial||fault||!write(()=>{serial={row:begin(jobId,'pending','serial')};}))throw workerJournalError();
+      return serial;
+    },
+    finishSerial(checkpoint,original){
+      if(!checkpoint||checkpoint!==serial)return false;
+      if(original?.serial){
+        serial.original=original;
+        serial.browser=original.ctx?.browser?.()??runner.browser;
+        serial.pages=[...new Set([original.page,original.taskPage,...(original.pages??[]).filter(p=>!p.isClosed())])].filter(Boolean);
+        if(write(()=>store.retainWorkerHold(serial.row.id))&&queue.pauseReason!=='report_review')
+          alertHold(queue.alerts,{event:'pcnx_hold_started',code:'WORKER_REVIEW_REQUIRED',since:serial.row.hold_since,report:'patient-documents'});
+        pause();
+        return true;
+      }
+      if(write(()=>store.settleWorkerHolds([serial.row])))serial=null;
+      return false;
+    },
+    settleSerial(checkpoint){
+      if(!checkpoint||checkpoint!==serial||fault||!write(()=>store.settleWorkerHolds([checkpoint.row])))throw workerJournalError();
+      serial=null;
+    },
+    reviewCatalog(jobId){
+      if(enabled&&!write(()=>begin(jobId,'held','catalog')))throw workerJournalError();
+      inspect();
+    },
+    requireAvailable(){const s=inspect();if(s.fault)throw workerJournalError();if(s.lost.length)throw lostWorkerReviewError(s.lost);},
     acknowledge(lost){
       if(liveLost(lost).length)throw new ReportError('WORKER_REVIEW_REQUIRED','Return every surviving worker page to clean authenticated Home.',409);
       if(!write(()=>store.settleWorkerHolds(lost,{interrupt:true})))throw workerJournalError();
       // Remove local bookkeeping for an original that is already conclusively gone.
       const ids=new Set(lost.map(r=>r.id));
       for(const [key,row] of held)if(ids.has(row.id)){held.delete(key);workers.forget(key);}
+      if(serial&&ids.has(serial.row.id)){
+        if(runner.taskReviewOrigin===serial.original){runner.taskReviewOrigin=null;serial.original?.stopWatching?.();}
+        serial=null;
+      }
     }
   };
 }
