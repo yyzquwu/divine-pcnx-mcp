@@ -202,6 +202,8 @@ test('unqualified patient headings are checked throughout each printout page',()
   'Continuation.\nBRAVO EXAMPLE (000999) - Progress Note\nContinuation.',
   'Continuation.\nBRAVO EXAMPLE (000999) (Episode 2)\nContinuation.',
   'Continuation.\nBRAVO EXAMPLE 999\nContinuation.',
+  'Continuation.\nRiver (17)\nContinuation.',
+  'Continuation.\nGoal (009)\nContinuation.',
   'Continuation.\nBRAVO EXAMPLE ID#: 000999\nContinuation.',
   'Continuation.\nBRAVO EXAMPLE MRN [000999]\nContinuation.',
   'BRAVO EXAMPLE (000999) Page 2 of 3\nContinuation.',

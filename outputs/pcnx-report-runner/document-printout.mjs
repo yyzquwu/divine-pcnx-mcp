@@ -84,7 +84,7 @@ const pageChrome=/^(?:PROGRESS NOTE PRINTOUT|PATIENT MEDICATIONS PRINTOUT)(?:\s+
 const pageNumberToken=String.raw`Page\s+\d+(?:\s*(?:of|\/)\s*\d+)?`;
 const pageNumber=new RegExp(`^${pageNumberToken}$`,'i');
 const printedAt=new RegExp(String.raw`^Printed:\s*${date}(?:\s+${time})?$`,'iu');
-const countLabel=/^(?:Problem|Group Session|Episode|Goal|Objective|Intervention|Phase|Total (?:Minutes|Hours)|(?:Urine|Blood|Saliva|Hair) (?:Drug|Toxicology) Screen)$/i;
+const countLabel=/^(?:Problem|Group Session|Episode|Goal|Objective|Intervention|Phase|Naltrexone|Total (?:Minutes|Hours)|(?:Urine|Blood|Saliva|Hair) (?:Drug|Toxicology) Screen)$/i;
 const countedNarrative=/^(?:Client|Patient) (?:Attended|Completed|Discussed|Reported|Participated in) \p{L}/iu;
 const staffCredential=/(?:[ ,]+(?:LMFT|LCSW|LPCC|LPC|RN|LVN|LPN|PsyD|Ph\.?D\.?|M\.D\.|CADC(?:-[IV]+)?|RADT))+$/;
 const staffTitle=/^Dr\.\s+/i;
@@ -126,9 +126,8 @@ function patientHeading(line){
  const person=name.replace(nameParticle,' ');
  const staff=person.replace(staffTitle,'').replace(staffCredential,''),words=person.split(/[ ,]+/);
  if(!labelled&&!subjectField&&staff!==person&&staff.includes(' ')&&displayName.test(staff))return null;
- // An unqualified small count beside a single word or a recognised form
- // label is weak identity evidence. Explicit or chart-shaped IDs still count.
- if(!labelled&&!subjectField&&id.length<=3&&(words.length===1||countLabel.test(name)||countedNarrative.test(name)))return null;
+ // Recognised clinical counts can look like a single-name patient heading.
+ if(!labelled&&!subjectField&&/^[1-9]\d{0,2}$/.test(id)&&(countLabel.test(name)||countedNarrative.test(name)))return null;
  if(!native&&!labelled&&!context&&(!name.includes(',')&&(id.length<3||words.length<2)))return null;
  return displayName.test(person)||(labelled||context||id.length>=4)&&words.length<=5?heading:null;
 }
