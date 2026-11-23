@@ -10,7 +10,7 @@ import { csvUnavailable, maxCsvBytes } from './catalog-validation.mjs';
 import { histId, histPid, entries, quality } from './history.mjs';
 import {chartRequestId} from './document-preflight.mjs';
 import {derivedValue, fallbackSql} from './derived-columns.mjs';
-import {jobAttempt,catalogCaptureProof,catalogProofFor,catalogEvidenceCode,catalogEvidenceMessage,catalogMetadataMatches,catalogResultScope,readCatalogMetadata} from './catalog-evidence.mjs';
+import {jobAttempt,catalogCaptureProof,catalogProofFor,catalogEvidenceCode,catalogEvidenceMessage,catalogMetadataMatches,catalogResultScope,readCatalogMetadata,archivedPatientScopeProved,patientScopeProved,patientScopeReviewCode,patientScopeReviewMessage} from './catalog-evidence.mjs';
 
 export const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
 export const key = f => JSON.stringify(Object.fromEntries(Object.keys(f).sort().map(k=>[k,k==='programs'?[...f[k]].sort():f[k]])));
@@ -187,23 +187,39 @@ export class Store {
     return j;
   }
   batch(id) { const r = this.stmt('SELECT d FROM batches WHERE id=?').get(id); return r ? JSON.parse(r.d) : null; }
+  snapshotEligible(b, job) {
+    return !hasCatalogPatientScope(b.report) || archivedPatientScopeProved(job===undefined?this.job(b.id):job,b);
+  }
+  savedPatientScopeStatus(job,batch) {
+    if(job?.state!=='complete'||!hasCatalogPatientScope(job.filters?.report))return undefined;
+    if(batch===undefined&&job.filters.format==='csv')batch=this.batch(job.id);
+    const verified=job.filters.format==='csv'?batch&&archivedPatientScopeProved(job,batch):patientScopeProved(job.result?.patient_scope);
+    return verified?'verified_all_patients':'unresolved';
+  }
   pending(f) { const r=this.stmt("SELECT d FROM jobs WHERE k=? AND state IN ('queued','running','waiting_sign_in') ORDER BY rowid LIMIT 1").get(key(f)); return r ? JSON.parse(r.d) : undefined; }
   cached(f, mins) {
-    const k=key(f),r=this.stmt('SELECT d FROM batches WHERE k=? AND at>=? ORDER BY rowid DESC LIMIT 1').get(k,new Date(Date.now()-mins*60000).toISOString());
-    if(!r)return null;
-    const b=JSON.parse(r.d),last=this.stmt('SELECT id,state FROM jobs WHERE k=? ORDER BY rowid DESC LIMIT 1').get(k);
-    if(!Number.isFinite(Date.parse(b.generated_at))||Date.parse(b.generated_at)>Date.now()+60000||reportById(b.report)?.history&&!b.quality||last&&last.id!==b.id&&['failed','waiting_sign_in'].includes(last.state))return null;
-    return this.job(b.id);
+    const k=key(f),cutoff=new Date(Date.now()-mins*60000).toISOString();
+    for(const r of this.stmt('SELECT d FROM batches WHERE k=? AND at>=? ORDER BY rowid DESC').iterate(k,cutoff)){
+      const b=JSON.parse(r.d),job=this.job(b.id);
+      if(!this.snapshotEligible(b,job))continue;
+      const last=this.stmt('SELECT id,state FROM jobs WHERE k=? ORDER BY rowid DESC LIMIT 1').get(k);
+      if(!Number.isFinite(Date.parse(b.generated_at))||Date.parse(b.generated_at)>Date.now()+60000||reportById(b.report)?.history&&!b.quality||last&&last.id!==b.id&&['failed','waiting_sign_in'].includes(last.state))return null;
+      return job;
+    }
+    return null;
   }
   snapshots() { return this.stmt('SELECT d FROM batches ORDER BY rowid DESC LIMIT 100').all().map(r => this.fresh(JSON.parse(r.d))); }
   latest(report, history=false) {
-    for (const r of this.stmt("SELECT d FROM batches WHERE report=? AND json_extract(d,'$.filters.programs')='[\"ALL\"]' ORDER BY rowid DESC").iterate(report)) { const b=JSON.parse(r.d); if (!history || b.quality) return b; }
+    for (const r of this.stmt("SELECT d FROM batches WHERE report=? AND json_extract(d,'$.filters.programs')='[\"ALL\"]' ORDER BY rowid DESC").iterate(report)) { const b=JSON.parse(r.d); if ((!history || b.quality) && this.snapshotEligible(b)) return b; }
   }
   fresh(b) {
     const f=b.filters,r=this.stmt(`SELECT d FROM jobs WHERE ${scopeWhere} ORDER BY rowid DESC LIMIT 1`).get(f.report,JSON.stringify([...f.programs].sort()),f.date_basis||'');
     const attempt = r && JSON.parse(r.d);
     const failed = attempt && ['failed','waiting_sign_in'].includes(attempt.state) && attempt.id !== b.id;
-    return { ...b, age_minutes: Math.round((Date.now() - Date.parse(b.generated_at)) / 60000), stale: Date.now() - Date.parse(b.generated_at) > 86400000 || !!failed, last_refresh: attempt ? { id: attempt.id, state: attempt.state, code: attempt.code, message: attempt.message } : null };
+    let patientScope;
+    if(hasCatalogPatientScope(b.report))patientScope=this.snapshotEligible(b)?{patient_scope_status:'verified_all_patients'}:
+      {patient_scope_status:'unresolved',patient_scope:undefined,source_file:undefined};
+    return { ...b, ...patientScope, age_minutes: Math.round((Date.now() - Date.parse(b.generated_at)) / 60000), stale: Date.now() - Date.parse(b.generated_at) > 86400000 || !!failed, last_refresh: attempt ? { id: attempt.id, state: attempt.state, code: attempt.code, message: attempt.message } : null };
   }
   async ingest(j, dir, evidence) {
     const f = path.join(dir, j.result.name);
@@ -260,6 +276,7 @@ export class Store {
         data.forEach((r,i)=>entries(spec.id,r,i).forEach(e=>put.run(j.id,i,e.slot,e.patid,e.site,e.status,JSON.stringify(e))));
       }
       j.result.snapshot_id = b.id;
+      if(b.patient_scope)j.result.sha256=sha256;
       j.state = 'complete'; j.finished_at = now(); j.message = `Downloaded and validated ${b.records} records.`;
       this.save(j);
       this.db.exec('COMMIT');
@@ -326,6 +343,7 @@ export class Store {
     // Default is the latest ALL-sites snapshot, never a later site-only sample.
     const revision=this.dataStamp(),b = v.snapshot_id ? this.batch(v.snapshot_id) : this.latest(report);
     if (!b || b.report !== report) err('NO_SNAPSHOT', 'No matching validated snapshot. Refresh ALL sites or specify a snapshot_id.', 404);
+    if (v.snapshot_id && !this.snapshotEligible(b)) err(patientScopeReviewCode, patientScopeReviewMessage, 409);
     const w = ['batch=?'], args = [b.id];
     const siteSql = fallbackSql(report,'site'), statusSql = fallbackSql(report,'status'); // L: derived-columns.mjs read-time fallback for captures stored with an empty column
     for (const [k,c] of [['patid','patid'],['site',siteSql],['status',statusSql],['level_of_care','loc']]) if (v[k]) { w.push(`${c}=? COLLATE NOCASE`); args.push(v[k].trim()); }

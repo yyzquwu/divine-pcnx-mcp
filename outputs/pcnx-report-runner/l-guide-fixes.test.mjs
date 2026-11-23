@@ -11,6 +11,7 @@ import {chromium} from 'playwright';
 import {Runner,validate,origin,provider,programs} from './report.mjs';
 import {reportById} from './catalog.mjs';
 import {Store,key} from './store.mjs';
+import {verifiedPatientScopeFixture} from './patient-scope.fixture.mjs';
 import {Queue} from './queue.mjs';
 import {authorizationScope} from './authorization-scope.mjs';
 import {savedChanges,volatileColumns} from './saved-changes.mjs';
@@ -24,10 +25,11 @@ const at='2026-11-12T16:00:00.000Z';
 let n=0;
 function put(store,report,filters,columns,rows,{id=`L-${report}-${++n}`,generated_at=at,patid=r=>r[columns[0]]}={}){
   const f={report,format:'csv',...filters},b={id,report,filters:f,generated_at,imported_at:generated_at,records:rows.length,columns,sha256:String(n).padStart(64,'0'),empty:!rows.length};
+  const result={snapshot_id:id,...verifiedPatientScopeFixture(b)};
   store.db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)').run(id,report,key(f),generated_at,JSON.stringify(b));
   const ins=store.db.prepare('INSERT INTO rows VALUES (?,?,?,?,?,?,?,?)');
   rows.forEach((r,i)=>ins.run(id,i,String(patid(r)),String(r.Program??''),String(r.__status??''),String(r.__loc??''),r.__end??null,JSON.stringify(Object.fromEntries(columns.map(c=>[c,r[c]??''])))));
-  store.save({id,state:'complete',filters:f,result:{snapshot_id:id}});
+  store.save({id,state:'complete',filters:f,result});
   return b;
 }
 

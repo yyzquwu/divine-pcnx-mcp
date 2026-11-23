@@ -4,6 +4,7 @@ import {createInterface} from 'node:readline';
 import path from 'node:path';
 import {isFullyQualified} from './paths.mjs';
 import {ARCHIVE_DEFERRED_REPORTS,deferUnsupported,releaseSupported} from './archive-scope.mjs';
+import {patientScopeReviewCode} from './catalog-evidence.mjs';
 
 // An outbox entry commits with the validated capture. A receipt only follows a
 // PostgreSQL acknowledgement; a lost acknowledgement is safe to replay.
@@ -23,11 +24,21 @@ export class ArchiveBridge {
     const counts=Object.fromEntries(this.store.stmt('SELECT state,COUNT(*) n FROM archive_outbox GROUP BY state').all().map(r=>[r.state,r.n]));
     return {enabled:true,worker:this.ready?'ready':this.child?'starting':'idle',counts,...(this.error?{error:this.error}:{}),...(this.current?{current_snapshot:this.current}: {})};
   }
+  nextEligibleCapture() {
+    const next=this.store.stmt("SELECT snapshot_id,next_at FROM archive_outbox WHERE state IN ('pending','retry') ORDER BY next_at,rowid LIMIT 1");
+    let row;
+    while((row=next.get())){
+      const batch=this.store.batch(row.snapshot_id);
+      if(!batch||this.store.snapshotEligible(batch))return row;
+      this.store.stmt("UPDATE archive_outbox SET state='held',next_at=0,receipt=? WHERE snapshot_id=?").run(
+        JSON.stringify({state:'held',error:patientScopeReviewCode}),row.snapshot_id);
+    }
+  }
   wake() {
     if(this.closed||this.current)return;
     clearTimeout(this.timer);
     deferUnsupported(this.store,this.deferred); // 0.18.45: never send a capture internal-db would hold as an unknown report.
-    const r=this.store.stmt("SELECT snapshot_id,next_at FROM archive_outbox WHERE state IN ('pending','retry') ORDER BY next_at,rowid LIMIT 1").get();
+    const r=this.nextEligibleCapture();
     if(!r)return;
     if(r.next_at>Date.now()) {this.timer=setTimeout(()=>this.wake(),r.next_at-Date.now());this.timer.unref();return;}
     if(!this.child){this.start();return;}

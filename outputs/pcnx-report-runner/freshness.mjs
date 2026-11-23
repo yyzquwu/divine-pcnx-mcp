@@ -103,9 +103,9 @@ export function savedSnapshot(store,filters,maxAge,{now=Date.now()}={}) {
 
 // Latest completed ALL-programs capture per catalog report (indexed batches lookup; no rows are read).
 export function freshnessGlance(store,now=Date.now()) {
-  const today=pacificDay(now),st=store.stmt("SELECT d FROM batches WHERE report=? AND json_extract(d,'$.filters.programs')='[\"ALL\"]' ORDER BY rowid DESC LIMIT 1");
+  const today=pacificDay(now);
   return {checked_at:new Date(now).toISOString(),pacific_day:today,reports:reports.map(r=>{
-    const row=st.get(r.id),b=row?JSON.parse(row.d):null,ms=Date.parse(b?.generated_at),p=policyFor(r.id);
+    const b=store.latest(r.id),ms=Date.parse(b?.generated_at),p=policyFor(r.id);
     return {report:r.id,policy:{minutes:p.minutes,same_day:p.same_day},latest_capture_at:b?.generated_at??null,
       age_minutes:Number.isFinite(ms)?Math.round(Math.max(0,ageOf(ms,now))):null,captured_today:Number.isFinite(ms)?pacificDay(ms)===today:false,
       within_policy:Number.isFinite(ms)?policyAllows(p,ms,now):false,snapshot_id:b?.id??null,

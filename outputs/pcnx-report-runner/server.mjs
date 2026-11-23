@@ -415,8 +415,11 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
           await inspectCatalogFile(file,job.filters,undefined,catalogResultScope(job.result),{
             signal:ctl.signal,
             send:async checked=>{
-              if(!await completedCatalogMatches(file,job,store.batch(job.id),checked.sha256,checked.patientSelector))
+              const batch=store.batch(job.id);
+              if(!await completedCatalogMatches(file,job,batch,checked.sha256,checked.patientSelector))
                 throw new ReportError('SOURCE_CHANGED','The saved attachment no longer matches this job.',409);
+              if(store.savedPatientScopeStatus(job,batch)==='unresolved')
+                res.setHeader('X-PCNX-Patient-Scope-Review','required');
               return send(checked);
             }
           });
@@ -888,13 +891,18 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
           if(!match[2]&&(Object.hasOwn(args,'limit')||Object.hasOwn(args,'offset')))throw new ReportError('INVALID_REQUEST','Row paging requires the data endpoint.');
           if(match[2]&&job.filters.format!=='csv')throw new ReportError('UNSUPPORTED_RESULT','This endpoint reads validated CSV report rows.',400);
           await waitJob(job.id,options.wait_ms);if(res.destroyed)return;
-          if(match[2])sendData(jobData(store,job.id,options));else send(200,withCallers(store,store.job(job.id)));return;
+          if(match[2])sendData(jobData(store,job.id,options));
+          else {
+            const current=store.job(job.id),patient_scope_status=store.savedPatientScopeStatus(current);
+            send(200,{...withCallers(store,current),patient_scope_status});
+          }
+          return;
         }
         if (job.filters.format === 'json') throw new ReportError('NOT_DOWNLOAD','Read this result through the job endpoint.',400);
         if (job.state !== 'complete') throw new ReportError('NOT_READY', 'The export has not completed.', 409);
         if (match[2] === '/export') {
           const b = store.batch(job.id), source = b ? store.fresh(b) : undefined;
-          send(200, { id: job.id, state: job.state, filename: job.result.name, ...(Array.isArray(job.result.files) ? { files: job.result.files } : {}), file: source?.source_file, result: job.result, filters: job.filters, source, download_url: job.download_url }); return;
+          send(200, { id: job.id, state: job.state, filename: job.result.name, ...(Array.isArray(job.result.files) ? { files: job.result.files } : {}), file: source?.source_file, result: job.result, filters: job.filters, source, download_url: job.download_url, patient_scope_status:source?.patient_scope_status??store.savedPatientScopeStatus(job,b) }); return;
         }
         const names = [...u.searchParams.keys()];
         if (names.some(k => k !== 'name') || u.searchParams.getAll('name').length > 1) throw new ReportError('INVALID_REQUEST', 'Use at most one name query parameter.');

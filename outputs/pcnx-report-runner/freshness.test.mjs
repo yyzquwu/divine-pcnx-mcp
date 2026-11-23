@@ -7,6 +7,7 @@ import path from 'node:path';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {InMemoryTransport} from '@modelcontextprotocol/sdk/inMemory.js';
 import {Store,key} from './store.mjs';
+import {verifiedPatientScopeFixture} from './patient-scope.fixture.mjs';
 import {Queue} from './queue.mjs';
 import {validate,provider,programs} from './report.mjs';
 import {createServer} from './server.mjs';
@@ -24,8 +25,9 @@ const f=(r=census)=>validate({...r,format:'csv'});
 const ago=m=>new Date(Date.now()-m*60000).toISOString();
 function saved(s,id,r=census,{mins=5,generated_at=ago(mins),extra={}}={}) {
   const filters=f(r),b={id,report:r.report,filters,generated_at,imported_at:generated_at,coverage_start:r.start_date,coverage_end:r.end_date,date_basis:'x',programs:filters.programs,sha256:'b'.repeat(64),source_file:`${id}.csv`,records:1,unique_clients:1,empty:false,...extra};
+  const result={snapshot_id:id,...verifiedPatientScopeFixture(b)};
   s.stmt('INSERT INTO batches VALUES (?,?,?,?,?)').run(id,r.report,key(filters),generated_at,JSON.stringify(b));
-  s.save({id,filters,state:'complete',created_at:generated_at,started_at:generated_at,finished_at:generated_at,result:{snapshot_id:id}});return b;
+  s.save({id,filters,state:'complete',created_at:generated_at,started_at:generated_at,finished_at:generated_at,result});return b;
 }
 const withStore=fn=>async()=>{const s=new Store(':memory:');ensureUsage(s);try{await fn(s);}finally{s.close();}};
 // integ 0.18.45: tests whose fixtures are minutes or hours old run at Pacific midday, so a same-Pacific-day rule never depends on the

@@ -2,6 +2,7 @@ import {createHash} from 'node:crypto';
 import {patientReports,savedDate} from './patient-data.mjs';
 import {key} from './store.mjs';
 import {ReportError} from './report.mjs';
+import {patientScopeReviewCode,patientScopeReviewMessage} from './catalog-evidence.mjs';
 
 const obj=v=>v&&typeof v==='object'&&!Array.isArray(v),fail=(m,c='INVALID_QUERY')=>{throw new ReportError(c,m);};
 const note='Snapshot differences describe saved report rows, not admissions, discharges, housing exits, current enrollment or an instruction to update monday.com. Changed rows are unpaired content differences; no clinical record ID is invented.';
@@ -19,6 +20,7 @@ export function snapshotChanges(store,v,window=null) {
   if(patids!==undefined&&(!Array.isArray(patids)||!patids.length||patids.length>50||patids.some(id=>typeof id!=='string'||!/^\d{1,64}$/.test(id))||new Set(patids).size!==patids.length))fail('patids must contain 1–50 distinct exact numeric-string IDs.');
   const revision=store.dataStamp(),a=store.batch(v.before_snapshot_id),b=store.batch(v.after_snapshot_id),report=patientReports[v.domain];
   for(const s of [a,b]){if(!s||s.report!==report)fail('Both snapshots must exist and belong to the selected domain.','NO_SNAPSHOT');if(!Array.isArray(s.columns)||s.columns.some(c=>typeof c!=='string')||new Set(s.columns).size!==s.columns.length||!obj(s.filters)||!Array.isArray(s.filters.programs)||!s.filters.programs.length||!Number.isSafeInteger(s.records)||s.records<0)fail('Saved source metadata is incomplete.','SOURCE_UNVALIDATED');if(['medications','diagnoses'].includes(v.domain)&&!obj(s.quality))fail('History snapshots must have validated import quality.','SOURCE_UNVALIDATED');}
+  if(!store.snapshotEligible(a)||!store.snapshotEligible(b))throw new ReportError(patientScopeReviewCode,patientScopeReviewMessage,409);
   if(fields?.some(f=>!a.columns.includes(f)||!b.columns.includes(f)))fail('Every selected field must exist in both snapshots.','UNAVAILABLE_FIELD');
   const sameScope=key(a.filters)===key(b.filters),sameSchema=JSON.stringify([...a.columns].sort())===JSON.stringify([...b.columns].sort());
   if(!v.allow_scope_difference&&(!sameScope||!sameSchema))fail('Snapshot scope or schema differs. Review both sources, then explicitly allow_scope_difference or choose matching snapshots.','COMPARISON_SCOPE_MISMATCH');

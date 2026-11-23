@@ -1,5 +1,6 @@
 import {savedDate} from './patient-data.mjs';
 import {ReportError} from './report.mjs';
+import {patientScopeReviewCode,patientScopeReviewMessage} from './catalog-evidence.mjs';
 
 // pcnx_match: bulk identity matching against saved snapshots only. Per input row: exact ID, an ID that differs only
 // by leading zeros, a unique name + date-of-birth match, ambiguous, or not found in saved data (unknown, not absent).
@@ -30,13 +31,15 @@ function selectSources(store,ids) {
   const out={};
   for(const report of idReports){
     let b=null;
-    if(ids?.[report]){b=store.batch(ids[report]);if(!b||b.report!==report)fail(`snapshot_ids.${report} is not a saved ${report} snapshot.`,'NO_SNAPSHOT');}
-    else{
+    if(ids?.[report]){
+      b=store.batch(ids[report]);
+      if(!b||b.report!==report)fail(`snapshot_ids.${report} is not a saved ${report} snapshot.`,'NO_SNAPSHOT');
+      if(!store.snapshotEligible(b))throw new ReportError(patientScopeReviewCode,patientScopeReviewMessage,409);
+    } else if(report==='census'){
       const list=[];for(const r of store.stmt("SELECT d FROM batches WHERE report=? AND json_extract(d,'$.filters.programs')='[\"ALL\"]' ORDER BY rowid DESC LIMIT 40").iterate(report)){try{list.push(JSON.parse(r.d));}catch{}}
       // Census windows vary; take the widest (earliest start) ALL-sites census captured within 72 hours of the newest.
-      if(report==='census'&&list.length){const t=Date.parse(list[0].generated_at);b=list.filter(x=>Date.parse(x.generated_at)>=t-72*36e5).reduce((a,x)=>(x.filters.start_date??'9')<(a.filters.start_date??'9')?x:a);}
-      else b=list[0]??null;
-    }
+      if(list.length){const t=Date.parse(list[0].generated_at);b=list.filter(x=>Date.parse(x.generated_at)>=t-72*36e5).reduce((a,x)=>(x.filters.start_date??'9')<(a.filters.start_date??'9')?x:a);}
+    } else b=store.latest(report);
     out[report]=b;
   }
   return out;

@@ -46,7 +46,7 @@ export function fairWindow(domain,before,after) {
 
 function pick(store,domain,report,v) {
   const all=[];
-  for(const r of store.stmt('SELECT d FROM batches WHERE report=? ORDER BY rowid DESC').iterate(report)){try{const b=JSON.parse(r.d);if(obj(b?.filters)&&Array.isArray(b.filters.programs))all.push(b);}catch{}}
+  for(const r of store.stmt('SELECT d FROM batches WHERE report=? ORDER BY rowid DESC').iterate(report)){try{const b=JSON.parse(r.d);if(obj(b?.filters)&&Array.isArray(b.filters.programs)&&store.snapshotEligible(b))all.push(b);}catch{}}
   const allSites=all.filter(b=>b.filters.programs.length===1&&b.filters.programs[0]==='ALL'&&pacificDay(b.generated_at)&&(v.start_date===undefined||b.filters.start_date===v.start_date));
   if(!allSites.length)return {state:'missing',error:{code:'NO_SNAPSHOT',message:'No saved ALL-sites snapshot of this report'+(v.start_date?' with that start_date':'')+'. Missing saved data is unknown, not "no changes".'}};
   const skipped=[];let fallback=null;

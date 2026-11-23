@@ -11,6 +11,8 @@ import { hasCatalogPatientScope } from './catalog.mjs';
 export const jobAttempt = j => j ? JSON.stringify([j.attempts??null,j.last_started_at??null,j.surface_requeues??0]) : '';
 export const catalogEvidenceCode = 'CATALOG_EVIDENCE_REVIEW_REQUIRED';
 export const catalogEvidenceMessage = 'Saved catalog evidence requires review. The original files are retained and this request will not run again.';
+export const patientScopeReviewCode = 'PATIENT_SCOPE_REVIEW_REQUIRED';
+export const patientScopeReviewMessage = 'This snapshot has no verified all-patient selection. Refresh the report for validated rows.';
 export const catalogCaptureProof = 'owned-report-export-v2';
 const previousCaptureProof = 'owned-report-export-v1';
 export const countyCaptureProof = 'owned-report-export-v3-county-selector';
@@ -20,6 +22,14 @@ export const catalogProofFor = report => report === 'discharge-reason' ? dischar
 export const patientScopeProved = scope => ['all','omitted'].includes(scope?.viewer) &&
   ['all','omitted'].includes(scope.attachment) && (scope.viewer === 'all' || scope.attachment === 'all') &&
   Object.keys(scope).length === 2;
+// Both records were committed together after import verified the capture receipt and file.
+export function archivedPatientScopeProved(job,batch){
+  const result=job?.result;
+  return job?.state==='complete'&&job.id===batch.id&&result?.snapshot_id===batch.id&&
+    job.filters?.report===batch.report&&isDeepStrictEqual(job.filters,batch.filters)&&
+    /^[a-f0-9]{64}$/.test(batch.sha256)&&result.sha256===batch.sha256&&
+    patientScopeProved(batch.patient_scope)&&isDeepStrictEqual(result.patient_scope,batch.patient_scope);
+}
 export const catalogRejected = code => ['INVALID_DOWNLOAD','REPORT_MISMATCH','IMPORT_INVALID'].includes(code);
 export const catalogResultScope = result => ({
   programs: Array.isArray(result.programs) ? result.programs : undefined,

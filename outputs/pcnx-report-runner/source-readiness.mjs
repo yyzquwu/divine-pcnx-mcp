@@ -27,10 +27,12 @@ export function sourceReadiness(store, v) {
     const k = key(f), spec = reportById(f.report), reasons = [];
     const raw = store.stmt('SELECT d FROM jobs WHERE k=? ORDER BY rowid DESC LIMIT 1').get(k);
     const last = raw ? JSON.parse(raw.d) : null, pending = store.pending(f);
-    let b, unvalidated_snapshot_id = null;
+    let b, unvalidated_snapshot_id = null, unvalidated_reason = null;
     for (const row of store.stmt('SELECT d FROM batches WHERE k=? ORDER BY at DESC,rowid DESC').iterate(k)) {
       const candidate = JSON.parse(row.d);
-      if (spec.history && !obj(candidate.quality)) { unvalidated_snapshot_id ||= candidate.id; continue; }
+      const reason = !store.snapshotEligible(candidate) ? 'patient_scope_unresolved' :
+        spec.history && !obj(candidate.quality) ? 'history_quality_unavailable' : null;
+      if (reason) { unvalidated_snapshot_id ||= candidate.id; unvalidated_reason ||= reason; continue; }
       b = candidate; break;
     }
     const age = b ? (now-Date.parse(b.generated_at))/60000 : null;
@@ -39,7 +41,7 @@ export function sourceReadiness(store, v) {
     // 0.18.45: an older source still within this report's freshness policy is reusable unless max_age_minutes is 0.
     const policy=policyFor(f.report),by_policy=!!b&&max>0&&age>max&&policyAllows(policy,Date.parse(b.generated_at),now);
     const stale = !!b && (max===0 || invalid_time || age>max&&!by_policy || failed);
-    if (!b) reasons.push(unvalidated_snapshot_id?'history_quality_unavailable':'no_exact_snapshot');
+    if (!b) reasons.push(unvalidated_reason??'no_exact_snapshot');
     if (b && invalid_time) reasons.push('invalid_source_time');
     if (b && age>max) reasons.push(by_policy?'source_within_report_freshness_policy':'source_older_than_max_age');
     if (max===0) reasons.push('fresh_export_required');

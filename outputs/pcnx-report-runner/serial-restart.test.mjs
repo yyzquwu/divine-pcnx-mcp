@@ -2,7 +2,7 @@ import './test-routing-exemption.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { link, mkdtemp, mkdir, readFile, rm, stat, truncate, writeFile } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -11,8 +11,9 @@ import { headerChecks } from './report-header.mjs';
 import { createServer } from './server.mjs';
 import { origin, provider, programs, ReportError, Runner, HOME_BLOCKERS } from './report.mjs';
 import { originalViewerPages, watchReportViewer } from './report-viewer-proof.mjs';
-import { Store } from './store.mjs';
+import { key, Store } from './store.mjs';
 import { Queue } from './queue.mjs';
+import { ArchiveBridge } from './archive-bridge.mjs';
 import { reportById } from './catalog.mjs';
 import { catalogBrowser, fixture as browserFixture } from './catalog-browser.fixture.mjs';
 import { maxWorkbookBytes } from './ooxml.mjs';
@@ -1119,6 +1120,129 @@ test('Discharge Reason Excel recovery requires current patient scope and serves 
     assert.equal((await get(legacy.id)).status,409);
     assert.deepEqual(fake.state.runs,[]);
   }finally{await app.close();}
+});
+
+test('patient-scope archive eligibility stays consistent across restart and recovery', async t=>{
+  const f=await fixture(t),seed=f.open(),patientScope={viewer:'all',attachment:'omitted'};
+  const aidColumns=['Patid-Ep','271 Posted Date','Eligibility Period','Eligibilty Info'];
+  const dischargeColumns=['PATID','Patient Name','Program','Date of Discharge','Discharge Reason'];
+  const windows=[
+    {report:'county-aid-code',start_date:'2026-07-01',end_date:'2026-08-12',programs:['ALL'],format:'csv'},
+    {report:'discharge-reason',start_date:'2026-09-01',end_date:'2026-10-12',programs:['ALL'],format:'csv'}
+  ];
+  const csv=(columns,rows,header)=>Buffer.from([header,...[columns,...rows].map(row=>row.map(value=>`"${value}"`).join(','))].join('\r\n')+'\r\n');
+  const samples=[];
+  try{
+    for(const filters of windows){
+      const aid=filters.report==='county-aid-code',range=aid?'From: 7/1/2026 to 8/12/2026':'9/1/2026 to 10/12/2026';
+      const columns=aid?aidColumns:dischargeColumns,rows=aid?
+        [['00123-1','7/2/2026','07/01/2026 - 07/31/2026','Active Coverage'],
+          ['00123-2','7/3/2026','07/01/2026 - 07/31/2026','Active Coverage']]:
+        [['00123','Fictional Person','DIVI Synthetic','9/4/2026','Completed'],
+          ['00123','Fictional Person','DIVI Synthetic','9/7/2026','Completed']];
+      const bytes=selector=>csv(columns,rows,`${aid?'':'Discharge Reason Report\r\n'}"Parameters Selected: ${selector?selector+', ':''}${range}"`);
+      for(const [selector,downloadStatus] of [['PATID: 00123',502],['',200],['PATID: All',200]]){
+        const old=job(randomUUID(),filters),original=bytes(selector),file=fileFor(f,old),sha256=createHash('sha256').update(original).digest('hex');
+        await writeFile(file,original);
+        // Already committed by an older importer. An explicit attachment value
+        // cannot reconstruct the missing historical viewer evidence.
+        const b={id:old.id,report:filters.report,filters,columns,records:2,unique_clients:1,generated_at:at(),source_file:file,sha256};
+        seed.stmt('INSERT INTO batches VALUES (?,?,?,?,?)').run(b.id,b.report,key(filters),b.generated_at,JSON.stringify(b));
+        for(const [seq,row] of rows.entries()){
+          const detail=Object.fromEntries(columns.map((column,i)=>[column,row[i]]));
+          seed.stmt('INSERT INTO rows VALUES (?,?,?,?,?,?,?,?)').run(b.id,seq,'00123','',row[3],'',null,JSON.stringify(detail));
+        }
+        seed.save({...old,state:'complete',finished_at:at(),result:{name:path.basename(file),format:'csv',records:2,snapshot_id:b.id,sha256}});
+        samples.push({old,original,downloadStatus,aid});
+      }
+    }
+    let launches=0;
+    const archive=new ArchiveBridge(seed,{}, {launch:()=>{launches++;throw new Error('Unexpected synthetic archive launch');}});
+    try{
+      assert.equal(launches,0);
+      for(const {old} of samples){
+        const receipt=archive.receipt(old.id);
+        assert.equal(receipt.state,'held');
+        assert.equal(receipt.attempts,0);
+        assert.equal(receipt.result.error,'PATIENT_SCOPE_REVIEW_REQUIRED');
+      }
+    }finally{await archive.close();}
+  }finally{seed.close();}
+  for(const phase of ['first start','restart after recovery']){
+    if(phase==='restart after recovery'){
+      const s=f.open();
+      try{
+        for(const entry of samples.filter(sample=>sample.downloadStatus!==200)){
+          const {filters}=entry.old;
+          // Use the corresponding omitted original as current verified bytes.
+          const {original}=samples.find(sample=>sample.old.filters===filters&&sample.downloadStatus===200);
+          entry.current=job(randomUUID(),filters);
+          await publish(f,entry.current,original,{proof:catalogProofFor(filters.report),records:2,patientScope});
+          s.save(entry.current);
+        }
+      }finally{s.close();}
+    }
+    const fake=syntheticRunner(),{app,request}=await f.launch(fake.runner);
+    fake.runner.run=async (_filters,id)=>{
+      fake.state.runs.push(id);
+      throw new ReportError('SYNTHETIC_REFRESH','Synthetic test intercepted a new export.');
+    };
+    try{
+      await app.queue.catalogRecovery;
+      for(const {old,original,downloadStatus,aid,current} of samples){
+        const endpoint=`/api/jobs/${old.id}`,archived=await request(endpoint+'/data');
+        assert.equal(archived.status,409,phase);
+        assert.equal(archived.data.code,'PATIENT_SCOPE_REVIEW_REQUIRED');
+        assert.equal(archived.data.rows,undefined);
+        assert.equal((await request(endpoint)).data.patient_scope_status,'unresolved');
+        assert.equal((await request('/api/jobs/read',{ids:[old.id]})).data.jobs[0].patient_scope_status,'unresolved');
+        const metadata=await request(endpoint+'/export');
+        assert.equal(metadata.data.patient_scope_status,'unresolved');
+        assert.equal(metadata.data.file,undefined);
+        const response=await fetch(app.base+endpoint+'/download',{headers:{'X-PCNX-Token':app.token}});
+        assert.equal(response.status,downloadStatus,phase);
+        if(downloadStatus===200){
+          assert.equal(response.headers.get('X-PCNX-Patient-Scope-Review'),'required');
+          assert.deepEqual(Buffer.from(await response.arrayBuffer()),original);
+        }else{
+          assert.equal(response.headers.get('Content-Disposition'),null);
+          assert.equal((await response.json()).code,'REPORT_MISMATCH');
+        }
+        if(aid){
+          const pinned=await request('/api/data/eligibility',{snapshot_id:old.id});
+          assert.equal(pinned.status,409);
+          assert.equal(pinned.data.code,'PATIENT_SCOPE_REVIEW_REQUIRED');
+        }
+        if(downloadStatus===200)continue;
+        const {format,...requestFilters}=old.filters;
+        const {data:readiness}=await request('/api/data/readiness',{requests:[requestFilters]});
+        assert.equal(readiness.ready,!!current);
+        if(!current)assert.ok(readiness.requests[0].reasons.includes('patient_scope_unresolved'));
+        const fetched=await request('/api/data/fetch',old.filters);
+        const eligibility=aid?await request('/api/data/eligibility',{patid:'00123'}):null;
+        if(!current){
+          assert.equal(fetched.status,202);
+          assert.equal(fetched.data.read_mode,'bounded_refresh');
+          assert.equal(fetched.data.reused,false);
+          assert.ok(!samples.some(sample=>sample.old.id===fetched.data.id));
+          await app.queue.wait(fetched.data.id,{timeoutMs:5000});
+          if(eligibility)assert.equal(eligibility.data.code,'NO_SNAPSHOT');
+        }else{
+          assert.equal(fetched.status,200);
+          assert.equal(fetched.data.id,current.id);
+          assert.equal(fetched.data.read_mode,'saved_snapshot');
+          assert.deepEqual(fetched.data.snapshot.patient_scope,patientScope);
+          assert.equal(fetched.data.snapshot.patient_scope_status,'verified_all_patients');
+          assert.equal(fetched.data.records,2);
+          assert.equal(fetched.data.unique_clients,1);
+          assert.equal((await request(`/api/jobs/${current.id}/data`)).data.rows.length,2);
+          if(eligibility)assert.deepEqual(eligibility.data.rows.map(row=>row['Patid-Ep']),['00123-1','00123-2']);
+        }
+      }
+      assert.equal(fake.state.runs.length,phase==='first start'?2:0);
+      assert.equal(app.store.stmt('SELECT count(*) n FROM rows').get().n,phase==='first start'?12:16);
+    }finally{await app.close();}
+  }
 });
 
 test('Discharge Reason carries all-patient proof through capture, archive, recovery and downloads', {timeout:180000}, async t=>{
