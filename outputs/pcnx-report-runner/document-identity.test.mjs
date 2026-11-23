@@ -286,11 +286,14 @@ test('typed measurements, group numbers and timed activities stay distinct from 
   'Depression Score: 6','Fall Risk: 4','Recovery Capital: 32','Craving Score: 3','Fall Risk Score: 0',
   'Matrix Group #4','Seeking Safety #12','Step Study / 4','0930 Client arrived at group','0800 Vitals taken',
   '0900 Morning Group','[2026] Annual Review','Counselor ID: 44','Medication Chart 12','Divine Healthcare Services 8900',
+  '0800 Methadone Dosed','0800 Client signed in','Medication Given 0800','Next session Tuesday 0900','Accession ID: 123456',
+  'Case Manager Smith 2231','Updated March 2024','Abstinent Since 2019','Days Supply: 30','Relapse Prevention 101',
   'Bellflower CA 90706','Payer Member ID: 12345678']){
   assert.equal(check(row),true,row);
   assert.equal(check(body,row,'Location: Office'),true,row);
  }
  for(const row of ['Beta Other 999','Jane Example 12345','999 OTHER, BETA','BRAVO J EXAMPLE 999',
+  '214262 Beta Other','4512 Beta Other','0930 Beta Other','42 Beta Other','999 Beta Other','Accession PATID: 000999',
   'BRAVO EXAMPLE No. 999','EXAMPLE, BRAVO <000999>','BRAVO EXAMPLE (000999) Staff: Synthetic Staff',
   'BRAVO EXAMPLE (000999) Residential','Member ID: 12345678','Patient: Heart Rate 72','Patient: Respiratory Rate 16',
   'Respiratory Rate: 000999','Depression Score (6)','Craving Score #3',
@@ -303,7 +306,10 @@ test('continuation headings verify the chart tuple beside independent episode fi
   'The fictional note continued.'].join('\n')}],v,identity).identity_ok;
  for(const suffix of [' Episode Number: 2',' (Episode No. 2) Page 2 of 2',' Episode #2',' Episode ID: 2',' Episode Number: (2)',
   ' Episode Number: 2 DOB: 01/02/1988','\nEpisode Number: 2',' - Episode Number: 2',' — Episode Number: 2',
-  ' / Episode Number: 2',' | Episode Number: 2',', Episode Number: 2','/Episode Number: 2',': (Episode 2)']){
+  ' / Episode Number: 2',' | Episode Number: 2',', Episode Number: 2','/Episode Number: 2',': (Episode 2)',
+  ' Episode #: (2)',' Episode: All Episodes',' Episode: 2 - Outpatient',' Episode: 2 (Outpatient)',
+  ' Episode Number: 000002',' EP 2',' Episode 2 of 3',' Episode Status: Open',' Active Outpatient',
+  ' Episode Opened 01/05/2026',' Episode Admit Date: 01/05/2026',' Episode: 1 Admission: 01/05/2026']){
   assert.equal(check(patient+suffix),true,suffix);
   assert.equal(check('BRAVO EXAMPLE (000999)'+suffix),false,suffix);
   assert.equal(check('ALPHA EXAMPLE (000999)'+suffix),false,suffix);
@@ -311,7 +317,11 @@ test('continuation headings verify the chart tuple beside independent episode fi
  }
  for(const suffix of [' Episode Number: 2 or 3',' Episode: 2 or 3',' Episode Number: 2 BRAVO EXAMPLE (000999)',
   ' Section Reference: 7',' Episode Number: 2 Patient ID: 999',' — Episode Number:',' / Episode 2 or 3',
-  ' - Episode Number: 2 Patient ID: 999'])assert.equal(check(patient+suffix),false,suffix);
+  ' - Episode Number: 2 Patient ID: 999',' Episode: 2 (000999)',' Explanation UNKNOWN',
+  ' Episode: All Episodes Program: Synthetic Site / BRAVO EXAMPLE {000999}',
+  ' Episode: 2 Program: Synthetic Site / BRAVO EXAMPLE <000999>',
+  ' Episode: 2 Program: Synthetic Site Chart: 000999'])assert.equal(check(patient+suffix),false,suffix);
+ assert.equal(check('BRAVO EXAMPLE (000999) Explanation UNKNOWN'),false);
  assert.equal(check('ALPHA EXAMPLE 000123 Episode Number: 2'),true);
  assert.equal(check('BRAVO EXAMPLE 000999 Episode Number: 2'),false);
  assert.equal(check('Episode Number: 2','Program: BRAVO EXAMPLE (000999)',
