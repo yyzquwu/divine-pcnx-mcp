@@ -531,7 +531,7 @@ def decorations(raw, bounds, fonts):
    kind = 'vertical' if vertical else 'line' if line else 'border' if op == b'S' else 'fill'
    shaded_fill |= kind == 'fill' and fill < 1
    if dashed and op == b'S':
-    if kind != 'line' or dashed_marks: return False
+    if kind != 'line' or len(dashed_marks) >= 2: return False
     dashed_marks.add(i)  # The full stroke envelope covers every repeated dash.
    marks.append((i,kind,rect,width/2))
    path = []
@@ -543,6 +543,16 @@ def decorations(raw, bounds, fonts):
  boxes = [box for _,_,_,box in rows]
  body = tuple(f(b[i] for b in boxes) for i,f in enumerate((min,min,max,max)))
  multiple_rows = len({base for _,_,base,_ in rows}) > 1
+ footer = None
+ if len(dashed_marks) == 2:
+  top_rule, bottom_rule = sorted((m for m in marks if m[0] in dashed_marks),key=lambda m:-m[2][1])
+  x,y,r,_ = top_rule[2]
+  # A page-width title separator has exactly one text row above it and
+  # content below. Its companion footer spans the same horizontal bounds.
+  low = bottom_rule[2]
+  if (not multiple_rows or sum(box[1]>y for box in boxes)!=1 or not any(box[3]<y for box in boxes)
+      or (x,r,top_rule[3])!=(low[0],low[2],bottom_rule[3]) or not margin_rule('line',low,body,bounds)): return False
+  footer = bottom_rule[0]
  used, occupied = set(), []
  for seq, kind, rect, half in marks:
   x,y,r,t = rect
@@ -568,7 +578,7 @@ def decorations(raw, bounds, fonts):
    else:
     anchors = [order for order,_,_,box in rows if contains(rect, box)]
     solid = rect
-  if not anchors and not (seq not in dashed_marks and multiple_rows and margin_rule(kind,rect,body,bounds)): return False
+  if not anchors and seq != footer and not (seq not in dashed_marks and multiple_rows and margin_rule(kind,rect,body,bounds)): return False
   if any(touches(solid, prior) for group,prior in occupied if group == kind): return False
   anchor = min(anchors, key=lambda a: abs(a-seq)) if anchors else None
   if (kind, anchor) in used: return False
