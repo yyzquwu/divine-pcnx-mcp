@@ -8,6 +8,8 @@ While an earlier read runs, a newly waiting exclusive job allows ready reads to 
 
 Saved-data queries, verified cache hits and file validation can finish without opening a browser. Fresh parallel chart and catalog jobs use reviewable Chrome windows. An unexpected form, verification prompt or popup can require a person to inspect the original window. The main session can run headlessly where its configured sign-in and recovery flow allows it.
 
+A visible embedded page can contain a verification prompt or unfinished work that the surrounding Home page does not show. The connector preserves that surface for review. It also checks a document tab immediately before closing it, including forms that appeared after the read began.
+
 An ordinary MCP Connect request runs in the background. Use the control page’s Connect button for attended review. The Windows Connect script explicitly requests an interactive sign-in. Running the connector in a separate Windows desktop session would require provisioning that session for its vault identity and giving the operator access to its original windows. The synthetic benchmark uses a headless browser override for timing and records the mode that the service requested.
 
 If a restart or manual window closure loses an original worker page before verified teardown, the queue pauses and the control page identifies the outstanding review. Use **Open PCNX for review**, inspect the affected work and return all surviving original pages and the dedicated session to clean authenticated Home before acknowledgment. A completed result remains available. A checkpoint on an uncertain active attempt prevents automatic replay of that attempt, including a catalog read.

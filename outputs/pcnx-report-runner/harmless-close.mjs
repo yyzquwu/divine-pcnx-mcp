@@ -31,7 +31,7 @@ function probe({href,blockers}){
   const buttons=q('button,[role~="button"],summary,input[type="button"],input[type="submit"],input[type="reset"],input[type="image"]');
   // Review fixes 3/11: positive identification. Counts and booleans only; no value or text leaves the page.
   const label=e=>(e.getAttribute('aria-labelledby')?.trim().split(/\s+/).map(id=>e.getRootNode().getElementById(id)?.textContent||'').join(' ')||e.getAttribute('aria-label')||e.innerText||e.value||'').replace(/\s+/g,' ').trim();
-  const route=location.href===href,auth=q(blockers.auth+','+blockers.login).length>0||buttons.some(b=>label(b)==='Login with Enterprise Credentials');
+  const route=location.href===href,auth=q(blockers.auth+','+blockers.login+','+blockers.embedded).length>0||buttons.some(b=>label(b)==='Login with Enterprise Credentials');
   if(!route||auth)return {route,auth};
   const editable=all('input:not([type=hidden]):not([readonly]),textarea:not([readonly]),[contenteditable]:not([contenteditable="false"])').filter(e=>{
     if(e.getAttribute('aria-label')==='What can I help you find?')return false;
@@ -39,7 +39,7 @@ function probe({href,blockers}){
     if(['checkbox','radio'].includes(type))return e.checked;
     return e.isContentEditable&&e.tagName!=='INPUT'&&e.tagName!=='TEXTAREA'?!!e.textContent.trim():!!String(e.value??'').trim();
   }).length;
-  const controls=q(blockers.forms),forms=controls.filter(e=>e.matches('form')),submits=controls.filter(e=>!e.matches('form'));
+  const controls=q(blockers.forms),forms=controls.filter(e=>e.matches('form,[role="form"]')),submits=controls.filter(e=>!e.matches('form,[role="form"]'));
   return {
     route,auth,
     editable_values:editable,

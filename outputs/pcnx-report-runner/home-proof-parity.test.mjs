@@ -24,6 +24,8 @@ const prompts={
   ariaModal:'<div aria-modal="true">Synthetic review</div>',
   modal:'<div class="p-dialog" style="display:contents"><span>Synthetic review</span></div>',
   form:'<form><input aria-label="Pending synthetic field"></form>',
+  embeddedOtp:'<iframe title="Synthetic verification" srcdoc="<input autocomplete=one-time-code>"></iframe>',
+  opaqueFrame:'<iframe sandbox title="Synthetic verification" srcdoc="<form><input type=email></form>"></iframe>',
   enterprise:'<button id="app-login-niam-unlock-button">Unlock</button>'
 };
 

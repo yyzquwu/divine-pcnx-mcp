@@ -33,7 +33,9 @@ async function fixture(t,{visible=false,...options}={}){
   const app=await createServer({port:0,stateDir:dir,downloads:dir,runner:r,browserWorkers:4,alertWebhook:'',...options});
   t.after(async()=>{
     try{await app.close({forceWorkerReview:true});}
+    catch(e){if(e.code!=='SHUTDOWN_INCOMPLETE')throw e;t.diagnostic('Fixture teardown is retrying after a bounded browser-close timeout.');}
     finally{await workerBrowser?.close();await browser.close();if(app.server.listening)await app.close({forceWorkerReview:true});}
+    assert.equal(app.server.listening,false);
   });
   return {app,r,page,browser,dir,workerBrowser:()=>workerBrowser,launches:()=>launches};
 }
@@ -140,11 +142,43 @@ test('shutdown retry keeps prior in-flight billing teardown attached until it se
   const j=app.queue.submit(filters);await until(()=>entered);await assert.rejects(app.close(),e=>e.code==='SHUTDOWN_INCOMPLETE');body.resolve();await until(()=>!app.queue.busy);
   await assert.rejects(app.close(),e=>e.code==='SHUTDOWN_INCOMPLETE');assert.equal(settled,false);assert.equal(app.server.listening,true);assert.equal(app.store.job(j.id).code,'INTERRUPTED');billing.resolve();await app.close();assert.equal(settled,true);assert.equal(app.server.listening,false);
 });
-for(const kind of ['warning','popup','form'])test(`real document ${kind} appearing after startup is preserved during release`,async t=>{
+for(const kind of ['warning','popup','form','draft form','unverified frame'])test(`real document ${kind} appearing after startup is preserved during release`,async t=>{
   const f=await fixture(t);const bootstrap=f.r.bootstrapTaskSession;let calls=0,anchor,task;
-  f.r.bootstrapTaskSession=async(p,ready,options)=>{const result=await bootstrap(p,ready,options);if(++calls===1)anchor=p;if(calls===2){task=p;await p.setContent(home.replace('<input aria-label="What can I help you find?">',`<input aria-label="What can I help you find?" oninput="candidate.hidden=!this.value;if(this.value){${kind==='popup'?"window.open('/warning')":kind==='form'?"document.body.insertAdjacentHTML('beforeend','<button>Discard</button><button id=nxSubmitButton_unknown>Process</button>')":"document.body.insertAdjacentHTML('beforeend','<div role=dialog>Start Date missing</div>')"}}"><table id="candidate" hidden><tr><td>SYNTHETIC EXAMPLE (00123)</td></tr></table>`));}return result;};
+  f.r.bootstrapTaskSession=async(p,ready,options)=>{
+    const result=await bootstrap(p,ready,options);
+    if(++calls===1)anchor=p;
+    if(calls===2){
+      task=p;
+      await p.setContent(home+'<table id="candidate" hidden><tr><td>SYNTHETIC EXAMPLE (00123)</td></tr></table>');
+      await p.evaluate(kind=>document.querySelector('input').addEventListener('input',event=>{
+        document.querySelector('#candidate').hidden=!event.target.value;
+        if(!event.target.value)return;
+        const html={warning:'<div role="dialog">Start Date missing</div>',form:'<button>Discard</button><button id="nxSubmitButton_unknown">Process</button>',
+          'draft form':'<form><textarea>Unsaved synthetic note</textarea><button>Save draft</button></form>',
+          'unverified frame':'<iframe sandbox srcdoc="<input autocomplete=one-time-code>"></iframe>'};
+        if(kind==='popup')window.open('/warning');else document.body.insertAdjacentHTML('beforeend',html[kind]);
+      }),kind);
+    }
+    return result;
+  };
   const j=f.app.queue.submit(filters),done=await f.app.queue.wait(j.id);await until(()=>!f.app.queue.busy);
-  assert.equal(done.state,'failed');assert.equal(f.app.queue.pauseReason,null);assert.equal(f.app.workers.outs.size,1);assert.equal(f.app.workers.held.size,1);const held=[...f.app.workers.held.values()][0];assert.ok(held.page===anchor);assert.ok(anchor!==task);assert.equal(anchor.isClosed(),false);assert.ok(f.app.workers.heldSurface(f.app.workers.heldKey(j.id)).pages.includes(task));assert.equal(task.isClosed(),false);assert.equal(f.r.taskAuthInvalid,undefined);assert.equal(await f.app.workers.reviewResolved(),false);
+  assert.equal(done.state,'failed');assert.equal(f.app.queue.pauseReason,null);assert.equal(f.app.workers.outs.size,1);assert.equal(f.app.workers.held.size,1);const held=[...f.app.workers.held.values()][0];assert.ok(held.page===anchor);assert.ok(anchor!==task);assert.equal(anchor.isClosed(),false);assert.ok(f.app.workers.heldSurface(f.app.workers.heldKey(j.id)).pages.includes(task));assert.equal(task.isClosed(),false);if(kind==='draft form')assert.equal(await task.locator('textarea').inputValue(),'Unsaved synthetic note');assert.equal(f.r.taskAuthInvalid,undefined);assert.equal(await f.app.workers.reviewResolved(),false);
+});
+test('an owned printout submit cannot authorize closing a second form',async t=>{
+  const f=await fixture(t);let page;
+  f.app.queue.documents=async(v,id,u,w)=>{
+    const task=await w.acquireTaskPage();page=task.page;
+    await page.evaluate(()=>{
+      location.hash='/form/printout';
+      document.body.insertAdjacentHTML('beforeend','<form><button id="nxSubmitButton_OWNED_READ">Process</button></form><form><label>Draft<input value="Synthetic text"></label></form>');
+    });
+    await task.release({ownedSubmitId:'nxSubmitButton_OWNED_READ',ownedForm:'Progress Note Printout'});
+    return {};
+  };
+  const j=f.app.queue.submit(filters),done=await f.app.queue.wait(j.id,{timeoutMs:12000});await until(()=>!f.app.queue.busy);
+  assert.equal(done.state,'failed');assert.equal(f.app.workers.held.size,1);
+  assert.equal(await page.getByLabel('Draft').inputValue(),'Synthetic text');
+  assert.equal(f.app.store.workerHolds().length,1);
 });
 for(const kind of ['readonly-chart','owned-printout'])test(`${kind} task cleanup still succeeds without a review hold`,async t=>{
   const f=await fixture(t);

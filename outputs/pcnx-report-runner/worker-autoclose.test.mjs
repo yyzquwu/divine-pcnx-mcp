@@ -182,7 +182,9 @@ test('review fix 11: home_clean needs Logout and the Divine banner, not only the
   const app=await createServer({port:0,stateDir:dir,downloads:dir,runner:r,browserWorkers:4,alertWebhook:''});
   t.after(async()=>{
     try{await app.close({forceWorkerReview:true});}
+    catch(e){if(e.code!=='SHUTDOWN_INCOMPLETE')throw e;t.diagnostic('Fixture teardown is retrying after a bounded browser-close timeout.');}
     finally{await browser.close();if(app.server.listening)await app.close({forceWorkerReview:true});}
+    assert.equal(app.server.listening,false);
   });
   // A chart page with text a person typed is not harmless: the window goes out of the pool, the queue keeps running.
   app.queue.documents=async(v,id,u,w)=>{await taskChart('<textarea>typed</textarea>')(w);return {verified:true};};

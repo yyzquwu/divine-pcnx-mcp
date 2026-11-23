@@ -28,7 +28,9 @@ export const origin = 'https://lasapcpcnx.netsmartcloud.com';
 export const HOME_URL = `${origin}/#/home`;
 export const HOME_BLOCKERS = Object.freeze({
   dialogs:'[role="dialog"],[role="alertdialog"],[aria-modal="true"],dialog[open],.p-dialog,.p-dialog-mask,.p-confirm-dialog,.modal.show',
-  forms:'[id^="nxSubmitButton_"],form',
+  forms:'[id^="nxSubmitButton_"],form,[role="form"]',
+  embedded:'iframe,frame,object,embed',
+  editors:'textarea:not([readonly]):not([disabled]),[contenteditable]:not([contenteditable="false"])',
   auth:'input[type="password"],input[type="email"],input[autocomplete~="username" i],input[autocomplete~="one-time-code" i],input[autocomplete~="current-password" i],input[autocomplete~="new-password" i],#idp-discovery-username',
   login:'#app-login-niam-unlock-button,#app-login-niam-login-button'
 });
@@ -37,12 +39,37 @@ const visibleSelectors = s => s.split(',').map(sel=>sel==='dialog[open]'?sel:`${
 export const DIALOG_SELECTOR = visibleSelectors(HOME_BLOCKERS.dialogs);
 export const TASK_AUTH_INPUT_SELECTOR = visibleSelectors(HOME_BLOCKERS.auth);
 const HOME_FORM_SELECTOR = visibleSelectors(HOME_BLOCKERS.forms);
+const EMBEDDED_SELECTOR = visibleSelectors(HOME_BLOCKERS.embedded);
 const HOME_LOGIN_SELECTOR = visibleSelectors(HOME_BLOCKERS.login);
 export async function homeSurfaceBlocked(page,{allowLogin=false,allowDialogs=false}={}){
-  const controls=[HOME_FORM_SELECTOR,TASK_AUTH_INPUT_SELECTOR,...(allowDialogs?[]:[DIALOG_SELECTOR]),...(allowLogin?[]:[HOME_LOGIN_SELECTOR])];
+  const controls=[HOME_FORM_SELECTOR,EMBEDDED_SELECTOR,visibleSelectors(HOME_BLOCKERS.editors),TASK_AUTH_INPUT_SELECTOR,...(allowDialogs?[]:[DIALOG_SELECTOR]),...(allowLogin?[]:[HOME_LOGIN_SELECTOR])];
   return await page.locator(controls.join(',')).count()>0
     || await page.getByRole('button',{name:'Discard',exact:true}).isVisible()
     || !allowLogin&&await page.getByRole('button',{name:'Login with Enterprise Credentials',exact:true}).isVisible();
+}
+
+// One renderer turn immediately before a document tab is closed. The tab can still be on its
+// read-only chart route or on the specific printout form opened by this request.
+async function taskCloseClear(page,{href,ownedSubmitId,ownedForm,signedOut=false,checkCompletion=false}){
+  const printout=['Progress Note Printout','Patient Medications Printout'].includes(ownedForm)?ownedSubmitId:null;
+  const buttons='button:visible,[role="button"]:visible,input[type="button"]:visible,input[type="submit"]:visible';
+  const fields='textarea:not([readonly]):visible,[contenteditable]:not([contenteditable="false"]):visible';
+  return await page.locator([DIALOG_SELECTOR,TASK_AUTH_INPUT_SELECTOR,HOME_FORM_SELECTOR,EMBEDDED_SELECTOR,HOME_LOGIN_SELECTOR,buttons,fields].join(',')).evaluateAll((els,{href,printout,blockers,signedOut,checkCompletion})=>{
+    if(location.href!==href||els.some(e=>e.matches(blockers.auth+','+blockers.embedded)||!checkCompletion&&e.matches(blockers.dialogs)))return false;
+    const submits=els.filter(e=>e.id.startsWith('nxSubmitButton_'));
+    const own=!!printout&&submits.length===1&&submits[0].id===printout;
+    if(submits.length&&!own)return false;
+    const forms=els.filter(e=>e.matches('form,[role="form"]'));
+    if(forms.length&&(!own||forms.length!==1||!forms[0].contains(submits[0])&&submits[0].form!==forms[0]))return false;
+    return els.every(e=>{
+      if(e.matches('textarea,[contenteditable]')&&String(e.value??e.textContent??'').trim())return false;
+      const label=(e.getAttribute('aria-labelledby')?.trim().split(/\s+/).map(id=>e.getRootNode().getElementById(id)?.textContent??'').join(' ')
+        ||e.getAttribute('aria-label')||e.innerText||e.value||'').trim().replace(/\s+/g,' ');
+      if(!signedOut&&(e.matches(blockers.login)||label==='Login with Enterprise Credentials'))return false;
+      return own&&e===submits[0]||!e.matches('button,[role="button"],input[type="button"],input[type="submit"]')||
+        !/^(?:save|submit|sign|finali[sz]e)\b/i.test(label)&&(label!=='Discard'||own);
+    });
+  },{href,printout,blockers:HOME_BLOCKERS,signedOut,checkCompletion})===true;
 }
 export const provider = 'DIVINE HEALTHCARE SERVICES, INC.';
 export const programs = [
@@ -186,7 +213,7 @@ export async function homeDomVerified(page,mutationKey){
     };
     const buttons=all('button,[role~="button"],summary,input[type="button"],input[type="submit"],input[type="reset"],input[type="image"]').filter(visible);
     const clear=!all(Object.values(blockers).join(',')).some(e=>e.matches('dialog[open]')||visible(e))
-      &&!buttons.some(e=>['Discard','Login with Enterprise Credentials'].includes(name(e)));
+      &&!buttons.some(e=>['Discard','Login with Enterprise Credentials'].includes(name(e))||/^(?:save|submit|sign|finali[sz]e)\b/i.test(name(e)));
     return {home:location.href===href,logout:buttons.some(e=>!hiddenFromRole(e)&&name(e)==='Logout'),
       divine:/AVPM\s*\|\s*DIVI\s*\|/.test(document.body?.innerText||''),
       clear:clear&&(!mutationKey||window[mutationKey]?.unchanged()===true)};
@@ -323,7 +350,6 @@ export class Runner {
       return new Set(pages).size===pages.length&&expected.every(p=>pages.includes(p))&&pages.every(p=>expected.includes(p)||allowBlankPopup&&!p.isClosed()&&p.url()==='about:blank');
     };
     const owns=allowBlankPopup=>this.page===(page??anchor)&&inventory(allowBlankPopup);
-    const authFields=p=>p.locator(TASK_AUTH_INPUT_SELECTOR).count();
     const hold=({issue,message='The document task surface requires review in its original window.',allowBlankPopup=false}={})=>{
       preserved=true;
       if(worker){
@@ -341,8 +367,8 @@ export class Runner {
     };
     const formControls='[id^="nxSubmitButton_"]:visible';
     const discard=p=>p.getByRole('button',{name:'Discard',exact:true}).isVisible();
-    const anchorClear=async()=>anchor.url()===`${origin}/#/home`&&!await anchor.locator(`${DIALOG_SELECTOR},${TASK_AUTH_INPUT_SELECTOR},${formControls},form:visible`).count()&&!await discard(anchor);
-    const reviewError=async({finish=false,ownedSubmitId,requiredHome=false}={})=>{
+    const anchorClear=async()=>anchor.url()===HOME_URL&&!await homeSurfaceBlocked(anchor);
+    const reviewError=async({finish=false,ownedSubmitId,ownedForm,requiredHome=false}={})=>{
       if(worker&&!owns(!acquired))return hold();
       if(page.isClosed())return null;
       try{
@@ -354,10 +380,11 @@ export class Runner {
         if((startup?url!==`${origin}/#/home`:new URL(url).origin!==origin)||!await this.isAuthenticated(anchor)||!await anchorClear())return hold();
         const modal=await this.modalError(page);
         const submits=await page.locator(formControls).evaluateAll(es=>es.map(e=>e.id));
-        const ownedForm=finish&&ownedSubmitId&&submits.length===1&&submits[0]===ownedSubmitId;
+        const ownPrintout=finish&&['Progress Note Printout','Patient Medications Printout'].includes(ownedForm)&&ownedSubmitId&&submits.length===1&&submits[0]===ownedSubmitId;
         const authenticated=await this.isAuthenticated(page);
-        if(modal||await page.locator(`${DIALOG_SELECTOR},${TASK_AUTH_INPUT_SELECTOR}`).count())return hold({issue:modal?.code==='SIGN_IN_REQUIRED'?null:modal});
-        if(!ownedForm&&(submits.length||await discard(page)||startup&&await page.locator('form:visible').count()))return hold();
+        if(modal||await page.locator(`${DIALOG_SELECTOR},${TASK_AUTH_INPUT_SELECTOR},${EMBEDDED_SELECTOR}`).count())return hold({issue:modal?.code==='SIGN_IN_REQUIRED'?null:modal});
+        if(!ownPrintout&&(submits.length||await discard(page)))return hold();
+        if(!ownPrintout&&await page.locator('form:visible,[role="form"]:visible').count())return hold();
         signedOut=!authenticated&&await signedOutHome(page);
         const enterprise=page.getByRole('button',{name:'Login with Enterprise Credentials',exact:true});
         if((signedOut||authenticated&&!await enterprise.isVisible())&&owns(startup)&&page.url()===url){
@@ -372,10 +399,10 @@ export class Runner {
       released=true;
       try{
         if(worker&&acquired&&ownedSubmitId){
-          if(!owns()||await authFields(page)||!await anchorClear()||!owns())throw hold();
+          if(!owns()||!await anchorClear()||!await taskCloseClear(page,{href:page.url(),ownedSubmitId,ownedForm,checkCompletion:true})||!owns())throw hold();
           if(await returnOwnedPrintout(page,DIALOG_SELECTOR,origin,{form:ownedForm,submitId:ownedSubmitId})&&!await this.waitAuthenticated(page))throw hold();
         }
-        const options={finish:true,ownedSubmitId,requiredHome};
+        const options={finish:true,ownedSubmitId,ownedForm,requiredHome};
         const review=await reviewError(options);if(review)throw review;
         let candidate=null,authLost=false;
         if(this.ctx===context){
@@ -391,8 +418,9 @@ export class Runner {
           authLost||=!acquired||!await this.isAuthenticated(page);
         }
         if(worker){
+          const href=page.url();
           const final=await reviewError(options);if(final)throw final;
-          if(!owns())throw hold();
+          if(!owns()||new URL(href).origin!==origin||!await taskCloseClear(page,{href,ownedSubmitId,ownedForm,signedOut})||!owns()||page.url()!==href)throw hold();
           await page.close();
           if(this.ctx!==context||this.page!==page||anchor.isClosed()||context.pages().length!==1||context.pages()[0]!==anchor)throw hold();
           this.page=anchor;
