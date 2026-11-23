@@ -11,7 +11,7 @@ const shape=es=>es.map((e,index)=>{
 });
 const pixels=e=>{if(!e.complete||!e.naturalWidth||!e.naturalHeight||e.naturalWidth*e.naturalHeight>20000000)throw Error('Image unavailable');const c=e.ownerDocument.createElement('canvas');c.width=e.naturalWidth;c.height=e.naturalHeight;c.getContext('2d').drawImage(e,0,0);const s=c.toDataURL('image/png');if(s.length>Math.ceil(2*1024*1024*4/3)+32)throw Error('Image exceeds capture size');return s.slice('data:image/png;base64,'.length);};
 
-export async function captureImages(content,verify,dir,id){
+export async function captureImages(content,verify,dir,id,stage){
  if(!dir||!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(id||''))fail('DOCUMENT_PREVIEW_IMAGE_ONLY','Image preview capture requires a private evidence path and exact child snapshot ID.');
  const state=await content.locator('img').evaluateAll(shape),images=state.filter(e=>e.visible&&e.width>1&&e.height>1);
  if(!images.length||images.length>8||images.some(e=>!e.loaded||e.width<1||e.height<1||e.natural_width*e.natural_height>20000000))fail('DOCUMENT_PREVIEW_IMAGE_UNAVAILABLE','The image-only preview was not fully loaded or exceeded capture bounds.');
@@ -23,7 +23,10 @@ export async function captureImages(content,verify,dir,id){
   if(hash(b)!==hash(again)||hash(JSON.stringify(await content.locator('img').evaluateAll(shape)))!==sig)fail('DOCUMENT_SOURCE_CHANGED','The rendered images changed during source capture.');
   buffers.push(b);result.push({image:i+1,source_file:path.resolve(dir,`${id}.preview.${i+1}.png`),sha256:hash(b),bytes:b.length,width:b.readUInt32BE(16),height:b.readUInt32BE(20),natural_width:img.natural_width,natural_height:img.natural_height,capture_method:'native_image_canvas'});
  }
- await verify();await mkdir(dir,{recursive:true});for(const [i,r]of result.entries())await writeFile(r.source_file,buffers[i],{flag:'wx'});return result;
+ await verify();
+ if(!stage)await mkdir(dir,{recursive:true});
+ for(const [i,r]of result.entries())await (stage?stage(r.source_file,buffers[i]):writeFile(r.source_file,buffers[i],{flag:'wx'}));
+ return result;
 }
 
 export async function imageSignature(content){

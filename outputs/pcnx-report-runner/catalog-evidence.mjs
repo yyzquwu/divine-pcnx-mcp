@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from 'node:util';
 export const jobAttempt = j => j ? JSON.stringify([j.attempts??null,j.last_started_at??null,j.surface_requeues??0]) : '';
 export const catalogEvidenceCode = 'CATALOG_EVIDENCE_REVIEW_REQUIRED';
 export const catalogEvidenceMessage = 'Saved catalog evidence requires review. The original files are retained and this request will not run again.';
+export const catalogRejected = code => ['INVALID_DOWNLOAD','REPORT_MISMATCH','IMPORT_INVALID'].includes(code);
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 export function catalogName(f,id){
   if(typeof id!=='string'||!/^[a-z0-9-]+$/i.test(id)||!/^[a-z0-9-]+$/.test(f.report)||f.date_basis&&!/^[a-z0-9-]+$/.test(f.date_basis)||
@@ -54,12 +55,13 @@ export async function readCatalogEvidence(file,j,provider,inspect){
   if(!artifact?.isFile?.()||!sidecar?.isFile?.()||!same(partial,artifact)||!same(metaPartial,sidecar))return null;
   const [data,meta]=await Promise.all([readFile(file),readFile(`${file}.json`,'utf8').then(JSON.parse)]);
   const {report,start_date,end_date,format}=j.filters,c=meta?.catalog_capture,r=c?.result;
-  const generated=Date.parse(meta?.generated_at);
+  const generated=Date.parse(meta?.generated_at),started=Date.parse(j.last_started_at);
   if(c?.id!==j.id||c.attempt!==jobAttempt(j)||!isDeepStrictEqual(c.filters,j.filters)||!r||
     meta.report!==report||meta.start_date!==start_date||meta.end_date!==end_date||meta.format!==format||meta.provider!==provider||
     r.name!==path.basename(file)||r.format!==format||r.bytes!==data.length||typeof r.empty!=='boolean'||
     !Object.entries(r).every(([k,v])=>isDeepStrictEqual(v,meta[k]))||c.sha256!==sha256(data)||
-    !Number.isFinite(generated)||generated>Date.now()+60000||generated<Date.parse(j.last_started_at))return null;
+    !Number.isSafeInteger(j.attempts)||j.attempts<1||!Number.isFinite(started)||
+    !Number.isFinite(generated)||generated>Date.now()+60000||generated<started)return null;
   const {csv}=inspect(data);
   if(csv&&(r.records!==csv.records||meta.records!==csv.records||r.empty!==csv.empty))return null;
   return {data,meta,result:r};

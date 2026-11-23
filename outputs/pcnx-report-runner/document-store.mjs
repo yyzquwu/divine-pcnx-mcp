@@ -3,7 +3,7 @@ import {createHash} from 'node:crypto';
 import path from 'node:path';
 import {ReportError} from './report.mjs';
 import {pagePrintoutMetadata} from './document-printout.mjs';
-import {canon,nameKey} from './documents.mjs';
+import {canon,nameKey,savedChartIdentityMatches} from './documents.mjs';
 import {snapshotBulk} from './snapshot-bulk.mjs';
 import {checkSnapshotAge} from './document-preflight.mjs';
 import {checkSnapshotCompact,compactSnapshots} from './snapshot-compact.mjs';
@@ -67,10 +67,26 @@ export async function readDocuments(store,dir,v){
  if(!needsSelection&&j.filters.patid)sameIdentity({patid:j.filters.patid,...(j.filters.expected_name?{name:j.filters.expected_name}:{})},d.identity);
  if(!needsSelection&&j.filters.expected_name)sameIdentity({patid:d.identity?.patid,name:j.filters.expected_name},d.identity);
  for(const part of ['profile','document','chart_summary'])sameIdentity(d[part]?.identity,d.identity);
+ if(action==='document'||action==='documents'){
+  const identity={...d.identity,episode_scope:'All Episodes'};
+  const supplemental=[...(j.result.identity!=null?[j.result.identity]:[]),...(d.document?.identity!==undefined?[d.document.identity]:[])];
+  // Older completion metadata could repeat only the patient ID.
+  const sources=[d.identity,...supplemental.map(source=>j.result.metadata_fingerprint===undefined&&obj(source)&&source.name===undefined?{...source,name:identity.name}:source)];
+  if(sources.some(source=>!savedChartIdentityMatches(source,identity))||j.result.identity_verified!==undefined&&j.result.identity_verified!==true||d.document?.source_selection_verified!==undefined&&d.document.source_selection_verified!==true||d.document?.preview_identity_context_verified!==undefined&&d.document.preview_identity_context_verified!==true)throw new ReportError('IDENTITY_MISMATCH','Saved document patient, episode or verification evidence conflicts.',409);
+ }
  if(action==='document'){
-  if(!reference(j.filters.index_snapshot_id,j.filters.document_id)||d.index_snapshot_id!==j.filters.index_snapshot_id||d.document_id!==j.filters.document_id||!digest(d.parent_sha256))invalid();
+  if(!obj(d.document)||!reference(j.filters.index_snapshot_id,j.filters.document_id)||d.index_snapshot_id!==j.filters.index_snapshot_id||d.document_id!==j.filters.document_id||!digest(d.parent_sha256))invalid();
   if(d.document?.document!==undefined&&(!obj(d.document.document)||d.document.document.document_id!==d.document_id))invalid();
   for(const k of ['index_snapshot_id','document_id','parent_sha256'])if(j.result[k]!==undefined&&j.result[k]!==d[k])invalid();
+  const ref=d.document.document;
+  if(j.result.metadata_fingerprint!==undefined){
+   if(!digest(j.result.metadata_fingerprint)||j.result.metadata_fingerprint!==ref?.metadata_fingerprint||ref.source_metadata===undefined)invalid();
+   if(d.identity_verified!==true||j.result.identity_verified!==true||!j.result.identity||!d.document.identity||d.document.source_selection_verified!==true||d.document.preview_identity_context_verified!==true)throw new ReportError('IDENTITY_MISMATCH','Saved document publication lacks its required verification evidence.',409);
+  }
+  if(ref?.source_metadata!==undefined){
+   const cells=ref.source_metadata;
+   if(!Array.isArray(cells)||cells.length!==6||cells.some(c=>typeof c!=='string')||cells[0]!==ref.document_type||typeof ref.category!=='string'||createHash('sha256').update(JSON.stringify([ref.category,cells])).digest('hex')!==ref.metadata_fingerprint)invalid();
+  }
   if(d.document?.preview_pdf!==undefined){
    const x=d.document.source_extraction,pdf=d.document.preview_pdf,lines=d.document.lines;
    if(!obj(pdf)||!Number.isInteger(pdf.pages)||pdf.pages<1||pdf.pages>200||x?.method!=='verified_embedded_pdf'||x.page_count!==pdf.pages||x.all_pdf_pages_processed!==true||!Array.isArray(x.page_metadata)||x.page_metadata.length!==pdf.pages||x.page_metadata.some(m=>!obj(m))||!Array.isArray(lines))invalid();

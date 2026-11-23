@@ -142,13 +142,19 @@ test('an alert webhook receives exactly event, code, since and report as JSON',a
   const hook=http.createServer((r,res)=>{let b='';r.on('data',c=>b+=c);r.on('end',()=>{received.push({type:r.headers['content-type'],body:JSON.parse(b)});res.statusCode=204;res.end();});});
   await new Promise(resolve=>hook.listen(0,'127.0.0.1',resolve));t.after(()=>hook.close());
   const stateDir=await mkdtemp(path.join(tmpdir(),'pcnx-hold-hook-')),downloads=path.join(stateDir,'downloads');await mkdir(downloads);
-  let app;
+  let app,leased=false;
+  const ownershipKernel={lease:async dir=>{
+    assert.equal(dir,stateDir);assert.equal(leased,false);leased=true;
+    return {owner:{instance:'synthetic-webhook',pid:process.pid,born:new Date().toISOString()},
+      valid:()=>leased,release:async()=>{leased=false;}};
+  }};
   try{
-    app=await createServer({port:0,stateDir,downloads,runner:heldRunner(),alertWebhook:`http://127.0.0.1:${hook.address().port}/alert`});
+    app=await createServer({port:0,stateDir,downloads,runner:heldRunner(),ownershipKernel,alertWebhook:`http://127.0.0.1:${hook.address().port}/alert`});
     await app.queue.wait(app.queue.submit(filters).id);
     for(let i=0;i<100&&!received.length;i++)await new Promise(r=>setTimeout(r,10));
     assert.equal(received.length,1);assert.match(received[0].type,/^application\/json/);
     assert.deepEqual(Object.keys(received[0].body).sort(),['code','event','report','since']);
     assert.equal(received[0].body.event,'pcnx_hold_started');assert.equal(received[0].body.report,'census');
   }finally{await app?.close();await rm(stateDir,{recursive:true,force:true});}
+  assert.equal(leased,false);
 });

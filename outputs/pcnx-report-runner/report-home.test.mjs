@@ -1,50 +1,17 @@
 import './test-routing-exemption.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,readFile} from 'node:fs/promises';
-import os from 'node:os';
+import {readFile} from 'node:fs/promises';
 import path from 'node:path';
-import {chromium} from 'playwright';
-import {Runner,ReportError,origin,provider,programs} from './report.mjs';
+import {ReportError,programs} from './report.mjs';
+import {fixture,filters,csv,form,auth,dialog} from './catalog-browser.fixture.mjs';
 import {reportById} from './catalog.mjs';
 import {Store} from './store.mjs';
 import {Queue} from './queue.mjs';
 import {BrowserWorkers} from './browser-workers.mjs';
 import {documents,validateDocuments} from './documents.mjs';
 
-const spec=reportById('progress-note-status'),vo='https://lasapcnx.netsmartcloud.com';
-const filters={report:spec.id,start_date:'2026-10-01',end_date:'2026-10-02',programs:['ALL'],format:'csv'};
-const csv='"Progress Note Status Report"\r\n"Patient ID","Patient Name","Date of Service","Status"\r\n"00123","Fictional Person","10/01/2026","Final"\r\n';
-const auth='<div>AVPM | DIVI | Fictional provider</div><button>Logout</button>';
-const home=auth+`<input aria-label="What can I help you find?" oninput="candidate.hidden=!['123','456'].includes(this.value);candidate.querySelector('td').textContent=this.value==='123'?'ALPHA EXAMPLE (000123)':'BETA EXAMPLE (000456)'"><table hidden id="candidate"><tr><td>ALPHA EXAMPLE (000123)</td></tr></table><div role="row"><button>Undock ${spec.form}</button><span onclick="window.form()">${spec.form}</span></div>`;
-const form=auth+`<button onclick="window.home()">Discard</button><button id="nxSubmitButton_${spec.form_id}" onclick="window.run()">Process</button><button>Select Provider(s) Clear</button><div role="option" class="ui-state-highlight">${provider}</div><div role="option" class="ui-state-highlight">${programs[0]}</div><input aria-label="PATID [Leave Blank to Select All] search"><input aria-label="Start Date date"><input aria-label="End Date date"><button>Select Program(s) [Leave Blank to Select All] Clear</button><button>Select Program(s) [Leave Blank to Select All] All</button>`;
-const dialog=`<div role="alertdialog" aria-label="Form Return"><p>${spec.form} has completed. Do you wish to return to form?</p><button onclick="window.form()">Yes</button></div>`;
-const main=`<script>window.home=()=>{location.hash='/home';document.body.innerHTML=${JSON.stringify(home)}};window.form=()=>{location.hash='/form/report';document.body.innerHTML=${JSON.stringify(form)}};window.run=()=>{document.body.innerHTML=${JSON.stringify(dialog)};window.open('${vo}/AvatarNX-ReportViewer/View.aspx?synthetic')};onload=home;</script>`;
-const controls='<button onclick="document.querySelector(\'#options\').hidden=false">Export</button><iframe id="report_iframe" src="/heading"></iframe><div id="options" hidden><select id="FormatOptions"><option>Separated Values (CSV)</option></select><input id="Delimiter"><input id="Separator"><label><input type="radio">Isolate Page/Report Sections</label><label><input type="radio">Isolate Group Sections</label><label><input type="checkbox">Preserve Date Formatting</label><label><input type="checkbox">Preserve Number Formatting</label><button onclick="location.href=\'/download\'">Ok</button></div>';
-
-async function fixture(t,{homeDelay=0,parallel=false,holdControls,retainQuery=false}={}){
- const browser=await chromium.launch({channel:'chrome',headless:true}),ctx=await browser.newContext({acceptDownloads:true});t.after(()=>browser.close());
- const routeHandler=async route=>{
-  const u=new URL(route.request().url());
-  if(u.pathname==='/controls')await holdControls?.();
-  if(u.pathname==='/download')return route.fulfill({contentType:'text/csv',headers:{'Content-Disposition':'attachment; filename="synthetic.csv"'},body:csv});
-  const app=homeDelay?main.replace('location.hash=\'/home\';document.body.innerHTML=',`location.hash='/home';document.body.innerHTML='<p>Loading</p>';setTimeout(()=>document.body.innerHTML=`).replace('};window.form=',`,${homeDelay})};window.form=`):main;
-  const retained=retainQuery?`<script>
-    const drawHome=window.home,drawForm=window.form;let originalSearch;
-    window.form=()=>{originalSearch=document.querySelector('input[aria-label="What can I help you find?"]')||originalSearch;drawForm();};
-    window.home=()=>{drawHome();if(originalSearch)document.querySelector('input[aria-label="What can I help you find?"]').replaceWith(originalSearch);};
-  </script>`:'';
-  return route.fulfill({contentType:'text/html',body:u.origin===origin?app+retained:u.pathname==='/controls'?controls:u.pathname==='/heading'?'<p>Date Range: 10/01/2026 - 10/02/2026</p>':'<iframe id="Viewer" src="/controls"></iframe>'});
- };
- await ctx.route('**/*',routeHandler);
- if(parallel){const create=browser.newContext.bind(browser);browser.newContext=async options=>{const c=await create(options);await c.route('**/*',routeHandler);return c;};}
- const p=await ctx.newPage();await p.goto(origin+'/#/home');await p.getByRole('button',{name:'Logout',exact:true}).waitFor();
- let saves=0,closes=0;
- const r=new Runner(await mkdtemp(path.join(os.tmpdir(),'pcnx-home-')));Object.assign(r,{ctx,page:p,browser,headless:true,auth:{saved:false,cfg:{reuse_session:true},vault:{save:async()=>{saves++;}}}});
- if(parallel)r.pw={chromium:{launch:async()=>browser}};
- const close=r.close.bind(r);r.close=async()=>{closes++;await close();};
- return {r,p,ctx,counts:()=>({saves,closes})};
-}
+const spec=reportById('progress-note-status');
 
 async function waitForFixture(condition,stage){
  const deadline=Date.now()+45000;
@@ -96,6 +63,22 @@ test('viewer timeout after Process preserves the original popup and requires rev
  const [anchor,viewer]=f.ctx.pages();assert.equal(f.r.page,anchor);assert.equal(anchor,f.p);assert.equal(await viewer.opener(),anchor);
  assert.equal(await anchor.getByRole('alertdialog',{name:'Form Return',exact:true}).isVisible(),true);
  assert.equal(f.counts().closes,0);assert.equal(f.r.authStats.report_home_returns,0);assert.equal(f.r.authStats.task_pages,0);
+});
+
+test('a rejected download rolls back the owned report and lets the next catalog export run',async t=>{
+ let downloads=0;
+ const f=await fixture(t,{download:()=>++downloads===1?'<html>Synthetic invalid file</html>':csv}),store=new Store(':memory:'),q=new Queue(store,f.r,f.r.dir);
+ t.after(()=>{q.closing=true;store.close();});
+ const run=()=>q.wait(q.submit(filters).id);
+ const rejected=await run();
+ assert.deepEqual([rejected.state,rejected.code,rejected.attempts],['failed','INVALID_DOWNLOAD',1]);
+ assert.deepEqual(rejected.report_failure,{primary_stage:'validate_report',primary_code:'INVALID_DOWNLOAD',attempt:1});
+ assert.equal(q.paused,false);
+ assert.deepEqual(store.workerHolds(),[]);
+ assert.equal((await f.r.status()).session_surface.at_home,true);
+ assert.deepEqual(f.ctx.pages(),[f.p]);
+ const next=await run();
+ assert.deepEqual([next.state,next.result.records,downloads],['complete',1,2]);
 });
 
 test('existing report or clinical forms are preserved before acquiring the report page',async t=>{

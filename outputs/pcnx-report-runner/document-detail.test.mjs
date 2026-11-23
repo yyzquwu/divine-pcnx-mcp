@@ -1,6 +1,6 @@
 import test,{after} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,writeFile,truncate,unlink,rm} from 'node:fs/promises';
+import {mkdtemp,readdir,writeFile,truncate,unlink,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {createHash,randomUUID} from 'node:crypto';
 import path from 'node:path';
@@ -119,6 +119,32 @@ test('read-only detail selection and preview safeguards in an isolated browser',
   await t.test('waits for a transient placeholder and preserves the eventual source text',async()=>{
     const body='No problems reported.\nA concise source narrative.',p=await fixture(browser,{rows:[cells],previewBody:'Loading...',bodyDelay:80,lateBody:'<div style="white-space:pre-line">'+body+'</div>'});
     try{const d=await captureDetail(p,identity,entry,()=>{},options);assert.deepEqual(d.lines.map(r=>r.text),body.split('\n'));assert.equal(d.text_sha256,hash(body));assert.equal(await p.evaluate(()=>forbidden),0);}finally{await p.close();}
+  });
+  for(const [mode,code] of [['selected client','IDENTITY_MISMATCH'],['episode value','SCOPE_MISMATCH'],['source row','DOCUMENT_SOURCE_CHANGED'],['replacement panel','DOCUMENT_SOURCE_CHANGED'],['extra panel','DOCUMENT_SOURCE_CHANGED']])await t.test(`refuses ${mode} changed at the text publication boundary`,async()=>{
+    const p=await fixture(browser,{rows:[cells]});let checked=0,published=0;
+    try{
+      await p.evaluate(()=>document.body.insertAdjacentHTML('beforeend','<ul aria-label="Selected Client"><li>ALPHA EXAMPLE ID#: 000123</li></ul>'));
+      const verifySource=async()=>{checked++;await p.evaluate(mode=>{
+        const panel=document.getElementById('preview').firstElementChild;
+        if(mode==='selected client')document.querySelector('[aria-label="Selected Client"] li').textContent='OTHER EXAMPLE ID#: 999';
+        if(mode==='episode value')document.querySelector('option').value='changed-episode';
+        if(mode==='source row')document.querySelector('[aria-selected="true"] [role="cell"]').textContent='Different form';
+        if(mode==='replacement panel')panel.replaceWith(panel.cloneNode(true));
+        if(mode==='extra panel')panel.after(Object.assign(document.createElement('div'),{role:'tabpanel',ariaLabel:'Unrelated',hidden:true}));
+      },mode);};
+      await assert.rejects(captureDetail(p,identity,entry,()=>{},{...options,verifySource,publish:()=>{published++;}}),{code});
+      assert.equal(checked,1);assert.equal(published,0);assert.equal(await p.evaluate(()=>rowClicks),1);assert.equal(await p.evaluate(()=>forbidden),0);
+    }finally{await p.close();}
+  });
+  await t.test('an image staged before a final Selected Client change leaves no files to read',async()=>{
+    const image='data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="80" height="100"><rect width="80" height="100" fill="blue"/></svg>');
+    const p=await fixture(browser,{rows:[cells],previewBody:`<img width="80" height="100" src="${image}">`}),dir=await mkdtemp(path.join(tmpdir(),'pcnx-image-identity-'));tempDirs.push(dir);let checked=0,published=0;
+    try{
+      await p.evaluate(()=>document.body.insertAdjacentHTML('beforeend','<ul aria-label="Selected Client"><li>ALPHA EXAMPLE ID#: 000123</li></ul>'));
+      const verifySource=async()=>{if(++checked===2)await p.evaluate(()=>document.querySelector('[aria-label="Selected Client"] li').textContent='OTHER EXAMPLE ID#: 999');};
+      await assert.rejects(captureDetail(p,identity,entry,()=>{},{...options,image_dir:dir,image_id:randomUUID(),verifySource,publish:()=>{published++;}}),{code:'IDENTITY_MISMATCH'});
+      assert.equal(checked,2);assert.equal(published,0);assert.deepEqual(await readdir(dir),[]);assert.equal(await p.evaluate(()=>forbidden),0);
+    }finally{await p.close();}
   });
   for(const [label,config,code,state]of [
     ['empty body',{previewBody:'<div style="height:10px"></div>'},'DOCUMENT_PREVIEW_EMPTY','empty'],

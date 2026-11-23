@@ -134,12 +134,13 @@ export class Store {
       `SELECT h.*,a.attempt,${this.hasWorkerHoldKind?'k.kind':'NULL'} AS kind FROM active_worker_holds h LEFT JOIN worker_hold_attempts a ON a.id=h.id ${this.hasWorkerHoldKind?'LEFT JOIN worker_hold_kinds k ON k.id=h.id':''} ORDER BY h.rowid`:
       'SELECT *,NULL AS attempt,NULL AS kind FROM active_worker_holds ORDER BY rowid').all();
   }
-  beginWorkerHold(id,jobId,since,phase='pending',{bindAttempt=false,kind=null}={}) {
+  beginWorkerHold(id,jobId,since,phase='pending',{bindAttempt=false,kind=null,failedJob=null}={}) {
     this.db.exec('BEGIN IMMEDIATE');
     try{
       this.stmt('INSERT INTO active_worker_holds VALUES (?,?,?,?)').run(id,jobId,since,phase);
       if(bindAttempt||kind)this.stmt('INSERT INTO worker_hold_attempts VALUES (?,?)').run(id,bindAttempt?jobAttempt(this.job(jobId)):'');
       if(kind)this.stmt('INSERT INTO worker_hold_kinds VALUES (?,?)').run(id,kind);
+      if(failedJob)this.save(failedJob);
       this.db.exec('COMMIT');
     }catch(e){this.db.exec('ROLLBACK');throw e;}
   }

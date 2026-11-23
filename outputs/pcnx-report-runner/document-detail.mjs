@@ -1,11 +1,12 @@
-import {readFile,stat} from 'node:fs/promises';
+import {mkdir,open,readFile,stat,unlink} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import path from 'node:path';
 import {ReportError} from './report.mjs';
-import {guard,canon,nameKey} from './documents.mjs';
-import {capturePagedPreview} from './document-viewer.mjs';
-import {captureImages,imageSignature} from './document-images.mjs';
-import {captureEmbeddedPdf} from './document-pdf.mjs';
+import {canon,nameKey,savedChartIdentityMatches,verifyChartContext} from './documents.mjs';
+import {capturePagedPreview,verifyCapturedPdfPreview} from './document-viewer.mjs';
+import {captureImages,imageSignature,verifyLiveImages} from './document-images.mjs';
+import {captureEmbeddedPdf,verifyEmbeddedPdf} from './document-pdf.mjs';
+import {verifyWebnow} from './document-webnow.mjs';
 import {documentFile} from './document-store.mjs';
 
 const hash = s => createHash('sha256').update(s).digest('hex');
@@ -14,6 +15,20 @@ const fingerprint = (category,cells) => hash(JSON.stringify([category,cells]));
 const cats = ['Patient Information','Admission/Intake','CalOMS','Financial Eligibility','Clinical Documentation','Discharge','ROI','Historical Forms'];
 const pause = ms => new Promise(resolve=>setTimeout(resolve,ms));
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+const previewProofs=new WeakMap();
+export async function verifyCapturedPreview(captured,p,identity,entry){
+ const proof=previewProofs.get(captured);
+ if(!proof||proof.page!==p||!savedChartIdentityMatches(captured.identity,identity)||captured.document.document_id!==entry.document_id||captured.document.metadata_fingerprint!==entry.metadata_fingerprint)fail('DOCUMENT_CLEANUP_UNVERIFIED','The exact captured preview is no longer owned by this request.');
+ await proof.verify();
+}
+export async function disposeCapturedPreview(captured){
+ const proof=previewProofs.get(captured);previewProofs.delete(captured);if(proof)await Promise.allSettled(proof.handles.map(handle=>handle.dispose()));
+}
+export async function writeDocumentEvidence(file,bytes){
+ const out=await open(file,'wx');
+ try{await out.writeFile(bytes);await out.close();}
+ catch(e){await out.close().catch(()=>{});await unlink(file).catch(()=>{});throw e;}
+}
 const contentState=(text,title)=>{
   const clean=s=>s.replace(/[\uE000-\uF8FF]/g,'').replace(/\s+/g,' ').trim().toLowerCase();
   const lines=text.split(/\r?\n/).map(clean).filter(Boolean);
@@ -36,7 +51,7 @@ export async function resolveDocument(store,dir,indexSnapshotId,documentId) {
   if(!obj(d)||d.action!=='index'||j.result.action!==undefined&&j.result.action!=='index'||d.identity_verified!==true||!obj(d.identity)||d.identity.verified_in_chart_header!==true||typeof d.identity.name!=='string'||!d.identity.name.trim()||!patid(d.identity.patid)||d.identity.episode_scope!=='All Episodes'||!Array.isArray(d.entries)) fail('SNAPSHOT_TYPE_MISMATCH','A verified All Episodes document index is required.',422);
   if(j.filters.patid!==undefined&&(!patid(j.filters.patid)||canon(j.filters.patid)!==canon(d.identity.patid)))fail('IDENTITY_MISMATCH','The parent index identity differs from its requested patient.');
   if(j.filters.expected_name!==undefined&&(typeof j.filters.expected_name!=='string'||!j.filters.expected_name.trim()||nameKey(j.filters.expected_name)!==nameKey(d.identity.name)))fail('IDENTITY_MISMATCH','The parent index identity differs from its requested name.');
-  if(j.result.identity!=null&&(!obj(j.result.identity)||!patid(j.result.identity.patid)||typeof j.result.identity.name!=='string'||!j.result.identity.name.trim()||canon(j.result.identity.patid)!==canon(d.identity.patid)||nameKey(j.result.identity.name)!==nameKey(d.identity.name)))fail('IDENTITY_MISMATCH','The parent index identity differs from its saved completion metadata.');
+  if(!savedChartIdentityMatches(d.identity,d.identity)||j.result.identity_verified!==undefined&&j.result.identity_verified!==true||j.result.identity!=null&&!savedChartIdentityMatches(j.result.identity,d.identity))fail('IDENTITY_MISMATCH','The parent index contains contradictory patient or episode evidence.');
   const ids=new Set(),groups=new Map();let entry;
   for(const e of d.entries){
     const cells=e?.source?.cells;
@@ -46,6 +61,12 @@ export async function resolveDocument(store,dir,indexSnapshotId,documentId) {
   if(!entry) fail('DOCUMENT_NOT_FOUND','The document reference does not identify one index row.',404);
   if(groups.get(entry.metadata_fingerprint)!==1) fail('DOCUMENT_AMBIGUOUS','Multiple source rows share this document metadata. A stable source identifier or verified printout is required.');
   return {identity:d.identity,entry,source:{snapshot_id:indexSnapshotId,source_file:file,sha256:j.result.sha256,generated_at:d.generated_at}};
+}
+
+export async function verifyDocumentSource(store,dir,source,identity,entry){
+ const live=await resolveDocument(store,dir,source.snapshot_id,entry.document_id);
+ if(live.source.sha256!==source.sha256||live.source.source_file!==source.source_file||JSON.stringify(live.entry)!==JSON.stringify(entry))fail('SOURCE_CHANGED','The original document index changed before preview acceptance.');
+ if(!savedChartIdentityMatches(live.identity,identity))fail('IDENTITY_MISMATCH','The original document index no longer matches the chart patient or episode.');
 }
 
 const rowSelector='tr:not([role]),[role="row"]';
@@ -209,19 +230,16 @@ async function settled(panel,before,opt) {
 export async function captureDetail(p,identity,entry,update=()=>{},options={}) {
   const opt={timeout:15000,settleMs:300,initialMs:1250,pollMs:100,maxPages:100,...options};
   if(!cats.includes(entry.category)||!Array.isArray(entry.source?.cells)||entry.source.cells.length!==6||entry.metadata_fingerprint!==fingerprint(entry.category,entry.source.cells)) fail('SOURCE_CHANGED','Verified source metadata is required.');
-  const check=async()=>{
-    guard(p);
-    const h=await p.getByRole('link',{name:'Client Name',exact:true}).innerText();
-    if(canon(h.match(/\((\d+)\)/)?.[1]||'')!==identity.patid||nameKey(h.replace(/\s*\(\d+\).*$/,''))!==nameKey(identity.name)) fail('IDENTITY_MISMATCH','The selected chart no longer matches the verified patient.');
-    const scope=(await p.getByRole('combobox',{name:'Header Episode',exact:true}).locator('option:checked').innerText()).trim();
-    if(scope!==identity.episode_scope||scope!=='All Episodes') fail('SCOPE_MISMATCH','The document episode scope changed.');
-  };
-  await check();
+  if(!savedChartIdentityMatches(identity,identity))fail('IDENTITY_MISMATCH','The pinned chart contains contradictory patient evidence.');
+  const initial=await verifyChartContext(p,identity,{requiredSelection:opt.requiredSelection});
+  let selectedSeen=initial.selected;
+  const check=async()=>{const state=await verifyChartContext(p,identity,{requiredSelection:selectedSeen,episodeValue:initial.episodeValue});selectedSeen||=state.selected;};
   const anchor=p.getByRole('button',{name:'Console Widget Viewer Undock Widget',exact:true});
   if(await anchor.count()!==1) fail('DOCUMENT_PREVIEW_UNSUPPORTED','One verified Console Widget Viewer is required.',422);
   // The nearest observed widget containing these three controls excludes the category grid.
   const viewer=anchor.locator('xpath=ancestor::*[.//button[normalize-space(.)="Open Record"] and .//button[normalize-space(.)="Close All"] and .//button[normalize-space(.)="Print"]][1]');
-  if(await viewer.count()!==1||await viewer.getByRole('tabpanel').count()) fail('UNEXPECTED_PREVIEW','An existing or unsupported document preview is open. Nothing was closed.');
+  const previews=viewer.getByRole('tabpanel',{includeHidden:true});
+  if(await viewer.count()!==1||await previews.count()) fail('UNEXPECTED_PREVIEW','An existing or unsupported document preview is open. Nothing was closed.');
   update('Locating the exact saved document metadata');
   await p.getByRole('main').getByRole('tab',{name:entry.category,exact:true}).click();
   const panel=p.getByRole('tabpanel',{name:entry.category,exact:true});await panel.waitFor({state:'visible'});
@@ -245,7 +263,7 @@ export async function captureDetail(p,identity,entry,update=()=>{},options={}) {
   for(let page=0;page<found.page;page++){await panel.getByRole('button',{name:'Go to next page',exact:true}).click();current=await settled(panel,current.sig,opt);}
   await check();
   if(current.sig!==found.sig) fail('DOCUMENT_SOURCE_CHANGED','Document rows changed before selection.');
-  if(await viewer.getByRole('tabpanel').count()) fail('UNEXPECTED_PREVIEW','A document preview appeared before source selection.');
+  if(await previews.count()) fail('UNEXPECTED_PREVIEW','A document preview appeared before source selection.');
   const row=panel.locator(rowSelector).nth(found.index);let phase='before_click',clicked=false,sourceMatches=false,selectionMode=null;
   const previewState={content_count:null,content_visible:null,print_enabled:null,progressbar_count:null,ready:false,reason:'selection_not_verified',data_length:null,data_busy:null,data_editable:null,readonly_control_count:null,content_state:null};
   try {
@@ -256,6 +274,7 @@ export async function captureDetail(p,identity,entry,update=()=>{},options={}) {
   if(before.busy||before.sig!==found.sig||before.total!==total)fail('DOCUMENT_SOURCE_CHANGED','Document rows changed before the click.');
   if(before.selected.includes(found.index)||before.highlighted.includes(found.index))fail('DOCUMENT_SELECTION_UNVERIFIED','The source row was already selected; a fresh selection transition could not be verified.',422);
   await opt.acceptCapture?.();
+  await check();
   const frameNavigations=new Map(),noteFrame=frame=>{
     if(frame.parentFrame()!==p.mainFrame())return;
     const urls=frameNavigations.get(frame)??[];
@@ -263,11 +282,14 @@ export async function captureDetail(p,identity,entry,update=()=>{},options={}) {
     frameNavigations.set(frame,urls);
   };
   p.on('framenavigated',noteFrame);
-  let allowedEmbed,allowedControl;
+  let allowedEmbed,allowedControl,previewElement,retainPreview=false;
+  const staged=new Map(),written=[];
+  const stage=(file,bytes)=>staged.set(file,bytes);
   try{
   await row.click();clicked=true;phase='awaiting_selection';
   const selected=async(required=true)=>{
     await check();
+    if(await panel.count()!==1||!await panel.isVisible())fail('DOCUMENT_SOURCE_CHANGED','The selected source category changed.');
     const s=await grid(panel),r=s.rows.find(r=>r.index===found.index);
     if(s.busy||s.total!==total||s.sig!==found.sig||!r||fingerprint(entry.category,r.cells)!==entry.metadata_fingerprint) fail('DOCUMENT_SOURCE_CHANGED','The selected source row changed.');
     const highlightsMatch=s.highlighted.length===0||(s.highlighted.length===1&&s.highlighted[0]===found.index);
@@ -286,7 +308,21 @@ export async function captureDetail(p,identity,entry,update=()=>{},options={}) {
   const title=entry.document_type.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'),content=viewer.getByRole('tabpanel',{name:new RegExp(`^${title}(?:\\s*[\\uE000-\\uF8FF]*)?$`)});
   const start=Date.now();let last,since=start,data,selectionSeen=false,paged=null,images=null,embedded=null,imageLast=null,imageSince=start;
   const verifySurface=()=>opt.acceptCapture?.({allowedEmbed,allowedControl});
-  const captureVisual=()=>captureImages(content,async()=>{await selected();const x=await content.evaluate(readPreview);if(await content.count()!==1||!await content.isVisible()||!await viewer.getByRole('button',{name:'Print',exact:true}).isEnabled()||await viewer.getByRole('progressbar').count()||x.busy||x.editable||x.readonly_controls||x.extraction.iframe_count||x.extraction.limit_exceeded||!['empty','title_only'].includes(contentState(x.body_text,entry.document_type)))fail('DOCUMENT_SOURCE_CHANGED','The image preview changed its read-only content state.');await verifySurface();},opt.image_dir,opt.image_id);
+  const print=viewer.getByRole('button',{name:'Print',exact:true});
+  const ready=async()=>await anchor.count()===1&&await viewer.count()===1&&await previews.count()===1&&await content.count()===1&&await content.isVisible()&&await print.count()===1&&await print.isEnabled()&&await viewer.getByRole('progressbar').count()===0;
+  const pinPreview=async()=>{previewElement??=await content.elementHandle({timeout:1000});};
+  const verifyPreview=async()=>{
+    await selected();
+    if(!await ready()||!previewElement||!await content.evaluate((e,expected)=>e===expected&&e.isConnected,previewElement,{timeout:1000}).catch(()=>false))fail('DOCUMENT_SOURCE_CHANGED','The exact selected preview changed or stopped being ready.');
+    await check();
+  };
+  const verifyVisual=async(isEmbedded=false,checkSurface=true)=>{
+    if(checkSurface)await verifySurface();
+    await verifyPreview();const x=await previewElement.evaluate(readPreview);
+    if(x.busy||x.editable||x.readonly_controls||x.extraction.limit_exceeded||x.extraction.iframe_count!==(isEmbedded?1:0)||isEmbedded&&x.extraction.native_controls_total||!['empty','title_only'].includes(contentState(x.body_text,entry.document_type)))fail('DOCUMENT_SOURCE_CHANGED','The visual preview changed its read-only content state.');
+    if(isEmbedded&&!await content.locator('iframe,frame').evaluate((e,expected)=>e===expected&&e.isConnected,allowedEmbed,{timeout:1000}).catch(()=>false))fail('DOCUMENT_SOURCE_CHANGED','The original embedded preview frame was replaced.');
+  };
+  const captureVisual=async()=>{await pinPreview();return captureImages(content,()=>verifyVisual(),opt.image_dir,opt.image_id,stage);};
   update('Reading the source document preview without opening an editable record');
   for(;;){
     if(!await selected(false)){
@@ -295,24 +331,26 @@ export async function captureDetail(p,identity,entry,update=()=>{},options={}) {
     }
     selectionSeen=true;phase='awaiting_preview';
     previewState.content_count=await content.count();previewState.content_visible=previewState.content_count===1&&await content.isVisible();previewState.print_enabled=await viewer.getByRole('button',{name:'Print',exact:true}).isEnabled();previewState.progressbar_count=await viewer.getByRole('progressbar').count();
-    const ready=previewState.content_count===1&&previewState.content_visible&&previewState.print_enabled&&previewState.progressbar_count===0;
-    previewState.ready=ready;previewState.reason=previewState.content_count!==1?'matching_content_count':!previewState.content_visible?'content_hidden':!previewState.print_enabled?'print_disabled':previewState.progressbar_count?'progressbar_present':'reading_content';
-    if(ready){
+    const readyNow=previewState.content_count===1&&previewState.content_visible&&previewState.print_enabled&&previewState.progressbar_count===0;
+    if(readyNow&&await previews.count()!==1)fail('DOCUMENT_SOURCE_CHANGED','More than one preview appeared for the selected source.');
+    previewState.ready=readyNow;previewState.reason=previewState.content_count!==1?'matching_content_count':!previewState.content_visible?'content_hidden':!previewState.print_enabled?'print_disabled':previewState.progressbar_count?'progressbar_present':'reading_content';
+    if(readyNow){
       data=await content.evaluate(readPreview);
       Object.assign(previewState,{data_length:data.text.length,data_body_length:data.body_text.length,data_busy:data.busy,data_editable:data.editable,readonly_control_count:data.readonly_controls,content_state:contentState(data.body_text,entry.document_type),source_extraction:data.extraction});
       if(data.extraction.limit_exceeded)fail(data.extraction.limit_exceeded==='rendered_text'?'DOCUMENT_TOO_LARGE':'DOCUMENT_PREVIEW_STRUCTURE_UNSUPPORTED','The preview exceeded a bounded rendered-content traversal limit; no partial text was accepted.',422);
       if(data.extraction.iframe_count){
+        await pinPreview();
         const frames=content.locator('iframe,frame');
         if(await frames.count()===1)allowedEmbed=await frames.elementHandle();
-        const verify=async()=>{await selected();const x=await content.evaluate(readPreview);if(await content.count()!==1||!await content.isVisible()||!await viewer.getByRole('button',{name:'Print',exact:true}).isEnabled()||await viewer.getByRole('progressbar').count()||x.busy||x.editable||x.readonly_controls||x.extraction.native_controls_total||x.extraction.iframe_count!==1||x.extraction.limit_exceeded||!['empty','title_only'].includes(contentState(x.body_text,entry.document_type)))fail('DOCUMENT_SOURCE_CHANGED','Embedded PDF preview scope or read-only state changed.');await verifySurface();};
-        try{embedded=await captureEmbeddedPdf({content,verify,dir:opt.image_dir,id:opt.image_id,frameNavigations});}
+        try{embedded=await captureEmbeddedPdf({content,verify:()=>verifyVisual(true),dir:opt.image_dir,id:opt.image_id,frameNavigations,stage});}
         catch(e){e.preserve_viewer=true;throw e;}
         if(embedded.rendered_images)images=embedded.rendered_images;break;
       }
       if(data.editable){
+        await pinPreview();
         const counter=content.getByRole('spinbutton',{name:'Page',exact:true});
         if(await counter.count()===1)allowedControl=await counter.elementHandle();
-        paged=await capturePagedPreview({content,verify:async()=>{await selected();await verifySurface();},isReady:async()=>await content.count()===1&&await content.isVisible()&&await viewer.getByRole('button',{name:'Print',exact:true}).isEnabled()&&await viewer.getByRole('progressbar').count()===0,inspect:locator=>locator.evaluate(readPreview),substantive:text=>contentState(text,entry.document_type)==='substantive',initial:data,update,options:opt});
+        paged=await capturePagedPreview({content,verify:async()=>{await verifySurface();await verifyPreview();},isReady:ready,inspect:locator=>locator.evaluate(readPreview),substantive:text=>contentState(text,entry.document_type)==='substantive',initial:data,update,options:opt});
         if(paged)break;
         await opt.acceptCapture?.();
         fail('EDITABLE_DOCUMENT','The selected panel contains editable fields; it was not accepted as a read-only preview.',422);
@@ -322,6 +360,7 @@ export async function captureDetail(p,identity,entry,update=()=>{},options={}) {
       if(data.text.length>200000) fail('DOCUMENT_TOO_LARGE','The preview exceeds the supported content size.',422);
       const sig=hash(data.text);
       const substantive=previewState.content_state==='substantive';
+      if(!data.busy&&substantive){await pinPreview();await verifyPreview();}
       previewState.reason=data.busy?'content_busy':!substantive?'content_'+previewState.content_state:'text_settling';
       if(data.busy||!substantive||sig!==last)since=Date.now();
       if(!data.busy&&substantive&&Date.now()-since>=opt.settleMs){previewState.reason='ready';break;}
@@ -332,8 +371,8 @@ export async function captureDetail(p,identity,entry,update=()=>{},options={}) {
       last=sig;
     }else since=Date.now();
     if(Date.now()-start>=opt.timeout){
-      if(ready&&!data.busy&&previewState.content_state==='placeholder')fail('DOCUMENT_PREVIEW_PLACEHOLDER','The preview remained a loading or unavailable-content placeholder.',422);
-      if(ready&&!data.busy&&['empty','title_only'].includes(previewState.content_state)){
+      if(readyNow&&!data.busy&&previewState.content_state==='placeholder')fail('DOCUMENT_PREVIEW_PLACEHOLDER','The preview remained a loading or unavailable-content placeholder.',422);
+      if(readyNow&&!data.busy&&['empty','title_only'].includes(previewState.content_state)){
         if(await content.locator('img').count()){
           images=await captureVisual();break;
         }
@@ -343,10 +382,33 @@ export async function captureDetail(p,identity,entry,update=()=>{},options={}) {
     }
     await pause(opt.pollMs);
   }
-  phase='final_verification';if(!embedded&&!images){await selected();await verifySurface();}
+  phase='final_verification';
+  const verify=async(capture=false)=>{
+    if(capture)await verifySurface();
+    await verifyPreview();
+    if(embedded?.preview_pdf)await verifyEmbeddedPdf(content,()=>verifyVisual(true,capture),embedded.preview_pdf,capture?allowedEmbed:undefined);
+    else if(embedded)await verifyWebnow(content,()=>verifyVisual(true,capture),embedded);
+    else if(images)await verifyLiveImages(content,()=>verifyVisual(false,capture),images);
+    else if(paged){
+      if(!(await verifyCapturedPdfPreview({content,source:paged.source_extraction,inspect:locator=>locator.evaluate(readPreview)}))?.verified)fail('DOCUMENT_SOURCE_CHANGED','The final PDF page changed before acceptance.');
+    }else{
+      const final=await previewElement.evaluate(readPreview);
+      if(final.busy||final.editable||final.readonly_controls||final.extraction.iframe_count||final.extraction.limit_exceeded||final.text!==data.text||final.body_text!==data.body_text||JSON.stringify(final.fields)!==JSON.stringify(data.fields))fail('DOCUMENT_SOURCE_CHANGED','The selected preview text changed before acceptance.');
+    }
+    await verifyPreview();
+  };
+  await opt.verifySource?.();await verify(true);
+  for(const [file,bytes] of staged){
+    await mkdir(path.dirname(file),{recursive:true});await writeDocumentEvidence(file,bytes);written.push(file);
+  }
+  if(written.length){await opt.verifySource?.();await verify(true);}
   const lines=embedded?.lines||(images?[]:paged?.lines||data.text.split(/\r?\n/).map(text=>text.trim()).filter(Boolean).map((text,i)=>({line:i+1,text})));
   if(images){data.extraction={...data.extraction,method:'verified_rendered_image_preview',image_count:images.length,text_state:'unavailable_image_only',readiness_basis:previewState.reason==='stable_images_ready'?'stable_loaded_images':'timeout_checked_images',preview_wait_ms:Date.now()-start};data.fields=[];}
-  return {identity,document:{document_id:entry.document_id,document_type:entry.document_type,category:entry.category,metadata_fingerprint:entry.metadata_fingerprint,source_record_id:null,source_metadata:entry.source.cells},source_selection_verified:true,selection_evidence:{mode:selectionMode,transition_verified:true,matching_visible_rows:1,preclick_source_verified:true},preview_identity_context_verified:true,source_extraction:embedded?.source_extraction||paged?.source_extraction||data.extraction,lines,...(embedded?{preview_pdf:embedded.preview_pdf}:{}),...(images?{rendered_images:images}:{}),fields:embedded?.fields||paged?.fields||data.fields,text_sha256:embedded?.text_sha256||paged?.text_sha256||hash(data.text),generated_at:new Date().toISOString(),changed_clinical_records:false,coverage:{episode_scope:identity.episode_scope,category_pages_verified:signatures.size,category_rows_verified:seen,preview_only:true,full_document_completeness:false,longitudinal_completeness:false,...paged?.coverage,...embedded?.coverage,...(images?{text_available:false,image_preview:true}:{}),limitations:['Content is the displayed Console Widget Viewer preview, not a complete chart or independently verified original document.','Patient identity is verified in the chart header and selection context; the preview may not print a patient ID.','Source selection uses a unique metadata tuple; the UI has not exposed a stable source record ID.',...(embedded?.coverage.limitations||[]),...(images?['Rendered PNG images require visual reading; no OCR text or complete-document claim is provided.']:[])]}};
-  }finally{p.off('framenavigated',noteFrame);await Promise.allSettled([allowedEmbed?.dispose(),allowedControl?.dispose()]);}
-  }catch(e){e.document_diagnostics={...await diagnostics(panel,viewer,found.index,phase,clicked,sourceMatches,entry.document_type),selection_mode:selectionMode,preview:previewState,...(e.document_pdf_diagnostics?{pdf_capture:e.document_pdf_diagnostics}:{}),...(e.document_page_diagnostics?{page_capture:e.document_page_diagnostics}:{})};throw e;}
+  const captured={identity,document:{document_id:entry.document_id,document_type:entry.document_type,category:entry.category,metadata_fingerprint:entry.metadata_fingerprint,source_record_id:null,source_metadata:entry.source.cells},source_selection_verified:true,selection_evidence:{mode:selectionMode,transition_verified:true,matching_visible_rows:1,preclick_source_verified:true},preview_identity_context_verified:true,source_extraction:embedded?.source_extraction||paged?.source_extraction||data.extraction,lines,...(embedded?.preview_pdf?{preview_pdf:embedded.preview_pdf}:{}),...(images?{rendered_images:images}:{}),fields:embedded?.fields||paged?.fields||data.fields,text_sha256:embedded?.text_sha256||paged?.text_sha256||hash(data.text),generated_at:new Date().toISOString(),changed_clinical_records:false,coverage:{episode_scope:identity.episode_scope,category_pages_verified:signatures.size,category_rows_verified:seen,preview_only:true,full_document_completeness:false,longitudinal_completeness:false,...paged?.coverage,...embedded?.coverage,...(images?{text_available:false,image_preview:true}:{}),limitations:['Content is the displayed Console Widget Viewer preview, not a complete chart or independently verified original document.','Patient identity is verified in the chart header and selection context; the preview may not print a patient ID.','Source selection uses a unique metadata tuple; the UI has not exposed a stable source record ID.',...(embedded?.coverage.limitations||[]),...(images?['Rendered PNG images require visual reading; no OCR text or complete-document claim is provided.']:[])]}};
+  await opt.publish?.(captured);
+  previewProofs.set(captured,{page:p,handles:[previewElement,allowedEmbed].filter(Boolean),verify});retainPreview=true;
+  return captured;
+  }catch(e){await Promise.allSettled(written.map(file=>unlink(file)));throw e;}
+  finally{p.off('framenavigated',noteFrame);await Promise.allSettled([allowedControl?.dispose(),!retainPreview&&allowedEmbed?.dispose(),!retainPreview&&previewElement?.dispose()]);}
+  }catch(e){if(clicked&&(phase==='final_verification'||['IDENTITY_MISMATCH','SCOPE_MISMATCH','DOCUMENT_SOURCE_CHANGED'].includes(e.code)))e.preserve_viewer=true;e.document_diagnostics={...await diagnostics(panel,viewer,found.index,phase,clicked,sourceMatches,entry.document_type),selection_mode:selectionMode,preview:previewState,...(e.document_pdf_diagnostics?{pdf_capture:e.document_pdf_diagnostics}:{}),...(e.document_page_diagnostics?{page_capture:e.document_page_diagnostics}:{})};throw e;}
 }

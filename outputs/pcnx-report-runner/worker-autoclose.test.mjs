@@ -82,7 +82,9 @@ test('own_report_viewer: requires the Process popup, registered frame, and curre
   const f=await fixture(t);
   async function register(r){
     await r.page.setContent(form());const guard=watchReportViewer(r,r.page,'census',HOME_BLOCKERS),pending=r.page.waitForEvent('popup');
-    await r.page.evaluate(url=>{window.open(url);},viewerOrigin+'/AvatarNX-ReportViewer/View.aspx?synthetic=1');
+    const process=await r.page.getByRole('button',{name:'Process',exact:true}).elementHandle();
+    await process.evaluate((e,url)=>{e.onclick=()=>window.open(url);},viewerOrigin+'/AvatarNX-ReportViewer/View.aspx?synthetic=1');
+    assert.equal(await guard.process(process),true);await process.dispose();
     const viewer=await pending;assert.ok(await guard.waitForControls(viewer,10000));
     assert.equal(await guard.finish({preserve:true}),true);return viewer;
   }

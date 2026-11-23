@@ -14,14 +14,14 @@ import {Store} from './store.mjs';
 const launch=()=>chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true,
  args:['--proxy-server=http://127.0.0.1:9','--host-resolver-rules=MAP * ~NOTFOUND']});
 
-test('printout waits only for its issuing page popup and leaves unrelated user work open',async t=>{
+test('printout refuses a foreign popup and leaves unrelated user work open',async t=>{
  const browser=await launch(),ctx=await browser.newContext(),task=await ctx.newPage(),user=await ctx.newPage();t.after(async()=>{await ctx.close();await browser.close();});
  await ctx.route('**/*',route=>route.fulfill({contentType:'text/html',body:'<button onclick="window.processClicked=true">Process</button><input id="draft" value="UNSAVED_SYNTHETIC">'}));
  await task.goto(origin+'/#/home',{waitUntil:'domcontentloaded',timeout:10000});await user.goto(origin+'/#/home',{waitUntil:'domcontentloaded',timeout:10000});
  const waiting=openPrintoutViewer(task,{timeout:20000});waiting.catch(()=>{});await task.waitForFunction(()=>window.processClicked===true);
  const otherPopup=user.waitForEvent('popup',{timeout:10000});otherPopup.catch(()=>{});await user.evaluate(()=>window.open('/unrelated-user-work','_blank'));const unrelated=await otherPopup;await unrelated.waitForLoadState('domcontentloaded',{timeout:10000});
- await task.evaluate(()=>window.open('/owned-printout','_blank'));const viewer=await waiting;await viewer.waitForLoadState('domcontentloaded',{timeout:10000});
- assert.equal(await viewer.opener(),task);assert.notEqual(viewer,unrelated);assert.match(viewer.url(),/\/owned-printout$/);await viewer.close();assert.equal(unrelated.isClosed(),false);assert.equal(await unrelated.locator('#draft').inputValue(),'UNSAVED_SYNTHETIC');assert.equal(await user.locator('#draft').inputValue(),'UNSAVED_SYNTHETIC');assert.equal(task.isClosed(),false);assert.equal(user.isClosed(),false);
+ await assert.rejects(waiting,/requires review/);
+ assert.equal(await unrelated.opener(),user);assert.equal(unrelated.isClosed(),false);assert.equal(await unrelated.locator('#draft').inputValue(),'UNSAVED_SYNTHETIC');assert.equal(await user.locator('#draft').inputValue(),'UNSAVED_SYNTHETIC');assert.equal(task.isClosed(),false);assert.equal(user.isClosed(),false);
 });
 
 test('printout requires verified receipt before saving and retains verified files on later review',async t=>{
@@ -33,7 +33,7 @@ test('printout requires verified receipt before saving and retains verified file
  const pdf=await doc.pdf();
  await doc.evaluate(()=>{for(const p of document.querySelectorAll('p'))p.textContent=p.textContent.replaceAll('(123)','(456)');});
  const wrongPdf=await doc.pdf();await ctx.close();
- for(const kind of ['supported','sign-in','verification without Export','warning before receipt','lost popup','foreign attachment','warning after receipt','wrong identity after receipt'])await t.test(kind,async()=>{
+ for(const kind of ['supported','earlier popup','sign-in','verification without Export','warning before receipt','lost popup','foreign attachment','warning after receipt','wrong identity after receipt'])await t.test(kind,async()=>{
   const ctx=await browser.newContext({acceptDownloads:true});
   try{
    const task=await ctx.newPage(),popupPath='/AvatarNX-ReportViewer/View.aspx?synthetic=1',signIn='https://login.example.invalid/synthetic';
@@ -50,6 +50,17 @@ test('printout requires verified receipt before saving and retains verified file
     return route.fulfill({contentType:'text/html',body:url.origin===origin?form:url.href===signIn?'<h1>Sign in</h1><input type="password">':url.pathname==='/controls'?controls:'<iframe id="Viewer" src="/controls"></iframe>'});
    });
    await task.goto(`${origin}/#/printout`);
+   if(kind==='earlier popup'){
+    const wait=task.waitForEvent.bind(task);
+    task.waitForEvent=(event,...args)=>{
+     const pending=wait(event,...args);
+     if(event==='popup')void task.evaluate(url=>{
+      const button=[...document.querySelectorAll('button')].find(e=>e.textContent==='Process');
+      button.disabled=true;window.open(url);setTimeout(()=>{button.disabled=false;},400);
+     },viewerOrigin+popupPath).catch(()=>{});
+     return pending;
+    };
+   }
    const anchor=lostPopup?await ctx.newPage():null;
    if(anchor){
     await anchor.goto(`${origin}/#/home`);
@@ -89,7 +100,7 @@ test('printout requires verified receipt before saving and retains verified file
      (late?/retained privately/.test(e.message):/before a download can be accepted/.test(e.message))&&
      (late&&correct?e.verifiedPrintout?.document_identity_verified===true&&e.verifiedPrintout.document_dates_verified===true:e.verifiedPrintout===undefined));
    assert.deepEqual(remembered,['PATID search','Start Date date','End Date date']);
-   assert.equal(await task.evaluate(()=>window.opens),1);
+   assert.equal(await task.evaluate(()=>window.opens??0),kind==='earlier popup'?0:1);
    assert.equal(viewer.isClosed(),supported||lostPopup);
    assert.deepEqual([...originalViewerPages(runner,ctx)],supported?[]:[viewer]);
    if(lostPopup){

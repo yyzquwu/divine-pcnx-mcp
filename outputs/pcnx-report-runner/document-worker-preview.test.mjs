@@ -2,7 +2,7 @@ import './test-routing-exemption.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {existsSync} from 'node:fs';
-import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
+import {mkdtemp,readFile,readdir,rm,writeFile} from 'node:fs/promises';
 import {createHash,randomUUID} from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
@@ -32,7 +32,7 @@ preview.replaceChildren(panel);printButton.disabled=true;setTimeout(()=>printBut
 </script>`;
 
 test('final document previews release only after verification, with immutable evidence on review',async t=>{
- const browser=await chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true});t.after(()=>browser.close());
+ const browser=await chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true,args:['--proxy-server=http://127.0.0.1:9','--host-resolver-rules=MAP * ~NOTFOUND']});t.after(()=>browser.close());
  const generator=await browser.newPage();
  async function pdf(text){await generator.setContent(`<p>${text}</p>`);return 'data:application/pdf;base64,'+(await generator.pdf()).toString('base64');}
  const originalPdf=await pdf('Submitted synthetic narrative'),replacementPdf=await pdf('Different synthetic narrative');await generator.close();
@@ -48,7 +48,7 @@ test('final document previews release only after verification, with immutable ev
   });
   return ctx;
  };
- for(const scenario of ['pdf','blob','navigate','blob-navigate','replace','reload','descendant','images','pixels','swap','patient','frame','otp','form','edit','partial','early-choice','serial-pdf','serial-images'])await t.test(scenario,async t=>{
+ for(const scenario of ['pdf','blob','navigate','blob-navigate','replace','reload','descendant','images','pixels','swap','patient','frame','otp','form','edit','partial','early-choice','serial-pdf','serial-images','serial-header-at-selection','serial-selected-at-selection','selected-in-image-batch','selected-in-native-preview','selected-at-cleanup','parent-changed-in-batch'])await t.test(scenario,async t=>{
   const serial=scenario.startsWith('serial-'),mode=scenario.replace(/^serial-/,'');
   const dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-document-worker-')),store=new Store(path.join(dir,'worker.sqlite'));
   const ctx=await browser.newContext(),anchor=await ctx.newPage();await anchor.goto(origin+'/#/home');
@@ -58,9 +58,10 @@ test('final document previews release only after verification, with immutable ev
   t.after(async()=>{queue.closing=true;await Promise.all(browser.contexts().map(c=>c.close()));store.close();await rm(dir,{recursive:true,force:true});});
   const index=randomUUID(),identity={patid:'123',name:'ALPHA EXAMPLE',episode_scope:'All Episodes',verified_in_chart_header:true};
   const early=mode==='early-choice',blob=['blob','blob-navigate','descendant'].includes(mode);
-  const pdfMode=!early&&!['images','pixels','partial'].includes(mode),batch=!pdfMode||blob;
+  const selectionConflict=['header-at-selection','selected-at-selection'].includes(mode),batchConflict=['selected-in-image-batch','parent-changed-in-batch'].includes(mode),rejected=selectionConflict||mode==='selected-in-native-preview';
+  const pdfMode=!early&&!selectionConflict&&!batchConflict&&!['images','pixels','partial','selected-at-cleanup'].includes(mode),batch=batchConflict||early||['images','pixels','partial'].includes(mode)||blob;
   const nativeCase=['pdf','blob','navigate','blob-navigate','replace','reload','descendant'].includes(mode);
-  const entries=(early?['Synthetic first form','Synthetic second form','Synthetic last form']:batch?['Synthetic first form','Synthetic last form']:['Synthetic last form']).map((document_type,i)=>{
+  const entries=(early||batchConflict?['Synthetic first form','Synthetic second form','Synthetic last form']:batch?['Synthetic first form','Synthetic last form']:['Synthetic last form']).map((document_type,i)=>{
    const category=categories[0],cells=[document_type,'1','10/01/2026','10 AM','Fictional Author','Final'];
    return {document_id:`${index}:${i+1}`,document_type,category,metadata_fingerprint:hash(JSON.stringify([category,cells])),source:{cells}};
   });
@@ -74,14 +75,14 @@ test('final document previews release only after verification, with immutable ev
     await p.evaluate(({entries,src,blob})=>{
      if(blob)src=URL.createObjectURL(new Blob([Uint8Array.from(atob(src.split(',')[1]),c=>c.charCodeAt(0))],{type:'application/pdf'}));
      window.fixture={entries,src};
-    },{entries,src:pdfMode?originalPdf:mode==='partial'?null:imageUrl,blob});
+    },{entries,src:pdfMode?originalPdf:['images','pixels'].includes(mode)?imageUrl:null,blob});
     const saved=()=>batch?store.jobs(['complete']).some(job=>job.parent_snapshot_id===id&&job.filters.document_id===entries.at(early?0:-1).document_id):existsSync(path.join(dir,id+'.json'));
     const getByRole=p.getByRole.bind(p);
     p.getByRole=(role,opts)=>{
      const locator=getByRole(role,opts);
-     if(role==='link'&&opts?.name==='Client Name'&&!changed&&!['images','partial'].includes(mode)&&saved()){
-      const innerText=locator.innerText.bind(locator);
-      locator.innerText=async(...args)=>{
+     if(role==='button'&&opts?.name==='Console Widget Viewer Undock Widget'&&!changed&&!['images','partial'].includes(mode)&&!rejected&&!batchConflict&&saved()){
+      const count=locator.count.bind(locator);
+      locator.count=async(...args)=>{
        changed=true;
        if(nativeCase){
         const loc=p.locator('iframe'),element=await loc.elementHandle(),f=await element.contentFrame(),src=await element.getAttribute('src');
@@ -133,8 +134,9 @@ test('final document previews release only after verification, with immutable ev
          document.body.insertAdjacentHTML('beforeend','<select id="unowned"><option>Default</option><option>Edited</option></select>');
          document.getElementById('unowned').selectedIndex=1;
         }
+        if(mode==='selected-at-cleanup')document.querySelector('[aria-label="Selected Client"] li').textContent='OTHER EXAMPLE ID#: 000999';
        },{mode,replacementPdf});
-       return innerText(...args);
+       return count(...args);
       };
      }
      return locator;
@@ -143,7 +145,27 @@ test('final document previews release only after verification, with immutable ev
      const showRow=window.show;
      window.show=(i,row)=>{showRow(i,row);if(i===1)preview.firstChild.insertAdjacentHTML('beforeend','<input autocomplete="one-time-code" value="Synthetic">');};
     });
-    return {...task,release:async opts=>{observed=await p.evaluate(()=>({closes,clicks,forbidden,frames:document.querySelectorAll('iframe').length}));await task.release(opts);}};
+    if(selectionConflict||mode==='selected-in-image-batch')await p.evaluate(({mode,image})=>{
+     const showRow=window.show;
+     window.show=(i,row)=>{
+      showRow(i,row);
+      if(mode==='header-at-selection')document.getElementById('identity').textContent+=' / OTHER EXAMPLE ( 000999 )';
+      if(mode==='selected-at-selection')document.querySelector('[aria-label="Selected Client"] li').textContent='OTHER EXAMPLE ID#: 000999';
+      if(mode==='selected-in-image-batch'&&i===1){const img=document.createElement('img');img.src=image;preview.firstChild.replaceChildren(img);}
+     };
+    },{mode,image});
+    return {...task,captureClear:async opts=>{
+     const clear=await task.captureClear(opts);
+     if(mode==='selected-in-native-preview'&&opts.allowedEmbed&&!mutationVerified){
+      await p.evaluate(()=>{document.querySelector('[aria-label="Selected Client"] li').textContent+=' / OTHER EXAMPLE ID #: 000999';});mutationVerified=true;
+     }
+     if(batchConflict&&!mutationVerified&&await p.evaluate(()=>clicks.length===2&&!printButton.disabled)){
+      if(mode==='selected-in-image-batch')await p.evaluate(()=>{document.querySelector('[aria-label="Selected Client"] li').textContent='OTHER EXAMPLE ID#: 000999';});
+      else await writeFile(source_file,data+' ');
+      mutationVerified=true;
+     }
+     return clear;
+    },release:async opts=>{observed=await p.evaluate(()=>({closes,clicks,forbidden,frames:document.querySelectorAll('iframe').length}));await task.release(opts);}};
    };
   };
   workers.acquire=async id=>{
@@ -157,6 +179,26 @@ test('final document previews release only after verification, with immutable ev
   const filters=validateDocuments(batch?{action:'documents',index_snapshot_id:index,document_ids:entries.map(e=>e.document_id)}:{action:'document',index_snapshot_id:index,document_id:entries[0].document_id});
   const {id}=queue.submit(filters);await queue.pump();const result=await queue.wait(id,{timeoutMs:30000});
   while(queue.busy)await new Promise(resolve=>setTimeout(resolve,10));
+  if(rejected||batchConflict){
+   assert.equal(jobId,id);assert.equal(result.attempts,1);assert.equal(observed.forbidden,0);
+   assert.deepEqual(observed.clicks,batchConflict?[0,1]:[0]);assert.equal(observed.closes,batchConflict?1:0);
+   assert.equal((await readdir(dir)).some(file=>/\.preview\.(?:pdf|\d+\.png)$/.test(file)),false);
+   if(rejected){
+    assert.equal(result.state,'failed');assert.equal(existsSync(path.join(dir,id+'.json')),false);
+    assert.doesNotMatch(await readFile(path.join(dir,id+'.failure.json'),'utf8'),/ALPHA EXAMPLE|OTHER EXAMPLE|synthetic narrative/i);
+    await assert.rejects(readDocuments(store,dir,{snapshot_id:id,expected_action:'document'}),e=>e.code==='NO_SNAPSHOT');
+    if(!selectionConflict)assert.equal(mutationVerified,true);
+   }else{
+    assert.equal(mutationVerified,true);assert.equal(result.state,'complete');assert.equal(result.result.review_required,true);
+    const saved=await readDocuments(store,dir,{snapshot_id:id,expected_action:'documents'});
+    assert.deepEqual(saved.rows.map(item=>item.state),['preview_captured','failed','not_attempted']);
+    assert.equal(saved.rows[1].failure_code,mode==='parent-changed-in-batch'?'SOURCE_CHANGED':'IDENTITY_MISMATCH');
+    assert.equal(existsSync(path.join(dir,saved.rows[1].snapshot_id+'.json')),false);
+    await assert.rejects(readDocuments(store,dir,{snapshot_id:saved.rows[1].snapshot_id}),e=>e.code==='NO_SNAPSHOT');
+    assert.ok((await readDocuments(store,dir,{snapshot_id:saved.rows[0].snapshot_id})).records>0);
+   }
+   return;
+  }
   assert.equal(jobId,id);assert.equal(result.state,'complete',JSON.stringify({code:result.code,message:result.message}));assert.equal(result.attempts,1);
   assert.equal(observed.forbidden,0);assert.deepEqual(observed.clicks,batch&&!early?[0,1]:[0]);
   if(nativeCase){assert.equal(nativeObserved,true);assert.equal(mutationVerified,true);}

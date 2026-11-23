@@ -25,7 +25,7 @@ export const lostWorkerReviewError=lost=>new ReportError('WORKER_REVIEW_ACK_REQU
 
 // One checkpoint per opened worker context. A service instance can prove ownership of its
 // own live surfaces only. Checkpoints from an earlier process always need lost-surface review.
-export function workerReviewJournal(queue){
+export function workerReviewJournal(queue,catalogEvidence){
   const {store,workers,runner}=queue,pending=new Map(),held=new Map();
   const enabled=typeof store.workerHolds==='function';
   let restored,serial=null;
@@ -40,7 +40,9 @@ export function workerReviewJournal(queue){
       restored=store.workerHolds();
     }
   }catch{throw workerJournalError();}
-  if(restored.length)store.interruptWorkerJobs(restored,{legacy:true});
+  // First give a finalized catalog capture a chance to complete its exact
+  // attempt. The independent worker checkpoint still requires review.
+  if(restored.length)store.interruptWorkerJobs(restored.filter(r=>r.kind==='catalog'||!catalogEvidence?.has(r.job_id)),{legacy:true});
   let fault=false,lostNotified=false;
   const pause=()=>{queue.paused=true;queue.pauseReason='report_review';queue.holdAutoRelease=false;};
   const fail=()=>{
@@ -52,31 +54,46 @@ export function workerReviewJournal(queue){
     const row={id:randomUUID(),job_id:jobId,hold_since:new Date().toISOString()};
     store.beginWorkerHold(row.id,row.job_id,row.hold_since,phase,{bindAttempt:true,kind});return row;
   };
-  const openIn=(p,ctx)=>!!p&&!p.isClosed()&&ctx.pages().includes(p);
+  const serialSurface=()=>{
+    if(!serial?.original)return null;
+    const {original,browser,missing}=serial,{ctx}=original;
+    try{
+      const disconnected=browser?.isConnected()===false;
+      const live=disconnected?[]:ctx.pages().filter(p=>!p.isClosed());
+      for(const p of serial.pages)if(!live.includes(p)&&(disconnected||!(serial.recovering&&serial.releasing===p&&p.isClosed())))missing.add(p);
+      const exact=new Set(live).size===live.length&&live.every(p=>serial.pages.includes(p)&&!missing.has(p));
+      const confirmed=[...missing].every(p=>p.isClosed());
+      const gone=confirmed&&!live.length&&serial.pages.every(p=>p.isClosed());
+      const owned=runner.browser===browser&&runner.ctx===ctx&&ctx.browser()===browser&&browser.contexts().includes(ctx)&&
+        (serial.pages.includes(runner.page)||runner.page==null&&missing.has(original.page))&&
+        (runner.taskReviewOrigin===original||serial.recovering&&runner.taskReviewOrigin===null);
+      if(!serial.pages.length||!exact||!confirmed||!gone&&!owned)serial.unverified=true;
+      return {checkpoint:serial,loss:missing.size+Number(serial.unverified),gone,reviewable:!!(owned&&confirmed&&exact&&live.length),pages:live};
+    }catch{
+      serial.unverified=true;
+      return {checkpoint:serial,loss:missing.size+1,gone:false,reviewable:false,pages:[]};
+    }
+  };
   const serialSurvivor=()=>{
-    try{return serial?.original&&serial.pages.some(p=>openIn(p,serial.original.ctx))?serial:null;}catch{return serial;}
+    const surface=serialSurface();
+    return surface&&!surface.gone?surface.checkpoint:null;
   };
   const liveSerial=()=>{
-    if(!serial?.original)return null;
-    const {original,pages,recovering}=serial;
-    try{
-      if(recovering)return serial;
-      if(runner.taskReviewOrigin===original&&runner.browser===serial.browser&&runner.ctx===original.ctx&&pages.every(p=>openIn(p,original.ctx))&&
-        (runner.page===original.page||runner.page===original.taskPage))return serial;
-    }catch{/* Surface could not be verified. */}
-    return null;
+    const surface=serialSurface();
+    return surface?.reviewable&&!surface.loss?surface.checkpoint:null;
   };
   const inspect=()=>{
     let lost=[];
     if(enabled&&!fault){
       try{
-        const serialLive=serial&&(!serial.original||liveSerial());
+        const surfaceSerial=serialSurface();
         const rows=store.workerHolds(),known=new Map([...pending.values(),...held.values(),...(serial?[serial.row]:[])].map(row=>[row.id,row]));
         for(const row of rows){
           const live=known.get(row.id);
           const retained=live&&Object.hasOwn(live,'key');
           const surface=retained&&workers.heldSurface?.(live.key);
-          if(!live||row.id===serial?.row.id&&!serialLive||retained&&(!workers.held.has(live.key)||surface?.loss))lost.push({...row,loss:surface?.loss??0});
+          const serialLoss=row.id===serial?.row.id?surfaceSerial?.loss:0;
+          if(!live||serialLoss||retained&&(!workers.held.has(live.key)||surface?.loss))lost.push({...row,loss:serialLoss||surface?.loss||0});
           known.delete(row.id);
         }
         if(known.size)fail();
@@ -125,7 +142,7 @@ export function workerReviewJournal(queue){
       .map(row=>({key:row.key,loss:ids.get(row.id)}));
   };
   return {
-    inspect,liveHeldKeys,liveLost,liveSerial,serialSurvivor,
+    inspect,liveHeldKeys,liveLost,liveSerial,serialSurface,serialSurvivor,
     beginSerial(jobId){
       if(!enabled)return null;
       if(serial||fault||!write(()=>{serial={row:begin(jobId,'pending','serial')};}))throw workerJournalError();
@@ -136,7 +153,9 @@ export function workerReviewJournal(queue){
       if(original?.serial){
         serial.original=original;
         serial.browser=original.ctx?.browser?.()??runner.browser;
-        serial.pages=[...new Set([original.page,original.taskPage,...(original.pages??[]).filter(p=>!p.isClosed())])].filter(Boolean);
+        serial.pages=[...new Set([original.page,original.taskPage,...(original.pages??[])])].filter(Boolean);
+        serial.missing=new Set();
+        serial.unverified=false;
         if(write(()=>store.retainWorkerHold(serial.row.id))&&queue.pauseReason!=='report_review')
           alertHold(queue.alerts,{event:'pcnx_hold_started',code:'WORKER_REVIEW_REQUIRED',since:serial.row.hold_since,report:'patient-documents'});
         pause();
@@ -149,8 +168,11 @@ export function workerReviewJournal(queue){
       if(!checkpoint||checkpoint!==serial||fault||!write(()=>store.settleWorkerHolds([checkpoint.row])))throw workerJournalError();
       serial=null;
     },
-    reviewCatalog(jobId){
-      if(enabled&&!write(()=>begin(jobId,'held','catalog')))throw workerJournalError();
+    reviewCatalog(j){
+      if(!write(()=>{
+        if(enabled)store.beginWorkerHold(randomUUID(),j.id,new Date().toISOString(),'held',{bindAttempt:true,kind:'catalog',failedJob:j});
+        else store.save(j);
+      }))throw workerJournalError();
       inspect();
     },
     requireAvailable(){const s=inspect();if(s.fault)throw workerJournalError();if(s.lost.length)throw lostWorkerReviewError(s.lost);},

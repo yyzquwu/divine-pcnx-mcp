@@ -1,16 +1,16 @@
 import {discoveryHome,discoverySearch} from './discovery-search.fixture.mjs';
-import {shadowFreeContext} from './synthetic-shadow.fixture.mjs';
+import {chromium} from 'playwright';
 import './test-routing-exemption.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {EventEmitter} from 'node:events';
 import {mkdtemp,readdir,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {discover} from './discovery.mjs';
 import {Runner,ReportError,finishExport,returnReportPage,origin,provider,programs} from './report.mjs';
-import {Queue} from './queue.mjs';
 import {reportById} from './catalog.mjs';
+import {Queue} from './queue.mjs';
+import {Store} from './store.mjs';
 
 test('completed-report return verifies the exact owned dialog before restoring authentication',async()=>{
  for(const [count,matched,ready]of[[0,0,true],[2,1,true],[1,0,true],[1,1,false],[1,1,true]]){
@@ -56,54 +56,42 @@ test('post-validation cleanup failures retain accepted results with sanitized wa
 });
 
 test('an unobserved Process popup cannot produce a result and Census criteria stay pinned before Process',async t=>{
- const dir=await mkdtemp(path.join(tmpdir(),'pcnx-test-'));t.after(()=>rm(dir,{recursive:true,force:true}));
- const r=new Runner(dir),p=new EventEmitter(),ctx=new EventEmitter(),values=new Map(),choices=new Map(),anchor={url:()=>origin+'/#/home'};
- const criteria=reportById('census').reporting_criteria;
- let runs=0,closes=0,releases=0,processes=0,dropCriteria=false,openChoice,atHome=true;
- const simple={count:async()=>0,click:async()=>{},waitFor:async()=>{},check:async()=>{},uncheck:async()=>{},selectOption:async()=>{},fill:async()=>{},isVisible:async()=>true,filter(){return this;},getByRole(){return this;},locator(){return this;},innerText:async()=> 'Census Report'};
- const viewer=Object.assign(new EventEmitter(),{waitForURL:async()=>{},close:async()=>assert.fail('An unobserved popup cannot be closed')});
- const dropdowns={filter:({has})=>({
-  getByRole:()=>({click:async()=>{openChoice=has.name;}}),
-  locator:()=>({innerText:async()=>choices.get(has.name)??'Select'})
- })};
- const receipt={evaluate:async()=>true,dispose:async()=>{},getProperty:async()=>({
-  asElement:()=>({click:async()=>{processes++;},dispose:async()=>{}})
- })};
- const homeSearch={evaluateHandle:async()=>({evaluate:async()=>true,evaluateHandle:async()=>receipt,inputValue:async()=>'',fill:async()=>{},dispose:async()=>{}})};
- Object.assign(p,{waitForTimeout:async()=>{},url:()=>origin+(atHome?'/#/home':'/#/form/report'),isClosed:()=>false,context:()=>shadowFreeContext,
-  evaluate:async()=>({home:atHome,logout:true,divine:true,clear:true}),evaluateHandle:async()=>receipt,
-  locator:s=>s==='.p-dropdown'?dropdowns:s.includes('nxSubmitButton_')?{...simple,click:async()=>{processes++;}}:simple,
-  getByRole(role,{name}={}){
-   if(role==='row')return {...simple,getByText:()=>({click:async()=>{atHome=false;}})};
-   if(name==='What can I help you find?')return homeSearch;
-   if(name==='Discard')return {isVisible:async()=>!atHome};
-   if(role==='textbox')return {click:async()=>{},fill:async s=>values.set(name,s),pressSequentially:async s=>values.set(name,s),press:async()=>{},count:async()=>1,isVisible:async()=>true,inputValue:async()=>values.get(name)};
-   if(role==='combobox')return {name};
-   if(role==='option')return {...simple,
-    click:async()=>{if(openChoice)choices.set(openChoice,name);openChoice=undefined;},
-    evaluateAll:async()=>{if(dropCriteria)choices.delete('Report Criteria');return [{name:provider,selected:true},{name:programs[0],selected:true}];}
-   };
-   return simple;
-  }
- });
- Object.assign(p,{waitForEvent:async event=>{assert.equal(event,'popup');return viewer;}});Object.assign(ctx,{pages:()=>[p],waitForEvent:async()=>{throw Error('Unowned context popup must not be used.');}});Object.assign(r,{page:anchor,ctx,headless:true,guardReportForm:async()=>{},isAuthenticated:async()=>true,waitAuthenticated:async()=>true,canAutoSignIn:async()=>false,status:async()=>({state:'ready'}),saveSession:async()=>{},close:async()=>{closes++;},acquireReportPage:async()=>{assert.equal(r.page,anchor);r.page=p;return {page:p,release:async()=>{releases++;atHome=true;r.page=anchor;}};}});
- const run=r.run.bind(r);r.run=async(...args)=>{runs++;return run(...args);};
- const jobs=new Map(),store={jobs:states=>[...jobs.values()].filter(j=>states.includes(j.state)),count:states=>[...jobs.values()].filter(j=>states.includes(j.state)).length,first:states=>[...jobs.values()].find(j=>states.includes(j.state)),job:id=>jobs.get(id),pending:()=>null,save:j=>(jobs.set(j.id,j),j)};
- const q=new Queue(store,r,dir),j=q.submit({report:'census',start_date:'2026-10-01',end_date:'2026-10-02',programs:['ALL'],format:'xlsx'});
+ const browser=await chromium.launch({channel:'chrome',headless:true,args:['--proxy-server=http://127.0.0.1:9','--host-resolver-rules=MAP * ~NOTFOUND']});
+ const dir=await mkdtemp(path.join(tmpdir(),'pcnx-safety-'));t.after(async()=>{await browser.close();await rm(dir,{recursive:true,force:true});});
+ const spec=reportById('census'),criteria=spec.reporting_criteria,filters={report:spec.id,start_date:'2026-10-01',end_date:'2026-10-02',programs:['ALL'],format:'xlsx'};
+ const auth='<p>AVPM | DIVI | Synthetic</p><button>Logout</button>';
+ const home=auth+'<input aria-label="What can I help you find?"><div role="row"><button>Undock '+spec.form+'</button><span onclick="showForm()">'+spec.form+'</span></div>';
+ const choice=(id,label,value)=>'<div class="p-dropdown"><span id="'+id+'">'+label+'</span><input role="combobox" aria-labelledby="'+id+'"><span class="p-dropdown-label">Select</span><button aria-label="dropdown trigger" data-choice="'+value+'" onclick="openChoice(this)">Open</button></div>';
+ const form=auth+'<button onclick="discards++;showHome()">Discard</button><button id="nxSubmitButton_'+spec.form_id+'" onclick="runReport()">Process</button>'+
+  '<button>'+spec.provider+' Clear</button><div role="option" class="ui-state-highlight" id="provider">'+provider+'</div>'+
+  '<div role="option" class="ui-state-highlight">'+programs[0]+'</div><input aria-label="'+spec.patient+'"><input aria-label="'+spec.start+'"><input aria-label="'+spec.end+'">'+
+  '<button>'+spec.program+' Clear</button><button onclick="if(window.dropCriteria)document.querySelectorAll(\'.p-dropdown-label\')[1].textContent=\'Other\'">'+spec.program+' All</button>'+
+  choice('output','Report Output','Census Report')+choice('criteria','Report Criteria',criteria);
+ const app='<script>let processes=0,discards=0,picked;function showHome(){location.hash="/home";document.body.innerHTML='+JSON.stringify(home)+'}'+
+  'function showForm(){location.hash="/form/census";document.body.innerHTML='+JSON.stringify(form)+';if(window.omitProvider)document.querySelector("#provider").classList.remove("ui-state-highlight");}'+
+  'function openChoice(button){const option=document.createElement("div");option.role="option";option.textContent=button.dataset.choice;document.body.append(option);option.onclick=()=>{button.previousElementSibling.textContent=option.textContent;option.remove();};}'+
+  'function runReport(){processes++;picked=[...document.querySelectorAll(".p-dropdown-label")].map(e=>e.textContent);}onload=showHome;</script>';
+ async function fixture(){
+  const ctx=await browser.newContext(),p=await ctx.newPage();t.after(()=>ctx.close());
+  await ctx.route('**/*',route=>route.fulfill({contentType:'text/html',body:app}));
+  await p.goto(origin+'/#/home');await p.getByRole('button',{name:'Logout',exact:true}).waitFor();
+  return Object.assign(new Runner(dir),{page:p,ctx,browser,headless:true,auth:{saved:false,cfg:{reuse_session:false}}});
+ }
+ const r=await fixture(),p=r.page,wait=p.waitForEvent.bind(p),fake={waitForURL:async()=>{},url:()=> 'https://synthetic.invalid/',close:async()=>assert.fail('Unobserved popup was closed')};
+ p.waitForEvent=(event,...args)=>event==='popup'?p.waitForFunction(()=>processes===1).then(()=>fake):wait(event,...args);
+ await assert.rejects(r.run(filters,'unobserved',()=>{}),{code:'WORKER_REVIEW_REQUIRED'});
+ assert.deepEqual(await p.evaluate(()=>({processes,discards,picked})),{processes:1,discards:0,picked:['Census Report',criteria]});
+ assert.equal(p.url(),origin+'/#/form/census');assert.equal(r.busy,false);
+ const changed=await fixture();await changed.page.evaluate(()=>{window.dropCriteria=true;});
+ await assert.rejects(changed.run(filters,'changed-criteria',()=>{}),{code:'WORKER_REVIEW_REQUIRED',review_reason:'catalog_form_changed'});
+ assert.deepEqual(await changed.page.evaluate(()=>[processes,discards]),[0,0]);
+ assert.equal(changed.page.url(),origin+'/#/form/census');
+ const wrong=await fixture();await wrong.page.evaluate(()=>{window.omitProvider=true;});
+ const store=new Store(':memory:'),q=new Queue(store,wrong,dir);
  try{
-  const stopped=await q.wait(j.id);assert.equal(stopped.state,'failed');assert.equal(stopped.code,'WORKER_REVIEW_REQUIRED');
-  assert.equal(stopped.attempts,1);assert.equal(runs,1);assert.equal(closes,0);assert.equal(releases,1);assert.equal(r.page,anchor);assert.equal(r.busy,false);
-  assert.equal(stopped.result,undefined);assert.deepEqual(await readdir(dir),[]);
-  assert.ok(criteria);
-  assert.equal(choices.get('Report Output'),'Census Report');
-  assert.equal(choices.get('Report Criteria'),criteria);
-  assert.equal(processes,1);
-  dropCriteria=true;
-  await assert.rejects(run(j.filters,'unretained',()=>{}),e=>e.code==='FILTER_MISMATCH'&&e.message.includes('Report Criteria'));
-  assert.equal(processes,1);
-  const get=p.getByRole;p.getByRole=(role,options={})=>options.name==='Select Provider(s) Clear'?{click:async()=>{throw new ReportError('FILTER_MISMATCH','Synthetic provider failure',502);}}:get(role,options);
-  q.resume({reviewed:true});
-  const failed=await q.wait(q.submit(j.filters).id);assert.equal(failed.state,'failed');assert.equal(failed.code,'FILTER_MISMATCH');assert.equal(failed.attempts,2);assert.equal(releases,4);assert.equal(closes,0);assert.equal(r.page,anchor);assert.equal(r.busy,false);assert.equal(viewer.listenerCount('download'),0);assert.equal(viewer.listenerCount('popup'),0);
- }finally{q.closing=true;}
+  const failed=await q.wait(q.submit(filters).id);
+  assert.equal(failed.state,'failed');assert.equal(failed.code,'FILTER_MISMATCH');assert.equal(failed.attempts,2);
+  assert.deepEqual(await wrong.page.evaluate(()=>[processes,discards]),[0,2]);
+  assert.equal(wrong.page.url(),origin+'/#/home');assert.deepEqual(await readdir(dir),[]);
+ }finally{q.closing=true;store.close();}
 });
-

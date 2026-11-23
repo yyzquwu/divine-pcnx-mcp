@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { catalogEvidenceCode, catalogName, jobAttempt, publishCatalog, stageCatalog } from './catalog-evidence.mjs';
 import { createServer } from './server.mjs';
-import { provider, ReportError, Runner } from './report.mjs';
+import { origin, provider, ReportError, Runner } from './report.mjs';
 import { Store } from './store.mjs';
 
 const at=()=>new Date().toISOString();
@@ -42,7 +42,7 @@ function syntheticRunner(){
     runner.taskReviewOrigin={serial:true,ctx,page:anchor,taskPage:task,pages:[anchor,task]};
     return task;
   };
-  return {runner,state,anchor,retain};
+  return {runner,state,anchor,retain,makePage};
 }
 
 async function fixture(t){
@@ -76,10 +76,11 @@ test('serial document retention binds its attempt and only attended proof can se
     task=retain();
     throw new ReportError('WORKER_REVIEW_REQUIRED','Synthetic original needs review.');
   };
-  runner.recoverSerialTaskHome=async current=>{
+  runner.recoverSerialTaskHome=async (current,release)=>{
     recoveries++;
     assert.equal(current(),true);
     if(recoveries===1)return false;
+    release(task);
     await task.close();
     runner.page=anchor;
     runner.taskReviewOrigin=null;
@@ -155,6 +156,118 @@ test('loss of a live serial task requires presentation of its original surviving
   assert.equal((await api.review('acknowledge',generation)).status,200);
   assert.deepEqual([state.presented,state.closes,anchor.isClosed()],[1,0,false]);
   assert.equal(runner.taskReviewOrigin,null);
+});
+
+test('all surviving serial originals need presentation and Home proof, and a second loss invalidates both',async t=>{
+  const f=await fixture(t),{runner,state,anchor,retain,makePage}=syntheticRunner(),api=await f.launch(runner);
+  let task,popup;
+  const reads=[];
+  const atHome=new Set();
+  runner.attendedHomeProof=async({page,allowedPages})=>{
+    reads.push(page);
+    assert.deepEqual(allowedPages,state.pages);
+    return {refresh:async()=>atHome.has(page),valid:()=>atHome.has(page),dispose:async()=>{}};
+  };
+  api.app.queue.documents=async()=>{
+    task=retain();
+    popup=makePage();
+    runner.taskReviewOrigin.pages.push(popup);
+    return {review_required:true};
+  };
+  await api.app.queue.wait(api.app.queue.submit(doc).id);
+  await anchor.close();
+  const first=(await api.reviewStatus()).generation;
+  assert.equal((await api.review('open',first)).status,200);
+  assert.equal(state.presented,2);
+  atHome.add(task);
+  assert.equal((await api.review('acknowledge',first)).data.code,'WORKER_REVIEW_HOME_REQUIRED');
+  assert.deepEqual(reads,[task,popup]);
+  assert.equal(api.app.store.workerHolds().length,1);
+  await popup.close();
+  const second=(await api.reviewStatus()).generation;
+  assert.notEqual(first,second);
+  assert.equal((await api.review('acknowledge',first)).data.code,'WORKER_REVIEW_CHANGED');
+  assert.equal((await api.review('acknowledge',second)).data.code,'WORKER_REVIEW_WINDOW_REQUIRED');
+  assert.equal((await api.review('open',second)).status,200);
+  assert.equal((await api.review('acknowledge',second)).status,200);
+  assert.equal(state.presented,3);
+  assert.deepEqual(api.app.store.workerHolds(),[]);
+});
+
+test('an open serial original omitted from context inventory cannot be replaced or acknowledged',async t=>{
+  const f=await fixture(t),{runner,state,anchor,retain}=syntheticRunner(),api=await f.launch(runner);
+  api.app.queue.documents=async()=>{retain();return {review_required:true};};
+  await api.app.queue.wait(api.app.queue.submit(doc).id);
+  anchor.isClosed=()=>false;
+  state.pages=state.pages.filter(p=>p!==anchor);
+  const {generation}=await api.reviewStatus();
+  assert.equal((await api.review('open',generation)).data.code,'WORKER_REVIEW_WINDOW_REQUIRED');
+  assert.equal((await api.review('acknowledge',generation)).data.code,'WORKER_REVIEW_WINDOW_REQUIRED');
+  assert.deepEqual([state.presented,state.closes,state.connects],[0,0,0]);
+  assert.equal(api.app.store.workerHolds().length,1);
+});
+
+test('serial restart without a browser needs attended presentation of restored Home before review can settle',async t=>{
+  const f=await fixture(t),before=await f.launch(syntheticRunner().runner),j=job('serial-no-surface',doc);
+  before.app.store.save(j);
+  before.app.store.beginWorkerHold(randomUUID(),j.id,at(),'pending',{kind:'serial',bindAttempt:true});
+  before.app.store.save({...j,state:'queued'});
+  await before.app.close({forceWorkerReview:true});
+  const {runner,state,anchor}=syntheticRunner(),surface={browser:runner.browser,ctx:runner.ctx,page:anchor};
+  Object.assign(runner,{browser:null,ctx:null,page:null,open:async({interactive})=>{
+    assert.equal(interactive,true);
+    Object.assign(runner,surface);
+  }});
+  const after=await f.launch(runner),{generation}=await after.reviewStatus();
+  assert.equal(after.app.store.job(j.id).code,'INTERRUPTED');
+  assert.equal((await after.connect({attended:true},true)).data.code,'WORKER_REVIEW_ACK_REQUIRED');
+  assert.equal((await after.review('acknowledge',generation)).data.code,'WORKER_REVIEW_WINDOW_REQUIRED');
+  assert.equal(runner.page,null);
+  assert.equal((await after.review('open',generation)).status,200);
+  assert.equal(runner.page,anchor);
+  assert.equal((await after.review('acknowledge',generation)).status,200);
+  assert.deepEqual([state.presented,state.connects,state.runs.length],[1,0,0]);
+  assert.equal(after.app.store.job(j.id).attempts,1);
+});
+
+test('a genuine serial restart restores a headed Home fixture without replaying the retained task',{skip:process.platform!=='win32',timeout:60000},async t=>{
+  const f=await fixture(t),first=syntheticRunner(),before=await f.launch(first.runner);
+  before.app.queue.documents=async()=>{first.retain();return {review_required:true};};
+  const j=await before.app.queue.wait(before.app.queue.submit(doc).id);
+  await before.app.close({forceWorkerReview:true});
+  const {chromium}=await import('playwright');
+  const launch=async options=>{
+    assert.equal(options.headless,false);
+    const browser=await chromium.launch({...options,args:['--disable-background-networking','--disable-component-update','--disable-sync','--no-pings',
+      '--disable-quic','--proxy-server=http://127.0.0.1:9','--host-resolver-rules=MAP * ~NOTFOUND']});
+    t.after(()=>browser.close());
+    const create=browser.newContext.bind(browser);
+    browser.newContext=async options=>{
+      const ctx=await create({...options,serviceWorkers:'block'});
+      await ctx.routeWebSocket('**/*',ws=>ws.close());
+      await ctx.route('**/*',route=>route.request().url()===origin+'/'
+        ?route.fulfill({contentType:'text/html',body:'<!doctype html><div>AVPM | DIVI | Synthetic</div><button>Logout</button>'})
+        :route.abort('blockedbyclient'));
+      return ctx;
+    };
+    return browser;
+  };
+  const runner=new Runner(f.dir,{chromium:{launch}});
+  runner.auth={cfg:{headless:true,reuse_session:false,auto_sign_in:false},session:{cookies:[],origins:[]}};
+  const after=await f.launch(runner),{generation}=await after.reviewStatus();
+  after.app.queue.documents=async()=>assert.fail('the retained task must not replay');
+  assert.equal(runner.page,null);
+  assert.equal((await after.review('acknowledge',generation)).data.code,'WORKER_REVIEW_WINDOW_REQUIRED');
+  assert.equal((await after.review('open',generation)).status,200);
+  assert.equal(runner.authOutcome,'session_restored');
+  const cdp=await runner.ctx.newCDPSession(runner.page);
+  try{
+    const {windowId,bounds}=await cdp.send('Browser.getWindowForTarget');
+    assert.ok(windowId>0&&bounds.width>0&&bounds.height>0&&bounds.windowState!=='minimized');
+  }finally{await cdp.detach();}
+  assert.equal((await after.review('acknowledge',generation)).status,200);
+  assert.deepEqual(after.app.store.job(j.id),j);
+  assert.deepEqual(after.app.store.workerHolds(),[]);
 });
 
 test('shutdown during attended serial recovery leaves the checkpoint for a new service',async t=>{
@@ -245,6 +358,90 @@ test('complete catalog evidence recovers the exact job without export or duplica
   assert.deepEqual(next.state.runs,[]);
   assert.equal(after.app.store.snapshots().length,1);
   assert.equal(after.app.store.db.prepare('SELECT COUNT(*) n FROM archive_outbox').get().n,1);
+});
+
+test('finalized evidence completes its exact checkpointed job and keeps the separate review across restarts',async t=>{
+  const f=await fixture(t),seed=f.open(),j=job('checkpointed-csv',{...report,format:'csv'});
+  seed.save(j);
+  seed.beginWorkerHold(randomUUID(),j.id,at(),'pending',{bindAttempt:true});
+  const [checkpoint]=seed.workerHolds(),file=await publish(f,j,csv),sidecar=await readFile(file+'.json');
+  seed.close();
+
+  let result;
+  for(let pass=0;pass<2;pass++){
+    const fake=syntheticRunner(),api=await f.launch(fake.runner),saved=api.app.store.job(j.id);
+    assert.deepEqual([saved.state,saved.code,saved.attempts,saved.result.snapshot_id],['complete',undefined,1,j.id]);
+    if(pass)assert.deepEqual(saved,result);
+    result=saved;
+    assert.deepEqual(api.app.store.snapshots().map(s=>[s.id,s.records]),[[j.id,1]]);
+    assert.equal(api.app.store.db.prepare('SELECT COUNT(*) n FROM archive_outbox').get().n,1);
+    assert.deepEqual(api.app.store.workerHolds(),[checkpoint]);
+    assert.deepEqual(fake.state.runs,[]);
+    assert.deepEqual(await readFile(file),csv);
+    assert.deepEqual(await readFile(file+'.json'),sidecar);
+    const {generation,count}=await api.reviewStatus();
+    assert.equal(count,1);
+    assert.equal((await api.connect({attended:true},true)).data.code,'WORKER_REVIEW_ACK_REQUIRED');
+    if(pass){
+      assert.equal((await api.review('open',generation)).status,200);
+      assert.equal((await api.review('acknowledge',generation)).status,200);
+      assert.deepEqual(api.app.store.job(j.id),result);
+      assert.deepEqual(api.app.store.workerHolds(),[]);
+    }
+    await api.app.close({forceWorkerReview:true});
+  }
+});
+
+test('observed invalid, mismatched and rejected imports leave prior CSV data and other jobs available',async t=>{
+  const f=await fixture(t),fake=syntheticRunner(),api=await f.launch(fake.runner);
+  const filters={...report,format:'csv'};
+  const duplicate=Buffer.from(csv.toString().replace('"Date of Discharge"','"Patient Status"'));
+  const failures=['INVALID_DOWNLOAD','REPORT_MISMATCH','IMPORT_INVALID'];
+  let index=-1;
+  fake.runner.run=async(_filters,id)=>{
+    const current=api.app.store.job(id),code=failures[index++];
+    if(code&&code!=='IMPORT_INVALID'){
+      await stageCatalog(fileFor(f,current),partial=>writeFile(partial,'Synthetic rejected bytes'));
+      throw Object.assign(new ReportError(code,'Synthetic validation refused.',502),{
+        report_failure:{primary_stage:'validate_report',primary_code:code,page_text:'Synthetic value to omit'}
+      });
+    }
+    const source=code?duplicate:csv;
+    const file=await publish(f,current,source);
+    return {name:path.basename(file),bytes:source.length,format:'csv',empty:false,records:1};
+  };
+  const run=()=>api.app.queue.wait(api.app.queue.submit(filters).id);
+  const first=await run(),before=api.app.store.batch(first.id);
+  assert.equal(first.state,'complete');
+  for(const code of failures){
+    const failed=await run();
+    assert.deepEqual([failed.state,failed.code,failed.attempts,failed.result,failed.download_url],['failed',code,1,undefined,undefined]);
+    assert.deepEqual(failed.report_failure,{primary_stage:'validate_report',primary_code:code,attempt:1});
+    assert.deepEqual(api.app.store.batch(first.id),before);
+    assert.equal(api.app.store.snapshots().length,1);
+    assert.equal(api.app.queue.paused,false);
+    assert.deepEqual(api.app.store.workerHolds(),[]);
+  }
+  assert.equal((await run()).state,'complete');
+  assert.equal(api.app.store.snapshots().length,2);
+});
+
+test('a genuine browser hold on a rejected catalog result preserves the primary code and diagnostic',async t=>{
+  const f=await fixture(t),fake=syntheticRunner(),api=await f.launch(fake.runner);
+  fake.runner.run=async(_filters,id)=>{
+    const current=api.app.store.job(id);
+    await stageCatalog(fileFor(f,current),partial=>writeFile(partial,'Synthetic rejected bytes'));
+    throw Object.assign(new ReportError('INVALID_DOWNLOAD','Synthetic validation refused.',502),{
+      worker_review_required:true,
+      report_failure:{primary_stage:'validate_report',primary_code:'INVALID_DOWNLOAD',review_reason:'catalog_form_unverified'}
+    });
+  };
+  const failed=await api.app.queue.wait(api.app.queue.submit(report).id);
+  assert.equal(failed.code,'INVALID_DOWNLOAD');
+  assert.equal(failed.report_failure.review_reason,'catalog_form_unverified');
+  assert.equal(api.app.queue.pauseReason,'report_review');
+  assert.equal(api.app.store.queueHold().code,'WORKER_REVIEW_REQUIRED');
+  assert.deepEqual(api.app.store.workerHolds(),[]);
 });
 
 test('partial, legacy, changed-hash, changed-scope and older-attempt catalog evidence all require review',async t=>{

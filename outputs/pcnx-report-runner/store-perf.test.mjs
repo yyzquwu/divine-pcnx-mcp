@@ -177,7 +177,7 @@ test('a row revision between cached summary and page retrieval cannot return mix
  assert.throws(()=>s.query('census',{snapshot_id:'b'}),e=>e.code==='SOURCE_READ_FAILED');assert.equal(s.calculations.size,0);assert.equal(s.query('census',{snapshot_id:'b'}).records,2);
 });
 
-const migrationIds=['active-worker-holds-v1','canonical-request-keys-v1','initial-archive-outbox-v1','worker-hold-attempts-v1'];
+const migrationIds=['active-worker-holds-v1','canonical-request-keys-v1','initial-archive-outbox-v1','worker-hold-attempts-v1','worker-hold-kind-v1'];
 const savedMigrationIds=s=>s.db.prepare('SELECT id FROM store_migrations ORDER BY id').all().map(row=>row.id);
 
 test('versioned migrations preserve evidence and archive retry state and do not rescan applied history',async t=>{

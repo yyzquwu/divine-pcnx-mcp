@@ -1,5 +1,5 @@
 import {ReportError} from './report.mjs';
-import {guard,canon,nameKey} from './documents.mjs';
+import {guard,canon,chartHeaderPatient,selectedChartPatient,sameChartPatient} from './documents.mjs';
 import {parseEpisode} from './patient-profile.mjs';
 
 export const asamColumns=['PATID','Assessment','Provider','Created on','Date Finalized','Finalized By','Status','Actual Level of Care'];
@@ -33,8 +33,8 @@ export async function captureChartSummary(p,identity,options={},{pinEpisode,acce
  const client=p.getByRole('list',{name:'Selected Client',exact:true}),header=p.getByRole('combobox',{name:'Header Episode',exact:true});await client.waitFor({state:'visible',timeout:20000});
  if(await client.count()!==1||await header.count()!==1)fail('ASAM_LAYOUT_REVIEW','Patient identity and episode controls are missing or ambiguous.');
  const identityCheck=async()=>{
-  guard(p);const h=await p.getByRole('link',{name:'Client Name',exact:true}).innerText(),t=await client.innerText(),m=t.match(/^([\s\S]*?)\s+ID#:\s*(\d+)(?!\d)/);
-  if([...h.matchAll(/\((\d+)\)/g)].length!==1||canon(h.match(/\((\d+)\)/)?.[1]||'')!==canon(identity.patid)||nameKey(h.replace(/\s*\(\d+\).*$/,''))!==nameKey(identity.name)||!m||canon(m[2])!==canon(identity.patid)||nameKey(m[1])!==nameKey(identity.name)||[...t.matchAll(/ID#:\s*\d+/g)].length!==1)fail('IDENTITY_MISMATCH','Selected patient changed during the chart review.');
+  guard(p);const h=await p.getByRole('link',{name:'Client Name',exact:true}).allInnerTexts(),t=await client.allInnerTexts();
+  if(h.length!==1||t.length!==1||!sameChartPatient(chartHeaderPatient(h[0]),identity)||!sameChartPatient(selectedChartPatient(t[0]),identity))fail('IDENTITY_MISMATCH','Selected patient changed during the chart review.');
  };
  await identityCheck();const initialHeader=selected(await readOptions(header));if(initialHeader.label!=='All Episodes')fail('SCOPE_MISMATCH','Start from the verified All Episodes patient chart.');
  await client.getByRole('button',{name:'Launch Chart Button',exact:true}).click();

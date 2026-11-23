@@ -10,9 +10,41 @@ const suffix=s=>s.toUpperCase().match(/\b(JR|SR)\.?\s*$/)?.[1]||'';
 const baseName=s=>s.replace(/\b(JR|SR)\.?\s*$/i,'').split(',').reverse().join(' ').toUpperCase().replace(/[^A-Z0-9]/g,'');
 export const nameKey=s=>baseName(s)+suffix(s);
 const searchNameMatches=(a,b)=>nameKey(a)===nameKey(b)||(!suffix(a)&&!!suffix(b)&&baseName(a)===baseName(b));
+export const validPatid=s=>typeof s==='string'&&/^\d{1,12}$/.test(s);
+export const sameChartPatient=(a,b)=>validPatid(a?.patid)&&validPatid(b?.patid)&&canon(a.patid)===canon(b.patid)&&typeof a.name==='string'&&typeof b.name==='string'&&!!nameKey(a.name)&&nameKey(a.name)===nameKey(b.name);
+export function chartHeaderPatient(text){
+ const h=text.trim(),id=h.match(/^(.+?)\s*\(\s*(\d{1,12})\s*\)/);
+ return id&&[...h.matchAll(/\(\s*\d+\s*\)|\bID\s*#\s*:/gi)].length===1?{name:id[1].trim(),patid:id[2]}:null;
+}
+export function selectedChartPatient(text){
+ const s=text.trim(),id=s.match(/^([\s\S]+?)\s+ID\s*#\s*:\s*(\d{1,12})(?![\p{L}\p{N}])/iu);
+ return id&&[...s.matchAll(/\bID\s*#\s*:|\(\s*\d+\s*\)/gi)].length===1?{name:id[1].trim(),patid:id[2]}:null;
+}
+export const savedChartIdentityMatches=(actual,expected)=>sameChartPatient(actual,expected)&&
+ (actual.episode_scope===undefined||actual.episode_scope===expected.episode_scope)&&
+ (actual.verified_in_chart_header===undefined||actual.verified_in_chart_header===true)&&
+ (actual.source_patid===undefined||validPatid(actual.source_patid)&&canon(actual.source_patid)===canon(expected.patid))&&
+ (actual.header===undefined||typeof actual.header==='string'&&sameChartPatient(chartHeaderPatient(actual.header),expected))&&
+ (actual.expected_name===undefined||typeof actual.expected_name==='string'&&nameKey(actual.expected_name)===nameKey(expected.name))&&
+ (actual.expected_name_verified===undefined||actual.expected_name_verified===true);
 export function chartIdentityMatches(header,hit,v){
- const name=header.replace(/\s*\(\d+\).*$/,'');
- return canon(header.match(/\((\d+)\)/)?.[1]||'')===hit.patid&&nameKey(name)===nameKey(v.expected_name||hit.name)&&searchNameMatches(hit.name,name);
+ const patient=chartHeaderPatient(header);
+ return sameChartPatient(patient,{patid:hit.patid,name:v.expected_name||hit.name})&&searchNameMatches(hit.name,patient.name);
+}
+export async function verifyChartContext(p,identity,{requiredSelection=false,episodeValue}={}){
+ guard(p);
+ const controls=p.getByRole('link',{name:'Client Name',exact:true}).or(p.getByRole('list',{name:'Selected Client',exact:true})).or(p.getByRole('combobox',{name:'Header Episode',exact:true}));
+ const {headers,clients,episodes}=await controls.evaluateAll(es=>{
+  const visible=e=>!!e.getClientRects().length&&!e.closest('[hidden],[aria-hidden="true"]')&&!['hidden','collapse'].includes(getComputedStyle(e).visibility);
+  const read=selector=>es.filter(e=>visible(e)&&e.matches(selector));
+  return {headers:read('a,[role="link"]').map(e=>e.innerText),clients:read('ul,ol,menu,[role="list"]').map(e=>e.innerText),episodes:read('select,[role="combobox"]').map(e=>[...e.querySelectorAll('option')].map(o=>({label:o.textContent.trim(),value:o.value,selected:o.selected})))};
+ });
+ guard(p);
+ const client=clients[0]?.trim(),selected=!!client&&sameChartPatient(selectedChartPatient(client),identity);
+ if(headers.length!==1||!sameChartPatient(chartHeaderPatient(headers[0]),identity)||clients.length>1||client&&!selected||requiredSelection&&!selected)throw new ReportError('IDENTITY_MISMATCH','The chart header or Selected Client does not match the verified patient.',409);
+ const all=episodes[0]?.filter(o=>o.label==='All Episodes'),chosen=episodes[0]?.filter(o=>o.selected);
+ if(identity.episode_scope!=='All Episodes'||episodes.length!==1||all.length!==1||chosen.length!==1||chosen[0]!==all[0]||episodeValue!==undefined&&chosen[0].value!==episodeValue)throw new ReportError('SCOPE_MISMATCH','All Episodes was not retained for the verified patient.',409);
+ return {selected,episodeValue:chosen[0].value};
 }
 export function resolvePatient(candidates,v){
  const hits=candidates.filter(c=>v.patid?c.patid===canon(v.patid):nameKey(c.name)===nameKey(v.query));
@@ -43,6 +75,7 @@ export function validateDocuments(v){
 }
 export async function documents(r,v,id,dir,update,store){
  if(v.action==='sage_lookup')return (await import('./sage-client-search.mjs')).sageClientLookup(r,v,id,dir,update);
+ const previewAction=v.action==='document'||v.action==='documents';
  let clock=Date.now();const mark=(key,message)=>{const now=Date.now();update(message,{[key]:Math.max(0,now-clock)});clock=now;};
  let parent,ownedSubmitId,formProof;
  if(v.action==='document'){
@@ -76,6 +109,7 @@ export async function documents(r,v,id,dir,update,store){
    if(!clear)review();
  };
  const acceptChart=(options={})=>acceptCapture({...options,requiredInputs:[headerEpisode.element,...(options.requiredInputs??[])]});
+ const acceptAllEpisodes=async()=>{await acceptChart();await verifyChartContext(p,identity,{requiredSelection:true,episodeValue:headerEpisode.value[0]});};
  const previewGuard={ownedInputs,acceptCapture:acceptChart,owns:()=>task.owns()&&[HOME_URL,DOCUMENT_CHART_URL].includes(p.url()),choicesClear:()=>task.choicesClear(ownedInputs)};
  const pin=async locator=>{
    const element=await locator.elementHandle({timeout:3000});handles.push(element);return element;
@@ -146,7 +180,8 @@ export async function documents(r,v,id,dir,update,store){
     const ep=p.getByRole('combobox',{name:'Header Episode',exact:true}),episodeControl=await rememberInput(ep,[]);
     headerEpisode=ownedInputs.at(-1);headerEpisode.value=await episodeControl.selectOption({label:'All Episodes'});headerEpisode.labels=['All Episodes'];
     const episode_scope=(await ep.locator('option:checked').innerText()).trim();if(episode_scope!=='All Episodes')throw new ReportError('SCOPE_MISMATCH','All Episodes was not retained.',409);
-    identity={...hit,name:header.replace(/\s*\(\d+\).*$/,''),search_name:hit.name,header,episode_scope,verified_in_chart_header:true,...(v.expected_name?{expected_name:v.expected_name,expected_name_verified:true}:{})};
+    identity={...hit,name:chartHeaderPatient(header).name,search_name:hit.name,header,episode_scope,verified_in_chart_header:true,...(v.expected_name?{expected_name:v.expected_name,expected_name_verified:true}:{})};
+    await verifyChartContext(p,identity,{episodeValue:headerEpisode.value[0]});
     await acceptChart();
     mark('chart_selection_ms','Opening read-only chart controls');
     if(['index','profile','document','documents','loc','chart'].includes(v.action)){const at=Date.now();guard(p);await (await import('./chart-navigation.mjs')).openDocumentChart(p,identity);const timing=await (await import('./chart-ready.mjs')).waitChartReady(p,identity);update('Reading chart evidence',{...timing,chart_navigation_ms:Math.max(0,Date.now()-at)});}
@@ -159,7 +194,7 @@ export async function documents(r,v,id,dir,update,store){
    if(v.action==='documents'){
     const data=await (await import('./document-batch.mjs')).captureDocumentBatch(store,dir,id,p,identity,parent,update,undefined,previewGuard),file=path.join(dir,`${id}.json`),b=JSON.stringify(data,null,2);
     await mkdir(dir,{recursive:true});await writeFile(file,b,{flag:'wx'});
-    completedCapture={snapshot_id:id,action:'documents',identity,identity_verified:true,batch_status:data.batch_status,records:data.items.length,coverage:data.coverage,generated_at:data.generated_at,source_file:file,sha256:createHash('sha256').update(b).digest('hex')};
+    completedCapture={snapshot_id:id,action:'documents',identity,identity_verified:true,index_snapshot_id:data.index_snapshot_id,parent_sha256:data.parent_sha256,batch_status:data.batch_status,records:data.items.length,coverage:data.coverage,generated_at:data.generated_at,source_file:file,sha256:createHash('sha256').update(b).digest('hex')};
     if(preserveSurface||data.stop_error?.review_required||data.stop_error?.phase==='cleanup')cleanupReview();
     return completedCapture;
    }
@@ -170,26 +205,32 @@ export async function documents(r,v,id,dir,update,store){
     await mkdir(dir,{recursive:true});const file=path.join(dir,`${id}.json`),b=JSON.stringify(data,null,2);await writeFile(file,b,{flag:'wx'});
     return completedCapture={snapshot_id:id,source_file:file,sha256:createHash('sha256').update(b).digest('hex'),action:'loc',identity,identity_verified:true,generated_at:data.generated_at,records:chart_summary.records,coverage:chart_summary.coverage};
    }
-   if(['profile','document'].includes(v.action)){
+   if(v.action==='document'){
+    const {captureDetail,verifyDocumentSource,writeDocumentEvidence}=await import('./document-detail.mjs');
+    await mkdir(dir,{recursive:true});const file=path.join(dir,`${id}.json`);
+    const captured=await captureDetail(p,identity,parent.entry,update,{image_dir:dir,image_id:id,acceptCapture:acceptChart,requiredSelection:true,
+     verifySource:()=>verifyDocumentSource(store,dir,parent.source,identity,parent.entry),
+     publish:async document=>{
+      const data={action:'document',identity,identity_verified:true,document,index_snapshot_id:v.index_snapshot_id,document_id:v.document_id,parent_sha256:parent.source.sha256,generated_at:document.generated_at,changed_clinical_records:false},b=JSON.stringify(data,null,2);
+      await writeDocumentEvidence(file,b);
+      completedCapture={snapshot_id:id,source_file:file,sha256:createHash('sha256').update(b).digest('hex'),action:'document',identity,identity_verified:true,generated_at:data.generated_at,records:document.rendered_images?.length??document.lines.length,coverage:document.coverage,index_snapshot_id:v.index_snapshot_id,document_id:v.document_id,parent_sha256:parent.source.sha256,metadata_fingerprint:document.document.metadata_fingerprint};
+     }});
+    try{await (await import('./document-batch.mjs')).closeVerifiedPreview(p,identity,parent.entry,captured,previewGuard);}
+    catch{cleanupReview();}
+    return completedCapture;
+   }
+   if(v.action==='profile'){
     await acceptChart();
-    update(v.action==='profile'?'Reading labeled patient information and all visible episodes':'Reading the selected chart document preview');
-    const data={action:v.action,identity,identity_verified:true,...(v.action==='profile'?{profile:await (await import('./patient-profile.mjs')).captureProfile(p,identity)}:{document:await (await import('./document-detail.mjs')).captureDetail(p,identity,parent.entry,update,{image_dir:dir,image_id:id,acceptCapture:acceptChart}),index_snapshot_id:v.index_snapshot_id,document_id:v.document_id,parent_sha256:parent.source.sha256}),generated_at:new Date().toISOString(),changed_clinical_records:false};
-    await mkdir(dir,{recursive:true});const file=path.join(dir,`${id}.json`),b=JSON.stringify(data,null,2);if(v.action==='profile')await acceptChart();await writeFile(file,b,{flag:'wx'});
-    const result={snapshot_id:id,source_file:file,sha256:createHash('sha256').update(b).digest('hex'),action:v.action,identity,identity_verified:true,generated_at:data.generated_at,records:v.action==='profile'?data.profile.episodes.length:data.document.rendered_images?.length??data.document.lines.length,coverage:(data.profile||data.document).coverage};
-    completedCapture=result;
-    if(v.action==='document'){
-     try{
-      const {closeVerifiedPreview}=await import('./document-batch.mjs');
-      await closeVerifiedPreview(p,identity,parent.entry,data.document,previewGuard);
-     }catch{cleanupReview();}
-    }
-    return result;
+    update('Reading labeled patient information and all visible episodes');
+    const profile=await (await import('./patient-profile.mjs')).captureProfile(p,identity),data={action:'profile',identity,identity_verified:true,profile,generated_at:new Date().toISOString(),changed_clinical_records:false};
+    await mkdir(dir,{recursive:true});const file=path.join(dir,`${id}.json`),b=JSON.stringify(data,null,2);await acceptAllEpisodes();await writeFile(file,b,{flag:'wx'});
+    return completedCapture={snapshot_id:id,source_file:file,sha256:createHash('sha256').update(b).digest('hex'),action:'profile',identity,identity_verified:true,generated_at:data.generated_at,records:profile.episodes.length,coverage:profile.coverage};
    }
    if(v.action==='discover'&&v.patid&&!v.form){update('Reading patient-specific ASAM chart summary');chartSummary=await (await import('./chart-summary.mjs')).captureChartSummary(p,identity,{},locOptions);}
    const index=v.action==='index'?await (await import('./document-index.mjs')).captureIndex(p,identity,id,update):{};
    if(['lookup','index'].includes(v.action)){
     const data={action:v.action,url:p.url(),candidates,identity,identity_verified:!!identity,...index,controls:await p.locator('body').ariaSnapshot(),generated_at:new Date().toISOString(),changed_clinical_records:false};
-    await mkdir(dir,{recursive:true});const file=path.join(dir,`${id}.json`),b=JSON.stringify(data,null,2);await (identity?acceptChart():assertSearch());await writeFile(file,b,{flag:'wx'});
+    await mkdir(dir,{recursive:true});const file=path.join(dir,`${id}.json`),b=JSON.stringify(data,null,2);await (identity?acceptAllEpisodes():assertSearch());await writeFile(file,b,{flag:'wx'});
     return completedCapture={snapshot_id:id,source_file:file,sha256:createHash('sha256').update(b).digest('hex'),url:data.url,generated_at:data.generated_at,candidates,identity,identity_verified:data.identity_verified,records:data.entries?.length,coverage:data.coverage||{longitudinal_completeness:false,limitations:['Search candidates only; no chart selected. Search completeness is not established.']}};
    }
   }
@@ -230,9 +271,13 @@ export async function documents(r,v,id,dir,update,store){
   await mkdir(dir,{recursive:true});const file=path.join(dir,`${id}.json`),b=JSON.stringify(data,null,2);await acceptDiscovery();await writeFile(file,b,{flag:'wx'});
   return completedCapture={source_file:file,sha256:createHash('sha256').update(b).digest('hex'),url:data.url,generated_at:data.generated_at,identity,form:data.form,...(chartSummary?{chart_summary:chartSummary}:{})};
  }catch(e){
-  if(e.preserve_viewer)preserveSurface=true;
+  if(e.preserve_viewer||previewAction&&['IDENTITY_MISMATCH','SCOPE_MISMATCH'].includes(e.code))preserveSurface=true;
   // A detached/redirected owned page must not hide the operation's original error.
-  try{guard(p);await mkdir(dir,{recursive:true});await writeFile(path.join(dir,`${id}.failure.json`),JSON.stringify({url:p.url(),controls:await p.locator('body').ariaSnapshot(),error:String(e.message),...(e.document_diagnostics?{document_diagnostics:e.document_diagnostics}:{}),generated_at:new Date().toISOString()},null,2));}catch{}
+  try{
+   guard(p);await mkdir(dir,{recursive:true});
+   const failure=previewAction?{code:e instanceof ReportError?e.code:'DOCUMENT_CAPTURE_FAILED'}:{url:p.url(),controls:await p.locator('body').ariaSnapshot(),error:String(e.message)};
+   await writeFile(path.join(dir,`${id}.failure.json`),JSON.stringify({...failure,generated_at:new Date().toISOString()},null,2));
+  }catch{}
   throw e;
  }finally{
   try{await task.release({ownedSubmitId,ownedForm:v.form,formProof,ownedInputs,preserveSurface,completedPrintout:completedCapture?.document_identity_verified===true&&completedCapture?.document_dates_verified===true});}

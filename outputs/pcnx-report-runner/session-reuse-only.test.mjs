@@ -122,10 +122,18 @@ test('cold Chrome restores an encrypted checkpoint and waits for Home to finish 
     assert.equal(state.hold,null);
     assert.deepEqual([launches,requests,reads,state.auth_session.credential_fallback],[1,1,1,0]);
   } finally {
-    try{await app.close();}
+    try{
+      for(const browser of browsers){
+        try{for(const ctx of browser.contexts())await ctx.close();}
+        finally{await browser.close();}
+      }
+      await app.close();
+      assert.equal(app.server.listening,false);
+      assert.equal(runner.billingOwnership.valid(),false);
+    }
     finally{
-      if(app.server.listening){app.server.closeAllConnections();app.server.close();}
-      await Promise.all(browsers.map(b=>b.close()));closeVaultWorkers();
+      try{if(app.server.listening)await app.close();}
+      finally{closeVaultWorkers();}
     }
   }
 });

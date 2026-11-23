@@ -54,14 +54,15 @@ test('closed author roots preserve synthetic Home, attended proof, and worker cl
   const pages=ctx.pages();
   // A new closed root appears after the first classification but before the second.
   let checks=0;
-  const view=task.evaluate.bind(task);
-  task.evaluate=async(fn,arg)=>{
-    const result=await view(fn,arg);
-    if(arg?.href&&++checks===1)await view(()=>document.querySelector('#host').attachShadow({mode:'closed'}));
-    return result;
+  const opener=task.opener.bind(task);
+  task.opener=async()=>{
+    const original=await opener();
+    if(++checks===1)await task.evaluate(()=>document.querySelector('#host').attachShadow({mode:'closed'}));
+    return original;
   };
   const result=await autoClose(r,{job});
   assert.deepEqual(result,{closed:false,reason:'changed'});
+  assert.equal(checks,1);
   assert.equal(attempts,0);assert.deepEqual(ctx.pages(),pages);assert.equal(task.isClosed(),false);
   await task.close();
 

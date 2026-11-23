@@ -145,9 +145,9 @@ export function pdfPython(){
   const found=[path.join(rt,'pcnx-venv','Scripts','python.exe'),path.join(rt,'python','python.exe')].find(p=>existsSync(p));
   return found||path.join(os.homedir(),'.cache','codex-runtimes','codex-primary-runtime','dependencies','python','python.exe');
 }
-export async function captureEmbeddedPdf({content,verify,dir,id,frameNavigations}){
+export async function captureEmbeddedPdf({content,verify,dir,id,frameNavigations,stage}){
  if(!dir||!uuid.test(id||''))fail('DOCUMENT_PREVIEW_UNSUPPORTED','A private evidence path and exact snapshot ID are required.');
- await verify();if(await isWebnow(content))return captureWebnow(content,verify,dir,id);const binding=await bind(content);
+ await verify();if(await isWebnow(content))return captureWebnow(content,verify,dir,id,stage);const binding=await bind(content);
  try{
   const b=await binding.bytes(),sha=hash(b),initial=await initialDisplay(content,binding);
   if(!initial)fail('DOCUMENT_SOURCE_CHANGED','The selected frame did not display its declared native PDF.');
@@ -166,12 +166,14 @@ export async function captureEmbeddedPdf({content,verify,dir,id,frameNavigations
    const {stdout}=await extraction;pages=JSON.parse(stdout.split('\n').find(s=>s.startsWith('PCNX_PDF_JSON='))?.slice(14)||'null');
   }catch{fail('DOCUMENT_PDF_TEXT_UNAVAILABLE','The displayed PDF page structure could not be verified.');}
   if(!Array.isArray(pages)||!pages.length||pages.length>200||pages.some((p,i)=>p?.page!==i+1||typeof p.text!=='string')||pages.reduce((n,p)=>n+Buffer.byteLength(p.text),0)>2000000)fail('DOCUMENT_PDF_INVALID','The preview PDF page structure or text size is unsupported.');
-  await mkdir(dir,{recursive:true});const file=path.resolve(dir,`${id}.preview.pdf`);
+  const file=path.resolve(dir,`${id}.preview.pdf`);
   if(hash(await binding.bytes())!==sha)fail('DOCUMENT_SOURCE_CHANGED','Embedded PDF bytes changed before acceptance.');
   const live=await observePdf(content,binding,initial,verify);
   if(!live)fail('DOCUMENT_SOURCE_CHANGED','The original native PDF display changed before acceptance.');
   checkNavigation();
-  await writeFile(file,b,{flag:'wx'});
+  await verify();
+  if(stage)await stage(file,b);
+  else{await mkdir(dir,{recursive:true});await writeFile(file,b,{flag:'wx'});}
   const lines=[],meta=pages.map(p=>{const rows=p.text.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);for(const text of rows)lines.push({line:lines.length+1,page:p.page,text});return {page:p.page,text_sha256:hash(p.text),line_count:rows.length,text_available:rows.length>0};});
   const preview_pdf={source_file:file,sha256:sha,bytes:b.length,pages:pages.length,capture_method:binding.kind};
   livePdfs.set(preview_pdf,live);

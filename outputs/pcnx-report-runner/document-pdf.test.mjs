@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,readFile,writeFile} from 'node:fs/promises';
+import {mkdtemp,readFile,readdir,rm,writeFile} from 'node:fs/promises';
 import {randomUUID,createHash} from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
@@ -90,6 +90,15 @@ test('embedded signed-plan PDF capture, MCP saved reading, and cleanup preserve 
    assert.equal(checks,2);assert.equal(mutated,true);
    await assert.rejects(readFile(path.join(dir,`${id}.preview.pdf`)),{code:'ENOENT'});
   }finally{await p.close();}
+ });
+ await t.test('a conflicting Selected Client after native extraction blocks PDF and snapshot publication',async()=>{
+  const p=await setup(b,pdf),dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-pdf-identity-')),id=randomUUID();let checked=0,published=0;
+  try{
+   await p.evaluate(()=>document.body.insertAdjacentHTML('beforeend','<ul aria-label="Selected Client"><li>ALPHA EXAMPLE ID#: 000123</li></ul>'));
+   const verifySource=async()=>{checked++;await p.evaluate(()=>document.querySelector('[aria-label="Selected Client"] li').textContent='OTHER EXAMPLE ID#: 000999');};
+   await assert.rejects(captureDetail(p,identity,entry,()=>{},{timeout:2000,settleMs:20,initialMs:20,pollMs:10,image_dir:dir,image_id:id,verifySource,publish:()=>{published++;}}),{code:'IDENTITY_MISMATCH'});
+   assert.equal(checked,1);assert.equal(published,0);assert.deepEqual(await readdir(dir),[]);assert.equal(await p.evaluate(()=>closes),0);
+  }finally{await p.close();await rm(dir,{recursive:true,force:true});}
  });
  await t.test('replacement frame and changed patient stop cleanup without Close All',async()=>{
   for(const mode of ['frame','identity','editable']){

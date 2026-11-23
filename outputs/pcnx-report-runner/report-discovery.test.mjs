@@ -18,17 +18,24 @@ test('discovery pins Discard and blocks edits up to its final click',async t=>{
   await p.evaluate(()=>{document.querySelector('input').addEventListener('input',()=>setTimeout(()=>{document.querySelector('input').value='Another synthetic query';},0),{once:true});});
   await assert.rejects(openForm(p,'Synthetic report',{discovery:true}),e=>e.code==='REPORT_NOT_FOUND');
   assert.equal(await search.inputValue(),'Another synthetic query');
-  for(const change of ['unchanged','replaced','before','after-arm','select-after-arm']){
-    await p.setContent('<input aria-label="Draft"><select><option>One</option><option>Two</option></select><button id="process">Process</button><button id="discard" onclick="document.body.dataset.clicked=1">Discard</button>');
+  for(const change of ['unchanged','replaced','before','after-arm','select-after-arm','text-after-arm','textarea-after-arm','empty-after-arm','shadow-after-arm','default-after-arm','already-dirty']){
+    await p.setContent('<input aria-label="Draft" value="Initial default"><textarea aria-label="Notes">Initial note</textarea><select><option>One</option><option>Two</option></select><button id="process">Process</button><button id="discard" onclick="document.body.dataset.clicked=1">Discard</button>');
     const discard=p.locator('#discard'),submit=await p.locator('#process').elementHandle(),button=await discard.elementHandle();
+    if(change==='already-dirty')await p.getByLabel('Draft').evaluate(e=>{e.value='Previously edited';});
+    if(change==='shadow-after-arm')await p.evaluate(()=>document.body.appendChild(document.createElement('div')).attachShadow({mode:'open'}).appendChild(document.createElement('textarea')).id='shadow-note');
     const proof=await button.evaluateHandle(watchDiscoveryExit,submit);
     try{
       if(change==='replaced')await button.evaluate(e=>e.replaceWith(e.cloneNode(true)));
       if(change==='before')await p.getByLabel('Draft').fill('Existing synthetic edit');
       const armed=await discard.evaluate((e,s)=>s.arm(e),proof);
-      assert.equal(armed,change==='unchanged'||change==='after-arm'||change==='select-after-arm');
+      assert.equal(armed,change==='unchanged'||change.endsWith('after-arm'),change);
       if(change==='after-arm')await p.getByLabel('Draft').fill('Late synthetic edit');
       if(change==='select-after-arm')await p.locator('select').evaluate(e=>{e.selectedIndex=1;});
+      if(change==='text-after-arm')await p.getByLabel('Draft').evaluate(e=>{e.value='Programmatic draft';});
+      if(change==='textarea-after-arm')await p.getByLabel('Notes').evaluate(e=>{e.value='Programmatic note';});
+      if(change==='empty-after-arm')await p.getByLabel('Draft').evaluate(e=>{e.value='';});
+      if(change==='shadow-after-arm')await p.locator('#shadow-note').evaluate(e=>{e.value='Edited in component';});
+      if(change==='default-after-arm')await p.getByLabel('Notes').evaluate(e=>{e.defaultValue='Changed by widget';});
       if(armed)await button.click();
       assert.equal(await proof.evaluate(s=>s.sent()),change==='unchanged');
       assert.equal(await p.locator('body').getAttribute('data-clicked'),change==='unchanged'?'1':null);
@@ -48,6 +55,41 @@ import {origin,provider,programs} from './report.mjs';
 import {reportById} from './catalog.mjs';
 
 const SUBMIT = 'nxSubmitButton_USER_Report999';
+test('discovery releases a pristine form and preserves a widget edit without reading it',async t=>{
+  const browser=await chromium.launch({channel:'chrome',headless:true,args:['--disable-background-networking','--host-resolver-rules=MAP * ~NOTFOUND']});
+  t.after(()=>browser.close());
+  const context=await browser.newContext(),page=await context.newPage();
+  await context.route('**/*',route=>route.fulfill({contentType:'text/html',body:'<div>AVPM | DIVI | Synthetic</div><button>Logout</button><input aria-label="What can I help you find?"><div role="row"><button>Undock Synthetic Report</button><span>Synthetic Report</span></div><main></main>'}));
+  let saves=0;
+  const runner={page,ctx:context,open:async()=>{},status:async()=>({state:'ready'}),isAuthenticated:async()=>true,saveSession:async()=>{saves++;}};
+  for(const edit of [false,true]){
+    await page.goto(origin+'/#/home');await page.reload();
+    await page.evaluate(edit=>{
+      document.querySelector('span').onclick=()=>{
+        location.hash='/form/report';
+        document.querySelector('main').innerHTML='<input id="parameter" value="Initial"><button id="nxSubmitButton_USER_Report999">Process</button><button id="exit">Discard</button>';
+        const field=document.querySelector('#parameter');
+        if(edit)field.value='Synthetic widget edit';
+        const read=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').get;
+        window.parameterReads=0;
+        Object.defineProperty(field,'value',{get(){window.parameterReads++;return read.call(this);}});
+        document.querySelector('#exit').onclick=()=>{window.discarded=true;document.querySelector('main').replaceChildren();location.hash='/home';};
+      };
+    },edit);
+    if(edit){
+      await assert.rejects(discover(runner,'title','Synthetic Report'),{code:'REPORT_DATE_REVIEW_REQUIRED'});
+      assert.equal(await page.evaluate(()=>window.parameterReads),0);
+      assert.equal(await page.locator('#parameter').inputValue(),'Synthetic widget edit');
+      assert.equal(await page.evaluate(()=>window.discarded===true),false);
+    }else{
+      assert.equal((await discover(runner,'title','Synthetic Report')).exported,false);
+      assert.equal(await page.evaluate(()=>window.parameterReads),0);
+      assert.equal(await page.evaluate(()=>window.discarded===true),true);
+    }
+    assert.equal(saves,1);
+  }
+  await context.close();
+});
 const PLANTED = 'SYNTHETIC PATIENT 123456';
 // Names built only from ordinary words (months, "Bill", "Day"), plain names, apostrophes, hyphens: none can be recognized by a pattern.
 const NAMES = ['SYNTHETIC PERSON', 'Jane Doe', 'DOE JANE', 'Smith', "O'Brien", 'Mary-Jane Watson', 'Xiaoming', "D'Angelo Jones-Smith", 'Maria de la Cruz', 'April May', 'May June', 'Bill Day', 'Will Sunday', 'All', 'Detail', 'Closed Summary', 'Provider Jones'];

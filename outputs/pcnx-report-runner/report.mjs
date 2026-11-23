@@ -5,7 +5,7 @@ import path from 'node:path';
 import { prepareAuth, autoSignIn, bootstrapTaskSession, settleOpeningOverlay } from './auth.mjs';
 import { localVault } from './vault.mjs';
 import { reportById, reports } from './catalog.mjs';
-import {catalogName,hasCatalogEvidence,stageCatalog,publishCatalog,catalogEvidenceCode,catalogEvidenceMessage} from './catalog-evidence.mjs';
+import {catalogName,hasCatalogEvidence,stageCatalog,publishCatalog,catalogEvidenceCode,catalogEvidenceMessage,catalogRejected} from './catalog-evidence.mjs';
 import { todayPacific } from './catalog-plans-drafts.mjs';
 import { pinFormId, scopeField } from './report-plans-drafts.mjs';
 import { inspectCsv, dateScope } from './csv.mjs';
@@ -596,7 +596,7 @@ export class Runner {
       throw e;
     }
   }
-  async recoverSerialTaskHome(canReview){
+  async recoverSerialTaskHome(canReview,release=()=>{}){
     const review=this.taskReviewOrigin;
     if(!review?.serial||!canReview?.()||this.busy)return false;
     const {ctx,page:anchor,taskPage:task}=review;
@@ -608,6 +608,7 @@ export class Runner {
       if(!owned()||!await verified(anchor)||!await taskChoiceClear(anchor)||!owned())return false;
       if(task&&!task.isClosed()){
         if(this.page!==task||!await verified(task)||!await taskCloseClear(task,{href:HOME_URL})||!owned())return false;
+        release(task);
         await task.close();
       }
       if(!owned()||ctx.pages()[0]!==anchor||!await verified(anchor)||!await taskChoiceClear(anchor)||!owned())return false;
@@ -890,13 +891,18 @@ export class Runner {
   // document-local mutation generation invalidate it permanently, even if Home returns.
   // Browser observation is distributed: the final check fences events already delivered
   // to Node plus a fresh renderer acknowledgement; it cannot freeze a remote browser.
-  async attendedHomeProof({liveAuth=false}={}){
-    const page=this.page,ctx=this.ctx,key='__pcnxHome_'+crypto.randomUUID().replaceAll('-','');
+  async attendedHomeProof({liveAuth=false,page=this.page,allowedPages=[page]}={}){
+    const main=this.page,ctx=this.ctx,key='__pcnxHome_'+crypto.randomUUID().replaceAll('-','');
+    const pages=[...allowedPages];
     let live=true;
     const invalidate=()=>{live=false;};
     const bindings=[];
     const on=(obj,event,fn)=>{obj.on(event,fn);bindings.push([obj,event,fn]);};
-    const valid=()=>live&&this.page===page&&this.ctx===ctx&&!page.isClosed()&&page.url()===HOME_URL&&ctx.pages().length===1&&ctx.pages()[0]===page;
+    const valid=()=>{
+      if(!live||this.page!==main||this.ctx!==ctx||!pages.includes(page)||page.isClosed()||page.url()!==HOME_URL)return false;
+      const actual=ctx.pages();
+      return actual.length===pages.length&&new Set(actual).size===actual.length&&actual.every(p=>pages.includes(p)&&!p.isClosed());
+    };
     const dispose=async()=>{
       live=false;for(const [obj,event,fn] of bindings)obj.off(event,fn);
       await page?.evaluate(k=>{window[k]?.dispose();delete window[k];},key).catch(()=>{});
@@ -933,7 +939,7 @@ export class Runner {
       },key);
       const refresh=async()=>{
         try{
-          const home=()=>liveAuth?homeProof(this,{},liveAuthenticated):this.reportReviewResolved();
+          const home=()=>liveAuth?homeProof(page===main&&pages.length===1?this:{page,ctx},{allowedPages:pages},liveAuthenticated):this.reportReviewResolved();
           if(!valid()||!await home()){invalidate();return false;}
           const unchanged=await homeDomVerified(page,key);
           if(!unchanged)invalidate();
@@ -1006,7 +1012,7 @@ export class Runner {
     }catch(e){throw this.preserveTaskReview?e:mainSurface(e);}
     this.busy = true;
     const p = task.page;
-    let viewer, viewerGuard, formProof, ownedProcess, result, primary,interruptedStage,confirmationReason,preserveSurface=false,stage='report_setup';
+    let viewer, viewerGuard, formProof, result, primary, captureFailure,interruptedStage,confirmationReason,preserveSurface=false,stage='report_setup';
     let viewerFrom=null;const runDone=runStarted(); // workstream J (report-viewer-wait.mjs)
     const viewerReview=()=>Object.assign(new ReportError('WORKER_REVIEW_REQUIRED','The report viewer requires review in its original window.',409),
       {worker_review_required:true,review_reason:viewerGuard.refusal()??'viewer_surface_unverified'});
@@ -1022,16 +1028,24 @@ export class Runner {
       await findReport(this,p,spec);
       if (!spec.form_id) spec = { ...spec, form_id: await pinFormId(p) };
       await p.locator(`[id="nxSubmitButton_${spec.form_id}"]`).waitFor({ state: 'visible', timeout: 60000 });
-      formProof=await catalogFormProof(p,spec,HOME_BLOCKERS);
+      formProof=await catalogFormProof(p,spec,HOME_BLOCKERS,provider);
       if(!formProof)throw catalogReview('catalog_form_unverified');
+      viewerGuard=watchReportViewer(this,p,v.report,HOME_BLOCKERS,{format:v.format});
+      const edit=async(operation,locator,action=element=>element.click({timeout:5000}))=>{
+        if(!await formProof.edit(locator,operation,action))throw catalogReview('catalog_form_changed');
+      };
+      const button=(label,kind='program')=>edit({kind,label},p.getByRole('button',{name:kind==='clear'?label+' Clear':label,exact:true}));
+      const option=(label,kind='program',action)=>edit({kind,label},p.getByRole('option',{name:label,exact:true}),action);
       stage='report_filters';
       update('Selecting Divine Healthcare');
-      await p.getByRole('button', { name: `${spec.provider} Clear`, exact: true }).click();
-      await p.getByRole('option', { name: provider, exact: true }).click();
-      if (spec.program) await p.getByRole('option', { name: programs[0], exact: true }).waitFor({ state: 'visible' });
+      await button(`${spec.provider} Clear`,'provider');
+      await option(provider,'provider',async element=>{
+        await element.click({timeout:5000});
+        if(spec.program)await p.getByRole('option',{name:programs[0],exact:true}).waitFor({state:'visible',timeout:5000});
+      });
       update('Setting report dates');
-      if (spec.patient) await p.getByRole('textbox', { name: spec.patient, exact: true }).fill('');
-      for (const field of spec.clear || []) await p.getByRole('button', { name: `${field} Clear`, exact: true }).click();
+      if (spec.patient) await edit({kind:'text',label:spec.patient,expected:''},p.getByRole('textbox',{name:spec.patient,exact:true}),field=>field.fill(''));
+      for (const field of spec.clear || []) await button(field,'clear');
       const criteria = spec.reporting_criteria && ['Report Criteria', spec.reporting_criteria];
       const choices = [...(spec.choices || []), ...(criteria ? [criteria] : []), ...(spec.date_bases ? [[spec.basis_label ?? 'Date Selector', spec.date_bases[v.date_basis]]] : [])];
       const dropdown = label => p.locator('.p-dropdown').filter({ has: p.getByRole('combobox', { name: label, exact: true, includeHidden: true }) });
@@ -1039,17 +1053,20 @@ export class Runner {
         if ((await dropdown(label).locator('.p-dropdown-label').innerText()).trim() !== value) fail('FILTER_MISMATCH', `PCNX did not retain ${label}.`, 502);
       };
       for (const [label, value] of choices) {
-        await dropdown(label).getByRole('button', { name: 'dropdown trigger', exact: true }).click();
-        await p.getByRole('option', { name: value, exact: true }).click();
+        await edit({kind:'open',label,expected:value},dropdown(label).getByRole('button',{name:'dropdown trigger',exact:true}),async element=>{
+          await element.click({timeout:5000});
+          await p.getByRole('option',{name:value,exact:true}).waitFor({state:'visible',timeout:5000});
+        });
+        await edit({kind:'choose',label,expected:value},p.getByRole('option',{name:value,exact:true}));
         await verifyChoice(label, value);
       }
-      const dates={confirmation,dateText,mismatch:diagnostic=>{throw Object.assign(new ReportError('FILTER_MISMATCH','PCNX did not retain the requested dates and date basis.',502),{mismatch:diagnostic});}};
+      const dates={confirmation,dateText,edit,mismatch:diagnostic=>{throw Object.assign(new ReportError('FILTER_MISMATCH','PCNX did not retain the requested dates and date basis.',502),{mismatch:diagnostic});}};
       await enterReportDates(p,spec,v,dates);
-      if (spec.program) await p.getByRole('button', { name: `${spec.program} Clear`, exact: true }).click();
+      if (spec.program) await button(`${spec.program} Clear`);
       update('Selecting programs');
       const all = v.programs[0] === 'ALL';
-      if (spec.program && all && !spec.all_blank) await p.getByRole('button', { name: `${spec.program} All`, exact: true }).click();
-      else if (spec.program && !all) for (const name of v.programs) await p.getByRole('option', { name, exact: true }).click();
+      if (spec.program && all && !spec.all_blank) await button(`${spec.program} All`);
+      else if (spec.program && !all) for (const name of v.programs) await option(name);
       if(confirmation.eligible)await confirmation.check();
       await verifyReportDates(p,spec,v,dates);
       const opts = await p.getByRole('option').evaluateAll(es => es.map(e => ({ name: e.textContent.trim(), selected: e.classList.contains('ui-state-highlight') })));
@@ -1061,13 +1078,13 @@ export class Runner {
       const formDefaults = spec.default_controls ? await readControlDefaults(p, spec) : null; // workstream J: left untouched, recorded
       mark('report_filters_ms','Running PCNX report');
       const popupDeadline=Date.now()+180000;
-      ownedProcess=await formProof.process();
-      if(!ownedProcess)throw catalogReview('catalog_form_changed');
-      viewerGuard=watchReportViewer(this,p,v.report,HOME_BLOCKERS,{format:v.format});
       const popup = p.waitForEvent('popup', { timeout: 180000 });
       popup.catch(() => {});
       stage='process_click';
-      await confirmation.perform(()=>ownedProcess.click());
+      if(!await confirmation.perform(()=>formProof.process(viewerGuard))){
+        const state=await formProof.check().catch(()=>'catalog_form_unverified');
+        throw state==='clear'?viewerReview():catalogReview(state);
+      }
       stage='wait_report_popup';viewerFrom=Date.now();
       viewer = await waitReportPopup(viewerGuard.wait(popup),confirmation,{deadline:popupDeadline,validation:active=>checkRejectedReportDates(p,spec,active,reviewDate)});
       stage='wait_report_viewer';viewerFrom=Date.now();
@@ -1154,7 +1171,8 @@ export class Runner {
       mark('report_validate_ms','Report validated; returning to Home');
       return result;
     } catch (e) {
-      if(stage==='validate_report'&&hasCatalogEvidence(file))e=evidenceReview();
+      if(stage==='validate_report'&&!catalogRejected(e.code)&&hasCatalogEvidence(file))e=evidenceReview();
+      if(catalogRejected(e.code)||e.code===catalogEvidenceCode)captureFailure=e;
       primary={primary_stage:stage,interrupted_stage:interruptedStage,confirmation_reason:confirmationReason,
         review_reason:e.review_reason??viewerGuard?.refusal(),primary_code:reportCode(e instanceof ReportError?e.code:e.name==='TimeoutError'?'PCNX_TIMEOUT':'PCNX_ERROR'),...(e.mismatch?{mismatch:e.mismatch}:{}),...(e.header?{header:e.header}:{})};
       if(e.worker_review_required)preserveSurface=true;
@@ -1184,13 +1202,21 @@ export class Runner {
         if(state!=='clear'){retainCatalogForm(p);preserveSurface=true;cleanup=catalogReview(state);}
       }
       try{
-        if(viewerGuard&&!await viewerGuard.finish({preserve:preserveSurface})){preserveSurface=true;cleanup??=viewerReview();}
+        if(viewerGuard&&!await viewerGuard.finish({preserve:preserveSurface})){
+          if(!preserveSurface)cleanup??=viewerReview();
+          preserveSurface=true;
+        }
       }catch{preserveSurface=true;cleanup??=viewerReview();}
       try{await task.release({preserveSurface,formProof});}catch(e){cleanup=e;}
-      finally{await ownedProcess?.dispose().catch(()=>{});await formProof?.dispose();this.busy=false;runDone();}
+      finally{await formProof?.dispose();this.busy=false;runDone();}
       if(cleanup){
         if(result&&!primary){result.cleanup_warning='The verified report was saved, but PCNX could not finish returning Home. The browser was kept open for review.';if(cleanup.worker_review_required)result.review_required=true;if(cleanup.review_reason)result.review_reason=cleanup.review_reason;}
-        else {cleanup.report_failure=reportFailure({...primary,review_reason:primary?.review_reason??cleanup.review_reason,...(!primary?{primary_code:reportCode(cleanup.code),primary_stage:'report_cleanup'}:{}),cleanup_code:reportCode(cleanup.code)});throw cleanup;}
+        else {
+          const failure=captureFailure??cleanup;
+          if(cleanup.worker_review_required)failure.worker_review_required=true;
+          failure.report_failure=reportFailure({...primary,review_reason:primary?.review_reason??cleanup.review_reason,...(!primary?{primary_code:reportCode(cleanup.code),primary_stage:'report_cleanup'}:{}),cleanup_code:reportCode(cleanup.code)});
+          throw failure;
+        }
       }
       if(result&&!primary&&!cleanup)mark('report_cleanup_ms','Report saved; PCNX returned to Home');
     }

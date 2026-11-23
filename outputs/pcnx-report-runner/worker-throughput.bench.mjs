@@ -121,7 +121,7 @@ function observeMethod(receiver, key, label, event, select = () => ({})) {
   return () => { receiver[key] = fn; };
 }
 
-function isolatedChromium(fixture, origin, event, browsers) {
+function isolatedChromium(fixture, origin, event, browsers, pendingCloses) {
   let contexts = 0, pages = 0, launches = 0;
   async function configure(context, launch) {
     const contextNumber = ++contexts;
@@ -180,10 +180,16 @@ function isolatedChromium(fixture, origin, event, browsers) {
     const browser = await chromium.launch(actual);
     browsers.add(browser);
     const closeBrowser = browser.close.bind(browser);
-    browser.close = async (...args) => {
-      event('browser-close-start', {launch});
-      try { return await closeBrowser(...args); }
-      finally { event('browser-close-end', {launch}); }
+    let closeCalls=0;
+    browser.close = (...args) => {
+      const closeCall=++closeCalls;
+      event('browser-close-start', {launch,closeCall});
+      const completion=closeBrowser(...args).finally(()=>{
+        pendingCloses.delete(completion);
+        event('browser-close-end',{launch,closeCall});
+      });
+      pendingCloses.add(completion);
+      return completion;
     };
     browser.on('disconnected', () => event('browser-disconnected', {launch}));
     const protocol = await browser.newBrowserCDPSession();
@@ -309,7 +315,7 @@ async function measure(ref, capacity, repetition) {
   await mkdir(path.join(dir, 'downloads'), {recursive: true});
   const [{createServer}, {Runner, origin, provider, programs}, {reportById}, {closeVaultWorkers}, {BillingKernel}] = await Promise.all(
     ['server.mjs', 'report.mjs', 'catalog.mjs', 'vault.mjs', 'billing-kernel.mjs'].map(file => readModule(ref.root, file)));
-  const events = [], jobs = [], browsers = new Set(), restores = [];
+  const events = [], jobs = [], browsers = new Set(), pendingCloses=new Set(), restores = [];
   const clock = performance.now();
   const event = (type, data = {}) => events.push({type, ms: elapsed(clock), ...data});
   const operationEvent = (type, data) => event(type, {...scope.getStore(), ...data});
@@ -319,7 +325,7 @@ async function measure(ref, capacity, repetition) {
   let app, failure;
   try {
     const downloads = path.join(dir, 'downloads');
-    const owner = new Runner(downloads, {chromium: isolatedChromium(fixture, origin, event, browsers)}, {
+    const owner = new Runner(downloads, {chromium: isolatedChromium(fixture, origin, event, browsers,pendingCloses)}, {
       prepareAuth: async () => ({cfg: config, session: {version: 2, storage_state: {cookies: [], origins: []},
         session_storage: {[origin]: [marker]}}}),
       localVault: async () => { throw Error('Synthetic run forbids credential or session vault access'); },
@@ -401,7 +407,21 @@ async function measure(ref, capacity, repetition) {
     failure = {code: error.code ?? error.name, message: error.message, stack: error.stack};
   } finally {
     for (const restore of restores) restore();
-    const closeOwnedBrowsers = () => Promise.allSettled([...browsers].map(browser => browser.close()));
+    const closeOwnedBrowsers = async () => {
+      // A second Playwright close may resolve as soon as its transport disconnects.
+      // Include the first close so a previous arm's Chrome cleanup cannot go unobserved.
+      const closing=[...pendingCloses,...[...browsers].map(browser=>browser.close())];
+      let timer;
+      try{
+        const result=await Promise.race([Promise.allSettled(closing),new Promise(resolve=>{
+          timer=setTimeout(()=>resolve(null),60000);
+        })]);
+        if(!result||result.some(r=>r.status==='rejected')){
+          event('fixture-browser-close-error',{pending:pendingCloses.size});
+          failure??={code:'FIXTURE_BROWSER_CLOSE_INCOMPLETE',message:'Fixture browser cleanup did not settle successfully.'};
+        }
+      }finally{clearTimeout(timer);}
+    };
     if (app?.queue.busy) await closeOwnedBrowsers();
     try { event('service-close-start'); await app?.close(); event('service-close-end'); } catch (error) {
       event('service-close-error', {code: error.code ?? error.name});

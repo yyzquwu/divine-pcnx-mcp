@@ -41,7 +41,7 @@ test('PCNX search suffix omission requires exact ID and full expected chart name
  assert.equal(resolvePatient([hit,hit],v),null);
  assert.equal(resolvePatient([{...hit,name:'ALPHA EXAMPLE SR'}],v),null);
  assert.equal(chartIdentityMatches('ALPHA EXAMPLE JR (000123)',hit,v),true);
- for(const header of ['ALPHA EXAMPLE SR (000123)','ALPHA EXAMPLE (000123)','ALPHA OTHER JR (000123)','ALPHA EXAMPLE JR (000124)'])assert.equal(chartIdentityMatches(header,hit,v),false);
+ for(const header of ['ALPHA EXAMPLE SR (000123)','ALPHA EXAMPLE (000123)','ALPHA OTHER JR (000123)','ALPHA EXAMPLE JR (000124)','ALPHA EXAMPLE JR (000123) / OTHER EXAMPLE ( 000999 )','ALPHA EXAMPLE JR (000123) / OTHER EXAMPLE ID #: 000999'])assert.equal(chartIdentityMatches(header,hit,v),false);
  assert.equal(chartIdentityMatches('ALPHA EXAMPLE JR (000123)',hit,{patid:'123'}),false);
  assert.equal(chartIdentityMatches('ALPHA EXAMPLE (000123)',hit,{patid:'123',expected_name:'EXAMPLE,ALPHA'}),true);
 });

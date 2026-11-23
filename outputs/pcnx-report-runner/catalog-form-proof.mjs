@@ -6,7 +6,7 @@ export const catalogFormRetained=page=>unsafeForms.has(page);
 
 // Hold control identities and values in their original renderer. Only the fixed
 // verdict crosses into the report runner.
-function pin({formId,title,blockers}){
+function pin({formId,title,blockers,provider}){
   const originalUrl=location.href,originalDocument=document;
   const actions='button,[role="button"],input[type="button"],input[type="submit"]';
   const editors='input:not([type="hidden"],[type="button"],[type="submit"],[type="reset"],[type="image"]),textarea,select,[contenteditable]:not([contenteditable="false"]),[role="textbox"],[role="searchbox"],[role="combobox"],[role="option"],[role="checkbox"],[role="radio"],[role="switch"],[role="spinbutton"],[role="slider"],.p-dropdown-label,.p-multiselect-label,.p-multiselect-token,.p-autocomplete-token';
@@ -28,13 +28,12 @@ function pin({formId,title,blockers}){
       if(shown&&e.id.startsWith('nxSubmitButton_'))submits.push(e);
       if(!e.matches(editors))continue;
       if(controls.length>=2048)return null;
-      const currentValue=value(e),state=JSON.stringify([e.tagName,e.type,e.id,e.getAttribute('name'),e.getAttribute('role'),name(e),
-        shown,e.matches(':disabled'),e.readOnly,e.getAttribute('aria-hidden'),e.getAttribute('aria-expanded'),
-        e.getAttribute('aria-selected'),e.getAttribute('aria-checked'),e.classList.contains('ui-state-highlight'),
-        currentValue]);
+      const currentValue=value(e),shape=JSON.stringify([e.tagName,e.type,e.id,e.getAttribute('name'),e.getAttribute('role'),name(e)]),
+        state=JSON.stringify([shape,shown,e.matches(':disabled'),e.readOnly,e.getAttribute('aria-hidden'),e.getAttribute('aria-expanded'),
+          e.getAttribute('aria-selected'),e.getAttribute('aria-checked'),e.classList.contains('ui-state-highlight'),currentValue]);
       chars+=state.length;
       if(chars>131072)return null;
-      controls.push([e,state,currentValue]);
+      controls.push([e,state,currentValue,shape]);
     }
     return {controls,buttons,submits,dialogs};
   };
@@ -42,18 +41,92 @@ function pin({formId,title,blockers}){
   const single=(rows,n)=>{const matches=rows.filter(e=>name(e)===n);return matches.length===1?matches[0]:null;};
   const process=start?.submits[0],discard=start&&single(start.buttons,'Discard');
   if(!start||start.dialogs.length||start.submits.length!==1||process.id!==`nxSubmitButton_${formId}`||name(process)!=='Process'||!discard)return null;
-  const original=new Map(start.controls),changed=()=>{dirty=true;};
-  let submitted,dirty=false,returned=false,active=false;
+  let baseline=start.controls,scope,dropdown,authoredText,submitted,dirty=false,returned=false,returnedForm;
   const inputEvents=['beforeinput','input','change'];
-  const watchClick=event=>{
-    if(event.composedPath().some(e=>e instanceof Element&&e.matches(editors)))changed();
+  const targetOf=event=>event.composedPath().find(e=>e instanceof Element&&e.matches(editors+','+actions));
+  const watch=event=>{
+    const target=targetOf(event);
+    if(!target)return;
+    if(!submitted&&scope?.element===target&&event.isTrusted)return;
+    if(!submitted&&event.type==='change'&&event.isTrusted&&target===authoredText&&baseline.some(([e,,v])=>target===e&&value(e)===v)){
+      authoredText=null;return;
+    }
+    if(event.type!=='click'||target.matches(editors)||!submitted&&start.buttons.includes(target)&&target!==process)dirty=true;
   };
   const signatureMatches=(live,base,identical)=>live.length===base.length&&live.every(([element,state],i)=>
     (!identical||element===base[i][0])&&state===base[i][1]);
   const enabled=e=>e&&!e.matches(':disabled')&&!e.closest('[aria-disabled="true"],[inert]');
   const formActionsClear=(surface,submit)=>!surface.buttons.some(e=>e!==submit&&/^(save|submit|sign|finali[sz]e)\b/i.test(name(e)));
+  const formIntact=surface=>surface&&location.href===originalUrl&&surface.submits.length===1&&
+    surface.submits[0]===process&&name(process)==='Process'&&single(surface.buttons,'Discard')===discard&&formActionsClear(surface,process);
+  const matchesBaseline=surface=>formIntact(surface)&&!surface.dialogs.length&&signatureMatches(surface.controls,baseline,true);
+  const option=e=>e.matches('[role="option"]');
+  const listOption=(e,kind)=>option(e)&&!e.closest('.p-dropdown,.p-dropdown-panel')&&
+    (name(e).startsWith('DIVI ')||kind==='provider'&&name(e)===provider);
+  const fieldOf=(e,label)=>{
+    const group=e.closest('.p-dropdown'),input=group?.querySelector('[role="combobox"]');
+    return input&&name(input)===label?group:null;
+  };
+  const removedAnchor=records=>records.some(record=>[...record.removedNodes].some(node=>node.contains(process)||node.contains(discard)));
+  const observer=new MutationObserver(records=>{
+    if(!submitted&&removedAnchor(records))dirty=true;
+    if(returned&&!returnedForm&&!dirty)inspect();
+  });
+  observer.observe(document,{subtree:true,childList:true});
+  for(const event of [...inputEvents,'click'])window.addEventListener(event,watch,true);
+
+  const begin=(element,{kind,label,expected})=>{
+    if(dirty||submitted||scope||removedAnchor(observer.takeRecords())||!matchesBaseline(read())||!enabled(element))return false;
+    const inBaseline=baseline.some(([e])=>e===element);
+    const button=start.buttons.includes(element);
+    let group;
+    if(kind==='text'&&(!inBaseline||!element.matches('input,textarea')||name(element)!==label))return false;
+    if(['provider','program'].includes(kind)&&!(button&&name(element)===label||inBaseline&&listOption(element,kind)&&name(element)===label))return false;
+    if(kind==='clear'&&(!button||name(element)!==label+' Clear'))return false;
+    if(kind==='open'){
+      group=fieldOf(element,label);
+      if(dropdown||!group||!button||name(element)!=='dropdown trigger'||
+        baseline.filter(([e])=>visible(e)&&option(e)&&name(e)===expected).length)return false;
+    }
+    if(kind==='choose'&&(!dropdown||dropdown.label!==label||dropdown.expected!==expected||!dropdown.options.has(element)||
+      !visible(element)||name(element)!==expected))return false;
+    scope={element,kind,label,expected,group,options:new Set(baseline.map(([e])=>e))};
+    return true;
+  };
+  const end=success=>{
+    if(!scope)return false;
+    const {element,kind,label,expected,group,options}=scope;
+    scope=null;
+    const live=read(),after=new Map(live?.controls.map(row=>[row[0],row]));
+    const list=e=>['provider','program'].includes(kind)&&listOption(e,kind);
+    const dropdownPart=(group,e)=>group.contains(e)&&e.matches('[role="combobox"],[role="option"],.p-dropdown-label');
+    const permitted=e=>kind==='text'&&e===element||list(e)||
+      kind==='clear'&&['',' search'].some(suffix=>name(e)===label+suffix)||
+      kind==='open'&&dropdownPart(group,e)||kind==='choose'&&(dropdownPart(dropdown.group,e)||dropdown.options.has(e));
+    const appeared=live?.controls.filter(([e])=>!options.has(e)).map(([e])=>e)??[];
+    // A choice list can be mounted in a portal. A new overlay may contain only
+    // options, and those options belong to the dropdown opened by this action.
+    const overlay=kind==='open'?new Set(appeared.filter(option)):new Set();
+    const overlayRoots=new Set([...overlay].map(e=>e.closest('[role="listbox"],.p-dropdown-panel,.p-dropdown')));
+    const overlayClear=overlayRoots.size<=1&&(!overlayRoots.has(null)||overlay.size===1&&name([...overlay][0])===expected);
+    const groupOptions=kind==='open'?live?.controls.filter(([e])=>visible(e)&&option(e)&&group.contains(e)).map(([e])=>e)??[]:[];
+    const choice=kind==='choose'&&dropdown.group.querySelector('.p-dropdown-label');
+    const invalid=removedAnchor(observer.takeRecords())||!formIntact(live)||live.dialogs.length||!overlayClear||
+      baseline.some(([e,state,,shape])=>after.get(e)?.[1]!==state&&(!permitted(e)||
+        (after.has(e)?after.get(e)[3]!==shape&&!(kind==='choose'&&e===choice):!option(e))))||
+      appeared.some(e=>!(list(e)||overlay.has(e)))||
+      success&&kind==='text'&&element.value!==expected||
+      success&&kind==='choose'&&normalize(choice?.innerText)!==expected;
+    if(dirty||invalid){dirty=true;return false;}
+    if(kind==='open')dropdown={label,expected,group,options:new Set([...overlay,...groupOptions])};
+    if(kind==='choose')dropdown=null;
+    if(kind==='text')authoredText=element;
+    baseline=live.controls;
+    return true;
+  };
   const inspect=()=>{
-    if(document!==originalDocument||location.origin!==new URL(originalUrl).origin||dirty)return {reason:'catalog_form_changed'};
+    if(document!==originalDocument||location.origin!==new URL(originalUrl).origin||dirty||scope||dropdown||
+      !submitted&&removedAnchor(observer.takeRecords()))return {reason:'catalog_form_changed'};
     const surface=read();
     if(!surface)return {reason:'catalog_form_unverified'};
     const {controls,buttons,submits,dialogs}=surface;
@@ -67,9 +140,15 @@ function pin({formId,title,blockers}){
     }
     if(!dialogs.length&&location.href===originalUrl&&submits.length===1&&submits[0].id===process.id&&name(submits[0])==='Process'&&
       enabled(liveDiscard)&&formActionsClear(surface,submits[0])){
-      const exact=submits[0]===process&&liveDiscard===discard&&signatureMatches(controls,submitted??start.controls,true);
-      const redraw=returned&&(signatureMatches(controls,start.controls,false)||submitted&&signatureMatches(controls,submitted,false));
-      return exact||redraw?{discard:liveDiscard}:{reason:'catalog_form_changed'};
+      if(returned){
+        if(!returnedForm&&(signatureMatches(controls,start.controls,false)||signatureMatches(controls,submitted,false))){
+          returnedForm={process:submits[0],discard:liveDiscard,controls};
+        }
+        return returnedForm?.process===submits[0]&&returnedForm.discard===liveDiscard&&signatureMatches(controls,returnedForm.controls,true)?
+          {discard:liveDiscard}:{reason:'catalog_form_changed'};
+      }
+      const exact=submits[0]===process&&liveDiscard===discard&&signatureMatches(controls,submitted??baseline,true);
+      return exact?{discard:liveDiscard}:{reason:'catalog_form_changed'};
     }
     if(!submitted||returned||!dialogs.length||!formActionsClear(surface,process))return {reason:'catalog_form_unverified'};
     const roots=dialogs.filter(e=>!dialogs.some(parent=>parent!==e&&parent.contains(e)));
@@ -86,23 +165,20 @@ function pin({formId,title,blockers}){
     return {yes};
   };
   return {
-    process,
+    process,begin,end,
     arm:()=>{
       const surface=read();
-      if(active||!surface||location.href!==originalUrl||surface.dialogs.length||surface.submits.length!==1||
-        surface.submits[0]!==process||single(surface.buttons,'Discard')!==discard||!enabled(process)||!formActionsClear(surface,process))return false;
-      // Additional editable fields introduced while configuring filters have no ownership.
-      if(surface.controls.some(([e])=>!original.has(e)&&!e.matches('[role="option"]')))return false;
-      submitted=surface.controls;active=true;
-      for(const event of inputEvents)window.addEventListener(event,changed,true);
-      window.addEventListener('click',watchClick,true);
+      if(dirty||submitted||scope||dropdown||removedAnchor(observer.takeRecords())||!matchesBaseline(surface)||!enabled(process)){
+        dirty=true;return false;
+      }
+      submitted=surface.controls;
       return true;
     },
     check:(operation,deadline)=>{
       const {reason,yes,discard}=inspect();
       if(reason)return reason;
       if(Date.now()>=deadline)return 'catalog_form_unverified';
-      if(operation==='return'&&yes){returned=true;yes.click();return 'returned';}
+      if(operation==='return'&&yes){returned=true;yes.click();inspect();return 'returned';}
       if(operation==='discard'){
         if(yes)return 'catalog_return_unverified';
         if(discard){discard.click();return 'discarded';}
@@ -110,21 +186,37 @@ function pin({formId,title,blockers}){
       return 'clear';
     },
     dispose:()=>{
-      for(const event of inputEvents)window.removeEventListener(event,changed,true);
-      window.removeEventListener('click',watchClick,true);
+      observer.disconnect();
+      for(const event of [...inputEvents,'click'])window.removeEventListener(event,watch,true);
     }
   };
 }
 
-export async function catalogFormProof(page,spec,blockers){
-  if(!await opaqueShadowClear(page))return null;
-  const receipt=await page.evaluateHandle(pin,{formId:spec.form_id,title:spec.form,blockers});
-  if(!await receipt.evaluate(r=>!!r)){await receipt.dispose();return null;}
+export async function catalogFormProof(page,spec,blockers,provider){
+  const receipt=await page.evaluateHandle(pin,{formId:spec.form_id,title:spec.form,blockers,provider});
+  if(!await receipt.evaluate(r=>!!r)||!await opaqueShadowClear(page)){
+    await receipt.evaluate(r=>r?.dispose()).catch(()=>{});
+    await receipt.dispose();return null;
+  }
   return {
-    async process(){
-      if(!await receipt.evaluate(r=>r.arm()))return null;
+    async edit(locator,operation,action){
+      const element=await locator.elementHandle({timeout:5000});
+      try{
+        if(!await opaqueShadowClear(page)||!await receipt.evaluate((r,{element,operation})=>r.begin(element,operation),{element,operation}))return false;
+        try{await action(element);}
+        catch(error){
+          const clean=await receipt.evaluate(r=>r.end(false)).catch(()=>false);
+          if(clean||error.code==='REPORT_DATE_REVIEW_REQUIRED')throw error;
+          return false;
+        }
+        return await receipt.evaluate(r=>r.end(true)).catch(()=>false);
+      }finally{await element.dispose().catch(()=>{});}
+    },
+    async process(viewerGuard){
+      if(!await opaqueShadowClear(page))return false;
       const handle=await receipt.getProperty('process');
-      return handle.asElement();
+      try{return await viewerGuard.process(handle.asElement(),receipt);}
+      finally{await handle.dispose().catch(()=>{});}
     },
     async check(operation){
       if(!await opaqueShadowClear(page))return 'catalog_form_unverified';

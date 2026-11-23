@@ -1,4 +1,5 @@
 import { ReportError, origin, provider, DIALOG_SELECTOR, HOME_URL, homeDomVerified, ownedSearchReceipt, rememberOwnedSearch } from './report.mjs';
+import {opaqueShadowClear} from './opaque-shadow.mjs';
 import {reportById} from './catalog.mjs';
 import {BUTTONS, expectedFor, allowedOptions, normalize} from './discovery-expected.mjs';
 
@@ -81,11 +82,32 @@ export async function bindForm(process, rd = p => p) {
 
 // Discovery may observe controls and labels but never inspect their entered values.
 // Pin the exit button and editable elements, and refuse edits through the final click.
-export function watchDiscoveryExit(button,submit){
+export function watchDiscoveryExit(button,originalSubmit){
+  const submit=originalSubmit.submit??originalSubmit,search=originalSubmit.search;
   const doc=button.ownerDocument,win=doc.defaultView,href=win.location.href;
   const selector='input:not([type="hidden"]),textarea,select,[contenteditable]:not([contenteditable="false"])';
-  const fields=()=>[...doc.querySelectorAll(selector)];
-  const original=fields();
+  const roots=()=>{
+    const list=[doc];
+    for(const root of list)for(const el of root.querySelectorAll('*'))if(el.shadowRoot)list.push(el.shadowRoot);
+    return list;
+  };
+  const surfaces=roots(),all=query=>surfaces.flatMap(root=>[...root.querySelectorAll(query)]);
+  const original=all(selector);
+  // Chromium copies a field's native dirty-value flag onto its detached clone.
+  // A pristine clone follows either test default; a dirty clone ignores both.
+  // Only the two validity booleans are inspected. The live control stays untouched.
+  const editable=original.filter(el=>el.matches('textarea,input:not([type=button]):not([type=submit]):not([type=image]):not([type=reset]):not([type=checkbox]):not([type=radio])'));
+  const pristine=el=>{
+    if(search?.owns(el,'discovery'))return true;
+    if(el.type==='file')return el.files?.length===0;
+    const copy=el.cloneNode(el.tagName==='TEXTAREA');
+    if(copy.tagName==='INPUT')copy.type='text';
+    copy.disabled=false;copy.readOnly=false;copy.required=true;
+    copy.defaultValue='';
+    if(!copy.validity.valueMissing)return false;
+    copy.defaultValue='x';
+    return !copy.validity.valueMissing;
+  };
   // Keep only control identities and selection flags in the renderer. No option text or entered values are read.
   const choices=original.filter(el=>el.matches('select,input[type="radio"],input[type="checkbox"]')).map(el=>{
     if(el.tagName!=='SELECT'){const checked=el.checked;return ()=>el.checked===checked;}
@@ -94,16 +116,23 @@ export function watchDiscoveryExit(button,submit){
   });
   let edited=false,armed=false,sent=false;
   const edit=()=>{edited=true;};
-  const changes=records=>records.some(record=>button.contains(record.target)||submit.contains(record.target)||record.target.isContentEditable||record.target.parentElement?.isContentEditable||record.type==='attributes'&&original.includes(record.target));
+  const changes=records=>records.some(({type,target})=>{
+    const el=target.nodeType===1?target:target.parentElement;
+    return button.contains(target)||submit.contains(target)||el?.isContentEditable
+      ||original.includes(el?.closest('textarea,select'))||type==='attributes'&&original.includes(el);
+  });
   const observer=new MutationObserver(records=>{if(changes(records))edit();});
-  observer.observe(doc,{subtree:true,attributes:true,attributeFilter:['value','checked','selected','contenteditable','aria-label','aria-labelledby'],childList:true,characterData:true});
+  for(const root of surfaces)observer.observe(root,{subtree:true,attributes:true,attributeFilter:['value','checked','selected','contenteditable','aria-label','aria-labelledby'],childList:true,characterData:true});
   const same=()=>{
     if(changes(observer.takeRecords()))edited=true;
     if(edited||win.location.href!==href||!button.isConnected||!submit.isConnected||button.matches(':disabled,[aria-disabled="true"]'))return false;
-    const blockers=doc.querySelectorAll('dialog[open],[role="dialog"],[role="alertdialog"],[aria-modal="true"],.p-dialog,.p-dialog-mask,.modal.show,iframe,frame,object,embed');
+    const currentRoots=roots();
+    if(currentRoots.length!==surfaces.length||currentRoots.some((r,i)=>r!==surfaces[i]))return false;
+    const blockers=all('dialog[open],[role="dialog"],[role="alertdialog"],[aria-modal="true"],.p-dialog,.p-dialog-mask,.modal.show,iframe,frame,object,embed');
     if([...blockers].some(el=>el.matches('dialog[open]')||el.checkVisibility({visibilityProperty:true})&&el.getClientRects().length))return false;
-    const current=fields();
-    return choices.every(unchanged=>unchanged())&&original.length<=4096&&current.length===original.length&&current.every((el,i)=>el===original[i]);
+    const current=all(selector);
+    return original.length<=4096&&current.length===original.length&&current.every((el,i)=>el===original[i])
+      &&choices.every(unchanged=>unchanged())&&editable.every(pristine);
   };
   const click=event=>{
     if(!armed||!event.composedPath().includes(button))return;
@@ -559,9 +588,9 @@ export async function discover(r, name, title, { settleMs = 15000, pollMs = 250,
       if(!await sameForm())throw reviewHold('The discovery form is no longer the one this run opened. The page was preserved for review; nothing was clicked or discarded.');
     };
     await own();
-    if(await discard.count()!==1)throw reviewHold('The discovery form has no unique Discard control. It was preserved.');
+    if(await discard.count()!==1||!await opaqueShadowClear(p))throw reviewHold('The discovery form or its Discard control could not be verified. It was preserved.');
     exitButton=await discard.elementHandle({timeout:8000});
-    exitProof=await exitButton.evaluateHandle(watchDiscoveryExit,processHandle);
+    exitProof=await exitButton.evaluateHandle(watchDiscoveryExit,{submit:processHandle,search:await ownedSearchReceipt(p)});
     // From here the form is verified as the one this run opened. A failure while reading still closes it through the same discard path.
     let fields = [], omitted = {}, readFailure, labelDiagnostic = null;
     const choices = {}, truncated = {}, withheld = [], unreadable = [], counts = {}, notListed = {}, proximityBound = [];
@@ -626,7 +655,7 @@ export async function discover(r, name, title, { settleMs = 15000, pollMs = 250,
       }
     } catch (e) { readFailure = e; }
     await own();
-    if(await discard.count()!==1||!await discard.evaluate((button,proof)=>proof.arm(button),exitProof))throw reviewHold('The discovery form or its controls changed. The original form was preserved.');
+    if(await discard.count()!==1||!await opaqueShadowClear(p)||!await discard.evaluate((button,proof)=>proof.arm(button),exitProof))throw reviewHold('The discovery form or its controls changed. The original form was preserved.');
     // This is the only click after the form was verified as the one this run opened: Discard, on that form, nothing else.
     try{
       await exitButton.click({timeout:8000});

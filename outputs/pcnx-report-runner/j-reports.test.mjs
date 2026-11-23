@@ -195,15 +195,20 @@ const vo = 'https://lasapcnx.netsmartcloud.com';
 let syntheticBrowser;
 after(async()=>{if(syntheticBrowser)await (await syntheticBrowser).close();});
 async function runFixture(t, heading, {popupUrl=`${vo}/AvatarNX-ReportViewer/View.aspx?synthetic`, onPage, xlsx=false,
-  extraSelector='', onDownload, okScript, replaceWidth=false, guide=false, issuing='', returnExtra='', disabledOk=false}={}) {
+  extraSelector='', onDownload, okScript, replaceWidth=false, guide=false, issuing='', returnExtra='', disabledOk=false, configure='', groupReset=false}={}) {
   const s = drafts, auth = '<div>AVPM | DIVI | Fictional provider</div><button>Logout</button>';
   const home = auth + `<input aria-label="What can I help you find?"><div role="row"><button>Undock ${s.form}</button><span onclick="window.form()">${s.form}</span></div>`;
-  const form = auth + `<button onclick="window.discards=(window.discards||0)+1;window.home()">Discard</button><button id="nxSubmitButton_${s.form_id}" onclick="window.run()">Process</button><button>${s.provider} Clear</button><div role="option" class="ui-state-highlight">${provider}</div><div role="option" class="ui-state-highlight">${programs[0]}</div><input aria-label="${s.start}"><input aria-label="${s.end}"><button>${s.program} Clear</button><button>${s.program} All</button><label id="ds">Document Status</label><div class="p-dropdown"><input role="combobox" aria-labelledby="ds"><span class="p-dropdown-label">All</span></div>`;
+  const form = auth + `<button onclick="window.discards=(window.discards||0)+1;window.home()">Discard</button><button id="nxSubmitButton_${s.form_id}" onclick="window.run()">Process</button><button onclick="window.configure()">${s.provider} Clear</button><div role="option" class="ui-state-highlight">${provider}</div><div role="option" class="ui-state-highlight">${programs[0]}</div><input aria-label="${s.start}"><input aria-label="${s.end}"><button>${s.program} Clear</button><button>${s.program} All</button><label id="ds">Document Status</label><div class="p-dropdown"><input role="combobox" aria-labelledby="ds"><span class="p-dropdown-label">All</span></div><input id="unowned" aria-label="Optional report field">`;
   const dialog = `<div role="alertdialog" aria-label="Form Return"><p>${s.form} has completed. Do you wish to return to form?</p><button onclick="window.returns=(window.returns||0)+1;window.form()">Yes</button></div>`;
-  const main = `<script>window.home=()=>{location.hash='/home';document.body.innerHTML=${JSON.stringify(home)}};window.form=()=>{location.hash='/form/report';document.body.innerHTML=${JSON.stringify(form)}+(window.returns?${JSON.stringify(returnExtra)}:'')};window.run=()=>{window.processes=(window.processes||0)+1;${issuing||`document.body.innerHTML=${JSON.stringify(dialog)};`}window.open('${popupUrl}')};onload=home;</script>`;
-  const radios=guide
-    ? '<fieldset><legend>Report and Page Sections</legend><label><input type="radio" name="pages" value="yes">Export</label><label><input type="radio" name="pages" value="no" checked>Do Not Export</label><label><input type="radio" name="pages" value="isolate">Isolate Page/Report Sections</label></fieldset><fieldset aria-label="Group Sections"><label><input type="radio" name="groups" value="yes">Export</label><label><input type="radio" name="groups" value="no" checked>Do Not Export</label></fieldset>'
-    : '<label><input type="radio">Isolate Page/Report Sections</label><label><input type="radio">Isolate Group Sections</label>';
+  const main = `<script>window.configure=()=>{${configure}};window.home=()=>{location.hash='/home';document.body.innerHTML=${JSON.stringify(home)}};window.form=()=>{location.hash='/form/report';document.body.innerHTML=${JSON.stringify(form)}+(window.returns?${JSON.stringify(returnExtra)}:'')};window.run=()=>{window.processes=(window.processes||0)+1;${issuing||`document.body.innerHTML=${JSON.stringify(dialog)};`}window.open('${popupUrl}')};onload=home;</script>`;
+  const section=(name,isolate)=>`<label><input type="radio" name="${name}" value="yes">Export</label><label><input type="radio" name="${name}" value="no" checked>Do Not Export</label>`+
+    (isolate?`<label><input type="radio" name="${name}" value="isolate" ${groupReset&&name==='groups'?'onchange="document.querySelector(&quot;[name=pages][value=no]&quot;).checked=true"':''}>${isolate}</label>`:'');
+  const reportSection=section('pages','Isolate Page/Report Sections');
+  const groupSection=section('groups',guide===true?null:'Isolate Group Sections');
+  const radios=guide==='table'
+    ? `<table><tr><td>Report and Page Sections</td><td>${reportSection}</td></tr><tr><td>Group Sections</td><td>${groupSection}</td></tr></table>`
+    : guide?`<fieldset><legend>Report and Page Sections</legend>${reportSection}</fieldset><fieldset aria-label="Group Sections">${groupSection}</fieldset>`:
+      '<label><input type="radio">Isolate Page/Report Sections</label><label><input type="radio">Isolate Group Sections</label>';
   const settings=xlsx
     ? `<select id="Widths" ${replaceWidth?'onchange="this.replaceWith(this.cloneNode(true))"':''}><option>Details</option><option>Page Header</option></select><label><input type="checkbox">Export object formatting</label>${guide?'<label><input type="checkbox" id="images">Export images</label>':''}<label><input type="checkbox">Maintain relative object position</label><label><input type="checkbox">Maintain column alignment</label>`
     : `<input id="Delimiter"><input id="Separator">${radios}<label><input type="checkbox">Preserve Date Formatting</label><label><input type="checkbox">Preserve Number Formatting</label>`;
@@ -298,10 +303,11 @@ test('run: a warning after verified receipt retains the catalog file and origina
 
 const exportedHeading='<div>Enter Start Date: 01/01/2026</div><div>Enter End Date: 11/10/2026</div>'+bodyRows;
 test('run: guide option controls are used only in their export section',async t=>{
-  for(const mode of ['csv','xlsx','unbound export radio','unknown editor'])await t.test(mode,async t=>{
-    const xlsx=mode==='xlsx',supported=['csv','xlsx'].includes(mode);
+  for(const mode of ['csv','double isolate','table','xlsx','unbound export radio','unknown editor','group resets page isolate'])await t.test(mode,async t=>{
+    const xlsx=mode==='xlsx',both=['double isolate','table'].includes(mode),supported=both||['csv','xlsx'].includes(mode);
+    const groupReset=mode==='group resets page isolate';
     let viewer,requests=0,params;
-    const r=await runFixture(t,exportedHeading,{guide:true,xlsx,onPage:p=>{viewer=p;},
+    const r=await runFixture(t,exportedHeading,{guide:mode==='table'?'table':both||groupReset?'dual':true,groupReset,xlsx,onPage:p=>{viewer=p;},
       extraSelector:mode==='unbound export radio'?'<label><input name="foreign" type="radio">Export</label>':mode==='unknown editor'?'<input type="text" aria-label="Foreign editor">':'',
       okScript:xlsx?"location.href='/download?images='+document.querySelector('#images').checked":
         "location.href='/download?pages='+document.querySelector('[name=pages]:checked').value+'&groups='+document.querySelector('[name=groups]:checked').value",
@@ -314,7 +320,7 @@ test('run: guide option controls are used only in their export section',async t=
     if(supported){
       const saved=await run;
       assert.equal(saved.cleanup_warning,undefined);assert.equal(requests,1);
-      assert.deepEqual(params,xlsx?[['images','true']]:[['pages','isolate'],['groups','yes']]);
+      assert.deepEqual(params,xlsx?[['images','true']]:[['pages','isolate'],['groups',both?'isolate':'yes']]);
       assert.ok((await readFile(path.join(r.dir,saved.name))).length>100);
       assert.equal(viewer.isClosed(),true);assert.equal(r.page.url(),origin+'/#/home');
     }else{
@@ -322,6 +328,46 @@ test('run: guide option controls are used only in their export section',async t=
       assert.equal(requests,0);assert.deepEqual(await readdir(r.dir),[]);assert.equal(viewer.isClosed(),false);
     }
   });
+});
+
+test('run: unrelated changes during filter setup retain the original and block Process and Discard',async t=>{
+  for(const [mode,configure] of Object.entries({
+    'silent edit':"document.querySelector('#unowned').value='SYNTHETIC_DRAFT'",
+    'transient input event':"const e=document.querySelector('#unowned');e.value='SYNTHETIC_DRAFT';e.dispatchEvent(new Event('input',{bubbles:true}));e.value=''",
+    'form redraw':"const e=document.querySelector('[id^=nxSubmitButton_]');window.originalProcess=e;e.replaceWith(e.cloneNode(true))"
+  }))await t.test(mode,async t=>{
+    const r=await runFixture(t,exportedHeading,{configure,onPage:()=>assert.fail('Process opened an unexpected popup')});
+    await assert.rejects(r.run(dv,'filter-edit',()=>{}),{code:'WORKER_REVIEW_REQUIRED',review_reason:'catalog_form_changed'});
+    assert.deepEqual(await readdir(r.dir),[]);
+    assert.equal(await r.page.evaluate(()=>window.processes??0),0);
+    assert.equal(await r.page.evaluate(()=>window.discards??0),0);
+    assert.equal(r.page.url(),origin+'/#/form/report');
+    assert.equal(await pageKind(r.page,{anchor:true,job:{filters:dv}}),'unknown');
+    if(mode!=='form redraw')assert.equal(await r.page.locator('#unowned').inputValue(),mode==='silent edit'?'SYNTHETIC_DRAFT':'');
+  });
+});
+
+test('run: an earlier pending Process popup is preserved without accepting a download',async t=>{
+  let viewer,requests=0,earlier;
+  const r=await runFixture(t,exportedHeading,{onPage:p=>{viewer=p;},onDownload:()=>{requests++;}});
+  const p=r.page,wait=p.waitForEvent.bind(p);
+  p.waitForEvent=(event,...args)=>{
+    const pending=wait(event,...args);
+    if(event==='popup')earlier=p.evaluate(url=>{
+      const process=document.querySelector('[id^=nxSubmitButton_]');
+      process.disabled=true;
+      window.run=()=>{window.processes=(window.processes||0)+1;};
+      window.open(url);
+      setTimeout(()=>{process.disabled=false;},400);
+    },vo+'/AvatarNX-ReportViewer/View.aspx?earlier');
+    return pending;
+  };
+  await assert.rejects(r.run(dv,'earlier-popup',()=>{}),{code:'WORKER_REVIEW_REQUIRED',review_reason:'viewer_before_process'});
+  await earlier;
+  assert.equal(requests,0);assert.deepEqual(await readdir(r.dir),[]);
+  assert.equal(viewer.isClosed(),false);
+  assert.deepEqual([...originalViewerPages(r,r.ctx)],[viewer]);
+  assert.deepEqual(await p.evaluate(()=>[window.processes??0,window.discards??0]),[0,0]);
 });
 
 test('run: a valid same-frame attachment before trusted OK dispatch is refused even when OK becomes enabled',async t=>{

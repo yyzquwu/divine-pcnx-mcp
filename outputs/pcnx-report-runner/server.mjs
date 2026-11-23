@@ -558,16 +558,20 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
               return headless===false&&browser?.isConnected()&&ctx?.browser()===browser&&page&&!page.isClosed()&&ctx.pages().includes(page);
             };
             const presentError=()=>new ReportError('WORKER_REVIEW_WINDOW_REQUIRED','Open PCNX for review from the local control page and verify the dedicated headed window before acknowledging.',409);
+            const serialForReview=()=>{
+              const surface=queue.workerReview.serialSurface();
+              if(!surface||surface.gone)return null;
+              if(!surface.reviewable||runner.headless!==false||!lost.some(r=>r.id===surface.checkpoint.row.id))throw presentError();
+              return surface;
+            };
+            const sameSerial=(a,b)=>a===null?b===null:!!b&&a.checkpoint===b.checkpoint&&
+              a.pages.length===b.pages.length&&a.pages.every(p=>b.pages.includes(p));
             if(v.action==='open'){
               presentedWorkerReview=null;
               await workers?.presentHeldReview(current);
               current();
-              const serial=queue.workerReview.serialSurvivor();
-              if(serial){
-                const {ctx,page,taskPage}=serial.original;
-                if(runner.browser!==serial.browser||runner.ctx!==ctx||runner.headless!==false)throw presentError();
-                if(runner.page===taskPage&&taskPage?.isClosed()&&!page.isClosed()&&ctx.pages().length===1&&ctx.pages()[0]===page)runner.page=page;
-              }
+              const serial=serialForReview();
+              if(serial&&!serial.pages.includes(runner.page))runner.page=serial.pages[0];
               if(!headed()){
                 const {browser,ctx,page,headless}=runner;
                 const unavailable=()=>new ReportError('WORKER_REVIEW_UNAVAILABLE','The dedicated PCNX browser still has an unverified surface. Preserve it and return it to Home.',409);
@@ -600,30 +604,46 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
                 finally{reconnect.endAttended(authority);}
               }
               if(!headed())throw presentError();
-              const {page,ctx}=runner;
-              await page.bringToFront();
-              current();
-              if(!headed()||runner.page!==page||runner.ctx!==ctx)throw presentError();
-              presentedWorkerReview={generation:v.generation,page,ctx};
+              const {page,ctx,browser}=runner;
+              const presented=()=>headed()&&runner.page===page&&runner.ctx===ctx&&runner.browser===browser&&sameSerial(serial,serialForReview());
+              for(const p of [...(serial?.pages.filter(p=>p!==page)??[]),page]){
+                if(!presented())throw presentError();
+                try{await p.bringToFront();}catch{current();throw presentError();}
+                current();
+              }
+              if(!presented())throw presentError();
+              presentedWorkerReview={generation:v.generation,page,ctx,browser,serial};
               return {state:'worker_review_required',message:lostReviewMessage(lost)};
             }
+            const serial=serialForReview();
             const presented=()=>{
-              const serial=queue.workerReview.serialSurvivor();
               return headed()&&presentedWorkerReview?.generation===v.generation&&presentedWorkerReview.page===runner.page&&
-                presentedWorkerReview.ctx===runner.ctx&&(!serial||serial.original.ctx===runner.ctx&&serial.browser===runner.browser);
+                presentedWorkerReview.ctx===runner.ctx&&presentedWorkerReview.browser===runner.browser&&sameSerial(presentedWorkerReview.serial,serialForReview());
             };
             if(!presented())throw presentError();
-            const proof=await runner.attendedHomeProof?.({liveAuth:true});
+            const proofs=[];
+            const guarded=()=>{current();return presented()&&proofs.every(proof=>proof.valid());};
+            const homeRequired=()=>new ReportError('WORKER_REVIEW_HOME_REQUIRED','Verify clean authenticated PCNX Home on every surviving original before acknowledging the review.',409);
             try{
-              if(!proof||!await proof.refresh()||!proof.valid())throw new ReportError('WORKER_REVIEW_HOME_REQUIRED','Verify clean authenticated PCNX Home before acknowledging the lost worker review.',409);
-              const guarded=()=>{current();return presented()&&proof.valid();};
+              for(const page of serial?.pages??[runner.page]){
+                if(!guarded())throw homeRequired();
+                const proof=await runner.attendedHomeProof?.({liveAuth:true,...(serial?{page,allowedPages:serial.pages}:{})});
+                if(!proof)throw homeRequired();
+                proofs.push(proof);
+                const refreshed=await proof.refresh();
+                if(!guarded()||!refreshed)throw homeRequired();
+              }
               const survivors=queue.workerReview.liveLost(lost);
               if(survivors.length){
                 const verified=await workers.resolveLost(survivors,guarded);
                 current();
                 if(!verified)throw new ReportError('WORKER_REVIEW_REQUIRED','Return every surviving original worker page to clean authenticated Home before acknowledging.',409);
               }
-              if((survivors.length&&!await proof.refresh())||!guarded())throw new ReportError('WORKER_REVIEW_HOME_REQUIRED','The PCNX Home surface changed during verification. Check Home and retry.',409);
+              if(survivors.length||proofs.length>1)for(const proof of proofs){
+                const refreshed=await proof.refresh();
+                if(!guarded()||!refreshed)throw homeRequired();
+              }
+              if(!guarded())throw homeRequired();
               const readyToClear=current();
               queue.workerReview.acknowledge(readyToClear);
               const review=store.queueReview();
@@ -637,7 +657,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
                 queue.paused=waiting;
               }
               return {state:'worker_review_acknowledged',paused_for_report_review:reviewPaused(),paused_for_sign_in:pauseStatus().paused_for_sign_in};
-            }finally{await proof?.dispose();}
+            }finally{await Promise.all(proofs.map(proof=>proof.dispose()));}
           }finally{connecting=false;}
         });
         if(!result)throw new ReportError('BUSY','Wait for the current operation to finish.',409);
@@ -686,7 +706,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
               await page.bringToFront();
               if(!mayReview()||runner.page!==page)throw new ReportError('WORKER_REVIEW_REQUIRED',serialReviewMessage,409);
               serialRecovery=serial;serial.recovering=true;
-              if(!await runner.recoverSerialTaskHome?.(mayReview))throw new ReportError('WORKER_REVIEW_REQUIRED',serialReviewMessage,409);
+              if(!await runner.recoverSerialTaskHome?.(mayReview,p=>{serial.releasing=p;}))throw new ReportError('WORKER_REVIEW_REQUIRED',serialReviewMessage,409);
             }
             await billing.recover(); // Orphaned isolated-billing Job Objects from older releases only; 0.18.0 starts none.
             queue.workerReview.requireAvailable();
@@ -771,7 +791,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
             if (e.code === 'REPORT_DATE_REVIEW_REQUIRED' && !reviewPaused()) queue.startHold('report_review', { code: e.code, job: store.first(['queued']) });
             if (!queue.paused) setImmediate(() => queue.pump());
             throw e;
-          } finally { try{await reviewRecovery?.dispose();}finally{if(serialRecovery)serialRecovery.recovering=false;connecting = false; if (authority && attendedAuthority !== authority) reconnect.endAttended(authority);} }
+          } finally { try{await reviewRecovery?.dispose();}finally{if(serialRecovery){serialRecovery.recovering=false;serialRecovery.releasing=null;}connecting = false; if (authority && attendedAuthority !== authority) reconnect.endAttended(authority);} }
         }
       }
       if (req.method === 'POST' && u.pathname === '/api/service/stop') {

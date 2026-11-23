@@ -4,21 +4,23 @@ const shownDate=v=>/^\d{2}\/\d{2}\/\d{4}$/.test(v)?v:null;
 const dateMismatch=(field,expected,observed)=>({field,expected:shownDate(expected),observed:shownDate(observed)});
 // 0.18.45: a report without an end-date control (spec.end null) enters and verifies only its start date.
 export const dateFields=(spec,request)=>[['start_date',spec.start,request.start_date],['end_date',spec.end,request.end_date]].filter(([,name])=>name);
-export async function enterReportDates(page,spec,request,{confirmation,dateText,mismatch}){
+export async function enterReportDates(page,spec,request,{confirmation,dateText,mismatch,edit=(_,locator,action)=>action(locator)}){
  for(const [key,name,value] of dateFields(spec,request)){
-  const field=page.getByRole('textbox',{name,exact:true});
-  if(await field.count()!==1||!await field.isVisible())mismatch();
-  await confirmation.perform(()=>field.click());
-  await confirmation.perform(()=>page.waitForTimeout(150));
-  await confirmation.perform(()=>field.press('ControlOrMeta+A'));
-  await confirmation.perform(()=>field.press('Backspace'));
-  await confirmation.perform(()=>field.pressSequentially(dateText(value),{delay:75}));
-  await confirmation.perform(()=>page.waitForTimeout(300));
-  await confirmation.perform(()=>field.press('Tab'));
-  if(confirmation.eligible)await confirmation.check();
-  await confirmation.perform(()=>page.waitForTimeout(300));
-  const observed=await field.inputValue(),expected=dateText(value);
-  if(observed!==expected)mismatch(dateMismatch(key,expected,observed));
+  const locator=page.getByRole('textbox',{name,exact:true}),expected=dateText(value);
+  if(await locator.count()!==1||!await locator.isVisible())mismatch();
+  await edit({kind:'text',label:name,expected},locator,async field=>{
+   await confirmation.perform(()=>field.click());
+   await confirmation.perform(()=>page.waitForTimeout(150));
+   await confirmation.perform(()=>field.press('ControlOrMeta+A'));
+   await confirmation.perform(()=>field.press('Backspace'));
+   await confirmation.perform(()=>(field.pressSequentially??field.type).call(field,expected,{delay:75}));
+   await confirmation.perform(()=>page.waitForTimeout(300));
+   await confirmation.perform(()=>field.press('Tab'));
+   if(confirmation.eligible)await confirmation.check();
+   await confirmation.perform(()=>page.waitForTimeout(300));
+   const observed=await field.inputValue();
+   if(observed!==expected)mismatch(dateMismatch(key,expected,observed));
+  });
  }
 }
 

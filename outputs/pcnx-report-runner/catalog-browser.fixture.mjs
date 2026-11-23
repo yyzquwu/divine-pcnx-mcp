@@ -1,0 +1,52 @@
+import {mkdtemp,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import path from 'node:path';
+import {chromium} from 'playwright';
+import {Runner,origin,provider,programs} from './report.mjs';
+import {reportById} from './catalog.mjs';
+
+const spec=reportById('progress-note-status'),vo='https://lasapcnx.netsmartcloud.com';
+export const filters={report:spec.id,start_date:'2026-10-01',end_date:'2026-10-02',programs:['ALL'],format:'csv'};
+export const csv='"Progress Note Status Report"\r\n"Patient ID","Patient Name","Date of Service","Status"\r\n"00123","Fictional Person","10/01/2026","Final"\r\n';
+const auth='<div>AVPM | DIVI | Fictional provider</div><button>Logout</button>';
+const home=auth+`<input aria-label="What can I help you find?" oninput="candidate.hidden=!['123','456'].includes(this.value);candidate.querySelector('td').textContent=this.value==='123'?'ALPHA EXAMPLE (000123)':'BETA EXAMPLE (000456)'"><table hidden id="candidate"><tr><td>ALPHA EXAMPLE (000123)</td></tr></table><div role="row"><button>Undock ${spec.form}</button><span onclick="window.form()">${spec.form}</span></div>`;
+export const form=auth+`<button onclick="window.home()">Discard</button><button id="nxSubmitButton_${spec.form_id}" onclick="window.run()">Process</button><button>Select Provider(s) Clear</button><div role="option" class="ui-state-highlight">${provider}</div><div role="option" class="ui-state-highlight">${programs[0]}</div><input aria-label="PATID [Leave Blank to Select All] search"><input aria-label="Start Date date"><input aria-label="End Date date"><button>Select Program(s) [Leave Blank to Select All] Clear</button><button>Select Program(s) [Leave Blank to Select All] All</button>`;
+export {auth};
+export const dialog=`<div role="alertdialog" aria-label="Form Return"><p>${spec.form} has completed. Do you wish to return to form?</p><button onclick="window.form()">Yes</button></div>`;
+const controls='<button onclick="document.querySelector(\'#options\').hidden=false">Export</button><iframe id="report_iframe" src="/heading"></iframe><div id="options" hidden><select id="FormatOptions"><option>Separated Values (CSV)</option></select><input id="Delimiter"><input id="Separator"><label><input type="radio">Isolate Page/Report Sections</label><label><input type="radio">Isolate Group Sections</label><label><input type="checkbox">Preserve Date Formatting</label><label><input type="checkbox">Preserve Number Formatting</label><button onclick="location.href=\'/download\'">Ok</button></div>';
+
+export async function fixture(t,{homeDelay=0,parallel=false,holdControls,retainQuery=false,download=()=>csv,missingPopup=false}={}){
+ const browser=await chromium.launch({channel:'chrome',headless:true,args:['--disable-background-networking','--disable-component-update',
+   '--disable-sync','--no-pings','--disable-quic','--proxy-server=http://127.0.0.1:9','--host-resolver-rules=MAP * ~NOTFOUND']});
+ const dir=await mkdtemp(path.join(tmpdir(),'pcnx-catalog-fixture-'));
+ t.after(async()=>{await browser.close();await rm(dir,{recursive:true,force:true});});
+ const ctx=await browser.newContext({acceptDownloads:true,serviceWorkers:'block'});
+ const main=`<script>window.home=()=>{location.hash='/home';document.body.innerHTML=${JSON.stringify(home)}};window.form=()=>{location.hash='/form/report';document.body.innerHTML=${JSON.stringify(form)}};window.run=()=>{document.body.innerHTML=${JSON.stringify(dialog)};${missingPopup?'':`window.open('${vo}/AvatarNX-ReportViewer/View.aspx?synthetic')`}};onload=home;</script>`;
+ const routeHandler=async route=>{
+  const u=new URL(route.request().url());
+  if(u.pathname==='/controls')await holdControls?.();
+  if(u.pathname==='/download')return route.fulfill({contentType:'text/csv',headers:{'Content-Disposition':'attachment; filename="synthetic.csv"'},body:download()});
+  const app=homeDelay?main.replace('location.hash=\'/home\';document.body.innerHTML=',`location.hash='/home';document.body.innerHTML='<p>Loading</p>';setTimeout(()=>document.body.innerHTML=`).replace('};window.form=',`,${homeDelay})};window.form=`):main;
+  const retained=retainQuery?`<script>
+    const drawHome=window.home,drawForm=window.form;let originalSearch;
+    window.form=()=>{originalSearch=document.querySelector('input[aria-label="What can I help you find?"]')||originalSearch;drawForm();};
+    window.home=()=>{drawHome();if(originalSearch)document.querySelector('input[aria-label="What can I help you find?"]').replaceWith(originalSearch);};
+  </script>`:'';
+  return route.fulfill({contentType:'text/html',body:u.origin===origin?app+retained:u.pathname==='/controls'?controls:u.pathname==='/heading'?'<p>Date Range: 10/01/2026 - 10/02/2026</p>':'<iframe id="Viewer" src="/controls"></iframe>'});
+ };
+ const routePage=async context=>{
+  await context.routeWebSocket('**/*',ws=>ws.close());
+  await context.route('**/*',routeHandler);
+ };
+ await routePage(ctx);
+ if(parallel){
+  const create=browser.newContext.bind(browser);
+  browser.newContext=async options=>{const c=await create({...options,serviceWorkers:'block'});await routePage(c);return c;};
+ }
+ const p=await ctx.newPage();await p.goto(origin+'/#/home');await p.getByRole('button',{name:'Logout',exact:true}).waitFor();
+ let saves=0,closes=0;
+ const r=new Runner(dir);Object.assign(r,{ctx,page:p,browser,headless:true,auth:{saved:false,cfg:{reuse_session:true},vault:{save:async()=>{saves++;}}}});
+ if(parallel)r.pw={chromium:{launch:async()=>browser}};
+ const close=r.close.bind(r);r.close=async()=>{closes++;await close();};
+ return {r,p,ctx,counts:()=>({saves,closes})};
+}

@@ -11,7 +11,7 @@ import {lifetimeError} from './billing-lifetime.mjs';
 import {parallelRead} from './browser-workers.mjs';
 import {isDocumentAction} from './documents.mjs';
 import {holdPolicy,settleWorkerHold,workerReviewJournal,serialReviewMessage,MAX_SURFACE_REQUEUES} from './hold-policy.mjs';
-import {catalogName,hasCatalogEvidence,readCatalogEvidence,jobAttempt,catalogEvidenceCode,catalogEvidenceMessage} from './catalog-evidence.mjs';
+import {catalogName,hasCatalogEvidence,readCatalogEvidence,jobAttempt,catalogEvidenceCode,catalogEvidenceMessage,catalogRejected} from './catalog-evidence.mjs';
 import {savedSnapshot} from './freshness.mjs';
 import {callerSlug,currentCaller} from './caller.mjs';
 import {noteReuse,noteJoin,withCallers} from './usage.mjs';
@@ -64,12 +64,14 @@ export class Queue {
     this.policy=policy??holdPolicy();this.workerHoldGlobal=false;this.holdAutoRelease=false;
     this.holdStats={expired:0,last_expired_at:null,surface_requeues:0,auto_closed:0,auto_released:0,last_auto_release_at:null,returned_to_pool:0};
     Object.assign(this, { store, runner, dir, inquiry, alerts, busy: false, paused: false, closing: false });
-    this.workerReview=workerReviewJournal(this);
+    const recoverable=['running','queued','waiting_sign_in'];
     const evidence=new Map();
-    for(const j of store.jobs(['running','queued','waiting_sign_in'])){
+    for(const j of store.jobs(recoverable)){
       const file=catalogFile(dir,j);
       if(file&&hasCatalogEvidence(file))evidence.set(j.id,{j,file});
     }
+    this.workerReview=workerReviewJournal(this,evidence);
+    for(const {j} of evidence.values())if(!recoverable.includes(store.job(j.id)?.state))evidence.delete(j.id);
     for (const j of store.jobs(['running'])) {
       if(evidence.has(j.id))continue;
       if(BILLING_REPORTS.has(j.filters?.report)){
@@ -105,13 +107,17 @@ export class Queue {
           continue;
         }
       }catch{/* Ambiguous evidence stays in place for attended review. */}
-      this.workerReview.reviewCatalog(j.id);
-      this.store.save({...j,state:'failed',code:catalogEvidenceCode,message:catalogEvidenceMessage,finished_at:new Date().toISOString()});
+      this.failCatalogReview(j);
     }
     if(this.pauseReason==='sign_in'&&!this.store.count(['waiting_sign_in'])){
       this.paused=false;
       this.pauseReason=null;
     }
+  }
+  failCatalogReview(j){
+    delete j.result;
+    delete j.download_url;
+    this.workerReview.reviewCatalog(Object.assign(j,{state:'failed',code:catalogEvidenceCode,message:catalogEvidenceMessage,finished_at:new Date().toISOString()}));
   }
   get closing(){return this._closing;}
   // Local validations only count as busy during shutdown, when they may still need the Store.
@@ -296,7 +302,13 @@ export class Queue {
           if(!worker&&j.result?.review_required)this.startHold('report_review',{code:'WORKER_REVIEW_REQUIRED',job:j});
           j.download_url = `/api/jobs/${j.id}/download`;
           if (j.filters.format === 'csv') {
-            const ingestAt=performance.now();await this.store.ingest(j,this.dir);
+            const ingestAt=performance.now();
+            try{await this.store.ingest(j,this.dir);}
+            catch(e){
+              if(catalogRejected(e.code))e.report_failure=reportFailure({primary_stage:'validate_report',primary_code:e.code});
+              if(j.result.review_required)e.worker_review_required=true;
+              throw e;
+            }
             j.performance={...j.performance,local_ingest_ms:Math.round(performance.now()-ingestAt)};this.store.save(j);
           }
           else { Object.assign(j,{ state: 'complete', message: 'Excel report downloaded.', finished_at: new Date().toISOString() }); this.store.save(j); }
@@ -321,12 +333,15 @@ export class Queue {
           if(e.process_outcome_unknown&&BILLING_REPORTS.has(j.filters.report))j.process_outcome_unknown=true; // the report's Process may have been accepted
           j.failed_step = j.message;
           const file=catalogFile(this.dir,j);
+          const rejected=!!file&&catalogRejected(e.code);
+          if(rejected){delete j.result;delete j.download_url;}
           // Once a billing Process may have been accepted, a sign-in interruption ends the job: completing sign-in never re-runs the form.
           // Before any Process, a billing sign-in need is the ordinary sign-in hold below (auto-recovery, resume after Home).
           if(retainedSerial)Object.assign(j,{state:'failed',code:'WORKER_REVIEW_REQUIRED',message:serialReviewMessage,finished_at:new Date().toISOString()});
-          else if(e.code===catalogEvidenceCode||file&&hasCatalogEvidence(file)){
-            this.workerReview.reviewCatalog(j.id);
-            Object.assign(j,{state:'failed',code:catalogEvidenceCode,message:catalogEvidenceMessage,finished_at:new Date().toISOString()});
+          else if(e.code===catalogEvidenceCode||file&&!rejected&&hasCatalogEvidence(file)){
+            if(e.worker_review_required)this.startHold('report_review',{code:'WORKER_REVIEW_REQUIRED',job:j});
+            this.failCatalogReview(j);
+            break;
           }
           else if (e.code === 'SIGN_IN_REQUIRED' && BILLING_REPORTS.has(j.filters.report) && mayHaveProcessed(j)) { Object.assign(j,{ state: 'failed', code: 'INTERRUPTED', message: e.message, finished_at: new Date().toISOString() }); this.startHold('report_review',{code:'SIGN_IN_REQUIRED',job:j}); }
           else if (e.code === 'SIGN_IN_REQUIRED') {
@@ -345,10 +360,10 @@ export class Queue {
             Object.assign(j,{state:'queued',message:'Waiting: the main PCNX window shows a dialog, form or page this request did not open. Nothing was clicked or dismissed; the request runs after the window is back at clean Home.'});
             if(!this.startHold('report_review',{code:e.code,job:j,autoRelease:true}))j.message='Waiting for review of the main PCNX window. Its queue hold could not be saved; keep this service open until the window is reviewed.';
           }
-          else if(['REPORT_DATE_REVIEW_REQUIRED','WORKER_REVIEW_REQUIRED','WORKER_CLEANUP_FAILED'].includes(e.code)||parallel&&e.worker_review_required||(BILLING_REPORTS.has(j.filters.report)&&e.review_required)){Object.assign(j,{state:'failed',code:e.code,message:e.message,finished_at:new Date().toISOString()});
+          else if(['REPORT_DATE_REVIEW_REQUIRED','WORKER_REVIEW_REQUIRED','WORKER_CLEANUP_FAILED'].includes(e.code)||e.worker_review_required&&(parallel||rejected)||(BILLING_REPORTS.has(j.filters.report)&&e.review_required)){Object.assign(j,{state:'failed',code:e.code,message:e.message,finished_at:new Date().toISOString()});
             // 0.18.45: a surface inside this job's own worker context is settled after release (closed as harmless, out of the pool, or global).
             if(parallel&&!BILLING_REPORTS.has(j.filters.report)&&this.policy.isolate_worker_holds&&typeof this.workers?.markOut==='function'&&(worker||this.workers.heldKey(j.id)!==null))deferHold=true;
-            else if(!this.startHold('report_review',{code:e.code,job:j}))j.message='The report requires review. Its queue hold could not be saved; keep this service open until the owned window is reviewed.';}
+            else if(!this.startHold('report_review',{code:rejected?'WORKER_REVIEW_REQUIRED':e.code,job:j}))j.message='The report requires review. Its queue hold could not be saved; keep this service open until the owned window is reviewed.';}
           else if (!parallel && !BILLING_REPORTS.has(j.filters.report) && (['PCNX_TIMEOUT','PCNX_ERROR'].includes(e.code) && !(e.code === 'PCNX_TIMEOUT' && ['medication-history','diagnosis-history'].includes(j.filters.report)) || preSubmitFilterMismatch(e)) && j.attempts < 2 && !this.closing) { continue; }
           else if (e.code === 'BILLING_FORM_MISMATCH') { alertHold(this.alerts,{event:'pcnx_billing_form_mismatch',code:e.code,since:new Date().toISOString(),report:j.filters.report}); Object.assign(j,{ state: 'failed', code: e.code, message: e.message, finished_at: new Date().toISOString() }); }
           else Object.assign(j,{ state: 'failed', code: e.code || 'IMPORT_OR_EXPORT_FAILED', message: e instanceof ReportError ? e.message : 'Export/import failed. Previous validated data is retained.', finished_at: new Date().toISOString() });

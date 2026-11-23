@@ -53,3 +53,32 @@ test('saved directory aliases still enforce content hashes, document types and r
  await writeFile(f.file,f.bytes);f.job.result.identity={...f.data.identity,patid:'999'};f.save();for(const read of f.readers)await assert.rejects(read(),e=>e.code==='IDENTITY_MISMATCH');
  f.job.result.identity=f.data.identity;f.data.action='profile';const bytes=JSON.stringify(f.data);await writeFile(f.file,bytes);f.job.result.sha256=hash(bytes);f.save();for(const read of f.readers)await assert.rejects(read(),e=>e.code==='SNAPSHOT_TYPE_MISMATCH');
 });
+
+test('saved previews allow absent legacy proof fields and reject explicit identity or source contradictions',async t=>{
+ const f=await fixture(t),id=randomUUID(),index_snapshot_id=f.id,document_id=f.id+':1',identity=f.data.identity,source_file=path.join(f.dir,id+'.json');
+ const filters={report:'patient-documents',action:'document',index_snapshot_id,document_id},result={identity,source_file};
+ const legacy={action:'document',identity,index_snapshot_id,document_id,parent_sha256:f.job.result.sha256,document:{identity,lines:[{line:1,text:'Synthetic text'}]}};
+ const read=async(change=()=>{})=>{
+  const data=structuredClone(legacy),completion=structuredClone(result);change(data,completion);
+  const b=JSON.stringify(data);await writeFile(source_file,b);f.store.save({id,state:'complete',filters,result:{...completion,sha256:hash(b)}});
+  return readDocuments(f.store,f.readDir,{snapshot_id:id,expected_action:'document'});
+ };
+ assert.equal((await read()).records,1);
+ assert.equal((await read((d,j)=>{j.identity={patid:'000123'};})).records,1);
+ for(const change of [
+  d=>{d.identity.episode_scope='Episode 2';},d=>{d.document.identity={...identity,source_patid:'999'};},
+  d=>{d.document.identity={...identity,header:'ALPHA EXAMPLE (000123) / OTHER EXAMPLE ( 999 )'};},
+  d=>{d.document.identity=null;},d=>{d.document.preview_identity_context_verified=false;},
+  d=>{d.document.source_selection_verified='true';},(d,j)=>{j.identity_verified=false;},
+  (d,j)=>{j.identity={...identity,verified_in_chart_header:false};}
+ ])await assert.rejects(read(change),{code:'IDENTITY_MISMATCH'});
+ const ref=f.data.entries[0],bind=(d,j)=>{
+  d.document.document={document_id,category:ref.category,document_type:ref.document_type,source_metadata:ref.source.cells,metadata_fingerprint:ref.metadata_fingerprint};
+  d.identity_verified=j.identity_verified=d.document.source_selection_verified=d.document.preview_identity_context_verified=true;
+  j.metadata_fingerprint=ref.metadata_fingerprint;
+ };
+ assert.equal((await read(bind)).records,1);
+ await assert.rejects(read((d,j)=>{bind(d,j);d.document.document.source_metadata[1]='7';}),{code:'SOURCE_CHANGED'});
+ await assert.rejects(read((d,j)=>{bind(d,j);j.metadata_fingerprint='b'.repeat(64);}),{code:'SOURCE_CHANGED'});
+ await assert.rejects(read((d,j)=>{bind(d,j);delete d.document.preview_identity_context_verified;}),{code:'IDENTITY_MISMATCH'});
+});

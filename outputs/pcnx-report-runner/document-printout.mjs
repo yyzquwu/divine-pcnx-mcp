@@ -52,15 +52,30 @@ export function pagePrintoutMetadata(d,{limit=50,offset=0}={}){
  });
  return {documents_total:docs.length,documents,document_metadata_scope:{unit:'PDF pages',first_page:first,last_page:last,overlapping_documents:documents.length,derived,metadata_values_truncated:documents.some(m=>m.truncated_fields),limitations:['Metadata describes documents overlapping the returned PDF pages; page ranges refer to the original saved PDF.']}};
 }
-export async function openPrintoutViewer(p,{timeout=120000}={}){
+export async function openPrintoutViewer(p,{timeout=120000,element,viewerGuard=watchReportViewer({page:p,ctx:p.context()},p,'patient-documents',HOME_BLOCKERS)}={}){
+ const process=element??await p.getByRole('button',{name:'Process',exact:true}).elementHandle({timeout:5000});
  const popup=p.waitForEvent('popup',{timeout});popup.catch(()=>{});
- await p.getByRole('button',{name:'Process',exact:true}).click();
- return await popup;
+ const unverified=()=>new ReportError('WORKER_REVIEW_REQUIRED','The printout Process activation and its original viewer require review.',409);
+ try{
+  if(!await viewerGuard.process(process))throw unverified();
+  const viewer=await viewerGuard.wait(popup);
+  if(!viewerGuard.ownsPopup(viewer))throw unverified();
+  return viewer;
+ }finally{if(!element)await process.dispose().catch(()=>{});}
 }
 export async function printout(r,v,id,dir,identity,update,rememberInput,{acceptCapture,pinInput}={}){
  const p=r.page,med=v.form==='Patient Medications Printout',field=p.getByRole('textbox',{name:med?'Patient Name (PATID) search':'PATID search',exact:true});
  guard(p);const patient=await field.inputValue();
  if(canon(patient.match(/\((\d+)\)/)?.[1]||'')!==identity.patid)throw new ReportError('IDENTITY_MISMATCH','Printout patient differs from the verified chart.',409);
+ const process=await p.getByRole('button',{name:'Process',exact:true}).elementHandle({timeout:5000});
+ const viewerGuard=watchReportViewer(r,p,'patient-documents',HOME_BLOCKERS);
+ let received=false,verifiedPrintout;
+ const review=()=>Object.assign(new ReportError('WORKER_REVIEW_REQUIRED',received
+  ?'The verified printout download is retained privately. Its original viewer requires review before cleanup.'
+  :'The printout viewer requires review in its original window before a download can be accepted.',409),
+  {worker_review_required:true,preserve_viewer:true,review_reason:viewerGuard.refusal()??'viewer_surface_unverified'});
+ const requireViewer=async()=>{if(!await viewerGuard.clear())throw review();};
+ try{
  const patientInput=await pinInput?.(field);
  await p.getByRole('button',{name:`${med?'Provider':'Select Provider(s)'} Clear`,exact:true}).click();
  await p.getByRole('option',{name:provider,exact:true}).click();
@@ -74,15 +89,7 @@ export async function printout(r,v,id,dir,identity,update,rememberInput,{acceptC
  if(rememberInput){await rememberInput(field,patient);await rememberInput(start,dateText(v.start_date));await rememberInput(end,dateText(v.end_date));}
  update('Generating the patient-specific source printout');
  await acceptCapture?.([patientInput,startInput,endInput].filter(Boolean));
- const viewerGuard=watchReportViewer(r,p,'patient-documents',HOME_BLOCKERS);
- let received=false,verifiedPrintout;
- const review=()=>Object.assign(new ReportError('WORKER_REVIEW_REQUIRED',received
-  ?'The verified printout download is retained privately. Its original viewer requires review before cleanup.'
-  :'The printout viewer requires review in its original window before a download can be accepted.',409),
-  {worker_review_required:true,preserve_viewer:true,review_reason:viewerGuard.refusal()??'viewer_surface_unverified'});
- const requireViewer=async()=>{if(!await viewerGuard.clear())throw review();};
- try{
-  const viewer=await viewerGuard.wait(openPrintoutViewer(p));
+  const viewer=await openPrintoutViewer(p,{element:process,viewerGuard});
   await viewerGuard.wait(viewer.waitForURL(viewerUrl,{timeout:120000,waitUntil:'domcontentloaded'}));
   const frame=await viewerGuard.waitForControls(viewer,180000);if(!frame)throw review();
   await openExportDialog(frame,requireViewer);
@@ -102,6 +109,7 @@ export async function printout(r,v,id,dir,identity,update,rememberInput,{acceptC
   verifiedPrintout=data;
   return data;
  }finally{
+  await process.dispose().catch(()=>{});
   if(!await viewerGuard.finish()){
    const error=review();
    if(verifiedPrintout)Object.defineProperty(error,'verifiedPrintout',{value:verifiedPrintout});

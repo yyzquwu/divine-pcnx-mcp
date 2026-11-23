@@ -22,9 +22,13 @@ An ordinary MCP Connect request runs in the background. Use the control page’s
 
 If a restart or manual window closure loses an original worker page before verified teardown, the queue pauses and the control page identifies the outstanding review. Use **Open PCNX for review**, inspect the affected work and return all surviving original pages and the dedicated session to clean authenticated Home before acknowledgment. A completed result remains available. A checkpoint on an uncertain active attempt prevents automatic replay of that attempt, including a catalog read.
 
+After a crash, a finalized catalog file and its matching sidecar can restore the result for that exact attempt while its window review stays pending. If an ordinary export fails validation or import, the job reports its original error and the prior snapshot remains available.
+
 Use the current release’s rollback script when changing versions. It checks the stopped service’s SQLite worker journal before repointing either registration. An outstanding checkpoint requires recovery in the source release first. Older release scripts predate this check.
 
 To repeat the synthetic browser benchmark from this directory, install the pinned dependencies and run `node worker-throughput.bench.mjs --runner-root .`. The harness uses temporary state and compares the published and development runners on the same invented reports and lookups. Add `--headed-fixture` to measure the same workload with a headed synthetic owner. Fixture windows can take foreground focus on Windows.
+
+Before discovery clicks Discard, it checks whether Chromium has marked an editable text field as modified. This check uses a detached copy of each control and reads only its validity state. A form that initializes fields by assigning their current values in script may require attended review.
 
 For the two queue changes specifically, run `node queue-admission.bench.mjs <published-runner-directory> <candidate-runner-directory>`. It measures when an unrelated read starts behind a waiting exclusive job or four pending file checks. The fixture exercises the real queue and SQLite store with controlled worker delays.
 

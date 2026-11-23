@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto';
-import {guard,canon,nameKey} from './documents.mjs';
+import {guard,chartHeaderPatient,selectedChartPatient,sameChartPatient} from './documents.mjs';
 import {ReportError} from './report.mjs';
 
 const cats=['Patient Information','Admission/Intake','CalOMS','Financial Eligibility','Clinical Documentation','Discharge','ROI','Historical Forms'];
@@ -7,7 +7,7 @@ const iso=s=>{const m=s.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);return m?`${m[3]}-$
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 // Capture patient identity, episode scope and grid in one browser round trip.
 const readState=es=>{
- const panels=es.filter(e=>e.matches('[role="tabpanel"]')),p=panels[0],context={headers:es.filter(e=>e.matches('a,[role="link"]')).map(e=>e.innerText),episodes:es.filter(e=>e.matches('select,[role="combobox"]')).map(e=>[...e.querySelectorAll('option:checked')].map(o=>o.textContent.trim())),panel_count:panels.length};
+ const panels=es.filter(e=>e.matches('[role="tabpanel"]')),p=panels[0],context={headers:es.filter(e=>e.matches('a,[role="link"]')).map(e=>e.innerText),clients:es.filter(e=>e.matches('ul,ol,menu,[role="list"]')).map(e=>e.innerText.trim()),episodes:es.filter(e=>e.matches('select,[role="combobox"]')).map(e=>[...e.querySelectorAll('option')].map(o=>({label:o.textContent.trim(),value:o.value,selected:o.selected}))),panel_count:panels.length};
  if(!p)return context;
  const visible=e=>!!e.getClientRects().length&&!e.closest('[aria-hidden="true"],[hidden]');
  const allowed=['id','data-key','data-rk','data-id','data-record-id','data-row-key','data-item-id','aria-rowindex','data-p-index'],selector=allowed.map(k=>`[${k}]`).join(',');
@@ -34,12 +34,14 @@ async function waitPage(read,before,changed=false){
  }
 }
 export async function captureIndex(p,identity,id,update){
- const context=p.getByRole('link',{name:'Client Name',exact:true}).or(p.getByRole('combobox',{name:'Header Episode',exact:true}));
+ const context=p.getByRole('link',{name:'Client Name',exact:true}).or(p.getByRole('list',{name:'Selected Client',exact:true})).or(p.getByRole('combobox',{name:'Header Episode',exact:true})).filter({visible:true});
+ let selectedSeen=false,episodeValue;
  const check=async panel=>{
   guard(p);const s=await (panel?context.or(panel):context).evaluateAll(readState);guard(p);
-  const h=s.headers[0],m=h?.match(/^(.+?)\s*\((\d+)\)/);
-  if(s.headers.length!==1||!m||[...h.matchAll(/\((\d+)\)/g)].length!==1||typeof identity.name!=='string'||!identity.name.trim()||canon(m[2])!==identity.patid||nameKey(m[1])!==nameKey(identity.name))throw new ReportError('IDENTITY_MISMATCH','Patient ID or verified name changed during document indexing.',409);
-  if(identity.episode_scope!=='All Episodes'||s.episodes.length!==1||s.episodes[0].length!==1||s.episodes[0][0]!=='All Episodes')throw new ReportError('SCOPE_MISMATCH','All Episodes was not retained during document indexing.',409);
+  const client=s.clients[0],all=s.episodes[0]?.filter(o=>o.label==='All Episodes'),chosen=s.episodes[0]?.filter(o=>o.selected);
+  if(s.headers.length!==1||!sameChartPatient(chartHeaderPatient(s.headers[0]),identity)||s.clients.length>1||(client||selectedSeen)&&!sameChartPatient(selectedChartPatient(client||''),identity))throw new ReportError('IDENTITY_MISMATCH','The chart header or Selected Client changed during document indexing.',409);
+  if(identity.episode_scope!=='All Episodes'||s.episodes.length!==1||all.length!==1||chosen.length!==1||chosen[0]!==all[0]||episodeValue!==undefined&&chosen[0].value!==episodeValue)throw new ReportError('SCOPE_MISMATCH','All Episodes was not retained during document indexing.',409);
+  selectedSeen||=!!client;episodeValue??=chosen[0].value;
   if(panel&&s.panel_count!==1)throw new ReportError('DOCUMENT_INDEX_LAYOUT_REVIEW','One visible document category grid is required.',422);
   return s;
  };

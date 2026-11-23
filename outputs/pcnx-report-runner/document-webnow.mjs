@@ -31,7 +31,7 @@ async function binding(content,verify){
 }
 
 const imageShape=es=>es.map(e=>{const li=e.closest('li,[role="listitem"]');return {loaded:e.complete&&e.naturalWidth>0&&e.naturalHeight>0,width:e.naturalWidth,height:e.naturalHeight,list_item:!!li,one_image:li?.querySelectorAll('img').length===1,src:e.currentSrc||e.src};});
-export async function captureWebnow(content,verify,dir,id){
+export async function captureWebnow(content,verify,dir,id,stage){
  const b=await binding(content,verify);let state;
  try{
   const imgs=b.main.locator('img');await imgs.first().waitFor({state:'visible',timeout:15000});const n=await imgs.count();
@@ -47,7 +47,7 @@ export async function captureWebnow(content,verify,dir,id){
   state=await imgs.evaluateAll(imageShape);
   if(state.length!==n||state.some(s=>!s.loaded||!s.list_item||!s.one_image)||new Set(state.map(s=>s.src)).size!==n)fail('DOCUMENT_PAGE_UNVERIFIED','Netsmart preview page images are missing or ambiguous.');
   const sig=hash(JSON.stringify(state)),check=async()=>{await b.check();if(hash(JSON.stringify(await imgs.evaluateAll(imageShape)))!==sig||!await opaqueShadowClear(content.page(),{frameUrls:[content.page().url(),b.f.url()]}))fail('DOCUMENT_SOURCE_CHANGED','Netsmart preview page images or display changed.');};
-  const images=await captureImages(b.main,check,dir,id);
+  const images=await captureImages(b.main,check,dir,id,stage);
   if(images.length!==n)fail('DOCUMENT_PAGE_UNVERIFIED','Not every observed Netsmart page image was captured.');
   return {lines:[],fields:[],rendered_images:images,text_sha256:hash(''),source_extraction:{method:'verified_rendered_image_preview',viewer_kind:'netsmart_contentapps',image_count:images.length,observed_page_images:n,frame_sha256:b.frame_sha256,capture_method:'native_image_canvas',text_state:'unavailable_image_only',original_document_verified:false},coverage:{preview_only:true,full_document_completeness:false,longitudinal_completeness:false,text_available:false,image_preview:true,observed_page_images:n,original_document_verified:false,limitations:['Captured every loaded base page image in the selected Netsmart preview. This is not an original PDF download.','Viewer annotation overlays are not included; source image pages require visual reading and do not prove full-chart completeness.']}};
  }catch(e){try{e.document_pdf_diagnostics={webnow:{images:await b.main.locator('img').evaluateAll(es=>es.map(e=>({loaded:e.complete,width:e.naturalWidth,height:e.naturalHeight,classes:e.className,parent_tag:e.parentElement.tagName,list_item:!!e.closest('li,[role="listitem"]')}))),snapshot:await b.main.ariaSnapshot({timeout:2000})}};}catch{}throw e;}finally{await b.dispose();}
