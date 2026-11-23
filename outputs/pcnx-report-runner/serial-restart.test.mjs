@@ -283,6 +283,9 @@ test('serial restart without a browser needs attended presentation of restored H
 });
 
 test('a genuine serial restart restores a headed Home fixture without replaying the retained task',{skip:process.platform!=='win32',timeout:60000},async t=>{
+  // Finish native Windows browser cleanup before the fixture releases its service and database.
+  let fixtureBrowser;
+  t.after(async()=>{await fixtureBrowser?.close();});
   const f=await fixture(t),first=syntheticRunner(),before=await f.launch(first.runner);
   before.app.queue.documents=async()=>{first.retain();return {review_required:true};};
   const j=await before.app.queue.wait(before.app.queue.submit(doc).id);
@@ -292,7 +295,7 @@ test('a genuine serial restart restores a headed Home fixture without replaying 
     assert.equal(options.headless,false);
     const browser=await chromium.launch({...options,args:['--disable-background-networking','--disable-component-update','--disable-sync','--no-pings',
       '--disable-quic','--proxy-server=http://127.0.0.1:9','--host-resolver-rules=MAP * ~NOTFOUND']});
-    t.after(()=>browser.close());
+    fixtureBrowser=browser;
     const create=browser.newContext.bind(browser);
     browser.newContext=async options=>{
       const ctx=await create({...options,serviceWorkers:'block'});
