@@ -39,6 +39,10 @@ $pkg = Join-Path $tmp 'package'
 Expand-Archive -LiteralPath $zip -DestinationPath $pkg
 $new = Get-Content -LiteralPath (Join-Path $pkg 'manifest.json') -Raw | ConvertFrom-Json
 if ($new.repository -ne $Repo) { throw 'Release repository does not match.' }
+if ([version]$new.version -lt [version]'0.18.53') {
+    $reviewState = if ($StateDir) { $StateDir } else { Join-Path $PSScriptRoot 'work\pcnx-runner' }
+    Assert-PCNXWorkerReviewClean $reviewState
+}
 $prefix = [IO.Path]::GetFullPath($pkg) + '\'
 foreach ($f in $new.files) {
     $path = [IO.Path]::GetFullPath((Join-Path $pkg $f.path))

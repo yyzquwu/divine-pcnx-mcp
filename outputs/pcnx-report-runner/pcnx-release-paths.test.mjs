@@ -17,6 +17,46 @@ const cleanup=async(dir,links=[])=>{await closeReleaseServices(dir);for(const l 
 const makeRelease=async(releases,name,version)=>{const d=path.join(releases,name),app=path.join(d,'outputs','pcnx-report-runner');await mkdir(app,{recursive:true});await writeFile(path.join(app,'package.json'),JSON.stringify({version}));await writeFile(path.join(app,'mcp.mjs'),'// synthetic\n');await releaseService(app);return d;};
 const exists=p=>access(p).then(()=>true,()=>false);
 
+test('offline rollback refuses an acquired-worker checkpoint before changing either registration',{skip:process.platform!=='win32'},async t=>{
+ const dir=await realpath(await fixture()), releases=path.join(dir,'releases'), state=path.join(dir,'state'), downloads=path.join(dir,'exports');
+ const cfg=path.join(dir,'claude.json'), codex=path.join(dir,'codex','config.toml');
+ t.after(()=>cleanup(dir));
+ const current=await makeRelease(releases,'0.18.53-aaaaaaa','0.18.53');
+ const target=await makeRelease(releases,'0.18.52-bbbbbbb','0.18.52');
+ await mkdir(path.join(target,'python','Scripts'),{recursive:true});await writeFile(path.join(target,'python','Scripts','python.exe'),'SYNTHETIC');
+ await mkdir(path.dirname(codex),{recursive:true});await mkdir(path.join(state,'private'),{recursive:true});
+ const original=[claudeJson(current,{state,downloads}),codexToml(current,{state,downloads})];
+ await writeFile(cfg,original[0]);await writeFile(codex,original[1]);
+ const {Store}=await import('./store.mjs'),db=path.join(state,'private','reports.sqlite');
+ const seed=new Store(db);
+ seed.save({id:'catalog',state:'running',attempts:1,filters:{report:'census',programs:['ALL']}});
+ seed.beginWorkerHold('marker','catalog',new Date().toISOString());seed.close();
+ const rollback=()=>ps(rollbackScript,['-To',path.basename(target),'-ReleasesRoot',releases,'-ClaudeConfigPath',cfg,'-CodexConfigPath',codex,'-WaitSeconds','15'],{PCNX_NODE:process.execPath});
+ await assert.rejects(rollback(),/worker review checkpoint is outstanding/i);
+ assert.deepEqual(await Promise.all([readFile(cfg,'utf8'),readFile(codex,'utf8')]),original);
+ assert.equal(await exists(path.join(target,'outputs','pcnx-report-runner','synthetic-connection.json')),false);
+ const settled=new Store(db);settled.settleWorkerHolds(settled.workerHolds(),{interrupt:true});settled.close();
+ const result=await rollback();
+ assert.match(result.stdout,/Claude Code re-pointed to 0\.18\.52-bbbbbbb/);
+ assert.match(result.stdout,/Codex re-pointed to 0\.18\.52-bbbbbbb/);
+});
+
+test('offline rollback reads legacy state and refuses damaged worker journals without repairing them',async t=>{
+ const dir=await fixture();t.after(()=>cleanup(dir));
+ const db=path.join(dir,'reports.sqlite'), script=fileURLToPath(new URL('./worker-review-handover.mjs',import.meta.url));
+ const {DatabaseSync}=await import('node:sqlite');
+ const probe=()=>run(process.execPath,[script,db],{windowsHide:true});
+ const legacy=new DatabaseSync(db);legacy.exec('CREATE TABLE jobs(id TEXT)');legacy.close();
+ await probe();
+ const damaged=new DatabaseSync(db);
+ damaged.exec("CREATE TABLE store_migrations(id TEXT); INSERT INTO store_migrations VALUES ('active-worker-holds-v1')");
+ damaged.close();
+ await assert.rejects(probe(),{code:1});
+ const check=new DatabaseSync(db,{readOnly:true});
+ try{assert.equal(check.prepare("SELECT count(*) n FROM sqlite_schema WHERE name='active_worker_holds'").get().n,0);}
+ finally{check.close();}
+});
+
 test('prune keeps the registered release and never deletes through a junction alias to it',{skip:process.platform!=='win32'},async t=>{
  const dir=await fixture(),releases=path.join(dir,'pcnx-releases'),state=path.join(dir,'state'),alias=path.join(releases,'0.14.5-ccccccc'),cfg=path.join(dir,'claude.json');
  t.after(()=>cleanup(dir,[alias]));

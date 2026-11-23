@@ -156,18 +156,25 @@ export class Queue {
     const limit=this.workerCapacity(),outs=!!this.workers?.outsLocal?.();
     // The barrier belongs to this process's active reservations. Once latched, it wins over later priority changes
     // and gets no more read admissions after the first pass. Restart reconstructs the queue with no active slots.
-    const barrier=pending.find(j=>j.id===this.readBarrier);
+    const barrier=pending.find(j=>j.id===this.readBarrier?.id);
     if(!barrier)this.readBarrier=null;
-    const candidates=barrier&&!outs?(this.active.size?[]:[barrier]):ready;
+    const candidates=barrier&&!outs?[...ready.filter(j=>this.readBarrier.ahead.has(j.id)),barrier]:ready;
     for(const j of candidates){
       const parallel=!!this.workers&&parallelRead(j.filters);
       if(!parallel&&outs){if(!j.deferred_since){j.deferred_since=new Date().toISOString();j.message='Waiting: exclusive PCNX work starts only when no worker window is retained for review. Other read requests continue meanwhile.';this.store.save(j);}continue;}
       if(!parallel&&this.active.size){
-        this.readBarrier??=j.id;
-        if(this.active.size<limit)continue;
+        this.readBarrier??={id:j.id,ahead:new Set()};
+        if(!barrier&&this.active.size<limit)continue;
         break;
       }
-      if(this.active.size>=limit)break;
+      if(this.active.size>=limit){
+        // Freeze the ranked predecessors, even when the first waiting exclusive is behind an existing read backlog.
+        if(this.workers&&!outs&&!this.readBarrier){
+          const i=ready.findIndex(job=>!parallelRead(job.filters));
+          if(i>=0)this.readBarrier={id:ready[i].id,ahead:new Set(ready.slice(0,i).map(job=>job.id))};
+        }
+        break;
+      }
       this.active.set(j.id,{parallel});
       // Reserve synchronously so reentrant pumps cannot select this job twice.
       j.state='running';this.store.save(j);

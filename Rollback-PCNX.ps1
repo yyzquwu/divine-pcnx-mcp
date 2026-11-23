@@ -94,6 +94,7 @@ $plan = "Re-point Claude Code and Codex to $To ($($target.Version)); $stateNote;
 if (!$PSCmdlet.ShouldProcess($To, $plan)) { Write-Output "WhatIf: $plan"; return }
 if ($stateSwitch) { Write-Warning $stateNote }
 if ($downloadsSwitch) { Write-Warning $downloadsNote }
+if ($stateSwitch) { Assert-PCNXWorkerReviewClean $targetState }
 
 # 1. Graceful handover first. A busy (409) or old service throws here, before any config is touched.
 $handover = Invoke-PCNXHandover -StateDir $curState -TargetVersion $target.Version -TargetApp $targetApp -SourceApp (Join-Path $currentRoot 'outputs\pcnx-report-runner') -WaitSeconds $WaitSeconds

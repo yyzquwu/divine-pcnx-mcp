@@ -148,6 +148,7 @@ function Invoke-PCNXHandover {
         if ($SourceApp) {
             if ($h.Conn.pid -and (Get-Process -Id $h.Conn.pid -ErrorAction SilentlyContinue)) { throw 'The recorded service is alive but health is unavailable; no registration change.' }
             Assert-PCNXBillingClean $StateDir -Stopped
+            Assert-PCNXWorkerReviewClean $StateDir
         }
         return 'none'
     }
@@ -177,6 +178,7 @@ function Invoke-PCNXHandover {
     if ($SourceApp) {
         if (!$old.WaitForExit($WaitSeconds * 1000)) { throw 'The source process did not exit; registrations were not changed.' }
         Assert-PCNXBillingClean $StateDir -Stopped
+        Assert-PCNXWorkerReviewClean $StateDir
     }
     return 'stopped'
 }
@@ -202,6 +204,18 @@ function Assert-PCNXBillingClean([string]$StateDir, [switch]$Stopped) {
             try { if ($f.Length -ne 0) { throw 'Guardian did not acknowledge graceful Job cleanup.' } } finally { $f.Dispose() }
         }
     }
+}
+
+function Assert-PCNXWorkerReviewClean([string]$StateDir) {
+    $database = Join-Path $StateDir 'private\reports.sqlite'
+    if (!(Test-Path -LiteralPath $database)) {
+        if ((Test-Path -LiteralPath "$database-wal") -or (Test-Path -LiteralPath "$database-shm")) { throw 'The worker review database is unavailable. Keep the source registration.' }
+        return
+    }
+    $node = Resolve-PCNXNode
+    & $node.Path --no-warnings (Join-Path $PSScriptRoot 'worker-review-handover.mjs') $database
+    if ($LASTEXITCODE -eq 2) { throw 'A worker review checkpoint is outstanding. Resume the source release and settle the review before changing registrations.' }
+    if ($LASTEXITCODE -ne 0) { throw 'The worker review journal could not be verified. Keep the source registration.' }
 }
 
 function Start-PCNXVerified([string]$App, [string]$Version, [string]$StateDir, [int]$WaitSeconds = 45) {

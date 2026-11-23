@@ -12,6 +12,8 @@ An ordinary MCP Connect request runs in the background. Use the control page’s
 
 If a restart loses a worker's original window before verified teardown, the control page identifies the outstanding review. Check the affected work in PCNX, return the dedicated session to clean authenticated Home and acknowledge the review there. A completed result remains available. An interrupted operation with uncertain browser work receives a terminal status.
 
+Use the current release’s rollback script when changing versions. It checks the stopped service’s SQLite worker journal before repointing either registration. An outstanding checkpoint requires recovery in the source release first. Older release scripts predate this check.
+
 To repeat the synthetic browser benchmark from this directory, install the pinned dependencies and run `node worker-throughput.bench.mjs --runner-root .`. The harness uses temporary state and compares the published and development runners on the same invented reports and lookups. Its timing output identifies the browser mode exercised.
 
 ## Version 0.18.49: unattended sign-in after an overnight expiry
