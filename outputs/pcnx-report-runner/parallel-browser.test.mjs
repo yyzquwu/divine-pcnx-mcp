@@ -152,6 +152,11 @@ test('worker release retains roleless dialogs, auth prompts and lookalike Home r
     if(surface.startsWith('<'))await p.setContent(home+surface);
     else await p.goto(surface);
     assert.equal((await r.shutdownSurface()).safe,false,id);
+    if(id==='password'){
+      let interrupted=false;
+      await assert.rejects(f.workers.cancel(()=>{interrupted=true;}),{code:'WORKER_REVIEW_REQUIRED'});
+      assert.equal(interrupted,false);assert.equal(p.isClosed(),false);
+    }
     assert.equal(await f.workers.release(id),false,id);
     assert.equal(f.workers.held.get(id),r);assert.equal(r.page,p);assert.equal(r.ctx,context);assert.equal(p.isClosed(),false);
     assert.equal(await f.workers.reviewResolved(),false,id);
@@ -159,6 +164,15 @@ test('worker release retains roleless dialogs, auth prompts and lookalike Home r
     await p.goto(`${origin}/#/home`);await p.setContent(home);
     assert.equal(await f.workers.reviewResolved(),true,id);assert.equal(p.isClosed(),true);
   }
+});
+test('a failed verified cancellation leaves the original worker available for review',async t=>{
+  const f=await fixture(t),r=await f.workers.acquire('cancelled'),page=r.page;
+  const close=r.ctx.close.bind(r.ctx);r.ctx.close=async()=>{throw Error('Synthetic cancellation failure');};
+  try{await assert.rejects(f.workers.cancel(),{code:'WORKER_REVIEW_REQUIRED'});}finally{r.ctx.close=close;}
+  await page.setContent(home+'<div class="p-dialog">Fixture warning</div>');
+  assert.equal(await f.workers.release('cancelled',{interrupted:true}),false);
+  assert.equal(page.isClosed(),false);assert.equal(f.workers.held.get('cancelled'),r);
+  await page.setContent(home);assert.equal(await f.workers.reviewResolved(),true);
 });
 test('parallel server resumes the same two jobs after the primary login spinner clears',async t=>{
   const f=await fixture(t),dir=await mkdtemp(path.join(os.tmpdir(),'parallel-server-'));

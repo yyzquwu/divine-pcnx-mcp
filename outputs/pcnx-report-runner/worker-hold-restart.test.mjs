@@ -178,6 +178,31 @@ test('an externally closed original cannot pass the live Home check',async t=>{
   assert.deepEqual(app.store.workerHolds(),[]);
 });
 
+test('shutdown timeout leaves an active unverified worker and its shared browser open',async t=>{
+  const f=await fixture(t),main=Object.assign(new Runner(f.file),mainRunner().runner);
+  let ownerCloses=0;main.close=async()=>{ownerCloses++;};
+  const {app}=await f.launch(main,{shutdownGraceMs:1,shutdownAbortMs:1000}),surface=syntheticSurface();
+  const id='active-surface',active={parallel:true};
+  app.workers.workerReviewBegin(id);
+  app.workers.active.set(id,{runner:surface.r});
+  app.queue.active.set(id,active);
+  try{
+    await assert.rejects(app.close(),{code:'SHUTDOWN_WORKER_REVIEW_REQUIRED'});
+    assert.equal(ownerCloses,0);
+    assert.equal(app.queue.closing,false);
+    assert.equal(app.workers.stopping===true,false);
+    assert.equal(active.interrupted,undefined);
+    assert.equal(surface.closed(),false);
+    assert.deepEqual(app.store.workerHolds().map(r=>r.phase),['pending']);
+    surface.toHome();
+    assert.equal(await app.workers.release(id),true);
+    assert.deepEqual(app.store.workerHolds(),[]);
+  }finally{
+    app.queue.active.delete(id);
+    app.workers.active.delete(id);
+  }
+});
+
 test('an explicit reviewed stop preserves the durable row for the next service',async t=>{
   const f=await fixture(t),main=Object.assign(new Runner(f.file),mainRunner().runner);
   const {app}=await f.launch(main),surface=syntheticSurface();
@@ -221,4 +246,34 @@ test('journal refusal blocks new browser checkpoints and ordinary resume',()=>{
     assert.throws(()=>q.resume({reviewed:true}),{code:'WORKER_HOLD_JOURNAL_UNAVAILABLE'});
     assert.deepEqual(store.workerHolds(),[]);
   }finally{store.close();}
+});
+
+test('a damaged journal fails startup instead of looking like an empty review list',async t=>{
+  const f=await fixture(t),seed=f.open();
+  seed.db.exec('DROP TABLE active_worker_holds');
+  seed.close();
+  await assert.rejects(f.launch(mainRunner().runner),{code:'WORKER_HOLD_JOURNAL_UNAVAILABLE'});
+});
+
+test('a stop during lost-worker verification prevents acknowledgment and keeps the row on restart',async t=>{
+  const f=await fixture(t),seed=f.open();
+  seed.beginWorkerHold(randomUUID(),'lost',at(),'held');seed.close();
+  const {runner}=mainRunner();
+  const proofEntered=Promise.withResolvers(),continueProof=Promise.withResolvers();
+  runner.attendedHomeProof=async()=>({
+    refresh:async()=>{proofEntered.resolve();await continueProof.promise;return true;},
+    valid:()=>true,dispose:async()=>{}
+  });
+  const api=await f.launch(runner),{app}=api;
+  const {generation}=(await api.status()).worker_review;
+  const acknowledgment=api.request('/api/session/worker-review',{action:'acknowledge',generation},{attended:true});
+  await proofEntered.promise;
+  const stopped=app.close();
+  try{assert.equal(app.queue.closing,true);}finally{continueProof.resolve();}
+  assert.equal((await acknowledgment).data.code,'WORKER_REVIEW_UNAVAILABLE');
+  await stopped;
+  const restarted=await f.launch(mainRunner().runner);
+  const hold=(await restarted.status()).worker_review;
+  assert.equal(hold.state,'acknowledgment_required');
+  assert.notEqual(hold.generation,generation);
 });

@@ -569,7 +569,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
               if(!proof.valid())throw new ReportError('WORKER_REVIEW_HOME_REQUIRED','The PCNX Home surface changed during verification. Check Home and retry.',409);
               const review=store.queueReview();
               queue.workerReview.acknowledge(readyToClear);
-              alertHold(alerts,{event:'pcnx_worker_review_acknowledged',code:'WORKER_REVIEW_ACK_REQUIRED',since:readyToClear[0].hold_since,count:readyToClear.length});
+              alertHold(alerts,{event:'pcnx_worker_review_acknowledged',code:'WORKER_REVIEW_ACKNOWLEDGED',since:readyToClear[0].hold_since,count:readyToClear.length});
               if(!review&&billing.unresolved())queue.startHold('report_review',{code:'INTERRUPTED',job:billingJob});
               else if(!review){
                 const waiting=store.count(['waiting_sign_in'])>0;
@@ -810,9 +810,12 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
         guard();
         await runner.close();
         if(!queue.workerReview.inspect().lost.length)await billing.recover();
-      })().catch(e=>{abortWork=null;throw e;});
-      try{await boundedClose(()=>abortWork);}
-      catch(e){if(e.code==='WORKER_REVIEW_REQUIRED')refuseWorkerStop('worker_review_required');throw e;}
+      })().catch(e=>{
+        abortWork=null;
+        if(e.code==='WORKER_REVIEW_REQUIRED')refuseWorkerStop('worker_review_required');
+        throw e;
+      });
+      await boundedClose(()=>abortWork);
       if(!await drain(shutdownAbortMs))throw new ReportError('SHUTDOWN_INCOMPLETE','Browser shutdown did not settle in time. The service remains closed to new work and retains its database and ownership lease.',503);
     }
     guard();clearTimeout(verificationTimer);clearTimeout(recoverTimer);keepAlive.stop();holdWatch.stop();lockRepair.stop();

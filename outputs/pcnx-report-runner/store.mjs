@@ -25,7 +25,7 @@ export class Store {
     this.stmts = new Map();
     if(readOnly)this.db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
     else {
-    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
+    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, k TEXT NOT NULL, state TEXT NOT NULL, d TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS jobs_k ON jobs(k,state);
       CREATE TABLE IF NOT EXISTS batches (id TEXT PRIMARY KEY, report TEXT NOT NULL, k TEXT NOT NULL, at TEXT NOT NULL, d TEXT NOT NULL);
@@ -66,6 +66,8 @@ export class Store {
       // Hold metadata column for databases created before durable hold details. Checked by schema rather than
       // a store_migrations marker so existing migration bookkeeping is unchanged.
       if(!this.db.prepare("SELECT 1 FROM pragma_table_info('queue_review_hold') WHERE name='d'").get())this.db.exec('ALTER TABLE queue_review_hold ADD COLUMN d TEXT');
+      // Historical job.worker_hold describes what happened at the time. Only a
+      // checkpoint opened by the new lifecycle can prove a hold is still active.
       if(!applied.get('active-worker-holds-v1')){
         this.db.exec(`CREATE TABLE active_worker_holds (id TEXT PRIMARY KEY NOT NULL, job_id TEXT NOT NULL,
           hold_since TEXT NOT NULL, phase TEXT NOT NULL CHECK(phase IN ('pending','held'))) STRICT`);

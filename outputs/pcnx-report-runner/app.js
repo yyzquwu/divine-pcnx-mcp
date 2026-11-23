@@ -39,7 +39,9 @@ async function status() {
     workerReviewGeneration = s.worker_review?.generation;
     $('worker-review-ack').hidden = !workerReviewGeneration;
     $('open').textContent = workerReviewGeneration ? 'Open PCNX for review' : 'Connect PCNX';
-    $('session-message').textContent = s.worker_review?.message ?? (s.hold?.reason === 'sign_in' ? s.hold.next_step : s.message);
+    const reports=[...new Set(s.worker_review?.jobs?.map(j=>catalog.find(r=>r.id===j.report)?.title??j.report).filter(Boolean))];
+    const guidance=s.worker_review?.message ?? (s.hold?.reason === 'sign_in' ? s.hold.next_step : s.message);
+    $('session-message').textContent = reports.length ? `${guidance} Affected reports include ${reports.join(', ')}.` : guidance;
     $('run').disabled = active;
   } catch (e) { $('status').textContent = 'Connection unavailable'; $('session-message').textContent = e.message; $('run').disabled = true; }
   await savedStatus();

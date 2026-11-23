@@ -8,6 +8,8 @@ While an earlier read runs, a newly waiting exclusive job allows ready reads to 
 
 Saved-data queries, verified cache hits and file validation can finish without opening a browser. Fresh parallel chart and catalog jobs use reviewable Chrome windows. An unexpected form, verification prompt or popup can require a person to inspect the original window. The main session can run headlessly where its configured sign-in and recovery flow allows it.
 
+An ordinary MCP Connect request runs in the background. Use the control page’s Connect button for attended review. The Windows Connect script explicitly requests an interactive sign-in. Running the connector in a separate Windows desktop session would require provisioning that session for its vault identity and giving the operator access to its original windows. The synthetic benchmark uses a headless browser override for timing and records the mode that the service requested.
+
 If a restart loses a worker's original window before verified teardown, the control page identifies the outstanding review. Check the affected work in PCNX, return the dedicated session to clean authenticated Home and acknowledge the review there. A completed result remains available. An interrupted operation with uncertain browser work receives a terminal status.
 
 To repeat the synthetic browser benchmark from this directory, install the pinned dependencies and run `node worker-throughput.bench.mjs --runner-root .`. The harness uses temporary state and compares the published and development runners on the same invented reports and lookups. Its timing output identifies the browser mode exercised.

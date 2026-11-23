@@ -270,7 +270,8 @@ for (const browserWorkers of [1, 2]) {
       assert.ok(await until(() => app.store.first(['waiting_sign_in'])));
       const j = app.store.job(id);
       assert.deepEqual([j.state, j.code, j.auto_reconnect_code], ['waiting_sign_in', 'SIGN_IN_REQUIRED', CODES.COOLDOWN]);
-      assert.match(j.message, /try again by itself/);
+      assert.match(j.message, /automatic retry time/);
+      assert.match(j.message, /same request resumes once Home is verified/i);
       assert.equal(app.queue.pauseReason, 'sign_in');
       noRouting(x);
       const s = await get(app, '/api/status');
@@ -432,7 +433,7 @@ test('session/open rejects a non-boolean attended and unknown fields as before',
 });
 test('app.js Connect PCNX sends attended:true; automation clients do not', async () => {
   const app = await readFile(path.join(root, 'app.js'), 'utf8');
-  assert.match(app, /api\('\/api\/session\/open', \{ attended: true \}\)/);
+  assert.match(app, /api\('\/api\/session\/open',\s*\{\s*attended:\s*true\s*\}\)/);
   for (const f of ['mcp-compact.mjs', 'mcp-legacy.mjs', 'client.mjs', 'Connect-PCNX.ps1']) assert.equal(/attended/.test(await readFile(path.join(root, f), 'utf8')), false, f);
 });
 for (const toolset of ['compact', 'legacy']) {
@@ -890,15 +891,11 @@ test('attended_connect journal: an attended request that fails or is refused BUS
   } finally { await done(); }
 });
 test('fence: a popup seen in context.pages before its popup event is owned through its opener, so the DIVI step proceeds', async () => {
-  const dir = await tempDir(), g = await guardIn(dir), s = surface({ outcome: 'none' });
-  let chooser = false, chosen = 0;
-  const popup = { isClosed: () => true, url: () => 'https://login.microsoftonline.com/x', opener: async () => s.page, on() {}, off() {}, locator: () => ({ innerText: async () => '', count: async () => 0 }) };
-  const role = s.page.getByRole, locator = s.page.locator;
-  s.page.getByRole = (r, o) => { const c = role(r, o); if (o?.name === 'Login with Enterprise Credentials') { const click = c.click; c.click = async () => { await click(); chooser = true; popup.isClosed = () => false; s.ctx.pages = () => [s.page, popup]; setTimeout(() => { popup.isClosed = () => true; }, 150); }; c.isVisible = async () => !chooser; } return c; };
-  s.page.locator = sel => sel === '#niam-system-code-header' ? { isVisible: async () => chooser } : locator(sel);
-  s.page.getByText = () => ({ last: () => ({ isVisible: async () => chooser && !s.st.signed, click: async () => { chosen++; s.st.signed = true; } }) });
-  const r = await bootstrapTaskSession(s.page, async () => s.st.signed, { runner: { autoReconnect: g }, propagate: true, timeout: 3000 });
-  assert.equal(chosen, 1); assert.equal(r.ready, true); assert.equal(g.snapshot().consecutive_failures, 0);
+  const g = await guardIn(await tempDir());
+  // The synthetic context exposes the popup in pages() without emitting a popup event.
+  const {s,state} = chooserWithPopup({popupUrl:'https://login.microsoftonline.com/x',closeAfterMs:300});
+  const r = await bootstrapTaskSession(s.page, async () => s.st.signed, { runner: { autoReconnect: g }, propagate: true, timeout: 4000 });
+  assert.deepEqual([state().chosen,state().openAtChoice],[1,false]); assert.equal(r.ready,true); assert.equal(g.snapshot().consecutive_failures,0);
 });
 // 0.18.45 (H) item 4: the Divine system choice waits while an owned outside sign-in popup is still open (Nov 12 00:30Z:
 // DIVI chosen beside an open popup, receipt lost, bootstrap_unavailable). Fenced (unattended/propagation) routing, the

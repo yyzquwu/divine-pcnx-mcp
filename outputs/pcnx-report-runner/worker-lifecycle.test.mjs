@@ -5,11 +5,13 @@ import {mkdtemp,mkdir} from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import {chromium} from 'playwright';
+import {Client} from '@modelcontextprotocol/sdk/client/index.js';
+import {InMemoryTransport} from '@modelcontextprotocol/sdk/inMemory.js';
 import {Runner,origin} from './report.mjs';
 import {createServer} from './server.mjs';
 import {BrowserWorkers} from './browser-workers.mjs';
 import {Store} from './store.mjs';
-import {registerCompact} from './mcp-compact.mjs';
+import {buildServer} from './mcp-server.mjs';
 
 const home='<div>AVPM | DIVI | Synthetic only</div><button>Logout</button><input aria-label="What can I help you find?">';
 const filters={report:'patient-documents',action:'lookup',query:'SYNTHETIC',format:'json',programs:['ALL']};
@@ -69,8 +71,11 @@ test('default callable MCP Connect stays in the background and manual Connect re
     const response=await fetch(f.app.base+url,{method:'POST',headers:{'X-PCNX-Token':f.app.token,'Content-Type':'application/json'},body:JSON.stringify(body)});
     assert.equal(response.status,200);return response.json();
   };
-  const tools=new Map();registerCompact({registerTool:(name,_config,handler)=>tools.set(name,handler)},{api});
-  const result=await tools.get('pcnx_connect')({});
+  const server=buildServer({api,toolset:'compact'}),client=new Client({name:'synthetic-connect',version:'1'});
+  const [clientTransport,serverTransport]=InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);await client.connect(clientTransport);
+  let result;
+  try{result=await client.callTool({name:'pcnx_connect',arguments:{}});}finally{await client.close();}
   assert.equal(JSON.parse(result.content[0].text).state,'sign_in_required');
   assert.deepEqual(opens,[false]);assert.equal(focus,0);
   assert.equal((await api('/api/session/open',{interactive:true})).state,'ready');

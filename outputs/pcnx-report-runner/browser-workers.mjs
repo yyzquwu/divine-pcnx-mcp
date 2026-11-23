@@ -37,9 +37,12 @@ async function teardownFence(pages){
  }catch{return false;}finally{clearTimeout(timer);}
 }
 
+function workerAtHome(r,ctx,page){
+  try{return !!ctx&&!!page&&r.ctx===ctx&&r.page===page&&ctx.pages().length===1&&ctx.pages()[0]===page&&!page.isClosed()&&page.url()===`${origin}/#/home`;}catch{return false;}
+}
+
 async function workerHomeForClose(r,ctx,page){
-  const same=()=>r.ctx===ctx&&r.page===page&&ctx.pages().length===1&&ctx.pages()[0]===page&&!page.isClosed()&&page.url()===`${origin}/#/home`;
-  try{return same()&&await r.workerTeardownHome()&&await teardownFence([page])&&same();}catch{return false;}
+  try{return workerAtHome(r,ctx,page)&&await r.workerTeardownHome()&&await teardownFence([page])&&workerAtHome(r,ctx,page);}catch{return false;}
 }
 
 export class BrowserWorkers {
@@ -169,7 +172,10 @@ export class BrowserWorkers {
       return r;
     }catch(e){
       const r=slot.runner;
-      if(r?.page&&!e.worker_review_required)try{await this.requireHome(r);}catch(surface){if(surface.worker_review_required)e=surface;}
+      if(r?.page&&!e.worker_review_required)try{await this.requireHome(r);}catch(surface){
+        if(surface.worker_review_required)e=surface;
+        else if(surface.code!=='SIGN_IN_REQUIRED')e=Object.assign(new ReportError('WORKER_REVIEW_REQUIRED','The original worker could not be verified after startup failed.',409),{worker_review_required:true});
+      }
       if(slot.runner&&e.code==='SIGN_IN_REQUIRED')e.worker_auth_failed=true;
       if(e.worker_review_required){
         this.keep(id,r,'startup_surface');
@@ -178,7 +184,11 @@ export class BrowserWorkers {
           e.report_failure={primary_stage:'report_setup',primary_code:reportCode(e.code),surface:await reportSurface(r?.page,{ownedPopupCount})};
         }catch{/* Diagnostic collection cannot change the held worker's outcome. */}
       }
-      else try{const context=r?.ctx;await context?.close();this.workerReviewRelease?.(id,!!context);}catch{this.keep(id,slot.runner,'cleanup_failed');e=new ReportError('WORKER_CLEANUP_FAILED','A worker session could not close and requires review.',409);}
+      else try{
+        const context=r?.ctx;
+        if(!r?.page&&context?.pages().length)throw Error('Worker startup left an unverified page.');
+        await context?.close();this.workerReviewRelease?.(id,!!context);
+      }catch{this.keep(id,slot.runner,'cleanup_failed');e=new ReportError('WORKER_CLEANUP_FAILED','A worker session could not close and requires review.',409);}
       this.active.delete(id);throw e;
     }
   }
@@ -187,9 +197,13 @@ export class BrowserWorkers {
     const r=slot.runner,context=r.ctx,page=r.page;
     try{
       if(!interrupted&&preserve){this.keep(id,r,'preserved');return false;}
-      const cancelled=()=>interrupted&&context&&slot.cancelledContext===context;
+      const cancellation=()=>interrupted&&context&&slot.cancellation?.context===context?slot.cancellation.closed:null;
       const noSurface=!context&&!page&&!r.browser;
-      if((r.busy&&!interrupted)||(!noSurface&&!cancelled()&&!await workerHomeForClose(r,context,page)&&!cancelled())){
+      let cancelled=cancellation();
+      const verified=(!r.busy||interrupted)&&(noSurface||!!cancelled||await workerHomeForClose(r,context,page));
+      cancelled??=cancellation();
+      if(cancelled)await cancelled;
+      if(!verified&&!cancelled){
         this.keep(id,r,'surface_unsafe');return false;
       }
       await r.close({context});this.workerReviewRelease?.(id,true);return true;
@@ -277,20 +291,35 @@ export class BrowserWorkers {
       }
     }
   });}
-  async cancel(){
+  async cancel(onVerified=()=>{}){
     const wasStopping=this.stopping;
-    this.stopping=true;
-    const outcomes=await Promise.allSettled([...this.active].map(async ([id,slot])=>{
-      const r=slot.runner,context=r?.ctx;
-      if(!context)return;
-      const safe=await workerHomeForClose(r,context,r.page);
-      if(this.active.get(id)!==slot)return;
-      if(!safe)throw new ReportError('WORKER_REVIEW_REQUIRED','A worker surface changed before it could close. Review its original window.',409);
-      slot.cancelledContext=context;
-      await context.close();
-    }));
-    const failed=outcomes.find(outcome=>outcome.status==='rejected');
-    if(failed){this.stopping=wasStopping;throw failed.reason;}
+    try{
+      const workers=[...this.active].map(([id,slot])=>({id,slot,r:slot.runner,ctx:slot.runner?.ctx,page:slot.runner?.page}));
+      const active=w=>this.active.get(w.id)===w.slot;
+      const same=({r,ctx,page})=>workerAtHome(r,ctx,page);
+      const refuse=()=>{throw new ReportError('WORKER_REVIEW_REQUIRED','A worker surface could not be verified before shutdown. Review its original window.',409);};
+      if(workers.some(w=>!w.ctx||!w.page))refuse();
+      const proofs=await Promise.allSettled(workers.map(async w=>same(w)&&await w.r.workerTeardownHome()));
+      if(workers.some((w,i)=>active(w)&&proofs[i].value!==true))refuse();
+      const pending=workers.filter(active);
+      if(!await teardownFence(pending.map(w=>w.page)))refuse();
+      const closing=pending.filter(active);
+      if(closing.length!==this.active.size||closing.some(w=>!same(w)))refuse();
+      this.stopping=true;
+      onVerified();
+      const outcomes=await Promise.allSettled(closing.map(async ({slot,ctx})=>{
+        try{
+          const closed=ctx.close();
+          slot.cancellation={context:ctx,closed};
+          await closed;
+        }catch{
+          slot.cancellation=null;
+          refuse();
+        }
+      }));
+      const failed=outcomes.find(outcome=>outcome.status==='rejected');
+      if(failed)throw failed.reason;
+    }catch(e){this.stopping=wasStopping;throw e;}
   }
   async close(){this.stopping=true;for(const slot of this.active.values())await slot.runner?.close();for(const r of this.held.values())await r.close();if(this.browser&&this.browser!==this.owner.browser)await this.browser.close();this.browser=null;this.active.clear();this.held.clear();this.outs.clear();this.reasons.clear();this.heldKeys.clear();}
 }
