@@ -19,38 +19,80 @@ export const workbookParts = {
   [sheetPath]: `<worksheet xmlns="${main}"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Synthetic &amp; small</t></is></c></row></sheetData></worksheet>`
 };
 
-export function zipWorkbook(parts = workbookParts, { compressed = false, descriptor = false, comment = '' } = {}) {
+export const stylesPath = 'xl/styles.xml';
+export const styledWorkbookParts = {
+  ...workbookParts,
+  '[Content_Types].xml': workbookParts['[Content_Types].xml'].replace('</Types>',
+    `<Override PartName="/${stylesPath}" ContentType="${excel}.styles+xml"/></Types>`),
+  'xl/_rels/workbook.xml.rels': workbookParts['xl/_rels/workbook.xml.rels'].replace('</Relationships>',
+    `<Relationship Id="rId2" Type="${office}/styles" Target="styles.xml"/></Relationships>`),
+  [stylesPath]: `<styleSheet xmlns="${main}"><fonts count="1"><font/></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`,
+};
+export const brokenStylesParts = { ...styledWorkbookParts, [stylesPath]: styledWorkbookParts[stylesPath].replace('</styleSheet>', '') };
+
+export function zipWorkbook(parts = workbookParts, { compressed = false, descriptor = false, comment = '', zip64 = false } = {}) {
   const locals = [], central = [];
+  const wideDirectory = zip64 === 'archive';
   let offset = 0;
   for (const [name, value] of Object.entries(parts)) {
     const n = Buffer.from(name), data = Buffer.from(value), packed = compressed ? deflateRawSync(data) : data;
-    const h = Buffer.alloc(30), c = Buffer.alloc(46), d = Buffer.alloc(descriptor ? 16 : 0);
+    const h = Buffer.alloc(30), c = Buffer.alloc(46), d = Buffer.alloc(descriptor ? zip64 ? 24 : 16 : 0);
+    const localExtra = Buffer.alloc(zip64 ? 20 : 0);
+    const centralExtra = Buffer.alloc(wideDirectory ? 28 : 0);
     const fields = [crc32(data), packed.length, data.length];
     h.writeUInt32LE(0x04034b50);
-    h.writeUInt16LE(20, 4);
+    h.writeUInt16LE(zip64 ? 45 : 20, 4);
     h.writeUInt16LE(descriptor ? 8 : 0, 6);
     h.writeUInt16LE(compressed ? 8 : 0, 8);
     h.writeUInt16LE(n.length, 26);
+    h.writeUInt16LE(localExtra.length, 28);
     c.writeUInt32LE(0x02014b50);
     h.copy(c, 6, 4, 26);
     c.writeUInt16LE(n.length, 28);
-    c.writeUInt32LE(offset, 42);
+    c.writeUInt16LE(centralExtra.length, 30);
+    c.writeUInt32LE(wideDirectory ? 0xffffffff : offset, 42);
+    if (zip64) {
+      localExtra.writeUInt16LE(1);
+      localExtra.writeUInt16LE(16, 2);
+      if (!descriptor) {
+        localExtra.writeBigUInt64LE(BigInt(data.length), 4);
+        localExtra.writeBigUInt64LE(BigInt(packed.length), 12);
+      }
+    }
+    if (wideDirectory) {
+      centralExtra.writeUInt16LE(1);
+      centralExtra.writeUInt16LE(24, 2);
+      [data.length, packed.length, offset].forEach((value, i) => centralExtra.writeBigUInt64LE(BigInt(value), 4 + 8 * i));
+    }
     if (descriptor) d.writeUInt32LE(0x08074b50);
     fields.forEach((field, i) => {
-      c.writeUInt32LE(field, 16 + 4 * i);
-      if (descriptor) d.writeUInt32LE(field, 4 + 4 * i);
-      else h.writeUInt32LE(field, 14 + 4 * i);
+      c.writeUInt32LE(wideDirectory && i ? 0xffffffff : field, 16 + 4 * i);
+      if (descriptor && zip64 && i) d.writeBigUInt64LE(BigInt(field), 8 * i);
+      else if (descriptor) d.writeUInt32LE(field, 4 + 4 * i);
+      if (zip64 && i) h.writeUInt32LE(0xffffffff, 14 + 4 * i);
+      else if (!descriptor) h.writeUInt32LE(field, 14 + 4 * i);
     });
-    locals.push(h, n, packed, d);
-    central.push(c, n);
-    offset += h.length + n.length + packed.length + d.length;
+    locals.push(h, n, localExtra, packed, d);
+    central.push(c, n, centralExtra);
+    offset += h.length + n.length + localExtra.length + packed.length + d.length;
   }
   const directory = Buffer.concat(central), end = Buffer.alloc(22), trailer = Buffer.from(comment);
+  const count = central.length / 3, wideEnd = Buffer.alloc(wideDirectory ? 76 : 0);
+  if (wideDirectory) {
+    wideEnd.writeUInt32LE(0x06064b50);
+    wideEnd.writeBigUInt64LE(44n, 4);
+    wideEnd.writeUInt16LE(45, 12);
+    wideEnd.writeUInt16LE(45, 14);
+    [count, count, directory.length, offset].forEach((value, i) => wideEnd.writeBigUInt64LE(BigInt(value), 24 + 8 * i));
+    wideEnd.writeUInt32LE(0x07064b50, 56);
+    wideEnd.writeBigUInt64LE(BigInt(offset + directory.length), 64);
+    wideEnd.writeUInt32LE(1, 72);
+  }
   end.writeUInt32LE(0x06054b50);
-  end.writeUInt16LE(central.length / 2, 8);
-  end.writeUInt16LE(central.length / 2, 10);
-  end.writeUInt32LE(directory.length, 12);
-  end.writeUInt32LE(offset, 16);
+  end.writeUInt16LE(wideDirectory ? 0xffff : count, 8);
+  end.writeUInt16LE(wideDirectory ? 0xffff : count, 10);
+  end.writeUInt32LE(wideDirectory ? 0xffffffff : directory.length, 12);
+  end.writeUInt32LE(wideDirectory ? 0xffffffff : offset, 16);
   end.writeUInt16LE(trailer.length, 20);
-  return Buffer.concat([...locals, directory, end, trailer]);
+  return Buffer.concat([...locals, directory, wideEnd, end, trailer]);
 }

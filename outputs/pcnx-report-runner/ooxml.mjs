@@ -7,8 +7,27 @@ export const maxWorkbookBytes = 100 * MiB;
 const maxPartBytes = 128 * MiB, maxExpandedBytes = 256 * MiB;
 const contentTypes = '[Content_Types].xml', workbook = 'xl/workbook.xml';
 const packageRels = '_rels/.rels', workbookRels = 'xl/_rels/workbook.xml.rels';
-const metadata = new Set([contentTypes, workbook, packageRels, workbookRels]);
+const partKey = name => name.toLowerCase();
+const metadata = new Set([partKey(contentTypes), workbook, packageRels, workbookRels]);
 const worksheetPath = /^xl\/worksheets\/[^/]+\.xml$/i;
+const u32Max = 0xffffffff, u16Max = 0xffff;
+function bounded64(data, at) {
+  const value = Number(data.readBigUInt64LE(at));
+  if (!Number.isSafeInteger(value)) throw new Error('ZIP64 value exceeds the package bounds');
+  return value;
+}
+
+function zip64End(data, end, fields) {
+  if (fields[1] + fields[2] === end) return { at: end, fields };
+  const locator = end - 20;
+  if (locator < 0 || data.readUInt32LE(locator) !== 0x07064b50) return;
+  const at = bounded64(data, locator + 8);
+  if (at + 56 > locator || data.readUInt32LE(at) !== 0x06064b50 || bounded64(data, at + 4) !== locator - at - 12 ||
+      data.readUInt32LE(locator + 4) || data.readUInt32LE(locator + 16) !== 1 || data.readBigUInt64LE(at + 16) ||
+      bounded64(data, at + 24) !== bounded64(data, at + 32)) return;
+  const values = [32, 40, 48].map(offset => bounded64(data, at + offset));
+  if (fields.every((field, i) => field === values[i] || field === (i ? u32Max : u16Max))) return { at, fields: values };
+}
 
 function directory(data, strict = false) {
   if (!Buffer.isBuffer(data) || data.length < 22 || data.readUInt32LE(0) !== 0x04034b50) return;
@@ -17,21 +36,50 @@ function directory(data, strict = false) {
     if (data.readUInt32LE(end) === 0x06054b50 && (!strict || end + 22 + data.readUInt16LE(end + 20) === data.length)) break;
   }
   if (end < Math.max(0, data.length - 22 - 65535)) return;
-  const count = data.readUInt16LE(end + 10), size = data.readUInt32LE(end + 12), start = data.readUInt32LE(end + 16);
-  if (!count || count > 10000 || start + size > end) return;
-  if (strict && (start + size !== end || data.readUInt32LE(end + 4) || data.readUInt16LE(end + 8) !== count)) return;
+  const fields = [data.readUInt16LE(end + 10), data.readUInt32LE(end + 12), data.readUInt32LE(end + 16)];
+  const record = strict ? zip64End(data, end, fields) : { at: end, fields };
+  if (!record) return;
+  const { at: limit, fields: [count, size, start] } = record;
+  if (!count || count > 10000 || start + size > limit) return;
+  if (strict && (start + size !== limit || data.readUInt32LE(end + 4) || data.readUInt16LE(end + 8) !== fields[0])) return;
   const entries = [];
   let at = start;
   for (let k = 0; k < count; k++) {
-    if (at + 46 > end || data.readUInt32LE(at) !== 0x02014b50) return;
+    if (at + 46 > limit || data.readUInt32LE(at) !== 0x02014b50) return;
     const n = data.readUInt16LE(at + 28), extra = data.readUInt16LE(at + 30), comment = data.readUInt16LE(at + 32);
-    const local = data.readUInt32LE(at + 42), next = at + 46 + n + extra + comment;
-    if (next > end || local + 30 > start || data.readUInt32LE(local) !== 0x04034b50) return;
+    const next = at + 46 + n + extra + comment;
+    if (next > limit) return;
+    const sizes = [24, 20, 42].map(offset => data.readUInt32LE(at + offset));
+    const resolved = strict ? zip64Fields(data, sizes, at + 46 + n, extra) : sizes;
+    if (!resolved) return;
+    const [size, packed, local] = resolved;
+    if (local + 30 > start || data.readUInt32LE(local) !== 0x04034b50) return;
     const nameBytes = data.subarray(at + 46, at + 46 + n);
-    entries.push({ name: nameBytes.toString('utf8'), nameBytes, local, at });
+    entries.push({ name: nameBytes.toString('utf8'), nameBytes, local, at, size, packed, zip64Sizes: sizes[0] === u32Max || sizes[1] === u32Max });
     at = next;
   }
-  if (!strict || at === end) return { entries, start };
+  if (!strict || at === limit) return { entries, start };
+}
+
+// ZIP64 placeholders are resolved in field order, subject to the ordinary package size bounds.
+function zip64Fields(data, fields, at, length) {
+  if (!fields.includes(u32Max)) return fields;
+  const end = at + length;
+  while (at + 4 <= end) {
+    const tag = data.readUInt16LE(at), size = data.readUInt16LE(at + 2);
+    at += 4;
+    if (at + size > end) return;
+    if (tag === 1) {
+      if (fields.filter(value => value === u32Max).length * 8 !== size) return;
+      return fields.map(value => {
+        if (value !== u32Max) return value;
+        const resolved = bounded64(data, at);
+        at += 8;
+        return resolved;
+      });
+    }
+    at += size;
+  }
 }
 
 // Billing backfill separately parses the report and verifies the bound identity.
@@ -51,28 +99,30 @@ function zipParts(data) {
   const names = new Set();
   let expanded = 0, next = 0;
   for (const [i, entry] of entries.entries()) {
-    const { name, nameBytes, local, at } = entry, key = name.toLowerCase();
+    const { name, nameBytes, local, at, packed, size } = entry, key = partKey(name);
     if (local !== next || names.has(key) || /[\\\x00-\x1f\uFFFD]/.test(name) ||
         name.replace(/\/$/, '').split('/').some(segment => !segment || segment === '.' || segment === '..')) return;
     names.add(key);
     next = entries[i + 1]?.local ?? start;
     const flags = data.readUInt16LE(at + 8), method = data.readUInt16LE(at + 10);
-    const crc = data.readUInt32LE(at + 16), packed = data.readUInt32LE(at + 20), size = data.readUInt32LE(at + 24);
+    const crc = data.readUInt32LE(at + 16);
     expanded += size;
     if (flags & ~0x080e || ![0, 8].includes(method) || method === 0 && (packed !== size || flags & 6) ||
-        data.readUInt16LE(at + 34) || expanded > maxExpandedBytes || size > (metadata.has(name) ? 4 * MiB : maxPartBytes)) return;
+        data.readUInt16LE(at + 34) || expanded > maxExpandedBytes || size > (metadata.has(key) ? 4 * MiB : maxPartBytes)) return;
     if (data.readUInt16LE(local + 6) !== flags || data.readUInt16LE(local + 8) !== method) return;
-    const n = data.readUInt16LE(local + 26), offset = local + 30 + n + data.readUInt16LE(local + 28), end = offset + packed;
+    const n = data.readUInt16LE(local + 26), extra = data.readUInt16LE(local + 28), offset = local + 30 + n + extra, end = offset + packed;
     if (end > next || n !== nameBytes.length || !data.subarray(local + 30, local + 30 + n).equals(nameBytes)) return;
-    const matches = (p, optional = false) => [crc, packed, size].every((value, j) => {
-      const actual = data.readUInt32LE(p + j * 4);
-      return actual === value || optional && actual === 0;
-    });
+    const localFields = [data.readUInt32LE(local + 22), data.readUInt32LE(local + 18)];
+    const resolved = zip64Fields(data, localFields, local + 30 + n, extra);
+    const expected = [size, packed, crc];
+    const matches = (values, optional) => values.every((value, i) => value === expected[i] || optional && value === 0);
+    if (!resolved || !matches([...resolved, data.readUInt32LE(local + 14)], flags & 8)) return;
     if (flags & 8) {
-      const length = next - end;
-      if (!matches(local + 14, true) || (length !== 12 && length !== 16) ||
-          length === 16 && data.readUInt32LE(end) !== 0x08074b50 || !matches(next - 12)) return;
-    } else if (end !== next || !matches(local + 14)) return;
+      const wide = entry.zip64Sizes || localFields.includes(u32Max), width = wide ? 8 : 4, length = 4 + width * 2;
+      const at = next - length, read = offset => wide ? bounded64(data, offset) : data.readUInt32LE(offset);
+      if (at !== end && (at !== end + 4 || data.readUInt32LE(end) !== 0x08074b50) ||
+          !matches([read(at + 4 + width), read(at + 4), data.readUInt32LE(at)])) return;
+    } else if (end !== next) return;
     Object.assign(entry, { offset, end, method, size, crc });
   }
   return entries;
@@ -93,7 +143,25 @@ const office = ['http://schemas.openxmlformats.org/officeDocument/2006/relations
 const typesNs = 'http://schemas.openxmlformats.org/package/2006/content-types';
 const relsNs = 'http://schemas.openxmlformats.org/package/2006/relationships';
 const excelType = 'application/vnd.openxmlformats-officedocument.spreadsheetml';
+const relsType = 'application/vnd.openxmlformats-package.relationships+xml';
+const themeType = 'application/vnd.openxmlformats-officedocument.theme+xml';
+const drawingNs = kind => new Set([`http://schemas.openxmlformats.org/drawingml/2006/${kind}`, `http://purl.oclc.org/ooxml/drawingml/${kind}`]);
+const partTypes = new Map([
+  ['officeDocument', [`${excelType}.sheet.main+xml`, 'workbook', main]],
+  ...Object.entries({ worksheet: 'worksheet', chartsheet: 'chartsheet', dialogsheet: 'dialogsheet', styles: 'styleSheet',
+    sharedStrings: 'sst', table: 'table', comments: 'comments', calcChain: 'calcChain', externalLink: 'externalLink',
+    pivotTable: 'pivotTableDefinition', pivotCacheDefinition: 'pivotCacheDefinition', pivotCacheRecords: 'pivotCacheRecords',
+    connections: 'connections' }).map(([kind, root]) => [kind, [`${excelType}.${kind.toLowerCase()}+xml`, root, main]]),
+  ['theme', [themeType, 'theme', drawingNs('main')]],
+  ['chart', ['application/vnd.openxmlformats-officedocument.drawingml.chart+xml', 'chartSpace', drawingNs('chart')]],
+  ['drawing', ['application/vnd.openxmlformats-officedocument.drawing+xml', 'wsDr', drawingNs('spreadsheetDrawing')]],
+]);
+const typedParts = new Map([...partTypes.values()].map(rule => [rule[0], rule]));
 const relType = (type, kind) => office.some(ns => type === `${ns}/${kind}`);
+const relationshipRule = type => {
+  const slash = type.lastIndexOf('/'), kind = type.slice(slash + 1);
+  if (office.includes(type.slice(0, slash))) return partTypes.get(kind);
+};
 const esc = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
 const xmlChar = n => n === 9 || n === 10 || n === 13 || n >= 32 && n <= 0x10ffff && !(n >= 0xd800 && n <= 0xdfff) && n !== 0xfffe && n !== 0xffff;
 const entity = /&(#x[\da-fA-F]+|#\d+|amp|lt|gt|quot|apos);|&/g;
@@ -192,72 +260,122 @@ function readPart(part, root, validNamespace, visit) {
     : element.name === root && validNamespace(element.uri));
 }
 
-function collect(part, root, ns, child, key) {
-  const items = new Map();
-  if (readPart(part, root, uri => uri === ns, (e, attrs, parents) => {
-    if (parents.length !== 1 || e.uri !== ns || e.name !== child) return;
-    const id = attrs.get(key);
-    if (!id || items.has(id)) return false;
-    items.set(id, attrs);
-  })) return items;
+function declarations(part) {
+  const defaults = new Map(), overrides = new Map();
+  if (part && readPart(part, 'Types', uri => uri === typesNs, (e, attrs, parents) => {
+    if (parents.length !== 1 || e.uri !== typesNs) return;
+    const isDefault = e.name === 'Default';
+    if (!isDefault && e.name !== 'Override') return;
+    const name = attrs.get(isDefault ? 'Extension' : 'PartName');
+    const type = attrs.get('ContentType')?.toLowerCase(), map = isDefault ? defaults : overrides;
+    if (!name || !(isDefault ? /^[^./\\\s]+$/.test(name) : name.startsWith('/') && !name.startsWith('//')) ||
+        !type || map.has(partKey(name))) return false;
+    map.set(partKey(name), type);
+  })) return name => overrides.get('/' + name) ?? defaults.get(posix.extname(name).slice(1) || (name.endsWith('/.rels') ? 'rels' : ''));
 }
 
-function target(rel, base) {
-  const uri = rel?.get('Target');
-  if (!uri || /[\\:#?]/.test(uri) || uri.startsWith('//') || ![undefined, 'Internal'].includes(rel.get('TargetMode'))) return;
-  const path = uri.startsWith('/') ? posix.normalize(uri).slice(1) : posix.join(base, uri);
-  if (!path.startsWith('../')) return path;
+function relationships(part, source, visit) {
+  const ids = new Set();
+  return part && readPart(part, 'Relationships', uri => uri === relsNs, (e, attrs, parents) => {
+    if (parents.length !== 1 || e.uri !== relsNs || e.name !== 'Relationship') return;
+    const id = attrs.get('Id'), type = attrs.get('Type'), uri = attrs.get('Target'), mode = attrs.get('TargetMode');
+    if (!id || ids.has(id) || !type || !uri || ![undefined, 'Internal', 'External'].includes(mode)) return false;
+    ids.add(id);
+    if (mode === 'External') return visit(id, type, null);
+    const path = uri.split('#', 1)[0];
+    if (/[\\:\x00-\x20?]/.test(path) || path.startsWith('//')) return false;
+    const name = path.startsWith('/') ? posix.normalize(path).slice(1) : path ? posix.join(posix.dirname(source), path) : source;
+    if (!name || name === '.' || name === '..' || name.startsWith('../') || name.endsWith('/')) return false;
+    return visit(id, type, partKey(name));
+  });
 }
 
-function workbookProof(parts, worksheets) {
-  const types = collect(parts.get(contentTypes), 'Types', typesNs, 'Override', 'PartName');
-  const packageLinks = collect(parts.get(packageRels), 'Relationships', relsNs, 'Relationship', 'Id');
-  const links = collect(parts.get(workbookRels), 'Relationships', relsNs, 'Relationship', 'Id');
-  const roots = [...(packageLinks?.values() ?? [])].filter(rel => relType(rel.get('Type'), 'officeDocument'));
-  if (!links || roots.length !== 1 || target(roots[0], '') !== workbook ||
-      types?.get('/' + workbook)?.get('ContentType') !== `${excelType}.sheet.main+xml`) return false;
-  for (const [rels, base] of [[packageLinks, ''], [links, 'xl']]) {
-    for (const rel of rels.values()) {
-      if (!rel.get('Type') || !rel.get('Target') || rel.get('TargetMode') !== 'External' && !parts.has(target(rel, base))) return false;
-    }
-  }
-  const seen = new Set(), sheets = new Set(), ids = new Set(), names = new Set();
-  let sheetLists = 0;
-  return readPart(parts.get(workbook), 'workbook', uri => main.has(uri), (e, attrs, parents) => {
+const relsPath = name => posix.join(posix.dirname(name), '_rels', posix.basename(name) + '.rels');
+const sheetKinds = ['worksheet', 'chartsheet', 'dialogsheet'];
+
+function workbookProof(part, links) {
+  const seen = new Set(), ids = new Set(), names = new Set();
+  let sheetLists = 0, worksheets = 0;
+  return readPart(part, 'workbook', uri => main.has(uri), (e, attrs, parents) => {
     if (parents.length === 1 && e.name === 'sheets' && e.uri === parents[0].uri) sheetLists++;
     if (parents.length !== 2 || parents[1].name !== 'sheets' || parents[1].uri !== parents[0].uri ||
         e.name !== 'sheet' || e.uri !== parents[0].uri) return;
     const id = [...attrs].find(([name]) => name.endsWith(':id') && office.includes(e.namespace(name.slice(0, -3))))?.[1];
-    const rel = links.get(id), name = target(rel, 'xl'), sheetId = attrs.get('sheetId'), sheetName = attrs.get('name')?.toLowerCase();
+    const { type, name } = links.get(id) ?? {}, sheetId = attrs.get('sheetId'), sheetName = attrs.get('name')?.toLowerCase();
     if (!name || seen.has(name) || !/^[1-9]\d*$/.test(sheetId ?? '') || ids.has(sheetId) || !sheetName || names.has(sheetName)) return false;
-    const kind = ['worksheet', 'chartsheet', 'dialogsheet'].find(type => relType(rel.get('Type'), type));
-    if (!kind || types.get('/' + name)?.get('ContentType') !== `${excelType}.${kind}+xml`) return false;
+    if (!sheetKinds.some(kind => relType(type, kind))) return false;
     seen.add(name); ids.add(sheetId); names.add(sheetName);
-    if (kind === 'worksheet') {
-      if (!worksheets.has(name)) return false;
-      sheets.add(name);
-    } else if (!parts.has(name)) return false;
-  }) && sheetLists === 1 && sheets.size > 0;
+    if (relType(type, 'worksheet')) worksheets++;
+  }) && sheetLists === 1 && worksheets > 0;
+}
+
+function sheetProof(part) {
+  let sheetData = 0;
+  return readPart(part, 'worksheet', uri => main.has(uri), (e, _, parents) => {
+    if (parents.length === 1 && e.uri === parents[0].uri && e.name === 'sheetData') sheetData++;
+  }) && sheetData === 1;
+}
+
+function linkedPartProof(part, name, type) {
+  const rule = typedParts.get(type);
+  if (rule?.[1] === 'worksheet') return sheetProof(part);
+  if (rule) return readPart(part, rule[1], uri => rule[2].has(uri), () => {});
+  if (/(?:[+/]xml)(?:$|;)/.test(type) || /\.(?:xml|vml)$/.test(name)) return visitXml(part, () => {});
+  return true;
+}
+
+function packageProof(data, entries) {
+  const parts = new Map(entries.map(entry => [partKey(entry.name), entry])), checked = new Set();
+  const read = (name, limit = maxPartBytes) => {
+    const entry = parts.get(name);
+    if (!entry || entry.size > limit) return;
+    checked.add(name);
+    return extract(data, entry);
+  };
+  const typeOf = declarations(read(partKey(contentTypes)));
+  if (!typeOf) return false;
+  const reachable = new Set();
+  const schedule = (type, name) => {
+    const known = relationshipRule(type);
+    if (!name) return !known;
+    const contentType = typeOf(name);
+    if (!parts.has(name) || !contentType || contentType === relsType || known && known[0] !== contentType) return false;
+    reachable.add(name);
+  };
+  const readLinks = (name, source, visit, limit) => typeOf(name) === relsType && relationships(read(name, limit), source, visit);
+  let book;
+  if (!readLinks(packageRels, '', (_, type, name) => {
+    if (relType(type, 'officeDocument')) {
+      if (book || !name) return false;
+      book = name;
+    }
+    return schedule(type, name);
+  }) || !book) return false;
+
+  // Set iteration visits newly linked parts once, including links from charts and drawings.
+  for (const name of reachable) {
+    const isBook = name === book, part = read(name, isBook ? 4 * MiB : undefined);
+    if (!part) return false;
+    const rels = relsPath(name), links = isBook ? new Map() : null;
+    if ((isBook || parts.has(rels)) && !readLinks(rels, name, (id, type, target) => {
+      links?.set(id, { type, name: target });
+      return schedule(type, target);
+    }, isBook ? 4 * MiB : undefined)) return false;
+    if (!(isBook ? workbookProof(part, links) : linkedPartProof(part, name, typeOf(name)))) return false;
+  }
+
+  for (const [name] of parts) {
+    if (checked.has(name)) continue;
+    const part = read(name);
+    if (!part || worksheetPath.test(name) && !sheetProof(part)) return false;
+  }
+  return true;
 }
 
 export function validWorkbook(data) {
   try {
     const entries = zipParts(data);
-    if (!entries) return false;
-    const parts = new Map(), worksheets = new Set();
-    for (const entry of entries) {
-      const part = extract(data, entry);
-      if (!part) return false;
-      if (worksheetPath.test(entry.name)) {
-        let sheetData = 0;
-        if (!readPart(part, 'worksheet', uri => main.has(uri), (e, _, parents) => {
-          if (parents.length === 1 && e.uri === parents[0].uri && e.name === 'sheetData') sheetData++;
-        }) || sheetData !== 1) return false;
-        worksheets.add(entry.name);
-      }
-      parts.set(entry.name, metadata.has(entry.name) ? part : null);
-    }
-    return worksheets.size > 0 && [...metadata].every(name => parts.has(name)) && workbookProof(parts, worksheets);
+    return !!entries && packageProof(data, entries);
   } catch { return false; }
 }
 
