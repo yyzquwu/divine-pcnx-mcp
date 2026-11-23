@@ -8,7 +8,7 @@ import { reportById, reports } from './catalog.mjs';
 import {catalogName,hasCatalogEvidence,stageCatalog,publishCatalog,catalogCaptureProof,catalogEvidenceCode,catalogEvidenceMessage,catalogRejected} from './catalog-evidence.mjs';
 import { todayPacific } from './catalog-plans-drafts.mjs';
 import { pinFormId, scopeField } from './report-plans-drafts.mjs';
-import { inspectCsv, CsvLimit } from './csv.mjs';
+import { inspectCsv, CsvLimit, CsvSchemaError, CatalogSectionMismatch } from './csv.mjs';
 import { maxWorkbookBytes, inspectWorkbook } from './ooxml.mjs';
 import { admitValidation, downloadAdmission, runValidator, maxCsvBytes, smallCsvBytes, csvUnavailable, workbookUnavailable, validationUnavailable, isValidationUnavailable } from './catalog-validation.mjs';
 import { readBoundedFile } from './bounded-file.mjs';
@@ -164,6 +164,10 @@ export function inspectExport(data, format = 'xlsx', spec) {
     try { return {bytes:size,csv:inspectCsv(data,spec)}; }
     catch (e) {
       if (e instanceof CsvLimit) throw csvUnavailable();
+      if (e instanceof CsvSchemaError || e instanceof CatalogSectionMismatch) {
+        const code = e instanceof CsvSchemaError ? 'IMPORT_INVALID' : 'REPORT_MISMATCH';
+        throw Object.assign(new ReportError(code, e.message, 502), {review_reason:'catalog_result_mismatch'});
+      }
       fail('INVALID_DOWNLOAD', spec?.history ? e.message : 'PCNX did not return a recognizable CSV report.', 502);
     }
   }

@@ -1,5 +1,9 @@
 import { inspectHistory } from './history.mjs';
+import { reports } from './catalog.mjs';
+import { requiredColumns } from './catalog-plans-drafts.mjs';
 export class CsvLimit extends Error {}
+export class CatalogSectionMismatch extends Error {}
+export class CsvSchemaError extends Error {}
 // Crystal CSV contains metadata and quoted multiline fields. Never split it by line.
 export function parseCsv(text, bounded = false) {
   const rows = []; let row = [], escaped = '', quoted = false, end = -1, cells = 0;
@@ -44,36 +48,129 @@ export function catalogRecordIdentifier(spec) {
   if (spec?.id_in_parens || ['financial-eligibility-change', 'diagnosis-history'].includes(spec?.id)) return /\(\d+\)$/;
   return spec?.id === 'county-aid-code' ? /^\d+-\d+$/ : /^\d+$/;
 }
+const reportTitles = spec => spec.csv_titles ?? [spec.id === 'census' ? 'Census Report' : spec.form];
+const titleKey = s => norm(s).replace(/ report$/, '');
+const titles = new Set(reports.flatMap(reportTitles).map(titleKey));
+export const catalogTitles = spec => [...new Set([...reports.flatMap(reportTitles), ...reportTitles(spec)])];
+const workbookIds = spec => [...catalogIdentifierLabels(spec), ...(!spec.id_column && !spec.history ? ['PATID #'] : [])];
+export const catalogWorkbookIdentifiers = [...new Set(reports.flatMap(workbookIds))];
+const knownIds = new Set(catalogWorkbookIdentifiers.map(norm));
+const emptyLine = /^(?:no data found|no records found)\b/i;
+const countyParameters = /^parameters?\s+selected(?:\s*:|\s*$)/i;
+
+// Catalog metadata and detail tables share one row stream. A repeated heading
+// starts a new section and an uncaptioned repeated table must use the same columns.
+export function scanCatalogSections(rows, spec, workbook = false) {
+  const ownTitles = new Set(reportTitles(spec).map(titleKey));
+  const ids = new Set((workbook ? workbookIds(spec) : catalogIdentifierLabels(spec)).map(norm));
+  const recordId = catalogRecordIdentifier(spec);
+  const sections = [], details = [];
+  let section = { title: false, rows: [] }, canonical, columns, order, id = -1, header = -1, sawTitle = false;
+  const finish = () => {
+    if (section.rows.length || section.table) sections.push(section);
+    section = { title: false, rows: [] };
+  };
+  for (const [i, row] of rows.entries()) {
+    if (id >= 0 && recordId.test((row[id] ?? '').trim())) {
+      if (section.rows.length) {
+        if (section.title) throw new CsvSchemaError('A report section has no column header.');
+        finish();
+      }
+      if (!workbook && !spec.history) {
+        if (row.length !== columns.length) throw new CsvSchemaError('A client record has an unexpected column count.');
+        details.push(order ? order.map(index => row[index]) : row);
+      }
+      continue;
+    }
+    const rowTitles = [row.join(' '), ...row.flatMap(cell => [cell, ...cell.split(/\r\n?|\n/)])]
+      .map(titleKey).filter(name => ownTitles.has(name) || titles.has(name));
+    if (rowTitles.some(name => !ownTitles.has(name))) throw new CatalogSectionMismatch('Wrong report in a catalog section.');
+    if (rowTitles.length) {
+      if (section.title || header >= 0) finish();
+      section.title = sawTitle = true;
+    }
+    const names = row.map(norm);
+    const indices = names.flatMap((name, index) => ids.has(name) ? [index] : []);
+    const hasHeader = indices.length && (names.filter(Boolean).length > 1 || !workbook) ||
+      names.some(name => knownIds.has(name)) && names.filter(Boolean).length >= 3;
+    if (hasHeader) {
+      if (workbook) {
+        // Excel layout can use spacer columns. Compare named columns across
+        // recognized tables on this sheet, leaving original workbook bytes intact.
+        const labels = names.filter(Boolean), unique = new Set(labels);
+        if (indices.length !== 1 || unique.size !== labels.length ||
+          canonical && (labels.length !== canonical.length || canonical.some(name => !unique.has(name)))) {
+          throw new CatalogSectionMismatch('Report workbook section columns changed.');
+        }
+        canonical ??= labels;
+      } else {
+        if (header < 0 && !section.title && (spec.id !== 'county-aid-code' ||
+          !section.rows.some(row => row.some(cell => countyParameters.test(cell.trim()))))) throw new Error('Wrong report.');
+        const position = new Map(names.map((name, index) => [name, index]));
+        if (indices.length !== 1 || names.length < 3 || position.has('') || position.size !== names.length) {
+          throw new CsvSchemaError('Invalid or ambiguous report section columns.');
+        }
+        canonical ??= names;
+        if (names.length !== canonical.length || canonical.some(name => !position.has(name))) {
+          throw new CsvSchemaError('Report section columns changed.');
+        }
+        order = canonical.every((name, index) => name === names[index]) ? null : canonical.map(name => position.get(name));
+      }
+      id = indices[0];
+      if (header < 0) header = i;
+      columns = names;
+      section.table = row;
+      finish();
+      continue;
+    }
+    // Financial eligibility actions also identify a malformed detail row when
+    // the identifier was lost. Check the active schema in each section.
+    if (!workbook && spec.id === 'financial-eligibility-change' && id >= 0 &&
+        /^(add|edit|delete|review)$/i.test(row[columns.indexOf('audit value')]?.trim() ?? '')) {
+      throw new CsvSchemaError('Financial eligibility audit row has an invalid client identifier.');
+    }
+    section.rows.push(row);
+  }
+  finish();
+  return { sections, details, header, sawTitle, canonical };
+}
+
+const importColumns = {
+  ...requiredColumns,
+  census: ['Patient ID', 'Program', 'Patient Status', 'Site Admission Date', 'Date of Discharge'],
+  'authorization-status': ['Member ID', 'Program', 'Request Status', 'Begin Date', 'End Date']
+};
+export function assertCatalogCsv(csv, spec) {
+  const header = csv.rows[csv.header]?.map(cell => cell.replace(/\s+/g, ' ').trim()) ?? [];
+  if (csv.records && (importColumns[spec.id] ?? []).some(column => !header.includes(column))) {
+    throw new CsvSchemaError('Required report columns changed. Previous data retained.');
+  }
+  if (csv.empty && csv.records) throw new CsvSchemaError('Report has contradictory empty-result and client rows.');
+  if (!csv.records && !csv.empty_marker) throw new CsvSchemaError('Zero rows without an explicit PCNX empty-result marker. Previous data retained.');
+}
+
 export function inspectCsv(data, spec) {
   const text = decodeCsv(data);
   if (/<!doctype\s+html|<html\b|<body\b/i.test(text)) throw new Error('HTML is not a CSV report.');
   const rows = parseCsv(text, true);
-  if (spec?.history) return {...inspectHistory(rows,spec),charset:data[0]===0xff&&data[1]===0xfe?'utf-16le':'utf-8'};
-  const flat = rows.map(r => r.join(' ')).join(' ').replace(/\s{2,}|[^\S ]/g, ' ').trim().toLowerCase();
-  const title = spec?.id === 'census' ? 'Census Report' : spec?.form;
-  if (title && spec?.id !== 'county-aid-code' && !(spec?.csv_titles ?? [title]).some(x => flat.includes(norm(x)))) throw new Error('Wrong report.');
-  const batchStatus = flat.match(/batch status:\s*(open|closed|submitted)\b/)?.[1];
-  if (spec?.status && !(spec.status === 'Closed' ? batchStatus === 'closed' : ['open','submitted'].includes(batchStatus))) throw new Error('Source batch status does not match the selected filter.');
-  const totals = spec?.id?.startsWith('provider-services-') ? rows.filter(r => norm(r[0] || '') === 'totals:') : [];
+  const charset = data[0] === 0xff && data[1] === 0xfe ? 'utf-16le' : 'utf-8';
+  const { sections, details: dataRows, header, sawTitle, canonical } = scanCatalogSections(rows, spec);
+  if (!sawTitle && spec.id !== 'county-aid-code') throw new Error('Wrong report.');
+  if (spec.history) return { ...inspectHistory(rows, spec), sections, charset };
+  const metadata = sections.flatMap(section => section.rows);
+  const batchStatus = spec.status && metadata.flat().join(' ').match(/batch status(?:\s*:\s*|\s+)(open|closed|submitted)\b/i)?.[1].toLowerCase();
+  const totals = spec.status ? metadata.filter(r => norm(r[0] || '') === 'totals:') : [];
   const zeroServices = totals.length === 1 && totals[0].some(c => /^services:\s*0$/.test(norm(c)));
-  const empty = /no data found|no records found/i.test(flat) || zeroServices;
-  const fe = spec?.id === 'financial-eligibility-change';
-  const ids = new Set(catalogIdentifierLabels(spec).map(norm)), idCol = cell => ids.has(norm(cell));
-  const header = rows.findIndex(r => r.some(idCol));
+  const emptyMarker = metadata.some(row => row.some(cell => cell.split(/\r\n?|\n/).some(line => emptyLine.test(line.trim()))));
+  const empty = emptyMarker || zeroServices;
   if (!empty && header < 0) throw new Error('Report identifier header missing.');
-  if (!rows.length || (!empty && rows[header].length < 3)) throw new Error('Incomplete report.');
-  const id = header < 0 ? -1 : rows[header].findIndex(idCol);
-  if (zeroServices && (header < 0 || !['client id','date of service','date billed','cpt code','voided?'].every(c => rows[header].some(x => norm(x) === c)))) throw new Error('Zero-service report columns missing.');
-  if (zeroServices && rows.slice(header + 1).some(r => r.length === rows[header].length && norm(r[id]))) throw new Error('Zero-service total contradicts client records.');
-  const recordId = catalogRecordIdentifier(spec);
-  const dataRows = header < 0 ? [] : rows.slice(header + 1).filter(r => r.length === rows[header].length && recordId.test((r[id] || '').trim()));
-  if (fe && !empty && !['client','audit value','date of change','episode number','guarantor','guarantor plan','plan level start date','plan level end date','coverage effective date','coverage expiration date'].every(c => rows[header].some(x => norm(x) === c))) throw new Error('Financial eligibility audit columns missing.');
-  if (fe && !empty) {
-    const action = rows[header].findIndex(x => norm(x) === 'audit value');
-    if (rows.slice(header + 1).some(r => /^(add|edit|delete|review)$/i.test(norm(r[action])) && (r.length !== rows[header].length || !/\(\d+\)$/.test(norm(r[id]))))) throw new Error('Financial eligibility audit row has an invalid client identifier or width.');
-  }
-  if (spec?.id === 'county-aid-code' && !empty && (!flat.includes('parameters selected') || !['patid-ep','eligibility period','271 posted date'].every(c => rows[header].some(x => norm(x) === c)) || !rows[header].some(x => /^eligibil[i]?ty info$/.test(norm(x))))) throw new Error('Eligibility report columns or parameter header missing.');
-  return { rows, header, dataRows, empty: empty || dataRows.length === 0, empty_marker: zeroServices ? 'Services: 0' : null, source_batch_status: batchStatus || null, records: dataRows.length, charset: data[0] === 0xff && data[1] === 0xfe ? 'utf-16le' : 'utf-8' };
+  if (spec.status && !(spec.status === 'Closed' ? batchStatus === 'closed' : ['open','submitted'].includes(batchStatus))) throw new Error('Source batch status does not match the selected filter.');
+  if (zeroServices && !['client id','date of service','date billed','cpt code','voided?'].every(c => canonical?.includes(c))) throw new Error('Zero-service report columns missing.');
+  if (zeroServices && (dataRows.length || metadata.some(row => row.length === canonical.length && norm(row[canonical.indexOf('client id')])))) throw new Error('Zero-service total contradicts client records.');
+  if (spec.id === 'financial-eligibility-change' && !empty && !['client','audit value','date of change','episode number','guarantor','guarantor plan','plan level start date','plan level end date','coverage effective date','coverage expiration date'].every(c => canonical.includes(c))) throw new Error('Financial eligibility audit columns missing.');
+  if (spec.id === 'county-aid-code' && !empty && (!sections[0]?.rows.some(row => row.some(cell => countyParameters.test(cell.trim()))) ||
+    !['patid-ep','eligibility period','271 posted date'].every(c => canonical.includes(c)) || !canonical.some(x => /^eligibil[i]?ty info$/.test(x)))) throw new Error('Eligibility report columns or parameter header missing.');
+  return { rows, sections, header, dataRows, empty: empty || dataRows.length === 0, empty_marker: zeroServices ? 'Services: 0' : emptyMarker ? 'No Data Found' : null, source_batch_status: batchStatus || null, records: dataRows.length, charset };
 }
 export function dateScope(csv, field, filters) {
   if (csv.header < 0 || !field) return null;

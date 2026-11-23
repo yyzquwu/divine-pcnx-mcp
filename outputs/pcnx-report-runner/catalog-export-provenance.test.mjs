@@ -61,14 +61,21 @@ test('catalog accepts an owned current attachment through the normal queue', {ti
 
 test('catalog retains matching repeated sections and detail text that resembles parameters', {timeout:30000}, async t=>{
   const source=scoped()+scoped().replace('00123','00456')
-    .replace('Fictional Person','Provider: Fictional Other Provider')
-    .replace('10/01/2026","Final','10/01/2025","Date Range: 10/01/2025 - 10/02/2025');
+    .replace(`,"Provider: ${provider}"`,'')
+    .replace('"Patient ID","Patient Name","Date of Service","Status"',
+      `"Provider"\r\n"${provider}"\r\n"Status","Date of Service","Patient ID","Patient Name"`)
+    .replace('"00456","Fictional Person","10/01/2026","Final"',
+      '"Date Range: 10/01/2025 - 10/02/2025","10/01/2025","00456","Provider: Fictional Other Provider"');
   const {r}=await runFixture(t,{download:()=>source}),{q,store}=queue(t,r);
   const job=await q.wait(q.submit(filters).id,{timeoutMs:15000});
   assert.equal(job.state,'complete',JSON.stringify(job.report_failure));
   assert.equal(job.result.records,2);
   assert.equal(job.result.date_scope.before_start,1);
   assert.equal(store.snapshots()[0].records,2);
+  assert.deepEqual(store.query(filters.report,{patid:'00456'}).rows,[{
+    'Patient ID':'00456','Patient Name':'Provider: Fictional Other Provider','Date of Service':'10/01/2025',
+    Status:'Date Range: 10/01/2025 - 10/02/2025'
+  }]);
   assert.equal(outbox(store),1);
   assert.equal(await readFile(path.join(r.dir,job.result.name),'utf8'),source);
 });
@@ -192,7 +199,9 @@ test('blank-program authorization output agrees across capture and saved revalid
   const report='authorization-status',spec=reportById(report);
   const blank={...filters,report,date_basis:'authorization-end',programs:['BLANK']};
   const all={...blank,programs:['ALL']};
-  const output=value=>Buffer.from(scoped(2026,value).replace(reportById(filters.report).form,spec.form));
+  const output=value=>Buffer.from(scoped(2026,value).replace(reportById(filters.report).form,spec.form)
+    .replace('"Patient ID","Patient Name","Date of Service","Status"','"Member ID","Program","Request Status","Begin Date","End Date"')
+    .replace('"00123","Fictional Person","10/01/2026","Final"','"00123","","Approved","10/01/2026","10/02/2026"'));
   for(const value of ['All','Blank','']){
     await inspectCatalogResult(output(value),all,{...spec,all_blank:true});
     await inspectCatalogResult(output(value),blank);
@@ -227,4 +236,24 @@ test('catalog scope recognizes formatted selections while refusing explicit conf
       '2026-10-01T00:00:00Z - 2026-10-02T00:00:00Z','46296 - 46297']
       .map(range=>[`Date Range: ${range}`,`Provider: ${provider} (DIVI)`,'Program(s): All'])
   ]) await assert.rejects(verify(...inputs),{code:'REPORT_MISMATCH'});
+});
+
+test('catalog scope consumes adjacent fields without borrowing values from detail rows',async()=>{
+  const verify=metadata=>inspectCatalogResult(Buffer.from(csv.replace('\r\n','\r\n'+metadata+'\r\n')),filters);
+  await verify('"Start Date","End Date"\r\n"10/01/2026","10/02/2026"');
+  await verify(`"Provider","Program(s)"\r\n"${provider}","All"`);
+  for(const fields of [
+    '"Start Date","End Date"\r\n"10/01/2026"',
+    '"Date Range: 10/01/2026 - 10/02/2026","and 10/05/2026 - 10/08/2026"',
+    '"Date Range: 10/01/2026 - 10/02/2026"\r\n"through 10/08/2026"',
+    `"Provider"\r\n"${provider}","Fictional Other Provider"`,
+    '"Provider"'
+  ]) await assert.rejects(verify(fields),{code:'REPORT_MISMATCH'});
+});
+
+test('an independently titled table needs its own printed scope for the viewer fallback',async()=>{
+  const verify=body=>inspectCatalogResult(Buffer.from(body),filters,undefined,{scopeRequired:true});
+  const continued=csv.slice(csv.indexOf('\r\n')+2).replace('00123','00456');
+  assert.equal((await verify(scoped()+continued)).scopeVerified,true);
+  assert.equal((await verify(scoped()+csv.replace('00123','00456'))).scopeVerified,false);
 });

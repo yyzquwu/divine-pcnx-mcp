@@ -16,7 +16,7 @@
 // {Month} (several are given names). A patient name, identifier or date of birth therefore cannot appear, whatever the layout.
 import { headerMatches } from './report.mjs';
 import { requiredColumns } from './catalog-plans-drafts.mjs';
-import { catalogIdentifierLabels, catalogRecordIdentifier } from './csv.mjs';
+import { catalogTitles, catalogWorkbookIdentifiers, scanCatalogSections } from './csv.mjs';
 import { workbookFormulaScope, workbookFormulaValue } from './ooxml.mjs';
 import { isBlankProgramRequest } from './program-scope.mjs';
 
@@ -83,7 +83,7 @@ const dateParameter = new RegExp(String.raw`\b(${dateLabel})\s*:`, 'gi');
 const dateValue = /^(?:(\d{1,2})\/(\d{1,2})\/(\d{4})(?![\d/])|(\d{4}-\d{2}-\d{2})(?![\d-]))/;
 const namedDate = new RegExp(String.raw`^(${MONTH_RX})\.?\s+(\d{1,2}),?\s+(\d{4})(?!\d)`, 'i');
 const printedClock = /^(?:T|\s+)(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*(am|pm))?(?![\d:a-z]|\.\d|[+-]\d\d:)/i;
-const isRange = label => /range|admission/i.test(label);
+const isRange = label => /range|admission|^from$/i.test(label);
 const isEnd = label => /\bend\s+date$/i.test(label);
 const toDate = /^(?:[-–—]|to\b|through\b|thru\b)\s*/i;
 
@@ -106,12 +106,16 @@ function rangeDates(value) {
   return [first, first && printedDate(first.rest.replace(toDate, ''))];
 }
 
-function dateParameterMatches(label, value, spec, v) {
+function dateParameterMatches(label, value, spec, v, complete = true) {
   const [first, last] = rangeDates(value);
   const end = isEnd(label), dayEnd = time => time === 0 || time === 86399;
   if (!first || first.date !== (end ? v.end_date : v.start_date) ||
       (end ? spec.end === null || !dayEnd(first.seconds) : first.seconds !== 0)) return false;
-  return !isRange(label) || spec.end === null || last?.date === v.end_date && dayEnd(last.seconds);
+  const range = isRange(label) && spec.end !== null;
+  if (range && (last?.date !== v.end_date || !dayEnd(last.seconds))) return false;
+  const rest = (range ? last : first).rest;
+  return !rest || (!complete && ![...rest.matchAll(DATE_LIKE)].length) ||
+    Object.values(spec.date_bases ?? {}).some(basis => equal(rest, basis) && equal(rest, spec.date_bases[v.date_basis]));
 }
 
 // Only a date attached to a parameter label can contradict the requested window.
@@ -121,7 +125,7 @@ export function catalogDateParameters(text, spec, v) {
   for (const [i, label] of parameters.entries()) {
     const value = text.slice(label.index + label[0].length, parameters[i + 1]?.index).trim();
     if (!value && isRange(label[1]) && parameters[i + 1]) continue;
-    if (!dateParameterMatches(label[1], value, spec, v)) return false;
+    if (!dateParameterMatches(label[1], value, spec, v, false)) return false;
   }
   return !Object.entries(spec.basis_header ?? {}).some(([basis, rx]) => basis !== v.date_basis && new RegExp(rx, 'i').test(text));
 }
@@ -132,75 +136,97 @@ const lines = s => s.split(/\r\n|\r|\n/);
 const equal = (a, b) => typeof b === 'string' && a.localeCompare(b, 'en', { sensitivity: 'accent' }) === 0;
 const columnLabels = spec => new Set([...(requiredColumns[spec.id] || []), ...(typeof spec.date_field === 'string' ?
   [spec.date_field] : Object.values(spec.date_field || {}))].map(key));
-const reportTitles = spec => spec.csv_titles ?? [spec.id === 'census' ? 'Census Report' : spec.form];
 const providerLabels = ['Provider', 'Providers', 'Provider(s)', 'Select Provider', 'Select Provider(s)'];
 const programLabels = ['Program', 'Programs', 'Program(s)', 'Select Program(s)', 'Select Program'];
 const programNames = new Set(programLabels.map(key));
 const allPrograms = /^all(?: programs)?$/i;
 const providerName = name => name.replace(/\s+\(DIVI\)$/i, '').replace(/\.$/, '');
-const workbookIdentifiers = spec => [...catalogIdentifierLabels(spec), ...(!spec.id_column && !spec.history ? ['PATID #'] : [])];
 const choicesFor = spec => [
   ...(spec.choices ?? []).filter(([name]) => name !== 'Submitted/Closed?'),
   ...(spec.reporting_criteria ? [['Report Criteria', spec.reporting_criteria]] : [])
 ];
 const basisLabel = spec => spec.basis_label ?? 'Date Selector';
+const basisLabels = spec => spec.id === 'diagnosis-history' ? [basisLabel(spec), 'Date'] : [basisLabel(spec)];
 const literal = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
 const envelopeLabel = String.raw`(?:parameters?\s+selected|date)\s*:`;
 const envelope = new RegExp('^' + envelopeLabel, 'i');
-const dateName = new RegExp(String.raw`^(?:${dateLabel})$`, 'i');
+const dateLabels = spec => dateLabel + (spec.id === 'county-aid-code' ? '|from' : '');
 const unpunctuatedBasis = spec => spec.basis_header ? String.raw`(${literal(basisLabel(spec))})\s+(?=[^:\s])` : '';
 
 function parameterLabels(spec) {
   return [...providerLabels, ...(spec.program ? programLabels : []), ...(spec.status ? ['Batch Status'] : []),
-    ...(spec.date_bases ? [basisLabel(spec)] : []), ...choicesFor(spec).map(([name]) => name),
+    ...(spec.date_bases ? basisLabels(spec) : []), ...choicesFor(spec).map(([name]) => name),
     ...Object.values(spec.default_controls ?? {})];
 }
 
 // The worker scans all cells and retains rows that can affect this parser, preserving column positions.
 export function catalogWorkbookMarkers(spec) {
-  const labels = parameterLabels(spec).map(literal).join('|');
-  const headings = [...reportTitles(spec), ...workbookIdentifiers(spec), ...columnLabels(spec)].map(literal).join('|');
+  const labels = [...parameterLabels(spec).map(literal), dateLabels(spec)].join('|');
+  const headings = [...catalogTitles(spec).map(title => literal(title.replace(/ report$/i, '')) + String.raw`(?:\s+report)?`),
+    ...[...catalogWorkbookIdentifiers, ...columnLabels(spec)].map(literal)].join('|');
   const basis = unpunctuatedBasis(spec);
-  return new RegExp(String.raw`(?:^|[\r\n])\s*(?:(?:${labels}|${dateLabel})(?=\s*(?::|$))|(?:${headings})\s*$|${envelopeLabel}${basis ? '|' + basis : ''})`, 'im');
+  return {
+    marker: new RegExp(String.raw`^\s*(?:(?:${labels})(?=\s*(?::|$))|(?:${headings})\s*$|${envelopeLabel}${basis ? '|' + basis : ''})`, 'im'),
+    continuation: new RegExp(String.raw`^\s*(?:${labels})[\t ]*:?\s*$`, 'im')
+  };
 }
 
-function printedFields(row, bare, inline, plainBasis) {
-  const cells = row.flatMap((cell, column) => lines(cell).map(line => ({ text: normalize(line), column })));
-  const fields = cells.map(({ text: original }) => {
-    const cell = plainBasis ? original.replace(plainBasis, '$1: ') : original;
-    if (bare.test(cell)) return [{ label: key(cell), value: null }];
-    const found = [...cell.matchAll(inline)];
-    if (!found.length || found[0].index && !envelope.test(cell.slice(0, found[0].index))) return [];
-    return found.map((m, i) => ({ label: key(m[1]), value: cell.slice(m.index + m[0].length, found[i + 1]?.index)
-      .trim().replace(/[,;]\s*$/, '') }));
-  });
-  return fields.flatMap((list, i) => list.flatMap(({ label, value }, j) => {
-    if (value === null && i + 1 === cells.length) return [];
-    if (j + 1 < list.length) return [{ label, value }];
-    if (dateName.test(label) && isRange(label)) {
-      let range = value ?? '', parts = 1;
-      for (let k = i + 1; k < cells.length && !fields[k].length && parts < 4 && !rangeDates(range)[1]; k++) {
-        if (!cells[k].text) continue;
-        range = (range + ' ' + cells[k].text).trim();
-        parts++;
-      }
-      return [{ label, value: range }];
-    }
-    const next = !fields[i + 1]?.length && cells[i + 1]?.text;
-    if (programNames.has(label)) {
-      const start = value ? i : i + 1, programs = [value || next || ''];
-      for (let k = start + 1; k < cells.length && cells[k].column === cells[start]?.column && !fields[k].length; k++) {
-        const text = cells[k].text;
-        if (/^[\w\s()/-]+:/.test(text)) break;
-        if (text) programs.push(text);
-      }
-      return [{ label, value: programs.join('\n') }];
-    }
-    return [{ label, value: value || next || '' }];
+const otherField = /^[\p{L}][\w ()/#-]*:\s*/u;
+const dateContinuation = text => printedDate(text) || /^(?:and\b|[-–—]|to\b|through\b|thru\b)/i.test(text);
+const trimValue = value => value.trim().replace(/[,;]\s*$/, '');
+
+function* printedFields(rows, bare, inline, plainBasis, dateName, workbook) {
+  const read = (row = []) => row.flatMap((cell, column) => lines(cell).map(line => {
+    const text = normalize(plainBasis ? line.replace(plainBasis, '$1: ') : line);
+    if (bare.test(text)) return { column, text, fields: [{ label: key(text), value: '' }] };
+    const found = [...text.matchAll(inline)];
+    const fields = found.length && (!found[0].index || envelope.test(text.slice(0, found[0].index)))
+      ? found.map((m, i) => ({ label: key(m[1]), value: trimValue(text.slice(m.index + m[0].length, found[i + 1]?.index)) })) : [];
+    return { column, text, fields };
   }));
+  const values = list => list.filter(cell => cell.text);
+  const boundary = cell => cell.fields.length || otherField.test(cell.text);
+  let row = read(rows[0]);
+  for (let at = 0; at < rows.length; at++) {
+    const next = read(rows[at + 1]);
+    for (const [i, { fields, column }] of row.entries()) {
+      for (const [j, field] of fields.entries()) {
+        let { label, value } = field;
+        if (j + 1 < fields.length) { yield field; continue; }
+        const date = dateName.test(label), range = date && isRange(label);
+        const separator = programNames.has(label) ? '\n' : ' ';
+        let valueColumn = value ? column : null;
+        for (const cell of values(row.slice(i + 1))) {
+          if (boundary(cell)) break;
+          if (value && cell.column !== valueColumn && !(date && (range && !rangeDates(value)[1] || dateContinuation(cell.text)))) break;
+          value = value ? value + separator + cell.text : cell.text;
+          valueColumn ??= cell.column;
+        }
+        if (!value || date && (!workbook || range && !rangeDates(value)[1])) {
+          const following = values(next);
+          const nextLabel = row.slice(i + 1).find(cell => cell.column > column && boundary(cell));
+          const anchored = row.some(cell => cell.column < column && boundary(cell)) ||
+            nextLabel || following.some(cell => cell.column === column);
+          const candidates = [];
+          for (const cell of following) {
+            if (cell.column < column && anchored) continue;
+            if (cell.column >= (nextLabel?.column ?? Infinity) || boundary(cell)) break;
+            candidates.push(cell.text);
+          }
+          if (candidates.length && (!value || dateContinuation(candidates[0]))) {
+            const more = candidates.join(separator);
+            value = value ? value + ' ' + more : more;
+          }
+        }
+        yield { label, value: trimValue(value) };
+      }
+    }
+    row = next;
+  }
 }
 
-export function inspectCatalogParameters(sheets, spec, v, { provider, programs, defaults }) {
+export function inspectCatalogParameters(source, spec, v, { provider, programs, defaults }) {
+  const workbook = v.format === 'xlsx';
   const rules = new Map(), required = new Set();
   const add = (names, expect) => {
     const labels = names.map(key);
@@ -209,83 +235,76 @@ export function inspectCatalogParameters(sheets, spec, v, { provider, programs, 
   };
   add(providerLabels, value => equal(providerName(value), providerName(provider)));
   const blank = isBlankProgramRequest(v.report, v.programs) || spec.all_blank && v.programs?.[0] === 'ALL';
+  const expectedPrograms = v.programs?.[0] === 'ALL' ? programs : v.programs;
   if (spec.program) add(programLabels, value => {
     if (blank) return !value || equal(value, 'Blank') || allPrograms.test(value);
     if (v.programs?.[0] === 'ALL' && allPrograms.test(value)) return true;
     const names = value.split(/[,;\n]/).map(normalize);
-    return names.length === programs?.length && programs.every(name => names.some(s => equal(s, name)));
+    return names.length === expectedPrograms?.length && expectedPrograms.every(name => names.some(s => equal(s, name)));
   });
   const choices = choicesFor(spec);
   if (spec.status) add(['Batch Status'], value => equal(value, spec.status) || spec.status === 'Submitted' && equal(value, 'Open'));
   if (spec.date_bases) {
     const basis = spec.basis_header?.[v.date_basis], label = basisLabel(spec);
-    const expected = basis && new RegExp(basis, 'i');
-    add([label], value => expected ? expected.test(`${label}: ${value}`) : equal(value, spec.date_bases[v.date_basis]));
+    const expected = basis && new RegExp(`^(?:${basis})$`, 'i');
+    const printed = ({ 'diagnosis-date': 'Diagnosis Date', 'diagnosis-entry': 'Submission Date' })[v.date_basis];
+    add(basisLabels(spec), value => expected ? expected.test(`${label}: ${value}`) : equal(value, spec.date_bases[v.date_basis]) || equal(value, printed));
   }
   let defaultsKnown = true;
   for (const [name, label] of Object.entries(spec.default_controls ?? {})) {
     if (defaults?.[name]?.state === 'read') choices.push([label, defaults[name].label]);
-    else defaultsKnown = false;
+    else {
+      defaultsKnown = false;
+      add([label], () => true);
+    }
   }
   for (const [label, value] of choices) add([label], seen => equal(seen, value));
 
-  const labels = parameterLabels(spec).map(literal).join('|');
-  const bare = new RegExp(String.raw`^(?:${dateLabel}|${labels})$`, 'i');
-  const inline = new RegExp(String.raw`(?<![\w/])(${dateLabel}|${labels})\s*:`, 'gi');
+  const dates = dateLabels(spec);
+  const labels = [...parameterLabels(spec).map(literal), dates].join('|');
+  const bare = new RegExp(String.raw`^(?:${labels})$`, 'i');
+  const inline = new RegExp(String.raw`(?<![\w/])(${labels})\s*:`, 'gi');
+  const dateName = new RegExp(String.raw`^(?:${dates})$`, 'i');
   const basis = unpunctuatedBasis(spec), plainBasis = basis && new RegExp('^' + basis, 'i');
-  const titles = new Set(reportTitles(spec).map(key));
-  const ids = new Set((v.format === 'xlsx' ? workbookIdentifiers(spec) : catalogIdentifierLabels(spec)).map(key));
-  const columns = columnLabels(spec), recordId = catalogRecordIdentifier(spec);
-  const historyCsv = spec.history && v.format === 'csv';
-  let complete = false, historyDates = false;
-  for (const rows of sheets) {
-    let id = -1, title = false, start = false, end = false, rangeHeading = false, summary = [];
-    const seen = new Set();
-    const finish = () => {
-      const datesKnown = start && (end || spec.end === null);
-      if (historyCsv && headerMatches(summary.join(' '), v)) historyDates = true;
-      if (title && datesKnown && defaultsKnown && [...required].every(name => seen.has(name))) complete = true;
-      const valid = !rangeHeading || datesKnown;
-      title = start = end = rangeHeading = false;
-      summary = [];
-      seen.clear();
-      return valid;
-    };
-    for (const row of rows) {
-      // Detail rows can contain out-of-window dates and any literal text in notes or program columns.
-      if (id >= 0 && recordId.test((row[id] ?? '').trim())) continue;
-      if (v.format === 'xlsx' && row.includes(workbookFormulaScope)) return { matches: false };
-      const names = row.map(key), identifier = names.findIndex(name => ids.has(name));
-      if ((identifier >= 0 && names.filter(Boolean).length >= 2) || names.filter(name => columns.has(name)).length >= 2) {
-        if (!finish()) return { matches: false };
-        id = identifier;
-        continue;
-      }
-      if (row.some(cell => lines(cell).some(line => titles.has(key(line))))) {
-        if (title && !finish()) return { matches: false };
-        title = true;
-      }
-      if (historyCsv) summary.push(row.join(' '));
-      for (const { label, value } of printedFields(row, bare, inline, plainBasis)) {
-        if (v.format === 'xlsx' && value.includes(workbookFormulaValue)) return { matches: false };
+  const historyCsv = spec.history && !workbook;
+  let metadataProof = false, tables = 0, uncoveredTable = false, historyDates = false, workbookSchema;
+  const sheets = workbook ? source.map(rows => scanCatalogSections(rows, spec, true)) : [{ sections: source.sections }];
+  for (const { sections, canonical } of sheets) {
+    if (canonical) {
+      if (workbookSchema && (workbookSchema.size !== canonical.length || canonical.some(name => !workbookSchema.has(name)))) return { matches: false };
+      workbookSchema ??= new Set(canonical);
+    }
+    let tableScope = false;
+    for (const { title, rows, table } of sections) {
+      const seen = new Set();
+      let start = false, end = false, rangeHeading = false;
+      if (workbook && (table?.includes(workbookFormulaScope) || rows.some(row => row.includes(workbookFormulaScope)))) return { matches: false };
+      if (table?.some(cell => lines(cell).some(line => [...line.matchAll(inline)].length))) return { matches: false };
+      for (const { label, value } of printedFields(rows, bare, inline, plainBasis, dateName, workbook)) {
+        if (workbook && value.includes(workbookFormulaValue)) return { matches: false };
         if (dateName.test(label)) {
-          if (!value && isRange(label)) {
-            rangeHeading = true;
-            continue;
-          }
+          if (!value && isRange(label)) { rangeHeading = true; continue; }
           if (!dateParameterMatches(label, value, spec, v)) return { matches: false };
           if (!isEnd(label)) start = true;
           if (isEnd(label) || isRange(label)) end = true;
-        } else if (rules.has(label)) {
-          const { name, expect } = rules.get(label);
-          if (!expect(value)) return { matches: false };
-          seen.add(name);
+          continue;
         }
+        const rule = rules.get(label);
+        if (!rule || !rule.expect(value)) return { matches: false };
+        seen.add(rule.name);
       }
+      const datesKnown = start && (end || spec.end === null);
+      if (rangeHeading && !datesKnown) return { matches: false };
+      const verified = title && datesKnown && defaultsKnown && [...required].every(name => seen.has(name));
+      if (table) {
+        if (!tables && historyCsv) historyDates = headerMatches(rows.flat().join(' '), v);
+        if (title) tableScope = verified;
+        uncoveredTable ||= !tableScope;
+        tables++;
+      } else metadataProof ||= verified;
     }
-    if (!finish()) return { matches: false };
   }
-  return { matches: !historyCsv || historyDates, complete };
+  return { matches: !historyCsv || historyDates, complete: tables ? !uncoveredTable : metadataProof };
 }
 // The verdict on the combined header text and which part failed (booleans; null = not applicable to this report).
 export function headerChecks(text, v, spec) {

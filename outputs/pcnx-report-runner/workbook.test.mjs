@@ -5,7 +5,8 @@ import path from 'node:path';
 import test from 'node:test';
 import { Worker } from 'node:worker_threads';
 import { inspectCatalogResult, inspectExport, inspectExportAsync, readExport } from './report.mjs';
-import { brokenStylesParts, catalogFormulaWorkbook, invalidFillParts, missingCellStyleParts, referencedStyleParts, sheetPath, solidFillParts, styledWorkbookParts, stylesPath, workbookParts, zipWorkbook } from './workbook-fixture.mjs';
+import { workbookFormulaValue } from './ooxml.mjs';
+import { brokenStylesParts, catalogFormulaWorkbook, emptyFillParts, invalidFillParts, missingCellStyleParts, misspelledFillAttributeParts, referencedStyleParts, sheetPath, solidFillParts, styledWorkbookParts, stylesPath, workbookParts, zipWorkbook } from './workbook-fixture.mjs';
 
 const invalid = { code: 'INVALID_DOWNLOAD', status: 502 };
 const eocd = bytes => bytes.length - 22;
@@ -163,15 +164,24 @@ test('catalog checks actual worksheet and stylesheet references against the work
 });
 
 test('catalog rejects an invalid referenced fill while accepting solid, default, and gradient fills', async () => {
-  const gradient = solidFillParts[stylesPath].replace(/<patternFill patternType="solid">.*?<\/patternFill>/,
+  const solid = solidFillParts[stylesPath];
+  const gradient = solid.replace(/<patternFill patternType="solid">.*?<\/patternFill>/,
     '<gradientFill type="path"><stop position="0"><color theme="1"/></stop><stop position="1"><color rgb="0000FF00"/></stop></gradientFill>');
   for (const parts of [solidFillParts, { ...solidFillParts, [stylesPath]: gradient },
-    { ...solidFillParts, [stylesPath]: solidFillParts[stylesPath].replace(' patternType="solid"', '') }]) {
+    { ...solidFillParts, [stylesPath]: solid.replace(' patternType="solid"', '') },
+    { ...solidFillParts, [stylesPath]: solid.replace(/<patternFill patternType="solid">.*?<\/patternFill>/, '<patternFill/>') },
+    { ...solidFillParts, [stylesPath]: solid.replace('<fgColor rgb="00FFC000"/>', '<fgColor rgb="00FFC000"/><bgColor indexed="64"/>') }]) {
     const bytes = zipWorkbook(parts, { compressed: true });
     assert.equal((await inspectExportAsync(bytes)).bytes, bytes.length);
   }
-  for (const parts of [invalidFillParts,
+  for (const parts of [invalidFillParts, emptyFillParts, misspelledFillAttributeParts,
+    { ...solidFillParts, [stylesPath]: solid.replace('<fgColor rgb="00FFC000"/>', '<bgColor indexed="64"/><fgColor rgb="00FFC000"/>') },
+    { ...solidFillParts, [stylesPath]: solid.replace('<fgColor rgb="00FFC000"/>', '<fgColor rgb="00FFC000"><patternFill/></fgColor>') },
+    { ...solidFillParts, [stylesPath]: solid.replace('<fgColor rgb="00FFC000"/>', '<fgColor rbg="00FFC000"/>') },
+    { ...solidFillParts, [stylesPath]: solid.replace('patternType="solid"', 'xmlns:m="urn:example" m:patternType="solid"') },
+    { ...solidFillParts, [stylesPath]: solid.replace('<fgColor rgb="00FFC000"/>', 'prefix text<fgColor rgb="00FFC000"/>') },
     { ...solidFillParts, [stylesPath]: gradient.replace('type="path"', 'type="paths"') },
+    { ...solidFillParts, [stylesPath]: gradient.replace('type="path"', 'type="path" degrees="90"') },
     { ...solidFillParts, [stylesPath]: gradient.replace('position="1"', 'position="2"') },
     { ...solidFillParts, [stylesPath]: gradient.replace('position="1"', 'position="0.0"') },
     { ...solidFillParts, [stylesPath]: gradient.replace('<color theme="1"/>', '') },
@@ -262,6 +272,23 @@ test('scope markers retain sparse cells and native dates across sheets and beyon
   }
   const wideRow = { ...base, [sheetPath]: `<worksheet xmlns="${main}"><sheetData><row r="41"><c r="A41" t="s"><v>0</v></c><c r="XFD41"><v>17</v></c></row></sheetData></worksheet>` };
   assert.deepEqual(await workerRows(zipWorkbook(wideRow), markers), { valid: false, resourceLimited: true });
+
+  const scan = { marker: markers, continuation: /^Start Date:\s*$/i };
+  const label = '<c t="s"><v>0</v></c>';
+  const beside = '<c r="C20043" s="1"><v>45658</v></c>';
+  const contextual = { ...base, [sheetPath]: `<worksheet xmlns="${main}"><sheetData>${detail}
+    <row r="20040">${label}</row>
+    <row r="20042">${label}</row><row>${beside}</row>
+    <row>${label}</row><row><c><f>DATE(2026,1,1)</f><v>46023</v></c></row>
+    <row>${label}</row><row/><row>${label}</row><row><c t="d"><v>2026-11-10</v></c></row>
+    <row><c t="d"><v>2025-01-01</v></c></row>
+    </sheetData></worksheet>` };
+  assert.deepEqual(await workerRows(zipWorkbook(contextual, { compressed: true }), scan), {
+    valid: true, rows: [[['Start Date:']], [['Start Date:'], [], ['Start Date:'], ['', '', '1/1/2025'],
+      ['Start Date:'], [workbookFormulaValue], ['Start Date:'], [], ['Start Date:'], ['11/10/2026']]],
+  });
+  const wideContext = { ...contextual, [sheetPath]: contextual[sheetPath].replace(beside, '<c r="XFD20043"><v>17</v></c>') };
+  assert.deepEqual(await workerRows(zipWorkbook(wideContext, { compressed: true }), scan), { valid: false, resourceLimited: true });
 });
 
 test('readable workbook package exceeding the independent metadata bound yields 503', async () => {
@@ -272,10 +299,11 @@ test('readable workbook package exceeding the independent metadata bound yields 
   await assert.rejects(inspectExportAsync(bytes), unavailable);
 });
 
-test('catalog scope refuses recognized formula labels and values regardless of cache', async () => {
+test('catalog scope checks vertical native dates and report titles and refuses formula values regardless of cache', async () => {
   const filters = { report: 'documents-in-draft', start_date: '2026-01-01', end_date: '2026-11-10', programs: ['ALL'], format: 'xlsx' };
   await inspectCatalogResult(catalogFormulaWorkbook(), filters);
-  for (const mode of ['cached', 'matching', 'expression', 'adjacent']) {
+  await inspectCatalogResult(catalogFormulaWorkbook('matchingDateBelow'), filters);
+  for (const mode of ['cached', 'matching', 'expression', 'adjacent', 'formulaBelow', 'dateBelow', 'foreignTitle']) {
     await assert.rejects(inspectCatalogResult(catalogFormulaWorkbook(mode), filters), { code: 'REPORT_MISMATCH' }, mode);
   }
 });

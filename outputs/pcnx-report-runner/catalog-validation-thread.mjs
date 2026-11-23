@@ -2,7 +2,7 @@ import { parentPort, workerData } from 'node:worker_threads';
 import { createHash } from 'node:crypto';
 import { inspectExport, ReportError } from './report.mjs';
 import { inspectWorkbook } from './ooxml.mjs';
-import { dateScope } from './csv.mjs';
+import { assertCatalogCsv, CatalogSectionMismatch, CsvSchemaError, dateScope } from './csv.mjs';
 import { inspectCatalogParameters, catalogWorkbookMarkers } from './report-header.mjs';
 import { workbookUnavailable } from './catalog-validation.mjs';
 
@@ -28,7 +28,8 @@ try {
   if (catalog) {
     result.sha256 = createHash('sha256').update(data).digest('hex');
     const {filters,scope,scopeRequired,dateField} = catalog;
-    const proof = inspectCatalogParameters(csv ? [csv.rows] : rows,spec,filters,scope);
+    if (csv) assertCatalogCsv(csv, spec);
+    const proof = inspectCatalogParameters(csv ?? rows,spec,filters,scope);
     if (!proof.matches) {
       const error = new ReportError('REPORT_MISMATCH','The source report parameters did not match the requested scope.',502);
       error.review_reason = 'catalog_result_mismatch';
@@ -41,12 +42,17 @@ try {
   }
   if (csv) {
     // Report capture, restart recovery and download use only this metadata.
-    const {rows,dataRows,...summary} = csv;
+    const {rows,dataRows,sections,...summary} = csv;
     result.csv = summary;
   }
   parentPort.postMessage({result,...(returnData ? {data} : {})},returnData ? [data.buffer] : []);
 } catch (error) {
-  if (!(error instanceof ReportError)) throw error;
-  const {code,message,status,review_reason} = error;
+  let saved = error;
+  if (error instanceof CatalogSectionMismatch || error instanceof CsvSchemaError) {
+    const code = error instanceof CsvSchemaError ? 'IMPORT_INVALID' : 'REPORT_MISMATCH';
+    saved = Object.assign(new ReportError(code, error.message, 502), {review_reason:'catalog_result_mismatch'});
+  }
+  if (!(saved instanceof ReportError)) throw error;
+  const {code,message,status,review_reason} = saved;
   parentPort.postMessage({error:{code,message,status,review_reason}});
 }

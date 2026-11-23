@@ -43,6 +43,10 @@ export const solidFillParts = {
     .replace('numFmtId="2" fontId="0" fillId="0"', 'numFmtId="2" fontId="0" fillId="2"'),
 };
 export const invalidFillParts = { ...solidFillParts, [stylesPath]: solidFillParts[stylesPath].replace('patternType="solid"', 'patternType="solix"') };
+export const emptyFillParts = { ...solidFillParts, [stylesPath]: solidFillParts[stylesPath]
+  .replace(/<fill><patternFill patternType="solid">.*?<\/patternFill><\/fill>/, '<fill/>') };
+export const misspelledFillAttributeParts = { ...solidFillParts, [stylesPath]: solidFillParts[stylesPath]
+  .replace('patternType="solid"', 'patternTyp="solid"') };
 
 export function catalogFormulaWorkbook(mode = 'detail') {
   const str = (cell, text) => `<c r="${cell}" t="inlineStr"><is><t>${text}</t></is></c>`;
@@ -53,13 +57,18 @@ export function catalogFormulaWorkbook(mode = 'detail') {
     row(3, str('A3', 'Patient Name (ID)'), str('B3', 'Episode'), str('C3', 'Form'), str('D3', 'Program'), str('E3', 'Form Status'));
   const detail = row(4, str('A4', 'Fictional Example (99000001)'), formula('B4', '1+1', '2'),
     formula('C4', '"Provider: Fictional Other Provider"', 'Provider: Fictional Other Provider', true));
+  const dateBelow = value => row(41, str('A41', 'Enter Start Date')) + row(42, value);
   const parameters = {
-    cached: formula('A41', '"x"', 'Enter Start Date: 01/01/2025', true),
-    matching: formula('A41', '"x"', 'Enter Start Date: 01/01/2026', true),
-    expression: formula('A41', '"Provider: "&amp;A4', '', true),
-    adjacent: str('A41', 'Enter Start Date:') + formula('B41', 'DATE(2026,1,1)', '46023')
+    cached: row(41, formula('A41', '"x"', 'Enter Start Date: 01/01/2025', true)),
+    matching: row(41, formula('A41', '"x"', 'Enter Start Date: 01/01/2026', true)),
+    expression: row(41, formula('A41', '"Provider: "&amp;A4', '', true)),
+    adjacent: row(41, str('A41', 'Enter Start Date:'), formula('B41', 'DATE(2026,1,1)', '46023')),
+    formulaBelow: dateBelow(formula('A42', 'DATE(2026,1,1)', '46023')),
+    dateBelow: dateBelow('<c r="A42" t="d"><v>2025-01-01</v></c>'),
+    matchingDateBelow: dateBelow('<c r="A42" t="d"><v>2026-01-01</v></c>'),
+    foreignTitle: row(41, str('A41', 'Discharge Reason Report')),
   };
-  const late = row(41, parameters[mode] ?? formula('A41', '1+1', '2'));
+  const late = parameters[mode] ?? row(41, formula('A41', '1+1', '2'));
   return zipWorkbook({ ...workbookParts,
     [sheetPath]: `<worksheet xmlns="${main}"><sheetData>${heading}${detail}${late}</sheetData></worksheet>` }, { compressed: true });
 }

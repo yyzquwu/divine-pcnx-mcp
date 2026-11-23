@@ -126,7 +126,10 @@ async function server() {
   const bodies = { 'problem-list-reminder': planCsv, 'documents-in-draft': draftCsv };
   const runner = { status: async () => ({ state: 'ready' }), open: async () => ({ state: 'ready' }), close: async () => {}, shutdownSurface: async () => ({ safe: true, reason: 'home' }),
     run: async (f, id) => {
-      const csv = bodies[f.report], name = `${id}.csv`, records = inspectCsv(Buffer.from(csv), reportById(f.report)).records;
+      const source = bodies[f.report];
+      const csv = f.date_basis === 'next-update' ? source.replace('Report Type: Review','Report Type: Update')
+        .replace('11/12/2026 - 12/31/2026','11/12/2026 - 03/31/2027') : source;
+      const name = `${id}.csv`, records = inspectCsv(Buffer.from(csv), reportById(f.report)).records;
       const result = { name, format: 'csv', records, bytes: Buffer.byteLength(csv), empty: false, programs: f.programs, warnings: [] };
       await writeFile(path.join(downloads, name), csv);
       await writeFile(path.join(downloads, `${name}.json`), JSON.stringify({ ...f, ...result, provider, generated_at: new Date().toISOString() }));

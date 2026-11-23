@@ -1,15 +1,16 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
-import { inspectCsv, CsvLimit } from './csv.mjs';
+import { assertCatalogCsv, catalogIdentifierLabels, CatalogSectionMismatch, inspectCsv, CsvLimit } from './csv.mjs';
 import { reportById } from './catalog.mjs';
-import { rowColumns, requiredColumns, endDateReports } from './catalog-plans-drafts.mjs';
-import { ReportError, provider, headerMatches, readCatalogBytes } from './report.mjs';
+import { rowColumns, endDateReports } from './catalog-plans-drafts.mjs';
+import { ReportError, provider, readCatalogBytes } from './report.mjs';
+import { inspectCatalogParameters } from './report-header.mjs';
 import { csvUnavailable, maxCsvBytes } from './catalog-validation.mjs';
 import { histId, histPid, entries, quality } from './history.mjs';
 import {chartRequestId} from './document-preflight.mjs';
 import {derivedValue, fallbackSql} from './derived-columns.mjs';
-import {jobAttempt,catalogEvidenceCode,catalogEvidenceMessage,readCatalogMetadata} from './catalog-evidence.mjs';
+import {jobAttempt,catalogEvidenceCode,catalogEvidenceMessage,catalogResultScope,readCatalogMetadata} from './catalog-evidence.mjs';
 
 export const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
 export const key = f => JSON.stringify(Object.fromEntries(Object.keys(f).sort().map(k=>[k,k==='programs'?[...f[k]].sort():f[k]])));
@@ -213,22 +214,25 @@ export class Store {
     if(meta.catalog_capture&&meta.catalog_capture.sha256!==sha256)err('IMPORT_INVALID','Saved catalog evidence changed after publication.',502);
     const spec = reportById(j.filters.report);
     let csv;
-    try{csv=inspectCsv(bytes,spec);}catch(e){if(e instanceof CsvLimit)throw csvUnavailable();throw e;}
+    try {
+      csv = inspectCsv(bytes, spec);
+      assertCatalogCsv(csv, spec);
+    } catch (e) {
+      if (e instanceof CsvLimit) throw csvUnavailable();
+      if (e instanceof CatalogSectionMismatch) err('REPORT_MISMATCH', e.message, 502);
+      err('IMPORT_INVALID', 'The saved CSV could not be imported safely. Previous data retained.', 502);
+    }
     const h = csv.header < 0 ? [] : csv.rows[csv.header].map(norm);
-    if (h.length !== new Set(h).size || h.some(x => !x)) err('IMPORT_INVALID', 'Duplicate or blank report columns.', 502);
     if (meta.report !== j.filters.report || meta.provider !== provider || meta.start_date !== j.filters.start_date || meta.end_date !== j.filters.end_date || meta.records !== csv.records || j.result.records !== csv.records || !Number.isFinite(Date.parse(meta.generated_at)) || Date.parse(meta.generated_at) > Date.now()+60000) err('IMPORT_INVALID', 'Export metadata does not match the downloaded report.', 502);
+    const { programs = j.filters.programs, defaults } = catalogResultScope(j.result);
+    if (!inspectCatalogParameters(csv, spec, {...j.filters, format:'csv'}, {provider, programs, defaults}).matches) {
+      err('REPORT_MISMATCH', 'The saved report parameters did not match the requested scope.', 502);
+    }
     const fe = j.filters.report === 'financial-eligibility-change';
-    const id = h.findIndex(x => spec.history ? x === histId(spec.id) : spec.id_column ? x.toLowerCase() === spec.id_column.toLowerCase() : fe ? x === 'Client' : /^(patid|patient id|member id|client id|patid-ep)$/i.test(x));
-    if (spec.history && (!headerMatches(csv.rows.slice(0,csv.header).flat().join(' '),j.filters) || meta.date_basis !== (spec.date_bases?.[j.filters.date_basis]||spec.date_basis) || JSON.stringify(meta.programs?.slice().sort())!==JSON.stringify(j.filters.programs.slice().sort()))) err('IMPORT_INVALID','History source dates, basis or site scope changed.',502);
-    const required = j.filters.report === 'census' ? ['Patient ID','Program','Patient Status','Site Admission Date','Date of Discharge'] : j.filters.report === 'authorization-status' ? ['Member ID','Program','Request Status','Begin Date','End Date'] : requiredColumns[j.filters.report] ?? [];
-    if (csv.records && required.some(x => !h.includes(x))) err('IMPORT_INVALID', 'Required report columns changed. Previous data retained.', 502);
-    const eligible = j.filters.report === 'county-aid-code';
-    const idPattern = fe || spec.id_in_parens ? /\(\d+\)$/ : eligible ? /^\d+-\d+$/ : /^\d+$/;
+    const ids = new Set(catalogIdentifierLabels(spec).map(x => x.toLowerCase()));
+    const id = h.findIndex(x => spec.history ? x === histId(spec.id) : ids.has(x.toLowerCase()));
+    if (spec.history && (meta.date_basis !== (spec.date_bases?.[j.filters.date_basis]||spec.date_basis) || JSON.stringify(meta.programs?.slice().sort())!==JSON.stringify(j.filters.programs.slice().sort()))) err('IMPORT_INVALID','History source dates, basis or site scope changed.',502);
     const pid = r => spec.history ? histPid(spec.id,r[id]) : fe || spec.id_in_parens ? norm(r[id]).match(/\((\d+)\)$/)[1] : norm(r[id]).split('-')[0];
-    // A numeric identifier on a malformed-width record must never disappear silently.
-    if (!spec.history && csv.header >= 0 && csv.rows.slice(csv.header + 1).some(r => idPattern.test(norm(r[id])) && r.length !== h.length)) err('IMPORT_INVALID', 'A client record has an unexpected column count.', 502);
-    if (csv.empty && csv.records) err('IMPORT_INVALID', 'Report has contradictory empty-result and client rows.', 502);
-    if (!csv.records && !csv.empty_marker && !/no data found|no records found/i.test(csv.rows.flat().join(' '))) err('IMPORT_INVALID','Zero rows without an explicit PCNX empty-result marker. Previous data retained.',502);
     const data = csv.dataRows.map(r => Object.fromEntries(h.map((k,i) => [k, r[i]])));
     if (spec.history && data.some(r=>spec.agency_wide ? norm(r.Provider)!==provider : j.filters.programs[0]!=='ALL'&&!j.filters.programs.includes(norm(r.Program)))) err('IMPORT_INVALID','History provider or site identity differs from the request.',502);
     const b = { id: j.id, report: j.filters.report, filters: j.filters, generated_at: meta.generated_at, imported_at: now(), coverage_start: meta.start_date, coverage_end: meta.end_date, date_basis: meta.date_basis, programs: meta.programs, records: data.length, unique_clients: new Set(csv.dataRows.map(pid)).size, columns: h, sha256, source_file: f, warnings: meta.warnings || [], empty: csv.empty, interpretation: j.filters.report === 'census' ? 'PCNX admission records; Active is not confirmed housing occupancy.' : 'Source report records; preserve service, site and episode distinctions.' };

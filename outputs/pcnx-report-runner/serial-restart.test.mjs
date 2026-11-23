@@ -12,7 +12,7 @@ import { originalViewerPages, watchReportViewer } from './report-viewer-proof.mj
 import { Store } from './store.mjs';
 import { maxWorkbookBytes } from './ooxml.mjs';
 import { admitValidation, maxCsvBytes } from './catalog-validation.mjs';
-import { brokenStylesParts, catalogFormulaWorkbook, missingCellStyleParts, referencedStyleParts, sheetPath, workbookParts, zipWorkbook } from './workbook-fixture.mjs';
+import { brokenStylesParts, catalogFormulaWorkbook, emptyFillParts, missingCellStyleParts, misspelledFillAttributeParts, referencedStyleParts, sheetPath, solidFillParts, workbookParts, zipWorkbook } from './workbook-fixture.mjs';
 
 const at=()=>new Date().toISOString();
 const doc={report:'patient-documents',action:'lookup',query:'Synthetic Fixture',programs:['ALL'],format:'json'};
@@ -437,10 +437,10 @@ const xlsx=zipWorkbook();
 const csv=Buffer.from('"Census Report"\r\n"Patient ID","Program","Patient Status","Site Admission Date","Date of Discharge"\r\n"99000001","Synthetic Site","Active","10/2/2026",""\r\n');
 const fileFor=(f,j)=>path.join(f.dir,catalogName(j.filters,j.id));
 // Seed the recovery boundary with bytes already verified at capture time.
-async function publish(f,j,bytes,{metaFilters=j.filters,proof=catalogCaptureProof}={}){
+async function publish(f,j,bytes,{metaFilters=j.filters,proof=catalogCaptureProof,records=1}={}){
   const file=fileFor(f,j);
   const data=await stageCatalog(file,partial=>writeFile(partial,bytes));
-  const result={name:path.basename(file),bytes:bytes.length,format:j.filters.format,empty:false,...(j.filters.format==='csv'?{records:1}:{})};
+  const result={name:path.basename(file),bytes:bytes.length,format:j.filters.format,empty:false,...(j.filters.format==='csv'?{records}:{})};
   await publishCatalog(file,data,{...j.filters,...result,provider,generated_at:at()},{id:j.id,attempt:jobAttempt(j),filters:metaFilters,result,proof:proof??undefined});
   return file;
 }
@@ -545,7 +545,8 @@ test('completed downloads and recovery both reject conflicting late catalog para
   for(const [format,bytes,valid,scope=report] of [
     ['csv',artifactCsv(provider,goodRange),true], ['csv',artifactCsv(other,goodRange),false], ['csv',artifactCsv(provider,oldRange),false],
     ['xlsx',artifactXlsx(provider,2026),true], ['xlsx',artifactXlsx(other,2026),false], ['xlsx',artifactXlsx(provider,2025),false],
-    ['xlsx',catalogFormulaWorkbook('detail'),true,drafts], ['xlsx',catalogFormulaWorkbook('cached'),false,drafts]
+    ...['detail','matchingDateBelow','cached','formulaBelow','dateBelow','foreignTitle'].map(mode=>
+      ['xlsx',catalogFormulaWorkbook(mode),mode==='detail'||mode==='matchingDateBelow',drafts])
   ]){
     const filters={...report,...scope,format};
     const interrupted=job(randomUUID(),filters),completed=job(randomUUID(),filters);
@@ -689,9 +690,9 @@ test('restart rejects matching but invalid catalog evidence without creating a s
 
 test('linked styles are checked during recovery and before serving legacy catalog downloads',async t=>{
   const f=await fixture(t),seed=f.open(),good=job(randomUUID()),legacyGood=job(randomUUID()),legacyLimit=job(randomUUID());
-  const intact=zipWorkbook(referencedStyleParts,{compressed:true});
+  const intact=zipWorkbook(solidFillParts,{compressed:true});
   const book='xl/workbook.xml',oversized=zipWorkbook({...referencedStyleParts,[book]:referencedStyleParts[book]+' '.repeat(4*1024**2)},{compressed:true});
-  const damaged=[brokenStylesParts,missingCellStyleParts].map(parts=>({
+  const damaged=[brokenStylesParts,missingCellStyleParts,emptyFillParts,misspelledFillAttributeParts].map(parts=>({
     job:job(randomUUID()),legacy:job(randomUUID()),bytes:zipWorkbook(parts,{compressed:true})
   }));
   const samples=[[good,intact,false],[legacyGood,intact,true],[legacyLimit,oversized,true],
@@ -731,6 +732,56 @@ test('linked styles are checked during recovery and before serving legacy catalo
     assert.equal(unavailable.status,503);
     assert.equal(unavailable.headers.get('content-disposition'),null);
     assert.equal((await unavailable.json()).code,'WORKBOOK_VALIDATION_UNAVAILABLE');
+    await app.close();
+  }
+});
+
+test('catalog section validation agrees in direct ingestion, restart recovery and legacy downloads',async t=>{
+  const f=await fixture(t), seed=f.open(), filters={...report,format:'csv'};
+  const second='"Census Report"\r\n"Provider"\r\n"'+provider+'"\r\n'+
+    '"Date of Discharge","Program","Patient Status","Site Admission Date","Patient ID"\r\n'+
+    '"10/3/2026","Synthetic Site","Discharged","10/2/2026","99000002"\r\n';
+  const cases=[
+    ['reordered',second,null],
+    ['foreign',second.replace('Census Report','Discharge Reason Report'),'REPORT_MISMATCH'],
+    ['schema',second.replace('Date of Discharge','Unknown Column'),'IMPORT_INVALID'],
+    ['duplicate',second.replace('Date of Discharge','patient status'),'IMPORT_INVALID'],
+    ['provider',second.replace(provider,'Fictional Other Provider'),'REPORT_MISMATCH'],
+    ['date',second.replace('"Provider"','"Date Range: 10/01/2026 - 10/31/2026 and 01/01/2025 - 02/01/2025"\r\n"Provider"'),'REPORT_MISMATCH']
+  ];
+  const samples=[];
+  for(const [name,section,code] of cases){
+    const data=Buffer.from(csv.toString()+section), interrupted=job(randomUUID(),filters), legacy=job(randomUUID(),filters);
+    seed.save(interrupted);
+    const file=await publish(f,interrupted,data,{records:2});
+    const meta=JSON.parse(await readFile(file+'.json','utf8'));
+    if(code)await assert.rejects(seed.ingest({...interrupted,result:meta.catalog_capture.result},f.dir),{code});
+    assert.equal(seed.batch(interrupted.id),null);
+    await writeFile(fileFor(f,legacy),data);
+    seed.save({...legacy,state:'complete',result:{name:path.basename(fileFor(f,legacy)),bytes:data.length,format:'csv'},finished_at:at()});
+    samples.push({name,data,interrupted,legacy,code});
+  }
+  seed.close();
+  for(let pass=0;pass<2;pass++){
+    const fake=syntheticRunner(),{app}=await f.launch(fake.runner);
+    for(const {name,data,interrupted,legacy,code} of samples){
+      const saved=app.store.job(interrupted.id);
+      assert.equal(saved.state,code?'failed':'complete',name);
+      assert.equal(saved.code,code??undefined,name);
+      assert.deepEqual(await readFile(fileFor(f,interrupted)),data);
+      for(const id of code?[legacy.id]:[interrupted.id,legacy.id]){
+        const response=await fetch(app.base+'/api/jobs/'+id+'/download',{headers:{'X-PCNX-Token':app.token}});
+        assert.equal(response.status,code?502:200,name);
+        if(code)assert.equal(response.headers.get('content-disposition'),null);
+        else assert.deepEqual(Buffer.from(await response.arrayBuffer()),data);
+      }
+    }
+    assert.deepEqual(app.store.query('census',{patid:'99000002'}).rows,[{
+      'Patient ID':'99000002',Program:'Synthetic Site','Patient Status':'Discharged',
+      'Site Admission Date':'10/2/2026','Date of Discharge':'10/3/2026'
+    }]);
+    assert.equal(app.store.db.prepare('SELECT COUNT(*) n FROM archive_outbox').get().n,1);
+    assert.deepEqual(fake.state.runs,[]);
     await app.close();
   }
 });
