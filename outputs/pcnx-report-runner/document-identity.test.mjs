@@ -276,6 +276,22 @@ test('numbered record fields and wrapped prose are distinct from structured char
  assert.equal(check(body,'Client: ALPHA EXAMPLE 000123',body),true);
  assert.equal(check(body,'Seeking Safety (12)',body),false);
 });
+test('typed measurements, group numbers and timed activities stay distinct from bare chart headings',()=>{
+ const first=[v.form.toUpperCase(),params,'Provider: '+provider,'Patient Name (PATID): '+patient,
+  'Date of Service: 07/08/2026'].join('\n');
+ const body='The fictional note continued.';
+ const check=(...rows)=>verifyPrintout([{text:first},{text:[...rows,body].join('\n')}],v,identity).identity_ok;
+ for(const row of ['Heart Rate: 72','Oxygen Saturation: 98','Pain Level: 7','Session Duration: 60',
+  'Matrix Group #4','Seeking Safety #12','Step Study / 4','0930 Client arrived at group','0800 Vitals taken',
+  '0900 Morning Group','[2026] Annual Review','Counselor ID: 44','Medication Chart 12','Divine Healthcare Services 8900',
+  'Bellflower CA 90706','Payer Member ID: 12345678']){
+  assert.equal(check(row),true,row);
+  assert.equal(check(body,row,'Location: Office'),true,row);
+ }
+ for(const row of ['Beta Other 999','Jane Example 12345','999 OTHER, BETA','BRAVO J EXAMPLE 999',
+  'BRAVO EXAMPLE No. 999','EXAMPLE, BRAVO <000999>','BRAVO EXAMPLE (000999) Staff: Synthetic Staff',
+  'BRAVO EXAMPLE (000999) Residential','Member ID: 12345678','Patient: Heart Rate 72'])assert.equal(check(body,row),false,row);
+});
 test('continuation headings verify the chart tuple beside independent episode fields',()=>{
  const first=[v.form.toUpperCase(),params,'Provider: '+provider,'Patient Name (PATID): '+patient,
   'Date of Service: 07/08/2026'].join('\n');
