@@ -5,7 +5,7 @@ import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
 import path from 'node:path';
-import {explicitPatientIdsMatch,guard,patientLabelIdentity,patientNameFields,sameChartPatient,savedChartIdentityMatches} from './documents.mjs';
+import {explicitPatientIdsMatch,guard,patientIdFields,patientLabelIdentity,patientNameFields,printoutFieldAt,sameChartPatient,savedChartIdentityMatches} from './documents.mjs';
 import {ReportError,provider,dateText,openExportDialog,HOME_BLOCKERS} from './report.mjs';
 export {openExportDialog} from './report.mjs';
 import {pdfPython} from './document-pdf.mjs';
@@ -15,40 +15,53 @@ import {viewerOrigin,viewerUrl,watchReportViewer} from './report-viewer-proof.mj
 const iso=s=>{const [m,d,y]=s.split('/');return `${y}-${m.padStart(2,'0')}-${d.padStart(2,'0')}`;};
 const date=String.raw`\d{1,2}/\d{1,2}/\d{4}`;
 const dateField=form=>form==='Progress Note Printout'?'Date of Service':'Medication Review Date';
-const dateValue=new RegExp(String.raw`^\s*(${date})(?![\p{L}\p{N}/]|[^\S\r\n]*(?:[-/,;|]|to\b)[^\S\r\n]*\d{1,2}/)`,'iu');
+const dateValue=new RegExp(String.raw`^\s*(${date})(?![\p{L}\p{N}/]|[^\S\r\n]*(?:[-/,;|]|to\b)[^\S\r\n]*\d{1,4}[/.-])`,'iu');
 function clinicalDates(text,field){
- const label=new RegExp('\\b'+field.replaceAll(' ','\\s+')+'\\s*[:=]','gi');
- return text.split(label).slice(1).map(value=>value.match(dateValue)?.[1]??null);
+ const labels=field==='Date of Service'?['Date of Service','Service Date']:[field];
+ const label=new RegExp(String.raw`\b(?:${labels.map(s=>s.replaceAll(' ','\\s+')).join('|')})\b(?:\s*[:=#]|\s+(?=\d{1,4}[/.-]))`,'gi');
+ return [...text.matchAll(label)].filter(m=>printoutFieldAt(text,m.index))
+  .map(m=>text.slice(m.index+m[0].length).match(dateValue)?.[1]??null);
 }
 export function legacyPrintoutDates(pages,field){
  const dates=pages.map(p=>p.text).join('\n').split(field+':').slice(1).map(value=>value.match(dateValue)?.[1]);
  return dates.length>0&&dates.every(Boolean)?[...new Set(dates.map(iso))]:null;
 }
 const matchingPatient=(text,identity)=>sameChartPatient(patientLabelIdentity(text),identity);
-const identityContinuation=/^\s*(?:[([]\s*(?:\d|PATID\b|MRN\b|ID\b)|(?:PATID|PATIENT ID|MRN|ID)\s*[:=#]|(?:PATID|PATIENT ID|MRN)\s+\d|(?:DOB|Age|Phone|Telephone):|(?:[/|]\s*)?[\p{L}][\p{L}\p{M}.,'’ -]+\s+[([]\s*\d+[ \t]*[)\]])/iu;
+const identityContinuation=/^\s*(?:[([]\s*(?:\d|PATID\b|MRN\b|ID\b)|ID\s*[:=#]|(?:DOB|Age|Phone|Telephone):)/i;
+const nativeIdentityLine=/^(?:[/|]\s*)?[\p{L}][\p{L}\p{M}.,'’ -]{1,100}\s+[([]\s*\d+[ \t]*[)\]]\s*$/u;
+const shortNameLabel=/^(?:Patient|Client)\s*[:=]$/i;
+const displayName=/^\p{Lu}[\p{L}\p{M}.'’-]*(?:[ ,]+\p{Lu}[\p{L}\p{M}.'’-]*)*$/u;
 const adjacentDob=new RegExp(String.raw`^DOB:\s*(?:${date})?$`,'i');
 function printedPatients(page){
- const labels=patientNameFields(page);
+ const labels=patientNameFields(page,true).filter(m=>!/Parameters Selected:\s*$/i.test(page.slice(Math.max(0,m.index-100),m.index)));
  // Return one value per label, including empty values. A later patient
  // label cannot supply a missing value for the preceding label.
- return labels.map((m,i)=>{
+ return labels.flatMap((m,i)=>{
   const lines=page.slice(m.index+m[0].length,labels[i+1]?.index).split(/\r?\n/);
-  let next=1,patient=lines[0].trim();
+  let next=0,patient='';
   // Some extracts place the DOB label between a patient label and its value.
+  while(next<lines.length&&(!patient||adjacentDob.test(patient)))patient=lines[next++].trim();
   if(adjacentDob.test(patient))patient='';
-  if(!patient&&adjacentDob.test(lines[next]?.trim()??''))next++;
-  if(!patient)patient=lines[next++]?.trim()??'';
-  while(identityContinuation.test(lines[next]??''))patient+='\n'+lines[next++].trim();
-  return patient;
+  const first=patient;
+  while(next<lines.length){
+   const line=lines[next].trim();
+   if(!identityContinuation.test(line)&&patientIdFields(line)[0]?.index!==0&&!(nativeIdentityLine.test(line)&&(line===line.toUpperCase()||line.includes(','))))break;
+   patient+='\n'+line;next++;
+  }
+  // Bare Client/Patient labels also introduce quoted speech in note bodies.
+  if(shortNameLabel.test(m[0])&&patient&&!displayName.test(first.split(/[([]/,1)[0].trim())&&
+   !nativeIdentityLine.test(first)&&!patientIdFields(patient).length)return [];
+  return [patient];
  });
 }
 export function verifyPrintout(pages,v,identity){
  const text=pages.map(p=>p.text).join('\n'),rx=new RegExp(String.raw`Parameters Selected:\s*Patient:\s*([^\r\n]+?(?:\r?\n[ \t]*[([][^\r\n]+?)?),\s*Date Range:\s*(${date})\s*-\s*(${date})(?![\d/])`,'gi'),params=[...text.matchAll(rx)];
  const completeParams=params.length>0&&params.length===[...text.matchAll(/Parameters Selected:/gi)].length;
  const parameterPatient=completeParams&&params.every(m=>matchingPatient(m[1],identity)),printed=pages.flatMap(p=>printedPatients(p.text));
- const providers=text.split(/\bProvider\s*:/i).slice(1).map(part=>{
-  const value=part.trimStart().split(/\r?\n/,1)[0];
-  return value.slice(0,patientNameFields(value)[0]?.index).trim();
+ const providers=[...text.matchAll(/\bProvider\s*:/gi)].filter(m=>printoutFieldAt(text,m.index)).map(m=>{
+  const value=text.slice(m.index+m[0].length).trimStart().split(/\r?\n/,1)[0];
+  const next=Math.min(patientNameFields(value)[0]?.index??value.length,patientIdFields(value)[0]?.index??value.length);
+  return value.slice(0,next).trim();
  });
  const identity_ok=parameterPatient&&printed.length>0&&printed.every(p=>matchingPatient(p,identity))&&pages.every(p=>explicitPatientIdsMatch(p.text,identity.patid))&&providers.length>0&&providers.every(s=>s===provider)&&['Progress Note Printout','Patient Medications Printout'].includes(v.form)&&text.split(/\r?\n/).some(line=>line.trim()===v.form.toUpperCase());
  const ranges_ok=completeParams&&params.every(m=>iso(m[2])===v.start_date&&iso(m[3])===v.end_date);

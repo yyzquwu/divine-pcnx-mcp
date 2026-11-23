@@ -51,11 +51,12 @@ function verifyIndex(d,j,id){
  if(!obj(d)||d.action!=='index'||r.action!==undefined&&r.action!=='index'||d.identity_verified!==true||!obj(identity)||identity.verified_in_chart_header!==true||identity.episode_scope!=='All Episodes'||!sameChartPatient(identity,identity)||!Array.isArray(d.entries))throw new ReportError('SNAPSHOT_TYPE_MISMATCH','A verified All Episodes document index is required.',422);
  const mismatch=()=>{throw new ReportError('IDENTITY_MISMATCH','Saved index patient or episode evidence conflicts with its recorded request.',409);};
  if(!savedChartIdentityMatches(identity,identity)||r.identity!==undefined&&(!obj(r.identity)||!savedChartIdentityMatches(r.identity,identity))||r.identity_verified!==undefined&&r.identity_verified!==true)mismatch();
- for(const source of [d,d.source,r])if(source){for(const k of ['header','selected_client','source_patid','source_text','selected_client_verified'])if(Object.hasOwn(source,k)&&!savedChartIdentityMatches({...identity,[k]:source[k]},identity))mismatch();}
- if(d.candidates!==undefined){
-  if(!Array.isArray(d.candidates)||d.candidates.some(c=>!obj(c)))invalid();
-  const selected=d.candidates.filter(c=>validPatid(c.patid)&&canon(c.patid)===canon(identity.patid));
-  if(selected.length>1||selected.some(c=>typeof c.name!=='string'||!savedChartIdentityMatches({...c,name:identity.name,search_name:c.name},identity)))mismatch();
+ for(const source of [d,d.source,r])if(source){
+  for(const k of ['header','selected_client','source_patid','source_text','selected_client_verified'])if(Object.hasOwn(source,k)&&!savedChartIdentityMatches({...identity,[k]:source[k]},identity))mismatch();
+  if(source.candidates===undefined)continue;
+  if(!Array.isArray(source.candidates)||source.candidates.some(c=>!obj(c)))invalid();
+  const selected=source.candidates.filter(c=>validPatid(c.patid)&&canon(c.patid)===canon(identity.patid));
+  if(selected.length!==1||typeof selected[0].name!=='string'||!savedChartIdentityMatches({...selected[0],name:identity.name,search_name:selected[0].name},identity))mismatch();
  }
  // Validate recorded request fields using the live request contract. Older
  // snapshots can omit the request fields and retain their recorded identity.

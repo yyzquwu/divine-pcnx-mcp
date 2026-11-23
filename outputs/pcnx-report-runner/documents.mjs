@@ -13,33 +13,64 @@ export const nameKey=s=>[baseName(s),suffix(s)].filter(Boolean).join(' ');
 const searchNameMatches=(a,b)=>nameKey(a)===nameKey(b)||(!suffix(a)&&!!suffix(b)&&baseName(a)===baseName(b));
 export const validPatid=s=>typeof s==='string'&&/^\d{1,12}$/.test(s);
 export const sameChartPatient=(a,b)=>validPatid(a?.patid)&&validPatid(b?.patid)&&canon(a.patid)===canon(b.patid)&&typeof a.name==='string'&&typeof b.name==='string'&&!!nameKey(a.name)&&nameKey(a.name)===nameKey(b.name);
-// Standalone patient labels carry across extracted lines. A bare ID label is
-// meaningful only inside the chart or a value already labelled as a patient.
-const patientIdLabel=String.raw`\b(?:PATID|PATIENT\s+ID|MRN|MEDICAL\s+RECORD\s+NUMBER)\b`;
-const idSeparator=String.raw`(?:\s*#(?:\s*[:=])?|\s*[:=])`;
-const explicitIdField=String.raw`${patientIdLabel}${idSeparator}|${patientIdLabel}(?=\s+[([]?[^\S\r\n]*\d)`;
-const bracketId=String.raw`\([^\S\r\n]*(\d+)[^\S\r\n]*\)|\[[^\S\r\n]*(\d+)[^\S\r\n]*\]`;
-const idValue=String.raw`(?:${bracketId}|(\d+))(?![\p{L}\p{N}./-]|[^\S\r\n]*(?:[/,;|+-][^\S\r\n]*\d|\d{3}[- ]\d{4}\b))`;
-const rawIdFields=new RegExp(String.raw`(?:${explicitIdField})\s*(?:${idValue})?`,'giu');
-const identityMarkers=new RegExp(String.raw`(?:[([][^\S\r\n]*)?(?:${explicitIdField}|\bID${idSeparator})\s*(?:${idValue})?|${bracketId}`,'giu');
-const patientNameLabel=/\bPatient\s+Name(?:\s*\(\s*PATID\s*\)(?:\s*[:=])?|\s*[:=])/gi;
-const unrelatedPatientFields=/(?:\b(?:Phone|Telephone)\s*[:=]?\s*)?\(\d{3}\)[ \t]*\d{3}[- ]\d{4}(?!\d)|\bAge\s*[:=]?\s*\(\d{1,3}\)|\(?\bAge\s*[:=]\s*\d{1,3}(?!\d)\)?|\(Age\s+\d{1,3}\)|\b(?:DOB|Date of Birth|Date of Service|Medication Review Date)\s*[:=]\s*\(?\d{1,2}\/\d{1,2}\/\d{4}\)?|\b(?:Provider|Program|Service|Episode|Encounter|Facility|Site|Document)\s+ID\s*#?\s*[:=]?\s*(?:\(\d+\)|\[\d+\]|\d+)(?![\p{L}\p{N}./-])/giu;
-const idFromHit=hit=>hit.slice(1).find(Boolean);
+// The report catalog uses Client ID and Member ID for chart IDs, and PATID-EP
+// for a chart ID plus episode. Qualified insurance and contact fields have their own IDs.
+const patientIdLabel=String.raw`PATID(?:\s*-\s*EP)?|(?:PATIENT|CLIENT|MEMBER)\s+ID|MRN|MEDICAL\s+RECORD\s+NUMBER`;
+const patientNameLabel=String.raw`\b(?:(?:Patient|Client)\s+Name(?:\s*\(\s*(?:PATID|ID)\s*\)(?:\s*[:=])?|\s*[:=])|(?:Patient|Client)\s*[:=])`;
+const idSeparator=String.raw`(?:\s*#(?:\s*[:=])?|\s*[:=]|\s+(?=[([]?[^\S\r\n]*\d))`;
+const idToken=String.raw`\d+(?:\s*-\s*\d+)?`;
+const idValue=String.raw`(?:\(\s*(${idToken})\s*\)|\[\s*(${idToken})\s*\]|(${idToken}))(?![\p{L}\p{N}./-]|[^\S\r\n]*(?:[/,;|+-][^\S\r\n]*\d|\d{3}[- ]\d{4}\b))`;
+const idField=labels=>String.raw`\b(${labels})\b${idSeparator}\s*(?:${idValue})?`;
+const rawIdFields=new RegExp(idField(patientIdLabel),'giu');
+const identityMarkers=new RegExp(String.raw`(?:[([][^\S\r\n]*)?${idField(patientIdLabel+'|ID')}|\([ \t]*(\d+)[ \t]*\)|\[[ \t]*(\d+)[ \t]*\]`,'giu');
+const startsWithPrintoutValue=new RegExp(String.raw`^\s*(?:${patientNameLabel}|${idField(patientIdLabel)}|(?:Parameters Selected|DOB|Date of Birth|Age|Phone|Telephone)\s*[:=]|(?:Date of Service|Service Date|Medication Review Date)\s*(?:[:=#]|\d))`,'iu');
+const contactRole=String.raw`Guardian|Parent|Guarantor|Subscriber|Emergency[ \t]+Contact|Responsible[ \t]+Party`;
+const ancillaryRole=String.raw`(?:Insurance(?:[ \t]+(?:Plan|Company|Policy))?|Insurer|Payer|Payor|Policy(?:[ \t]+Holder)?|Coverage|${contactRole}|Provider|Program|Service|Episode|Encounter|Facility|Site|Document)`;
+const qualifierSeparator=String.raw`(?:[ \t]+|[ \t]*[:=]\s*)`;
+const qualifier=new RegExp(String.raw`\b${ancillaryRole}${qualifierSeparator}$`,'iu');
+const ancillaryId=String.raw`(?:\([^)\r\n]*\)|\[[^\]\r\n]*\]|[^\s,;|]+)`;
+const contactTuple=String.raw`[\p{L}\p{M}.,'’-]+(?:[ \t]+[\p{L}\p{M}.,'’-]+)*[ \t]+(?:\(\s*\d+\s*\)|\[\s*\d+\s*\])`;
+const ancillaryIdentity=new RegExp([
+ String.raw`\b${ancillaryRole}${qualifierSeparator}(?:${patientNameLabel}|Name\s*[:=])\s*${contactTuple}`,
+ String.raw`\b${ancillaryRole}${qualifierSeparator}(?:${patientIdLabel}|(?:Group[ \t]+)?ID|Number)${idSeparator}\s*${ancillaryId}`,
+ String.raw`\b(?:Policy|Insurance|Payer|Payor|${contactRole})\s*#\s*[:=]?\s*${ancillaryId}`,
+ String.raw`\b(?:${contactRole}|Policy Holder)\s*[:=]\s*${contactTuple}`
+].join('|'),'giu');
+const demographics=/(?:\b(?:Phone|Telephone)\s*[:=]?\s*)?\(\d{3}\)[ \t]*\d{3}[- ]\d{4}(?!\d)|\bAge\s*[:=]?\s*\(\d{1,3}\)|\(?\bAge\s*[:=]\s*\d{1,3}(?!\d)\)?|\(Age\s+\d{1,3}\)|\b(?:DOB|Date of Birth)\s*[:=]\s*\(?\d{1,2}\/\d{1,2}\/\d{4}\)?/giu;
+const withoutAncillary=text=>text.replace(ancillaryIdentity,' ').replace(demographics,' ');
 
-export const patientNameFields=text=>[...text.matchAll(patientNameLabel)];
-export const explicitPatientIdsMatch=(text,patid)=>[...text.matchAll(rawIdFields)].every(hit=>{
- const id=idFromHit(hit);
- return validPatid(id)&&canon(id)===canon(patid);
+// Extracted PDF fields start a line, occupy a separate column, or follow
+// another recognizable form value on the same line.
+export function printoutFieldAt(text,index){
+ const before=text.slice(text.lastIndexOf('\n',index-1)+1,index);
+ return !before.trim()||(/[^\S\r\n]{2,}$|\t$/.test(before)&&!/[.!?]$/.test(before.trimEnd()))||
+  /^\s*(?:Provider(?: Name)?|Program(?: Completing Form)?|Service Type|Note Type)\s*[:=]/i.test(before)||
+  startsWithPrintoutValue.test(before)&&/[)\]\d][ \t]+$/.test(before);
+}
+const fields=(text,pattern,printed)=>[...text.matchAll(pattern)].filter(hit=>
+ !qualifier.test(text.slice(Math.max(0,hit.index-120),hit.index))&&(!printed||printoutFieldAt(text,hit.index)));
+const rawNameFields=new RegExp(patientNameLabel,'giu');
+export const patientNameFields=(text,printed=false)=>fields(text,rawNameFields,printed);
+export const patientIdFields=(text,printed=false)=>fields(text,rawIdFields,printed);
+function idFromHit([,label,round,square,plain,bareRound,bareSquare]){
+ const id=round??square??plain??bareRound??bareSquare;
+ return /EP$/i.test(label??'')?id?.match(/^(\d+)\s*-\s*\d+$/)?.[1]:id;
+}
+export const explicitPatientIdsMatch=(text,patid)=>patientIdFields(text,true).every(hit=>{
+ const id=idFromHit(hit);return validPatid(id)&&canon(id)===canon(patid);
 });
 
 function patientValueIdentity(text){
- text=text.replace(unrelatedPatientFields,' ');
+ text=withoutAncillary(text);
  // Scan bracketed numeric IDs and a closed set of identity labels. Dates,
  // mixed-text parentheses and bare numbers are not patient identifiers.
  const hits=[...text.matchAll(identityMarkers)],ids=hits.map(idFromHit);
  const name=text.slice(0,hits[0]?.index??0).trim();
  if(!name||!ids.length||ids.some(id=>!validPatid(id)||canon(id)!==canon(ids[0])))return null;
- for(let i=1;i<hits.length;i++)if(/[\p{L}\p{N}]/u.test(text.slice(hits[i-1].index+hits[i-1][0].length,hits[i].index)))return null;
+ for(let i=1;i<hits.length;i++){
+  const between=text.slice(hits[i-1].index+hits[i-1][0].length,hits[i].index);
+  if(/[\p{L}\p{N}]/u.test(between)&&nameKey(between)!==nameKey(name))return null;
+ }
  return {name,patid:ids[0]};
 }
 export function patientLabelIdentity(text){
@@ -48,7 +79,7 @@ export function patientLabelIdentity(text){
  const values=labels.map((m,i)=>text.slice(m.index+m[0].length,labels[i+1]?.index));
  if(prefix.trim())values.unshift(prefix);
  const patients=values.map(patientValueIdentity),first=patients[0];
- return first&&patients.every(p=>sameChartPatient(p,first))&&explicitPatientIdsMatch(text,first.patid)?first:null;
+ return first&&patients.every(p=>sameChartPatient(p,first))?first:null;
 }
 export function chartHeaderPatient(text){
  return patientLabelIdentity(text);
@@ -57,10 +88,7 @@ export function selectedChartPatient(text){
  return patientLabelIdentity(text);
 }
 function searchSourceMatches(text,expected){
- if(typeof text!=='string'||!explicitPatientIdsMatch(text,expected.patid))return false;
- const first=patientNameFields(text)[0];
- if(!first)return true;
- const subject=patientLabelIdentity(text.slice(first.index));
+ const subject=patientLabelIdentity(text);
  return !!subject&&canon(subject.patid)===canon(expected.patid)&&searchNameMatches(subject.name,expected.name);
 }
 export const savedChartIdentityMatches=(actual,expected)=>sameChartPatient(actual,expected)&&
