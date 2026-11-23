@@ -16,7 +16,7 @@
 // {Month} (several are given names). A patient name, identifier or date of birth therefore cannot appear, whatever the layout.
 import { headerMatches } from './report.mjs';
 import { requiredColumns } from './catalog-plans-drafts.mjs';
-import { catalogColumnCaption, catalogSectionRecord, catalogTitles, catalogWorkbookIdentifiers, censusProgramLine, scanCatalogSections } from './csv.mjs';
+import { catalogColumnCaption, catalogIdentifierLabels, catalogSectionRecord, catalogTitleQualifier, catalogTitles, catalogWorkbookIdentifiers, censusWorkbookNeighbors, scanCatalogSections } from './csv.mjs';
 import { workbookFormulaScope, workbookFormulaValue } from './ooxml.mjs';
 import { isBlankProgramRequest } from './program-scope.mjs';
 
@@ -177,23 +177,48 @@ function parameterLabels(spec) {
 // The worker scans all cells and retains rows that can affect this parser, preserving column positions.
 export function catalogWorkbookMarkers(spec) {
   const labels = [...parameterLabels(spec).map(literal), dateLabels(spec)].join('|');
-  const headings = [...catalogTitles(spec).map(title => literal(title.replace(/ report$/i, '')) + String.raw`(?:\s+report)?`),
+  const headings = [...catalogTitles(spec).map(title => literal(title.replace(/ report$/i, '')) +
+    String.raw`(?:\s+report)?(?:\s+${catalogTitleQualifier})?`),
     ...[...catalogWorkbookIdentifiers, ...columnLabels(spec)].map(literal)].join('|');
   const basis = unpunctuatedBasis(spec);
+  const titleRange = spec.id === 'progress-note-status' ?
+    String.raw`|^\s*${literal('Progress Note Status Report')}\s+for\b` : '';
   return {
     marker: new RegExp(String.raw`^\s*(?:(?:${labels})(?=\s*(?::|$))|(?:${headings})\s*$|${envelopeLabel}${basis ? '|' + basis : ''})`, 'im'),
     continuation: new RegExp(String.raw`^\s*(?:${labels})[\t ]*:?\s*$`, 'im'),
-    dateFields: new RegExp(String.raw`(?<![\w/])(?:${dateLabels(spec)})(?=[\t ]*(?::|$))`, 'im'),
-    dateFollow,
+    dateFields: new RegExp(String.raw`(?<![\w/])(?:${dateLabels(spec)})(?=[\t ]*(?::|$))${titleRange}`, 'im'),
+    dateFollow: new RegExp(dateFollow.source + '|' + catalogDateSuffix.source, 'i'),
     recordId: catalogSectionRecord(spec),
     columnCaption: catalogColumnCaption,
-    ...(spec.id === 'census' ? { neighbors: censusProgramLine } : {})
+    ...(spec.id === 'census' ? {
+      neighbors: censusWorkbookNeighbors,
+      censusId: new RegExp(String.raw`^\s*(?:${[...catalogIdentifierLabels(spec), 'PATID #'].map(literal).join('|')})\s*$`, 'i')
+    } : {})
   };
 }
 
 const otherField = /^[\p{L}][\w ()/#-]*:\s*/u;
 const dateFollow = new RegExp(String.raw`^\s*(?:\d{1,4}[./-]\d{1,2}[./-]\d{1,4}\b|\d{1,2}:\d{2}\b|${MONTH_RX}\.?\s+\d{1,2}\b|[-–—]|(?:and|from|to|through|thru|also|additional|extended|continuation)\b)`, 'i');
 const dateContinuation = text => text === workbookFormulaValue || text === workbookFormulaScope || dateFollow.test(text);
+const printLabel = String.raw`(?:printed(?:\s+(?:on|date))?|run\s+date)\s*:`;
+const catalogDateSuffix = new RegExp(String.raw`^\s*(?:${printLabel}|page\s+\d+\s+of\s+\d+\s*$|inclusive\s*$|\(date of service\)\s*$)`, 'i');
+const catalogDateContinuation = text => dateContinuation(text) || catalogDateSuffix.test(text);
+const printSuffix = new RegExp(String.raw`(?:^|\s)${printLabel}\s*(.+)$`, 'i');
+
+function catalogDateValue(value, spec) {
+  const printed = printSuffix.exec(value);
+  if (printed) {
+    const stamp = printedDate(printed[1]), date = new Date(stamp?.date);
+    if (!stamp || stamp.rest || !Number.isFinite(stamp.seconds) || !Number.isFinite(+date) ||
+      date.toISOString().slice(0, 10) !== stamp.date) return value;
+    value = value.slice(0, printed.index).trim();
+  }
+  const page = /\s+page\s+(\d+)\s+of\s+(\d+)$/i.exec(value);
+  if (page && +page[1] >= 1 && +page[1] <= +page[2]) value = value.slice(0, page.index);
+  if (spec.date_basis === 'Date of Service') value = value.replace(/\s+\(date of service\)$/i, '');
+  return value.replace(/\s+inclusive$/i, '');
+}
+
 const trimValue = value => value.trim().replace(/[,;]\s*$/, '');
 
 function* printedFields(rows, bare, inline, plainBasis, dateName) {
@@ -207,7 +232,7 @@ function* printedFields(rows, bare, inline, plainBasis, dateName) {
   }));
   const values = list => list.filter(cell => cell.text);
   const boundary = cell => cell.fields.length || otherField.test(cell.text);
-  const dateBoundary = cell => cell.fields.length || otherField.test(cell.text) && !dateContinuation(cell.text);
+  const dateBoundary = cell => cell.fields.length || otherField.test(cell.text) && !catalogDateContinuation(cell.text);
   let row = read(rows[0]);
   for (let at = 0; at < rows.length; at++) {
     const next = read(rows[at + 1]);
@@ -220,8 +245,8 @@ function* printedFields(rows, bare, inline, plainBasis, dateName) {
         const separator = programNames.has(label) ? '\n' : ' ';
         let valueColumn = value ? column : null;
         for (const cell of last ? values(row.slice(i + 1)) : []) {
-          if (stops(cell)) break;
-          if (value && cell.column !== valueColumn && !(date && (range && !rangeDates(value)[1] || dateContinuation(cell.text)))) break;
+          if (stops(cell) || date && !value && catalogDateSuffix.test(cell.text)) break;
+          if (value && cell.column !== valueColumn && !(date && (range && !rangeDates(value)[1] || catalogDateContinuation(cell.text)))) break;
           value = value ? value + separator + cell.text : cell.text;
           valueColumn ??= cell.column;
         }
@@ -235,7 +260,8 @@ function* printedFields(rows, bare, inline, plainBasis, dateName) {
             for (const cell of following) {
               if (cell.column < column && anchored) continue;
               if (cell.column >= (nextLabel?.column ?? Infinity) || stops(cell)) { stopped = true; break; }
-              if (date && (!last || value || candidates.length) && !dateContinuation(cell.text)) { stopped = true; break; }
+              if (date && !value && !candidates.length && catalogDateSuffix.test(cell.text)) break;
+              if (date && (!last || value || candidates.length) && !catalogDateContinuation(cell.text)) { stopped = true; break; }
               candidates.push(cell.text);
             }
             if (!candidates.length) break;
@@ -265,6 +291,7 @@ export function inspectCatalogParameters(source, spec, v, { provider, programs, 
   if (spec.program) add(programLabels, value => {
     if (blank) return !value || equal(value, 'Blank') || allPrograms.test(value);
     if (v.programs?.[0] === 'ALL' && allPrograms.test(value)) return true;
+    if (expectedPrograms?.length === 1 && equal(value, expectedPrograms[0])) return true;
     const names = value.split(/[,;\n]/).map(normalize);
     return names.length === expectedPrograms?.length && expectedPrograms.every(name => names.some(s => equal(s, name)));
   });
@@ -297,12 +324,14 @@ export function inspectCatalogParameters(source, spec, v, { provider, programs, 
   const sheets = workbook ? source.map(rows => scanCatalogSections(rows, spec, true)) : [source];
   const censusRecords = sheets.some(sheet => sheet.layout.censusRecords);
   const groupScope = new Set(expectedPrograms?.map(key));
+  const inProgramScope = program => program && !program.includes('\0') && (groupScope.has('all') || groupScope.has(program));
   for (const { sections, canonical, layout } of sheets) {
+    for (const program of layout.censusPrograms) if (!inProgramScope(program)) return { matches: false };
     if (canonical) {
       if (workbookSchema && (workbookSchema.size !== canonical.length || canonical.some(name => !workbookSchema.has(name)))) return { matches: false };
       workbookSchema ??= new Set(canonical);
     }
-    let tableScope = false, printedPrograms = false;
+    let tableScope = false;
     for (const { title, rows, table } of sections) {
       const seen = new Set();
       let start = false, end = false, rangeHeading = false;
@@ -311,13 +340,13 @@ export function inspectCatalogParameters(source, spec, v, { provider, programs, 
       const metadata = layout.summaryHeaders.size || layout.groupPrograms.size ? rows.map(row => {
         if (censusRecords && layout.summaryHeaders.has(row)) return [];
         const group = layout.groupPrograms.get(row);
-        return group && printedPrograms && (groupScope.has('all') || groupScope.has(group)) ? [] : row;
+        return group && inProgramScope(group) ? [] : row;
       }) : rows;
       for (const { label, value } of printedFields(metadata, bare, inline, plainBasis, dateName)) {
         if (workbook && value.includes(workbookFormulaValue)) return { matches: false };
         if (dateName.test(label)) {
           if (!value && isRange(label)) { rangeHeading = true; continue; }
-          if (!dateParameterMatches(label, value, spec, v)) return { matches: false };
+          if (!dateParameterMatches(label, catalogDateValue(value, spec), spec, v)) return { matches: false };
           if (!isEnd(label)) start = true;
           if (isEnd(label) || isRange(label)) end = true;
           continue;
@@ -332,7 +361,6 @@ export function inspectCatalogParameters(source, spec, v, { provider, programs, 
       if (table) {
         if (!tables && historyCsv) historyDates = headerMatches(rows.flat().join(' '), v);
         if (title) tableScope = verified;
-        if (title || seen.has('program')) printedPrograms = seen.has('program');
         uncoveredTable ||= !tableScope;
         tables++;
       } else metadataProof ||= verified;

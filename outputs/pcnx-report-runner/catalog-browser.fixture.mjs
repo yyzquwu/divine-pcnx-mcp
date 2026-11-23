@@ -10,6 +10,10 @@ export const filters={report:spec.id,start_date:'2026-10-01',end_date:'2026-10-0
 export const csv='"Progress Note Status Report"\r\n"Patient ID","Patient Name","Date of Service","Status"\r\n"00123","Fictional Person","10/01/2026","Final"\r\n';
 const auth='<div>AVPM | DIVI | Fictional provider</div><button>Logout</button>';
 const homeMarkup=report=>auth+`<input aria-label="What can I help you find?" oninput="candidate.hidden=!['123','456'].includes(this.value);candidate.querySelector('td').textContent=this.value==='123'?'ALPHA EXAMPLE (000123)':'BETA EXAMPLE (000456)'"><table hidden id="candidate"><tr><td>ALPHA EXAMPLE (000123)</td></tr></table><div role="row"><button>Undock ${report.form}</button><span onclick="window.form()">${report.form}</span></div>`;
+const censusChoices=report=>report.id==='census'?[...report.choices,['Report Criteria',report.reporting_criteria]].map(([label,value])=>
+  `<div class="p-dropdown"><input role="combobox" aria-label="${label}"><span class="p-dropdown-label">Select</span>
+    <button aria-label="dropdown trigger" onclick="this.nextElementSibling.hidden=false">Open</button>
+    <div role="option" hidden onclick="this.parentElement.querySelector('.p-dropdown-label').textContent=this.textContent;this.hidden=true">${value}</div></div>`).join(''):'';
 const formMarkup=report=>auth+`<button onclick="window.home()">Discard</button><button id="nxSubmitButton_${report.form_id}" onclick="window.run()">Process</button><button>${report.provider} Clear</button><div role="option" class="ui-state-highlight">${provider}</div>${report.program?`<div role="option" class="ui-state-highlight">${programs[0]}</div>`:''}<input aria-label="${report.patient}"><input aria-label="${report.start}"><input aria-label="${report.end}">${report.program?`<button>${report.program} Clear</button><button>${report.program} All</button>`:''}`;
 export const form=formMarkup(spec);
 export {auth};
@@ -29,7 +33,7 @@ export async function fixture(t,{report=spec,homeDelay=0,parallel=false,holdCont
  t.after(async()=>{await (provided?ctx:browser).close();await rm(dir,{recursive:true,force:true});});
  const viewer=vo+'/AvatarNX-ReportViewer/View.aspx?synthetic';
  const button='document.querySelector("[id^=nxSubmitButton_]")';
- const baseForm=formMarkup(report), home=homeMarkup(report);
+ const baseForm=formMarkup(report)+censusChoices(report), home=homeMarkup(report);
  const markup=['inline','named','bound-blank','blank-inline','stale-blank-inline'].includes(processMode)?baseForm:baseForm.replace(' onclick="window.run()"','');
  const bind=processMode==='delegated'?`if(!window.bound){window.bound=true;document.addEventListener('click',e=>{if(e.target===${button})window.run();})}`:
    markup===baseForm?'':`${button}.addEventListener('click',window.run);`;

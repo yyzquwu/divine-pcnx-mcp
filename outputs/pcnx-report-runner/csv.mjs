@@ -48,11 +48,36 @@ export function catalogRecordIdentifier(spec) {
   if (spec?.id_in_parens || ['financial-eligibility-change', 'diagnosis-history'].includes(spec?.id)) return /\(\d+\)$/;
   return spec?.id === 'county-aid-code' ? /^\d+-\d+$/ : /^\d+$/;
 }
-export const catalogSectionRecord = spec => new RegExp(catalogRecordIdentifier(spec).source + String.raw`|^\d+(?:-\d+)?$`);
-const reportTitles = spec => spec.csv_titles ?? [spec.id === 'census' ? 'Census Report' : spec.form];
+export const catalogSectionRecord = spec => new RegExp(catalogRecordIdentifier(spec).source + String.raw`|^\d+(?:-\d+)?$|^[a-z]{1,12}-\d+$`, 'i');
+const reportTitles = spec => spec.csv_titles ?? (spec.id === 'census' ? ['Census Report', spec.form] : [spec.form]);
 const titleKey = s => norm(s).replace(/ report$/, '');
 const titles = new Set(reports.flatMap(reportTitles).map(titleKey));
 export const catalogTitles = spec => [...new Set([...reports.flatMap(reportTitles), ...reportTitles(spec)])];
+export const catalogTitleQualifier = String.raw`(?:[-–—]\s+\S[^\r\n]*|\([^()\r\n]+\)|by\s+program|for\s+\S[^\r\n]*|\d{1,2}/\d{1,2}/\d{4}(?:[ \t][^\r\n]*)?)`;
+const qualifiedTitle = new RegExp(String.raw`^(.+?\sreport)\s+(${catalogTitleQualifier})$`, 'i');
+
+function sectionHeading(text, spec, ownTitles) {
+  const line = text.replace(/\s+/g, ' ').trim();
+  const exact = titleKey(line);
+  if (ownTitles.has(exact) || titles.has(exact)) return { name: exact };
+  const match = qualifiedTitle.exec(line);
+  if (!match) return;
+  const name = titleKey(match[1]), qualifier = match[2];
+  if (!ownTitles.has(name)) return titles.has(name) ? { name } : undefined;
+  if (spec.id === 'census') {
+    const agency = qualifier.match(/^[-–—]\s+(.+)$/);
+    if (agency) return { name, field: 'Provider: ' + agency[1] };
+    if (spec.reporting_criteria && norm(qualifier) === '(' + norm(spec.reporting_criteria) + ')') {
+      return { name, field: 'Report Criteria: ' + spec.reporting_criteria };
+    }
+  }
+  if (spec.id === 'progress-note-status') {
+    const range = qualifier.match(/^for\s+(.+)$/i);
+    if (range) return { name, field: 'Date Range: ' + range[1] };
+    if (norm(qualifier) === 'by program') return { name };
+  }
+  return { name, ambiguous: true };
+}
 const workbookIds = spec => [...catalogIdentifierLabels(spec), ...(!spec.id_column && !spec.history ? ['PATID #'] : [])];
 export const catalogWorkbookIdentifiers = [...new Set(reports.flatMap(workbookIds))];
 const knownIds = new Set(catalogWorkbookIdentifiers.map(norm));
@@ -61,6 +86,9 @@ const countyParameters = /^parameters?\s+selected(?:\s*:|\s*$)/i;
 const censusColumns = ['Patient ID', 'Program', 'Patient Status', 'Site Admission Date', 'Date of Discharge'];
 const censusKeys = censusColumns.map(norm);
 export const censusProgramLine = /^\s*program\s*:\s*([^\r\n]+?)\s*$/i;
+const censusLevelLine = /^\s*level of care\s*:\s*ASAM\s+\d(?:\.\d)?\s*$/i;
+const censusTotalLine = /^\s*total for (.+?):\s*$/i;
+export const censusWorkbookNeighbors = new RegExp(censusProgramLine.source + '|' + censusLevelLine.source + '|' + censusTotalLine.source, 'i');
 export const catalogColumnCaption = /^\s*[\p{L}][\p{L}\p{M}\p{N} ._()/&#?%'\u2019-]*\s*$/u;
 const summaryName = /^[^:\r\n]+$/;
 const censusSummaryRow = (row, program, clients) =>
@@ -82,13 +110,15 @@ function censusGroupProgram(rows, at, { width, id, program, status }, workbook) 
   if (populated.length !== 1) return;
   const [atColumn] = populated, text = row[atColumn], match = censusProgramLine.exec(text);
   const name = match?.[1] ?? text;
-  if (/[\r\n]/.test(text) || /[:;,]/.test(name)) return;
+  if (/[\r\n]/.test(text) || /[:;]/.test(name)) return;
   const record = r => r && (workbook ? r.length <= width : r.length === width) &&
     /^\d+$/.test(r[id]?.trim() ?? '') && r[program]?.trim() && r[status]?.trim();
   const next = rows[at + 1], previous = rows[at - 1], label = norm(name);
-  if (!record(next)) return;
-  if (atColumn === 0 && row.length < width && norm(next[program]) === label) return label;
-  if (match && atColumn === program && (workbook || row.length === width) && record(previous) && norm(previous[program]) === label) return label;
+  const level = match && next?.[0] && censusLevelLine.test(next[0]) && next.slice(1).every(cell => !cell.trim());
+  const first = level ? rows[at + 2] : next;
+  if (atColumn === 0 && row.length < width && record(first) && norm(first[program]) === label) return { label, heading: true };
+  if (match && atColumn === program && (workbook || row.length === width) && record(previous) && record(next) &&
+    norm(previous[program]) === label) return { label, heading: false };
 }
 
 // Catalog metadata and detail tables share one row stream. A repeated heading
@@ -98,16 +128,19 @@ export function scanCatalogSections(rows, spec, workbook = false) {
   const ids = new Set((workbook ? workbookIds(spec) : catalogIdentifierLabels(spec)).map(norm));
   const recordId = catalogRecordIdentifier(spec);
   const sectionRecord = catalogSectionRecord(spec);
-  const sections = [], details = [], summaryHeaders = new Set(), groupPrograms = new Map();
+  const sections = [], details = [], summaryHeaders = new Set(), groupPrograms = new Map(), censusPrograms = new Set();
   const census = spec.id === 'census';
   let section = { title: false, rows: [] }, canonical, columns, order, id = -1, header = -1, sawTitle = false;
-  let censusTable, summary, censusRecords = false, unbound = false;
+  let censusTable, summary, group, programColumn, censusRecords = false, unbound = false;
   const finish = () => {
     if (section.rows.length || section.table) sections.push(section);
     section = { title: false, rows: [] };
   };
   for (const [i, row] of rows.entries()) {
-    if (summary && censusSummaryRow(row, ...summary)) continue;
+    if (summary && censusSummaryRow(row, ...summary)) {
+      censusPrograms.add(norm(row[summary[0]]));
+      continue;
+    }
     if ((unbound || summary) && row.some(cell => sectionRecord.test(cell.trim()))) {
       throw new CatalogSectionMismatch('Catalog data followed an unrecognized table header.');
     }
@@ -120,17 +153,31 @@ export function scanCatalogSections(rows, spec, workbook = false) {
         if (row.length !== columns.length) throw new CsvSchemaError('A client record has an unexpected column count.');
         details.push(order ? order.map(index => row[index]) : row);
       }
-      if (censusTable && row[censusTable.program]?.trim() && row[censusTable.status]?.trim()) censusRecords = true;
+      if (census) {
+        const program = norm(row[programColumn] ?? '');
+        censusPrograms.add(program);
+        if (group && program !== group) throw new CatalogSectionMismatch('A Census record differs from its program group.');
+        if (censusTable && program && row[censusTable.status]?.trim()) censusRecords = true;
+      }
       continue;
     }
     const names = row.map(norm);
-    const rowTitles = [row.join(' '), ...row.flatMap(cell => [cell, ...cell.split(/\r\n?|\n/)])]
-      .map(titleKey).filter(name => ownTitles.has(name) || titles.has(name));
-    if (rowTitles.some(name => !ownTitles.has(name))) throw new CatalogSectionMismatch('Wrong report in a catalog section.');
+    const joinedTitle = titleKey(row.join(' ')), rowTitles = [];
+    if (ownTitles.has(joinedTitle) || titles.has(joinedTitle)) rowTitles.push({ name: joinedTitle });
+    const metadata = row.map(cell => cell.split(/\r\n?|\n/).map(line => {
+      const heading = sectionHeading(line, spec, ownTitles);
+      if (!heading) return line;
+      rowTitles.push(heading);
+      return heading.field ? line + '\n' + heading.field : line;
+    }).join('\n'));
+    if (rowTitles.some(title => !ownTitles.has(title.name))) throw new CatalogSectionMismatch('Wrong report in a catalog section.');
+    if (rowTitles.some(title => title.ambiguous)) throw new CatalogSectionMismatch('Ambiguous text follows a report title.');
     const printedOutput = census && /^report output\s*:?$/.test(names.find(Boolean) ?? '');
     if (rowTitles.length && !printedOutput) {
       if (section.title || header >= 0) finish();
       section.title = sawTitle = true;
+      group = undefined;
+      summary = undefined;
     }
     const indices = names.flatMap((name, index) => ids.has(name) ? [index] : []);
     const hasHeader = indices.length && (names.filter(Boolean).length > 1 || !workbook) ||
@@ -161,10 +208,12 @@ export function scanCatalogSections(rows, spec, workbook = false) {
       id = indices[0];
       unbound = false;
       summary = undefined;
+      group = undefined;
       if (header < 0) header = i;
       columns = names;
+      programColumn = census ? names.indexOf('program') : -1;
       censusTable = census && censusKeys.every(name => names.includes(name)) ?
-        { width: names.length, id, program: names.indexOf('program'), status: names.indexOf('patient status') } : null;
+        { width: names.length, id, program: programColumn, status: names.indexOf('patient status') } : null;
       section.table = row;
       finish();
       continue;
@@ -175,7 +224,7 @@ export function scanCatalogSections(rows, spec, workbook = false) {
         /^(add|edit|delete|review)$/i.test(row[columns.indexOf('audit value')]?.trim() ?? '')) {
       throw new CsvSchemaError('Financial eligibility audit row has an invalid client identifier.');
     }
-    if (census && !section.title) {
+    if (census) {
       const aggregate = censusSummaryHeader(names, rows[i + 1]);
       if (aggregate) {
         summaryHeaders.add(row);
@@ -183,11 +232,30 @@ export function scanCatalogSections(rows, spec, workbook = false) {
         // must supply an identifier header before it can produce more rows.
         id = -1;
         censusTable = null;
+        group = undefined;
         summary = aggregate;
       }
-      if (censusTable) {
-        const program = censusGroupProgram(rows, i, censusTable, workbook);
-        if (program) groupPrograms.set(row, program);
+      if (censusTable && !section.title) {
+        const description = censusGroupProgram(rows, i, censusTable, workbook);
+        if (description) {
+          if (!description.heading && group && description.label !== group) {
+            throw new CatalogSectionMismatch('A Census continuation differs from its program group.');
+          }
+          groupPrograms.set(row, description.label);
+          group = description.heading ? description.label : undefined;
+        } else {
+          if (row.filter(cell => cell.trim()).length === 1 &&
+            (censusProgramLine.test(row[0] ?? '') || censusProgramLine.test(row[programColumn] ?? ''))) {
+            throw new CatalogSectionMismatch('A Census program label has no matching adjacent record.');
+          }
+          const total = censusTotalLine.exec(row[0] ?? '');
+          if (total && row.filter(cell => cell.trim()).length === 2 && row.slice(1).some(cell => /^\d+$/.test(cell.trim()))) {
+            const label = norm(total[1]);
+            if (group && group !== label) throw new CatalogSectionMismatch('A Census subtotal differs from its program group.');
+            group = undefined;
+            censusPrograms.add(label);
+          }
+        }
       }
     }
     const populated = row.filter(cell => cell.trim());
@@ -196,12 +264,13 @@ export function scanCatalogSections(rows, spec, workbook = false) {
       unbound = true;
       id = -1;
       censusTable = null;
+      group = undefined;
       summary = undefined;
     }
-    section.rows.push(row);
+    section.rows.push(rowTitles.some(title => title.field) ? metadata : row);
   }
   finish();
-  return { sections, details, header, sawTitle, canonical, layout: { summaryHeaders, groupPrograms, censusRecords } };
+  return { sections, details, header, sawTitle, canonical, layout: { summaryHeaders, groupPrograms, censusRecords, censusPrograms } };
 }
 
 const importColumns = {

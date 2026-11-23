@@ -319,6 +319,50 @@ test('catalog workbook validates each table and every contiguous part of a date 
   }
 });
 
+const csvRows = rows => Buffer.from(rows.map(row => row?.map(value => `"${value}"`).join(',') ?? '').join('\r\n'));
+const workbookRows = rows => {
+  const rowXml = rows.map((row, index) => {
+    const n = index + 1;
+    const cells = row?.map((value, col) => value &&
+      `<c r="${String.fromCharCode(65 + col)}${n}" t="inlineStr"><is><t>${value}</t></is></c>`).join('');
+    return cells ? `<row r="${n}">${cells}</row>` : '';
+  }).join('');
+  return zipWorkbook({ ...workbookParts,
+    [sheetPath]: workbookParts[sheetPath].replace(/<sheetData>.*<\/sheetData>/s, `<sheetData>${rowXml}</sheetData>`) });
+};
+
+test('catalog title and date annotations preserve only explicit boundaries', async () => {
+  for (const [format, encode] of [['csv',csvRows],['xlsx',workbookRows]]) {
+    const report='progress-note-status', title='Progress Note Status Report';
+    const range='10/01/2026 - 10/02/2026', wider='and 10/05/2026 - 10/08/2026';
+    const filters={report,start_date:'2026-10-01',end_date:'2026-10-02',programs:['ALL'],format};
+    const columns=['Patient ID','Patient Name','Date of Service','Status'];
+    const record=['123','Fictional Person','10/1/2026','Final'];
+    const verify=(...heading)=>inspectCatalogResult(encode([...heading,columns,record]),filters);
+    const stamped='Printed: 11/23/2026 9:15 AM';
+    for(const suffix of [stamped,'(Date of Service)','Page 1 of 3','inclusive']){
+      await verify([title],['Date Range: '+range+' '+suffix]);
+      await assert.rejects(verify([title],['Date Range: '+range+' '+wider+' '+suffix]),{code:'REPORT_MISMATCH'});
+    }
+    await verify([title+' by Program'],['Date Range: '+range]);
+    await verify([title+' for '+range]);
+    await assert.rejects(verify([title+' for '+range],[wider]),{code:'REPORT_MISMATCH'});
+    await assert.rejects(verify([title],['Date Range: '+range,stamped,wider]),{code:'REPORT_MISMATCH'});
+    await assert.rejects(verify([title],['Date Range: '+range,stamped],[wider]),{code:'REPORT_MISMATCH'});
+    await assert.rejects(verify([title],['Discharge Reason Report - Another Agency'],['Date Range: '+range]),{code:'REPORT_MISMATCH'});
+    await assert.rejects(verify([title],['Date Range: '+range+' Printed: 2/31/2026']),{code:'REPORT_MISMATCH'});
+    const census={...filters,report:'census'};
+    const site=['Patient ID','Program','Patient Status','Site Admission Date','Date of Discharge'];
+    const person=['123','Synthetic Site A','Active','10/1/2026',''];
+    const verifyCensus=heading=>inspectCatalogResult(encode([[heading],['Date Range: '+range],site,person]),census);
+    await verifyCensus('Census Report - DIVINE HEALTHCARE SERVICES, INC.');
+    await verifyCensus('Census Bed Management Report');
+    await verifyCensus('Census Report (All Active Clients During Selected Date Range)');
+    await assert.rejects(verifyCensus('Census Report - Fictional Other Agency'),{code:'REPORT_MISMATCH'});
+    await assert.rejects(verifyCensus('Census Report 11/23/2026'),{code:'REPORT_MISMATCH'});
+  }
+});
+
 test('Census layout needs a bound table and physical neighbors before body labels can be treated as detail', async () => {
   const filters = {report:'census',start_date:'2026-10-01',end_date:'2026-10-31',programs:['ALL']};
   const provider = 'DIVINE HEALTHCARE SERVICES, INC.';
@@ -331,20 +375,9 @@ test('Census layout needs a bound table and physical neighbors before body label
   const a = ['123','Synthetic Site A','Active','10/2/2026',''], b = ['456','Synthetic Site B','Active','10/3/2026',''];
   const group = ['Program: Synthetic Site A'], continuation = ['',group[0],'','',''];
   const summary = [['Program','Clients'], ['Synthetic Site A','1']];
-  const csv = rows => Buffer.from(rows.map(row => row?.map(value => `"${value}"`).join(',') ?? '').join('\r\n'));
-  const workbook = rows => {
-    const rowXml = rows.map((row, index) => {
-      const n = index + 1;
-      const cells = row?.map((value, col) => value &&
-        `<c r="${String.fromCharCode(65 + col)}${n}" t="inlineStr"><is><t>${value}</t></is></c>`).join('');
-      return cells ? `<row r="${n}">${cells}</row>` : '';
-    }).join('');
-    return zipWorkbook({ ...workbookParts,
-      [sheetPath]: workbookParts[sheetPath].replace(/<sheetData>.*<\/sheetData>/s, `<sheetData>${rowXml}</sheetData>`) });
-  };
-  for (const [format, encode] of [['csv',csv],['xlsx',workbook]]) {
-    const verify = rows => inspectCatalogResult(encode(rows),{...filters,format},undefined,{
-      programs:['Synthetic Site A','Synthetic Site B'],scopeRequired:true
+  for (const [format, encode] of [['csv',csvRows],['xlsx',workbookRows]]) {
+    const verify = (rows, requested=filters.programs, scopeRequired=true) => inspectCatalogResult(encode(rows),{...filters,format,programs:requested},undefined,{
+      programs:['Synthetic Site A','Synthetic Site B'],scopeRequired
     });
     const positive = await verify([...metadata,columns,group,a,continuation,b,...summary]);
     assert.equal(positive.scopeVerified,true,format);
@@ -358,6 +391,26 @@ test('Census layout needs a bound table and physical neighbors before body label
       [...metadata,columns,a,b,summary[0],['Synthetic Site A','unverified']],
       [...metadata,columns,a,b,...summary,['Provider: Fictional Other Provider']]
     ]) await assert.rejects(verify(rows),{code:'REPORT_MISMATCH'},format);
+    const named = metadata.map(row => row[0]==='Program(s):' ? ['Program(s): Synthetic Site A'] : row);
+    const reordered = ['Program','Date of Discharge','Patient ID','Site Admission Date','Patient Status'];
+    const other = ['Synthetic Site B','','789','10/4/2026','Active'];
+    await verify([...named,columns,group,['Level of Care: ASAM 1.0'],a], [a[1]], false);
+    await verify([...metadata.slice(0,3),...summary,columns,group,a,['Program: Synthetic Site B'],b], ['ALL'], false);
+    await verify([...metadata,columns,[a[1]],a,[b[1]],b]);
+    for(const [reason,rows] of [
+      ['grouped rows',[...named,columns,group,a,b]],
+      ['ungrouped rows',[...named,columns,a,b]],
+      ['following a continuation',[...named,columns,group,a,continuation,b]],
+      ['reordered columns',[...named,columns,a,reordered,[a[1],'','124','10/3/2026','Active'],other]],
+      ['blank Program',[...named,columns,a,[b[0],'',...b.slice(2)]]],
+      ['second summary row',[...named,columns,a,['Program','Clients'],[a[1],'1'],[b[1],'1']]]
+    ]) await assert.rejects(verify(rows,[a[1]],false),{code:'REPORT_MISMATCH'},format+' '+reason);
+    await assert.rejects(verify([...metadata,columns,group,a,b],['ALL'],false),{code:'REPORT_MISMATCH'},format);
+    if (format==='xlsx') {
+      const run=Array.from({length:2100},(_,i)=>[String(i+1000),...a.slice(1)]);
+      await verify([...named,columns,...run],[a[1]],false);
+      await assert.rejects(verify([...named,columns,...run,b],[a[1]],false),{code:'REPORT_MISMATCH'});
+    }
   }
 });
 

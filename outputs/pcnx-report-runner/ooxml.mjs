@@ -552,6 +552,7 @@ function retainRow(row, rows, evidence) {
 
 function sheetProof(part, refs, rows, evidence) {
   let sheetData = 0, rowNumber = 0, nextContextRow = 0, dateContext = 0, previousRow, lastRetained = 0;
+  let censusKeyColumn, censusProgramColumn, lastProgram;
   const keep = (row, number) => {
     if ((evidence.neighbors || evidence.dateFields) && lastRetained && number > lastRetained + 1) rows.push([]);
     lastRetained = number;
@@ -578,14 +579,26 @@ function sheetProof(part, refs, rows, evidence) {
         const followsDate = dateContext === rowNumber && (row.dateFollow || row.formula);
         const tableBoundary = evidence.columnCaption && row.fields === row.captions && (row.fields > 1 || row.title);
         const firstRecord = row.identifier && !previousRow?.row.identifier;
+        if (tableBoundary && evidence.censusId) {
+          censusKeyColumn = row.censusIdColumn ?? (row.fields === 2 && row.censusProgramColumn ? row.censusCountColumn : undefined);
+          censusProgramColumn = row.censusProgramColumn;
+          lastProgram = undefined;
+        }
+        // Preserve each change in the bound Program column without retaining
+        // the full detail grid. A missing or formula value also changes scope.
+        const program = row.censusRecord ? row.cells.find(([column]) => column === censusProgramColumn)?.[1] ?? '' : undefined;
+        const changedProgram = row.censusRecord && program !== lastProgram;
+        if (row.censusRecord) lastProgram = program;
+        const bareGroup = changedProgram && previousRow?.row.fields === 1 && !previousRow.row.identifier &&
+          previousRow.row.cells[0]?.[0] === 1;
         // An empty boundary keeps a later retained row from becoming an unrelated label's value.
         if (!evidence.neighbors && !evidence.dateFields && nextContextRow && rowNumber > nextContextRow) rows.push([]);
-        if (row.neighbors && previousRow?.number === rowNumber - 1 && previousRow.number > lastRetained &&
+        if ((row.neighbors || bareGroup) && previousRow?.number === rowNumber - 1 && previousRow.number > lastRetained &&
           keep(previousRow.row, previousRow.number) === false) return false;
         nextContextRow = row.continuation ? rowNumber + 1 : 0;
         dateContext = row.dateField || followsDate ? rowNumber + 1 : 0;
         if (evidence.neighbors || evidence.recordId) previousRow = { row, number: rowNumber };
-        if (context || followsDate || tableBoundary || firstRecord || row.match && row.width) return keep(row, rowNumber);
+        if (context || followsDate || tableBoundary || firstRecord || changedProgram || row.match && row.width) return keep(row, rowNumber);
       };
       return;
     }
@@ -647,6 +660,10 @@ function sheetProof(part, refs, rows, evidence) {
             r.identifier ||= !!(flags & 32);
             if (flags & 64) r.captions = (r.captions ?? 0) + 1;
             r.title ||= !!(flags & 128);
+            if (flags & 256) r.censusIdColumn = column;
+            if (flags & 512) r.censusProgramColumn = column;
+            if (flags & 1024) r.censusCountColumn = column;
+            r.censusRecord ||= column === censusKeyColumn && !!(flags & 32);
           }
           r.width = Math.max(r.width, column);
           // A wide detail row may be scanned without being retained. A matching row must fit the evidence bounds.
@@ -704,10 +721,13 @@ function makeEvidence(collectRows) {
   const neighbors = stateless(collectRows.neighbors);
   const dateFields = stateless(collectRows.dateFields), dateFollow = stateless(collectRows.dateFollow);
   const recordId = stateless(collectRows.recordId), columnCaption = stateless(collectRows.columnCaption);
+  const censusId = stateless(collectRows.censusId);
   const textFlags = value => (neighbors?.test(value) ? 7 : continuation?.test(value) ? 3 : +marker.test(value)) |
     (dateFields?.test(value) ? 8 : 0) | (dateFollow?.test(value) ? 16 : 0) | (recordId?.test(value.trim()) ? 32 : 0) |
-    (columnCaption?.test(value) ? /\b(?:report|table)\s*$/i.test(value) ? 192 : 64 : 0);
-  return { marker, continuation, neighbors, dateFields, recordId, columnCaption, textFlags, needed: new Set(), strings: new Map(), calendarFormats: new Set(),
+    (columnCaption?.test(value) ? /\b(?:report|table)\s*$/i.test(value) ? 192 : 64 : 0) |
+    (censusId?.test(value) ? 256 : 0) | (censusId && /^\s*program\s*$/i.test(value) ? 512 : 0) |
+    (censusId && /^\s*clients\s*$/i.test(value) ? 1024 : 0);
+  return { marker, continuation, neighbors, dateFields, recordId, columnCaption, censusId, textFlags, needed: new Set(), strings: new Map(), calendarFormats: new Set(),
     baseCalendarStyles: new Set(), calendarStyles: new Set(), cells: 0, chars: 0, sharedFlags: () => 0,
     addChars(n) { if ((this.chars += n) > MiB) throw new WorkbookLimit(); } };
 }
@@ -769,10 +789,13 @@ function packageProof(data, entries, collectRows) {
       // Use a bounded bitset for marker kinds. Keep string text only for cells in retained rows.
       const bits = evidence.dateFields ? 8 : evidence.neighbors ? 4 : evidence.continuation ? 2 : 1, perByte = 8 / bits, mask = (1 << bits) - 1;
       const markers = Buffer.alloc(Math.ceil(part.length / (5 * perByte)));
-      evidence.sharedFlags = index => markers[Math.floor(index / perByte)] >> (index % perByte * bits) & mask;
+      const censusColumns = evidence.censusId && Buffer.alloc(Math.ceil(part.length / 10));
+      evidence.sharedFlags = index => (markers[Math.floor(index / perByte)] >> (index % perByte * bits) & mask) |
+        ((censusColumns?.[Math.floor(index / 2)] >> (index % 2 * 4) & 15) << 8);
       if (!sharedStringsProof(part, counts, () => true, (index, value) => {
         const flags = evidence.textFlags(value);
-        if (flags) markers[Math.floor(index / perByte)] |= flags << (index % perByte * bits);
+        if (flags) markers[Math.floor(index / perByte)] |= (flags & mask) << (index % perByte * bits);
+        if (flags >> 8) censusColumns[Math.floor(index / 2)] |= (flags >> 8) << (index % 2 * 4);
       })) return false;
     } else if (!sharedStringsProof(part, counts)) return false;
   }

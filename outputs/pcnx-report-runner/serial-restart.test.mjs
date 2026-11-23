@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { catalogCaptureProof, catalogEvidenceCode, catalogName, jobAttempt, publishCatalog, stageCatalog } from './catalog-evidence.mjs';
 import { createServer } from './server.mjs';
-import { origin, provider, ReportError, Runner, HOME_BLOCKERS } from './report.mjs';
+import { origin, provider, programs, ReportError, Runner, HOME_BLOCKERS } from './report.mjs';
 import { originalViewerPages, watchReportViewer } from './report-viewer-proof.mjs';
 import { Store } from './store.mjs';
 import { Queue } from './queue.mjs';
@@ -905,6 +905,67 @@ test('County and Aid Code captures the packaged From header and verifies each sa
     assert.deepEqual(fake.state.runs,[]);
     await app.close();
   }
+});
+
+test('Census enforces its named program at capture, recovery and saved download', {timeout:120000}, async t=>{
+  const f=await fixture(t),browser=await catalogBrowser(),spec=reportById('census'),[site,other]=programs;
+  t.after(()=>browser.close());
+  const filters={...report,format:'csv',programs:[site]};
+  const dates='Provider Site Admission Dates: 10/01/2026 - 10/31/2026';
+  const scoped=csv.toString().replace('\r\n','\r\n"'+dates+'","Provider: '+provider+'","Program(s): '+site+'"\r\n')
+    .replace('"99000001"','"Program: '+site+'"\r\n"99000001"').replace('Synthetic Site',site);
+  const wrong=scoped+'"99000002","'+other+'","Discharged","10/3/2026","10/4/2026"\r\n';
+  const right=scoped+'"Program","Date of Discharge","Patient ID","Site Admission Date","Patient Status"\r\n'+
+    '"'+site+'","10/4/2026","99000002","10/3/2026","Discharged"\r\n';
+  let seed=f.open(),captured;
+  try {
+    for(const [data,ok] of [[right,true],[wrong,false]]){
+      const {r}=await browserFixture(t,{report:spec,browser,heading:()=>'<p>'+dates+'</p>',download:()=>data});
+      r.dir=f.dir;
+      const queue=new Queue(seed,r,r.dir);
+      const saved=await queue.wait(queue.submit(filters).id,{timeoutMs:30000});
+      assert.equal(saved.state,ok?'complete':'failed',JSON.stringify(saved.report_failure));
+      if(ok) captured=saved;
+      else {
+        assert.equal(saved.code,'REPORT_MISMATCH');
+        assert.equal(saved.report_failure.primary_stage,'validate_report');
+        assert.equal(seed.batch(saved.id),null);
+        await assert.rejects(stat(fileFor(f,saved)),{code:'ENOENT'});
+      }
+    }
+    assert.ok(captured);
+    const pending=job(randomUUID(),filters),legacy=job(randomUUID(),filters);
+    seed.save(pending);
+    const bytes=Buffer.from(wrong),file=await publish(f,pending,bytes,{records:2});
+    const meta=JSON.parse(await readFile(file+'.json','utf8'));
+    await assert.rejects(seed.ingest({...pending,result:meta.catalog_capture.result},f.dir),{code:'REPORT_MISMATCH'});
+    const savedLegacy=fileFor(f,legacy);
+    await writeFile(savedLegacy,bytes);
+    seed.save({...legacy,state:'complete',result:{name:path.basename(savedLegacy),bytes:bytes.length,format:'csv'},finished_at:at()});
+    seed.close();
+    seed=undefined;
+    for(let pass=0;pass<2;pass++){
+      const fake=syntheticRunner(),{app}=await f.launch(fake.runner);
+      const get=id=>fetch(app.base+'/api/jobs/'+id+'/download',{headers:{'X-PCNX-Token':app.token}});
+      const response=await get(captured.id);
+      assert.equal(response.status,200);
+      assert.equal(await response.text(),right);
+      const refused=await get(legacy.id);
+      assert.equal(refused.status,502);
+      assert.equal(refused.headers.get('content-disposition'),null);
+      assert.equal((await refused.json()).code,'REPORT_MISMATCH');
+      assert.equal(app.store.job(pending.id).code,'REPORT_MISMATCH');
+      assert.equal((await get(pending.id)).status,409);
+      assert.deepEqual(app.store.snapshots().map(snapshot=>snapshot.id),[captured.id]);
+      assert.deepEqual(app.store.query('census',{patid:'99000002',snapshot_id:captured.id}).rows,[{
+        'Patient ID':'99000002',Program:site,'Patient Status':'Discharged',
+        'Site Admission Date':'10/3/2026','Date of Discharge':'10/4/2026'
+      }]);
+      assert.equal(app.store.db.prepare('SELECT COUNT(*) n FROM archive_outbox').get().n,1);
+      assert.deepEqual(fake.state.runs,[]);
+      await app.close();
+    }
+  } finally { seed?.close(); }
 });
 
 test('catalog section validation agrees in direct ingestion, restart recovery and legacy downloads',async t=>{
