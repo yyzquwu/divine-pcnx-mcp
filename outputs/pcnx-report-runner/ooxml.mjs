@@ -451,6 +451,7 @@ function stylesProof(part, counts, refs, evidence) {
 
 const maxEvidenceCells = 8192, maxCellChars = 32767;
 const maxSheetColumn = 16384, maxSheetRow = 1048576;
+export const workbookFormulaValue = '\0formula', workbookFormulaScope = '\0formula-scope';
 const literalText = value => value.replace(/\r\n?/g, '\n').replace(/_x([\da-f]{4})_/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
 function cellText(target, value) {
   if (target.text.length + value.length > maxCellChars) throw new WorkbookLimit();
@@ -555,10 +556,20 @@ function sheetProof(part, refs, rows, evidence) {
           if (!indexRef(refs, 'sharedStrings', value)) return false;
           value = unsigned(value);
         } else if (!shared && type !== 'inlineStr') value = literalText(value);
-        if (evidence && !cell.formula && value !== '') {
+        if (evidence?.marker && cell.formula) {
+          // A cached value or literal in the expression locates a potential scope field.
+          // Keep a marker in its column without using the formula or its cache as evidence.
+          const cachedScope = value !== '' && (shared ? evidence.isSharedMarker(value) : evidence.marker.test(value));
+          const literalScope = [...cell.formula.text.matchAll(/"((?:[^"]|"")*)"/g)]
+            .some(([, text]) => evidence.marker.test(text.replaceAll('""', '"')));
+          value = cachedScope || literalScope ? workbookFormulaScope : workbookFormulaValue;
+          if (cachedScope || literalScope) row.row.match = true;
+        }
+        if (evidence && (!cell.formula || evidence.marker) && value !== '') {
           const r = row.row;
-          if (!r.match) r.match = shared ? evidence.isSharedMarker(value) : evidence.marker.test(value);
-          if (!shared) {
+          if (!r.match && !cell.formula) r.match = shared ? evidence.isSharedMarker(value) : evidence.marker.test(value);
+          if (cell.formula) r.chars += value.length;
+          else if (!shared) {
             value = dateCell(value, type, style === undefined ? 0 : unsigned(style), evidence);
             if (value === undefined) return false;
             r.chars += value.length;
@@ -574,7 +585,11 @@ function sheetProof(part, refs, rows, evidence) {
     }
     const cell = parents[3]?.cell;
     if (!cell) return;
-    if (parents.length === 4 && e.name === 'f') cell.formula = true;
+    if (parents.length === 4 && e.name === 'f') {
+      if (cell.formula) return false;
+      cell.formula = { text: '' };
+      if (evidence?.marker) e.text = value => cellText(cell.formula, value);
+    }
     if (parents.length === 4 && e.name === 'v' && cell.type !== 'inlineStr') {
       if (cell.hasValue) return false;
       cell.hasValue = true;

@@ -10,6 +10,10 @@ export const catalogEvidenceMessage = 'Saved catalog evidence requires review. T
 export const catalogCaptureProof = 'owned-report-export-v2';
 const previousCaptureProof = 'owned-report-export-v1';
 export const catalogRejected = code => ['INVALID_DOWNLOAD','REPORT_MISMATCH','IMPORT_INVALID'].includes(code);
+export const catalogResultScope = result => ({
+  programs: Array.isArray(result.programs) ? result.programs : undefined,
+  defaults: result.form_defaults
+});
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 export function catalogName(f,id){
   if(typeof id!=='string'||!/^[a-z0-9-]+$/i.test(id)||!/^[a-z0-9-]+$/.test(f.report)||f.date_basis&&!/^[a-z0-9-]+$/.test(f.date_basis)||
@@ -71,7 +75,7 @@ export async function readCatalogEvidence(file,j,provider,{inspect,read}){
     !Object.entries(r).every(([k,v])=>isDeepStrictEqual(v,meta[k]))||c.sha256!==sha256(data)||
     !Number.isSafeInteger(j.attempts)||j.attempts<1||!Number.isFinite(started)||
     !Number.isFinite(generated)||generated>Date.now()+60000||generated<started)return null;
-  const {csv}=await inspect(data,{programs:Array.isArray(r.programs)?r.programs:j.filters.programs,defaults:r.form_defaults});
+  const {csv}=await inspect(data,catalogResultScope(r));
   // Earlier receipts can identify a definite rejection but cannot certify
   // which operation populated a previously blank viewer.
   if(c.proof!==catalogCaptureProof)return null;

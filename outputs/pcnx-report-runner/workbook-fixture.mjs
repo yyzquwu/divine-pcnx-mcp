@@ -44,6 +44,26 @@ export const solidFillParts = {
 };
 export const invalidFillParts = { ...solidFillParts, [stylesPath]: solidFillParts[stylesPath].replace('patternType="solid"', 'patternType="solix"') };
 
+export function catalogFormulaWorkbook(mode = 'detail') {
+  const str = (cell, text) => `<c r="${cell}" t="inlineStr"><is><t>${text}</t></is></c>`;
+  const formula = (cell, expression, cached, type) => `<c r="${cell}"${type ? ' t="str"' : ''}><f>${expression}</f>${cached ? `<v>${cached}</v>` : ''}</c>`;
+  const row = (number, ...cells) => `<row r="${number}">${cells.join('')}</row>`;
+  const heading = row(1, str('A1', 'Documents in Draft and for Co Signature')) +
+    row(2, str('A2', 'Enter Start Date: 01/01/2026'), str('B2', 'Enter End Date: 11/10/2026')) +
+    row(3, str('A3', 'Patient Name (ID)'), str('B3', 'Episode'), str('C3', 'Form'), str('D3', 'Program'), str('E3', 'Form Status'));
+  const detail = row(4, str('A4', 'Fictional Example (99000001)'), formula('B4', '1+1', '2'),
+    formula('C4', '"Provider: Fictional Other Provider"', 'Provider: Fictional Other Provider', true));
+  const parameters = {
+    cached: formula('A41', '"x"', 'Enter Start Date: 01/01/2025', true),
+    matching: formula('A41', '"x"', 'Enter Start Date: 01/01/2026', true),
+    expression: formula('A41', '"Provider: "&amp;A4', '', true),
+    adjacent: str('A41', 'Enter Start Date:') + formula('B41', 'DATE(2026,1,1)', '46023')
+  };
+  const late = row(41, parameters[mode] ?? formula('A41', '1+1', '2'));
+  return zipWorkbook({ ...workbookParts,
+    [sheetPath]: `<worksheet xmlns="${main}"><sheetData>${heading}${detail}${late}</sheetData></worksheet>` }, { compressed: true });
+}
+
 export function zipWorkbook(parts = workbookParts, { compressed = false, descriptor = false, comment = '', zip64 = false } = {}) {
   const locals = [], central = [];
   const wideDirectory = zip64 === 'archive';

@@ -185,7 +185,7 @@ import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { Runner, origin, provider, programs } from './report.mjs';
-import {brokenStylesParts, missingCellStyleParts, referencedStyleParts, zipWorkbook} from './workbook-fixture.mjs';
+import {brokenStylesParts, catalogFormulaWorkbook, missingCellStyleParts, referencedStyleParts, zipWorkbook} from './workbook-fixture.mjs';
 import {Queue} from './queue.mjs';
 import {Store} from './store.mjs';
 import {BrowserWorkers} from './browser-workers.mjs';
@@ -198,7 +198,7 @@ const damagedStylesWorkbook = zipWorkbook(brokenStylesParts, {compressed:true});
 let syntheticBrowser;
 after(async()=>{if(syntheticBrowser)await (await syntheticBrowser).close();});
 async function runFixture(t, heading, {popupUrl=`${vo}/AvatarNX-ReportViewer/View.aspx?synthetic`, onPage, xlsx=false,
-  extraSelector='', onDownload, okScript, replaceWidth=false, guide=false, issuing='', returnExtra='', disabledOk=false, configure='', groupReset=false}={}) {
+  extraSelector='', onDownload, okScript, replaceWidth=false, guide=false, issuing='', returnExtra='', disabledOk=false, configure='', groupReset=false, bookBytes}={}) {
   const s = drafts, auth = '<div>AVPM | DIVI | Fictional provider</div><button>Logout</button>';
   const home = auth + `<input aria-label="What can I help you find?"><div role="row"><button>Undock ${s.form}</button><span onclick="window.form()">${s.form}</span></div>`;
   const form = auth + `<button onclick="window.discards=(window.discards||0)+1;window.home()">Discard</button><button id="nxSubmitButton_${s.form_id}" onclick="window.run()">Process</button><button onclick="window.configure()">${s.provider} Clear</button><div role="option" class="ui-state-highlight">${provider}</div><div role="option" class="ui-state-highlight">${programs[0]}</div><input aria-label="${s.start}"><input aria-label="${s.end}"><button>${s.program} Clear</button><button>${s.program} All</button><label id="ds">Document Status</label><div class="p-dropdown"><input role="combobox" aria-labelledby="ds"><span class="p-dropdown-label">All</span></div><input id="unowned" aria-label="Optional report field">`;
@@ -224,7 +224,7 @@ async function runFixture(t, heading, {popupUrl=`${vo}/AvatarNX-ReportViewer/Vie
   await ctx.route('**/*', async route => { const u = new URL(route.request().url());
     if(u.pathname==='/download'){
       const body=xlsx==='truncated'?draftWorkbook.subarray(0,-22):xlsx==='truncated styles'?damagedStylesWorkbook:
-        xlsx==='missing cell style'?missingCellStyleWorkbook:xlsx?draftWorkbook:csv;
+        xlsx==='missing cell style'?missingCellStyleWorkbook:xlsx?(bookBytes??draftWorkbook):csv;
       const send=()=>route.fulfill({contentType:xlsx?'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet':'text/csv',headers:{'Content-Disposition':`attachment; filename="synthetic.${xlsx?'xlsx':'csv'}"`},body});
       if(onDownload)return onDownload(u,send);
       return send();
@@ -449,6 +449,23 @@ test('run: isolated XLSX publishes a complete workbook and rejects damaged downl
       assert.equal(await r.page.evaluate(()=>window.processes),1);
     });
   }
+});
+
+test('run: catalog accepts detail formulas and holds formula-derived scope at capture', {timeout:90000}, async t=>{
+  for(const mode of ['detail','cached'])await t.test(mode,async t=>{
+    const bytes=catalogFormulaWorkbook(mode);
+    const r=await runFixture(t,exportedHeading,{xlsx:true,bookBytes:bytes});
+    const store=new Store(':memory:'),q=new Queue(store,r,r.dir);
+    t.after(()=>store.close());
+    const job=await q.wait(q.submit({...dv,format:'xlsx'}).id,{timeoutMs:30000});
+    if(mode==='detail'){
+      assert.equal(job.state,'complete',JSON.stringify(job.report_failure));
+      assert.deepEqual(await readFile(path.join(r.dir,job.result.name)),bytes);
+    }else{
+      assert.deepEqual([job.state,job.code,job.result,q.paused],['failed','REPORT_MISMATCH',undefined,true]);
+      assert.deepEqual(await readdir(r.dir),[]);
+    }
+  });
 });
 
 test('run: attachment arrival requires the unchanged original viewer and its issuing frame',async t=>{

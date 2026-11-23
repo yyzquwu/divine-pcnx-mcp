@@ -58,6 +58,35 @@ test('catalog accepts an owned current attachment through the normal queue', {ti
   });
 });
 
+test('catalog retains matching repeated sections and detail text that resembles parameters', {timeout:30000}, async t=>{
+  const source=scoped()+scoped().replace('00123','00456')
+    .replace('Fictional Person','Provider: Fictional Other Provider')
+    .replace('10/01/2026","Final','10/01/2025","Date Range: 10/01/2025 - 10/02/2025');
+  const {r}=await runFixture(t,{download:()=>source}),{q,store}=queue(t,r);
+  const job=await q.wait(q.submit(filters).id,{timeoutMs:15000});
+  assert.equal(job.state,'complete',JSON.stringify(job.report_failure));
+  assert.equal(job.result.records,2);
+  assert.equal(job.result.date_scope.before_start,1);
+  assert.equal(store.snapshots()[0].records,2);
+  assert.equal(outbox(store),1);
+  assert.equal(await readFile(path.join(r.dir,job.result.name),'utf8'),source);
+});
+
+test('catalog holds conflicting inline fields and later report sections before publication', {timeout:90000}, async t=>{
+  for(const [label,source] of [
+    ['second inline provider',scoped().replace('","Program(s): All',', Provider: Fictional Other Provider","Program(s): All')],
+    ['provider after details',scoped()+'"Provider","Fictional Other Provider"\r\n'+csv.split('\r\n').slice(1).join('\r\n')],
+    ['later date range',scoped()+scoped(2025).replace('00123','00456')]
+  ])await t.test(label,async t=>{
+    const {r}=await runFixture(t,{download:()=>source}),{q,store}=queue(t,r);
+    const job=await q.wait(q.submit(filters).id,{timeoutMs:15000});
+    assert.deepEqual([job.state,job.code,job.result,q.paused],['failed','REPORT_MISMATCH',undefined,true]);
+    assert.deepEqual(await files(r),[]);
+    assert.deepEqual(store.snapshots(),[]);
+    assert.equal(outbox(store),0);
+  });
+});
+
 test('catalog keeps ambiguous or mismatched results out of the archive and holds the original', {timeout:180000}, async t=>{
   for(const [name,options,reason,requestCount] of [
     ['delayed previous attachment after no-op OK',
@@ -143,4 +172,32 @@ test('blank-program authorization output agrees across capture and saved revalid
   }
   await assert.rejects(inspectCatalogResult(output('Previous Program'),blank),{code:'REPORT_MISMATCH'});
   await assert.rejects(inspectCatalogResult(output(''),all),{code:'REPORT_MISMATCH'});
+});
+
+test('catalog scope recognizes formatted selections while refusing explicit conflicts',async()=>{
+  const sites=['Synthetic Site A','Synthetic Site B'];
+  const dates='Date Range: 10/01/2026 - 10/02/2026';
+  const p=provider.replace(/\.$/,'');
+  const verify=(...cells)=>inspectCatalogResult(Buffer.from(csv.replace('\r\n','\r\n'+cells.map(s=>`"${s}"`).join(',')+'\r\n')),
+    filters,undefined,{programs:sites,scopeRequired:true});
+  for(const inputs of [
+    [`Parameters Selected: Provider: ${p}, Program(s): All Programs, ${dates}`],
+    [`Provider: ${p}, Program(s): All Programs, ${dates}`],
+    [dates,`Provider:\n${p}`,`Program(s):\n${sites.join('\n')}`],
+    [dates,`Provider: ${p}`,'Program(s):',sites.join('\n')],
+    ...['2026-10-01 - 2026-10-02','October 1, 2026 - October 2, 2026',
+      '10/1/2026 12:00:00 AM - 10/2/2026 12:00:00 AM','10/1/2026 12:00:00AM - 10/2/2026 11:59:59PM']
+      .map(range=>[`Date Range: ${range}`,`Provider: ${provider} (DIVI)`,'Program(s): All'])
+  ]) assert.equal((await verify(...inputs)).scopeVerified,true);
+  for(const inputs of [
+    [`Parameters Selected: Provider: Fictional Other Provider., Program(s): All Programs, ${dates}`],
+    [dates,'Provider: All','Program(s): All Programs'],
+    [dates,`Provider: ${p}`,`Program(s): ${sites[0]}\nFictional Other Program`],
+    [dates,`Provider: ${provider} (12345)`,'Program(s): All'],
+    [dates,'Provider: Fictional Other Provider (DIVI)','Program(s): All'],
+    ...['2025-10-01 - 2025-10-02','October 1, 2026 - October 3, 2026',
+      '10/1/2026 1:00:00 AM - 10/2/2026 12:00:00 AM','10/1/2026 - 10/2/2026 6:00:00 PM',
+      '2026-10-01T00:00:00Z - 2026-10-02T00:00:00Z','46296 - 46297']
+      .map(range=>[`Date Range: ${range}`,`Provider: ${provider} (DIVI)`,'Program(s): All'])
+  ]) await assert.rejects(verify(...inputs),{code:'REPORT_MISMATCH'});
 });

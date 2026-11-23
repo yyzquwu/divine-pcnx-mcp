@@ -11,7 +11,7 @@ import { origin, provider, ReportError, Runner, HOME_BLOCKERS } from './report.m
 import { originalViewerPages, watchReportViewer } from './report-viewer-proof.mjs';
 import { Store } from './store.mjs';
 import { maxWorkbookBytes } from './ooxml.mjs';
-import { brokenStylesParts, missingCellStyleParts, referencedStyleParts, zipWorkbook } from './workbook-fixture.mjs';
+import { brokenStylesParts, catalogFormulaWorkbook, missingCellStyleParts, referencedStyleParts, sheetPath, workbookParts, zipWorkbook } from './workbook-fixture.mjs';
 
 const at=()=>new Date().toISOString();
 const doc={report:'patient-documents',action:'lookup',query:'Synthetic Fixture',programs:['ALL'],format:'json'};
@@ -489,6 +489,58 @@ test('restart rejects an explicit provider conflict and holds an older receipt w
     assert.deepEqual(app.store.snapshots(),[]);
     assert.deepEqual(fake.state.runs,[]);
     assert.equal(app.queue.paused,true);
+    await app.close({forceWorkerReview:true});
+  }
+});
+
+test('completed downloads and recovery both reject conflicting late catalog parameters',async t=>{
+  const f=await fixture(t),seed=f.open(),samples=[];
+  const other='Fictional Other Provider', goodRange='10/01/2026 - 10/31/2026', oldRange='10/01/2025 - 10/31/2025';
+  const artifactCsv=(org,range)=>Buffer.from(csv.toString()+`"Provider: ${org}","Date Range: ${range}"\r\n`);
+  const sheet2='xl/worksheets/sheet2.xml', book='xl/workbook.xml', rel='xl/_rels/workbook.xml.rels', types='[Content_Types].xml';
+  const row=(i,cells)=>`<row r="${i}">${cells.map((text,j)=>`<c r="${String.fromCharCode(65+j)}${i}" t="inlineStr"><is><t>${text}</t></is></c>`).join('')}</row>`;
+  const artifactXlsx=(org,year)=>zipWorkbook({
+    ...workbookParts,
+    [types]:workbookParts[types].replace('</Types>',workbookParts[types].match(/<Override PartName="\/xl\/worksheets\/sheet1\.xml"[^>]+>/)[0]
+      .replace('sheet1','sheet2')+'</Types>'),
+    [book]:workbookParts[book].replace('</sheets>','<sheet name="Later scope" sheetId="2" r:id="rId2"/></sheets>'),
+    [rel]:workbookParts[rel].replace('</Relationships>',workbookParts[rel].match(/<Relationship Id="rId1"[^>]+>/)[0]
+      .replace('rId1','rId2').replace('sheet1','sheet2')+'</Relationships>'),
+    [sheetPath]:workbookParts[sheetPath].replace('</sheetData>',row(2,['Patient ID','Program','Patient Status'])+
+      row(3,['99000001',`Provider: ${other}`,`Date Range: ${oldRange}`])+'</sheetData>'),
+    [sheet2]:workbookParts[sheetPath].replace(/<row .*?<\/row>/,row(41,[`Provider: ${org}`,'Start Date',`10/01/${year}`]))
+  });
+  const drafts={report:'documents-in-draft',start_date:'2026-01-01',end_date:'2026-11-10'};
+  for(const [format,bytes,valid,scope=report] of [
+    ['csv',artifactCsv(provider,goodRange),true], ['csv',artifactCsv(other,goodRange),false], ['csv',artifactCsv(provider,oldRange),false],
+    ['xlsx',artifactXlsx(provider,2026),true], ['xlsx',artifactXlsx(other,2026),false], ['xlsx',artifactXlsx(provider,2025),false],
+    ['xlsx',catalogFormulaWorkbook('detail'),true,drafts], ['xlsx',catalogFormulaWorkbook('cached'),false,drafts]
+  ]){
+    const filters={...report,...scope,format};
+    const interrupted=job(randomUUID(),filters),completed=job(randomUUID(),filters);
+    await publish(f,interrupted,bytes);
+    await writeFile(fileFor(f,completed),bytes);
+    seed.save(interrupted);
+    seed.save({...completed,state:'complete',result:{name:catalogName(filters,completed.id),format,bytes:bytes.length},finished_at:at()});
+    samples.push({interrupted,completed,bytes,valid});
+  }
+  seed.close();
+  for(let pass=0;pass<2;pass++){
+    const fake=syntheticRunner(),{app}=await f.launch(fake.runner);
+    for(const {interrupted,completed,bytes,valid} of samples){
+      assert.deepEqual([app.store.job(interrupted.id).state,app.store.job(interrupted.id).code],
+        valid?['complete',undefined]:['failed','REPORT_MISMATCH']);
+      for(const [j,status] of [[interrupted,valid?200:409],[completed,valid?200:502]]){
+        const response=await fetch(app.base+`/api/jobs/${j.id}/download`,{headers:{'X-PCNX-Token':app.token}});
+        assert.equal(response.status,status);
+        assert.equal(response.headers.has('Content-Disposition'),valid);
+        if(valid)assert.deepEqual(Buffer.from(await response.arrayBuffer()),bytes);
+        else assert.equal((await response.json()).code,status===409?'NOT_READY':'REPORT_MISMATCH');
+        assert.deepEqual(await readFile(fileFor(f,j)),bytes);
+      }
+    }
+    assert.deepEqual(fake.state.runs,[]);
+    assert.equal(app.store.db.prepare('SELECT COUNT(*) n FROM archive_outbox').get().n,1);
     await app.close({forceWorkerReview:true});
   }
 });

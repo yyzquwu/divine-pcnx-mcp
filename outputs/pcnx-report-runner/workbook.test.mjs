@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { Worker } from 'node:worker_threads';
-import { inspectExport, inspectExportAsync, readExport } from './report.mjs';
-import { brokenStylesParts, invalidFillParts, missingCellStyleParts, referencedStyleParts, sheetPath, solidFillParts, styledWorkbookParts, stylesPath, workbookParts, zipWorkbook } from './workbook-fixture.mjs';
+import { inspectCatalogResult, inspectExport, inspectExportAsync, readExport } from './report.mjs';
+import { brokenStylesParts, catalogFormulaWorkbook, invalidFillParts, missingCellStyleParts, referencedStyleParts, sheetPath, solidFillParts, styledWorkbookParts, stylesPath, workbookParts, zipWorkbook } from './workbook-fixture.mjs';
 
 const invalid = { code: 'INVALID_DOWNLOAD', status: 502 };
 const eocd = bytes => bytes.length - 22;
@@ -270,6 +270,14 @@ test('readable workbook package exceeding the independent metadata bound yields 
   assert.deepEqual(await workerRows(bytes), { valid: false, resourceLimited: true });
   assert.throws(() => inspectExport(bytes), unavailable);
   await assert.rejects(inspectExportAsync(bytes), unavailable);
+});
+
+test('catalog scope refuses recognized formula labels and values regardless of cache', async () => {
+  const filters = { report: 'documents-in-draft', start_date: '2026-01-01', end_date: '2026-11-10', programs: ['ALL'], format: 'xlsx' };
+  await inspectCatalogResult(catalogFormulaWorkbook(), filters);
+  for (const mode of ['cached', 'matching', 'expression', 'adjacent']) {
+    await assert.rejects(inspectCatalogResult(catalogFormulaWorkbook(mode), filters), { code: 'REPORT_MISMATCH' }, mode);
+  }
 });
 
 test('catalog requires a readable workbook linked to a declared, well-formed worksheet', async t => {

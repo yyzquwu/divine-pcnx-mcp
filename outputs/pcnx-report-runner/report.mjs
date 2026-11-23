@@ -19,7 +19,7 @@ import {loginTransition} from './login-transition.mjs';
 import {returnOwnedPrintout} from './printout-return.mjs';
 import {reloadLockedHome,lockedHome} from './idle-session.mjs';
 import {gatedBootstrap,routingAttempt,guardFor,isRefusal,noteRoutingFailure,routingFailure} from './auto-reconnect.mjs';
-import {readCatalogHeader,readControlDefaults,dateShapes,catalogDateParameters,catalogCsvParameters,catalogWorkbookParameters,catalogParametersMatch} from './report-header.mjs'; // workstream J
+import {readCatalogHeader,readControlDefaults,dateShapes,catalogDateParameters,catalogWorkbookMarkers,inspectCatalogParameters} from './report-header.mjs'; // workstream J
 import {withTitleOverride} from './report-title-overrides.mjs'; // workstream J
 import {runStarted,viewerWaitState} from './report-viewer-wait.mjs'; // workstream J: blank-viewer diagnosis
 import {originalViewerPages,viewerUrl,wasReportViewer,watchReportViewer} from './report-viewer-proof.mjs';
@@ -208,13 +208,12 @@ export async function inspectExportAsync(data,format='xlsx',spec,catalogWorkbook
 }
 export async function readExport(file,format='xlsx',spec){return inspectExportAsync(await readCatalogBytes(file,format),format,spec);}
 export async function inspectCatalogResult(data, v, spec=reportById(v.report), {programs=v.programs,defaults,scopeRequired=false}={}){
-  const {bytes,csv,workbookRows}=await inspectExportAsync(data,v.format,spec,v.format==='xlsx');
-  const rows=csv?catalogCsvParameters(csv):catalogWorkbookParameters(workbookRows,spec);
-  const scope={provider,programs,defaults};
-  if(!catalogParametersMatch(rows,spec,v,scope)||csv&&spec.history&&!headerMatches(rows.flat().join(' '),v))
+  const {bytes,csv,workbookRows}=await inspectExportAsync(data,v.format,spec,v.format==='xlsx'&&catalogWorkbookMarkers(spec));
+  const scope=inspectCatalogParameters(csv?[csv.rows]:workbookRows,spec,v,{provider,programs,defaults});
+  if(!scope.matches)
     throw Object.assign(new ReportError('REPORT_MISMATCH','The source report parameters did not match the requested scope.',502),
       {worker_review_required:true,review_reason:'catalog_result_mismatch'});
-  return {bytes,csv,scopeVerified:!scopeRequired||catalogParametersMatch(rows,spec,v,scope,true)};
+  return {bytes,csv,scopeVerified:!scopeRequired||scope.complete};
 }
 export async function verifyFile(file,format='xlsx',spec){return (await readExport(file,format,spec)).bytes;}
 // Called only after the verified file and its source metadata have been saved.
@@ -1207,7 +1206,7 @@ export class Runner {
       stage='validate_report';
       mark('report_download_ms','Validating downloaded report');
       const data=await readCatalogBytes(await dl.path(),v.format);
-      const {bytes,csv,scopeVerified} = await inspectCatalogResult(data,v,spec,{
+      const {bytes,csv,scopeVerified} = await inspectCatalogResult(data,v0,spec,{
         programs:all?live:v.programs,defaults:formDefaults,scopeRequired:viewerGuard.requiresResultScope()
       });
       if(!scopeVerified){

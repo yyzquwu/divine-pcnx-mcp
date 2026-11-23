@@ -24,11 +24,15 @@ export function decodeCsv(data) {
   return new TextDecoder('utf-8', { fatal: true }).decode(data);
 }
 const norm = s => s.replace(/\s+/g, ' ').trim().toLowerCase();
-export function catalogIdentifierColumn(cell,spec){
-  const label=norm(cell);
-  if(spec?.id_column)return label===norm(spec.id_column);
-  if(spec?.id==='financial-eligibility-change')return label==='client';
-  return /^(patid|patient id|member id|client id|patid-ep)$/.test(label);
+export function catalogIdentifierLabels(spec) {
+  if (spec?.id_column) return [spec.id_column];
+  if (spec?.id === 'financial-eligibility-change') return ['Client'];
+  if (spec?.id === 'diagnosis-history') return ['Client Name (PATID)'];
+  return ['PATID', 'Patient ID', 'Member ID', 'Client ID', 'PATID-EP'];
+}
+export function catalogRecordIdentifier(spec) {
+  if (spec?.id_in_parens || ['financial-eligibility-change', 'diagnosis-history'].includes(spec?.id)) return /\(\d+\)$/;
+  return spec?.id === 'county-aid-code' ? /^\d+-\d+$/ : /^\d+$/;
 }
 export function inspectCsv(data, spec) {
   const text = decodeCsv(data);
@@ -44,14 +48,15 @@ export function inspectCsv(data, spec) {
   const zeroServices = totals.length === 1 && totals[0].some(c => /^services:\s*0$/.test(norm(c)));
   const empty = /no data found|no records found/i.test(flat) || zeroServices;
   const fe = spec?.id === 'financial-eligibility-change';
-  const idCol = c => catalogIdentifierColumn(c,spec);
+  const ids = new Set(catalogIdentifierLabels(spec).map(norm)), idCol = cell => ids.has(norm(cell));
   const header = rows.findIndex(r => r.some(idCol));
   if (!empty && header < 0) throw new Error('Report identifier header missing.');
   if (!rows.length || (!empty && rows[header].length < 3)) throw new Error('Incomplete report.');
   const id = header < 0 ? -1 : rows[header].findIndex(idCol);
   if (zeroServices && (header < 0 || !['client id','date of service','date billed','cpt code','voided?'].every(c => rows[header].some(x => norm(x) === c)))) throw new Error('Zero-service report columns missing.');
   if (zeroServices && rows.slice(header + 1).some(r => r.length === rows[header].length && norm(r[id]))) throw new Error('Zero-service total contradicts client records.');
-  const dataRows = header < 0 ? [] : rows.slice(header + 1).filter(r => r.length === rows[header].length && (fe || spec?.id_in_parens ? /\(\d+\)$/ : spec?.id === 'county-aid-code' ? /^\d+-\d+$/ : /^\d+$/).test((r[id] || '').trim()));
+  const recordId = catalogRecordIdentifier(spec);
+  const dataRows = header < 0 ? [] : rows.slice(header + 1).filter(r => r.length === rows[header].length && recordId.test((r[id] || '').trim()));
   if (fe && !empty && !['client','audit value','date of change','episode number','guarantor','guarantor plan','plan level start date','plan level end date','coverage effective date','coverage expiration date'].every(c => rows[header].some(x => norm(x) === c))) throw new Error('Financial eligibility audit columns missing.');
   if (fe && !empty) {
     const action = rows[header].findIndex(x => norm(x) === 'audit value');
