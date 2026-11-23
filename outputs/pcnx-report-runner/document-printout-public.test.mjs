@@ -28,14 +28,16 @@ const toolbar=`<button onclick="opts.hidden=false">Export</button><div id="opts"
  <select id="FormatOptions"><option>Adobe Acrobat (PDF)</option></select><button onclick="location.href='/download'">Ok</button></div>`;
 const first=[filters.form.toUpperCase(),
  `Parameters Selected: Patient: ${patient}, Date Range: 7/8/2026 - 7/9/2026`,
- 'Provider: '+provider,'Patient Name (PATID): '+patient,'Date of Service: 07/08/2026',
+ 'Provider: '+provider,'Patient Name (PATID): '+patient,'Date of Service: 07/08/2026 (Wednesday) Location: Office',
+ 'Date of Service: 07/08/2026 - 07/08/2026',
  'Final - Electronically Signed: 07/11/2026; 09:30 AM Date/Time: SYNTHETIC SIGNER','Invented entry'];
 const paragraphs=lines=>lines.map(line=>`<p>${line}</p>`).join('');
 
 for(const [name,continuation,review] of [
  ['matching padded heading and ordinary narrative',[
-  [patient,'Service Date/Time: 07/09/2026 10:30 AM','Client: ALPHA EXAMPLE'],
-  ['DOS 07/01/2026 was rescheduled per client request.',other,'The name was quoted above.']
+  [patient,'Service Date/Time: 07/09/2026 10:00 AM - 10:50 AM CPT Code: H0005','Client: ALPHA EXAMPLE'],
+  ['PROBLEM (1)','DOS 07/01/2026 was rescheduled per client request.',other,'The name was quoted above.',
+   'Transferred from sibling chart PATID: 999 last year.']
  ]],
  ['different patient heading',[[other,'Date of Service: 07/09/2026']],{identity:false,dates:true}],
  ['service interval through an outside date',[['Date of Service: 07/09/2026 through 07/10/2026']],{identity:true,dates:false}],
@@ -129,7 +131,10 @@ for(const [name,continuation,review] of [
    d=>{d.documents=[{...d.documents[0],last_page:3}];},
    d=>{d.documents[1].first_page=3;delete d.documents[1].document_date;delete d.documents[1].service_date;delete d.documents[1].date_basis;},
    d=>{d.documents[0].finalized_date='2025-07-11';},
-   d=>{d.documents[0].status='Draft';}
+   d=>{d.documents[0].status='Draft';},
+   d=>{d.pages[2].text+='\nPATID: 999';},
+   d=>{d.pages[1].text+='\nBravo Example (000999)\nDate of Service: 07/09/2026';},
+   d=>{d.pages[1].text=d.pages[1].text.replace('CPT Code: H0005','Location: Office through 07/10/2026');}
   ]){
    await save(change);
    const rejected=await readPage(2);

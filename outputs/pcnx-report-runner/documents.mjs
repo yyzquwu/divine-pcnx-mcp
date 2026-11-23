@@ -25,7 +25,10 @@ const idField=labels=>String.raw`\b(${labels})\b${idSeparator}\s*(?:${idValue})?
 const rawIdFields=new RegExp(idField(patientIdLabel),'giu');
 const printoutIdFields=new RegExp(idField(printoutIdLabel),'giu');
 const identityMarkers=new RegExp(String.raw`(?:[([][^\S\r\n]*)?${idField(patientIdLabel+'|ID')}|\([ \t]*(\d+)[ \t]*\)|\[[ \t]*(\d+)[ \t]*\]`,'giu');
-const startsWithPrintoutValue=new RegExp(String.raw`^\s*(?:${patientNameLabel}|${idField(printoutIdLabel)}|(?:Parameters Selected|DOB|Date of Birth|Age|Phone|Telephone)\s*[:=]|(?:Date of Service|Service Date(?:[ \t]*/[ \t]*Time)?|DOS|Medication Review Date)\s*(?:[:=#\p{Pd}−]|\d))`,'iu');
+const printoutDateLabel=String.raw`Date\s+of\s+Service|Service\s+Date(?:[ \t]*/[ \t]*Time)?|DOS|Medication\s+Review\s+Date`;
+const startsWithPrintoutValue=new RegExp(String.raw`^\s*(?:${patientNameLabel}|${idField(printoutIdLabel)}|(?:Parameters Selected|DOB|Date of Birth|Age|Phone|Telephone)\s*[:=]|(?:${printoutDateLabel})\s*(?:[:=#\p{Pd}−]|\d))`,'iu');
+const datedPrintoutRow=new RegExp(String.raw`(?:^|\n)[ \t]*(?:${printoutDateLabel})\b(?:\s*[:=#\p{Pd}−]\s*|\s+)\d{1,2}/\d{1,2}/\d{4}(?=[ \t,])[^\r\n]*[ \t]$`,'iu');
+const rescheduledPrintoutRow=/^\s*DOS[ \t]+\d{1,2}\/\d{1,2}\/\d{4}[ \t]+was[ \t]+(?:rescheduled|canceled|cancelled)\b/i;
 const contactRole=String.raw`Guardian|Parent|Guarantor|Subscriber|Emergency[ \t]+Contact|Responsible[ \t]+Party`;
 const ancillaryRole=String.raw`(?:Insurance(?:[ \t]+(?:Plan|Company|Policy))?|Insurer|Medi-Cal|Payer|Payor|Policy(?:[ \t]+Holder)?|Coverage|${contactRole}|Provider|Program|Service|Episode|Encounter|Facility|Site|Document)`;
 const qualifierSeparator=String.raw`(?:[ \t]+|[ \t]*[:=]\s*)`;
@@ -44,10 +47,11 @@ const withoutAncillary=text=>text.replace(ancillaryIdentity,' ').replace(demogra
 // Extracted PDF fields start a line, occupy a separate column, or follow
 // another recognizable form value on the same line.
 export function printoutFieldAt(text,index){
- const before=text.slice(text.lastIndexOf('\n',index-1)+1,index);
+ const start=text.lastIndexOf('\n',index-1)+1,before=text.slice(start,index);
  return !before.trim()||(/[^\S\r\n]{2,}$|\t$/.test(before)&&!/[.!?]$/.test(before.trimEnd()))||
   /^\s*(?:Provider(?: Name)?|Program(?: Completing Form)?|Service Type|Note Type)\s*[:=]/i.test(before)||
-  startsWithPrintoutValue.test(before)&&/[)\]\d][ \t]+$/.test(before);
+  startsWithPrintoutValue.test(before)&&/[)\]\d][ \t]+$/.test(before)||
+  !rescheduledPrintoutRow.test(before)&&datedPrintoutRow.test(text.slice(Math.max(0,start-120),index));
 }
 const fields=(text,pattern,printed)=>[...text.matchAll(pattern)].filter(hit=>
  !qualifier.test(text.slice(Math.max(0,hit.index-120),hit.index))&&(!printed||printoutFieldAt(text,hit.index)));

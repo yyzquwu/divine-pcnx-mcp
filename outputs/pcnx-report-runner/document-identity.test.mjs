@@ -166,6 +166,8 @@ test('native printout headings are checked in the leading area of each page',()=
   'Page 2 of 2\nAlpha Example\n(000123)\nContinuation.',
   'Alpha Example (\n000123)\nContinuation.',
   'Page 2 of 2\nEXAMPLE, ALPHA [00123]\nContinuation.',
+  'PROBLEM (1)\nContinuation.',
+  'GROUP SESSION (2)\nContinuation.',
   'Continuation.\nBRAVO EXAMPLE (000999)\nThe clinician discussed that name in the note.',
   'Continuation.\nBravo Example\n(000999)\nThe clinician discussed that name in the note.',
   'Client: reported feeling better.\nBRAVO EXAMPLE (000999)\nThe clinician discussed that name in the note.',
@@ -178,6 +180,11 @@ test('native printout headings are checked in the leading area of each page',()=
   'Bravo Example\n[000123]\nDate of Service: 07/09/2026',
   'BRAVO\u00a0EXAMPLE (\u00a0000999\u00a0)',
   'Page 2 / 2\nPROGRESS NOTE PRINTOUT - Continued\nEXAMPLE, BRAVO (000123)',
+  provider+'\nBravo Example (000999)\nContinuation.',
+  'Printed: 07/10/2026 9:15 AM\nBravo Example (000999)\nContinuation.',
+  'Continuation.\nBravo Example (000999)\nDate of Service: 07/09/2026',
+  'PROBLEM (1)\nDate of Service: 07/09/2026',
+  'EXAMPLE, JANE LMFT (12345)\nContinuation.',
   'ALPHA EXAMPLE (000123)\nProvider: '+provider+'\nBRAVO EXAMPLE [000999]',
   'Chart #: 000999'
  ])assert.equal(check(text),false,text);
@@ -191,10 +198,11 @@ test('catalogued patient fields distinguish chart IDs, episode suffixes and qual
   'Client Name\n(PATID)\n:\n\nDOB:\nEXAMPLE, ALPHA\n(000123)',
   'Patient Name (ID): EXAMPLE, ALPHA\nMember ID:\n[000123]',
   'Client: EXAMPLE, ALPHA (123)\nClient ID # 123\nPATID-EP: [000123-99]',
+  'Transferred from sibling chart PATID: 999 last year.',
   'Payer Member ID: (456)\nInsurance:\nMember ID: 456\nPolicy ID: [456]\nGuardian Client ID: 456\nGuardian: EXAMPLE, BRAVO (456)',
   'Client: reported feeling better.\nThe patient brought a form mentioning Client ID: 456 for discussion.\nDiscussed the form.  PATID: 456 was quoted in the note.'
  ])assert.equal(check(field),true,field);
- for(const field of ['PATID-EP: 123','PATID-EP: 123-1-2','Client ID: 123-1','Member ID:','Client: EXAMPLE, BRAVO','Client ID: 123 Member ID: 456'])
+ for(const field of ['PATID: 999','PATID-EP: 123','PATID-EP: 123-1-2','Client ID: 123-1','Member ID:','Client: EXAMPLE, BRAVO','Client ID: 123 Member ID: 456'])
   assert.equal(check(field),false,field);
  assert.equal(verifyPrintout([{text:text.replace(params,params.replace('Patient:','  Patient:')).replace('Patient Name (PATID): '+patient,'')}],v,identity).identity_ok,false);
 });
@@ -241,6 +249,40 @@ test('all clinical-date labels are validated independently across both printout 
    '07/09/2026\nthrough July 10, 2026','07/09/2026\nJuly 10, 2026'
   ])assert.equal(check(field.toUpperCase()+': '+value).dates_ok,false,value);
  }
+});
+
+test('structured visit details preserve one clinical date and expose conflicting fields',()=>{
+ const prefix=[v.form.toUpperCase(),params,'Provider: '+provider,'Patient Name (PATID): '+patient].join('\n');
+ const check=value=>verifyPrintout([{text:prefix+'\nDate of Service: '+value}],v,identity);
+ for(const value of [
+  '07/08/2026   Location: Office','07/08/2026 Duration: 50',
+  '07/08/2026 10:00 AM - 10:50 AM','07/08/2026 (Wednesday)','07/08/2026, 10:00 AM',
+  '07/08/2026 - 07/08/2026','07/08/2026 through 7/8/2026',
+  '07/08/2026 Start Time: 10:00 AM','07/08/2026 CPT Code: H0005',
+  '07/08/2026 (Wednesday) Location: Office Duration: 50 Start Time: 10:00 AM CPT Code: H0005'
+ ]){
+  const result=check(value);
+  assert.equal(result.identity_ok&&result.dates_ok,true,value);
+  assert.deepEqual(result.document_dates,['2026-07-08']);
+ }
+ for(const value of [
+  '07/08/2026 (Thursday)','07/08/2026 11:30 PM - 1:00 AM',
+  '07/08/2026 10:00 AM - 07/10/2026 10:50 AM',
+  '07/08/2026 - 07/09/2026','07/10/2026 - 07/10/2026',
+  '07/08/2026 Location: Office through July 10, 2026',
+  '07/08/2026 Duration: 50 through 07/10/2026',
+  '07/08/2026 Location: Office\nthrough July 10, 2026',
+  '07/08/2026 Location: Office\nthrough July\n10, 2026',
+  '07/08/2026 Location: Office Date of Service: 07/10/2026',
+  '07/08/2026\n07/15/2026\nNext appointment'
+ ])assert.equal(check(value).dates_ok,false,value);
+ for(const value of [
+  '07/08/2026 10:00 AM - 10:50 AM Patient Name (PATID): Bravo Example (000999)',
+  '\n07/08/2026 Location: Office Chart #: 000999',
+  '07/08/2026 (Wednesday) CPT Code: H0005 Provider: Different Provider'
+ ])assert.equal(check(value).identity_ok,false,value);
+ const extraInitial=prefix.replace('Patient Name (PATID): '+patient,'Patient Name (PATID): EXAMPLE, ALPHA J (000123)');
+ assert.equal(verifyPrintout([{text:extraInitial+'\nDate of Service: 07/08/2026'}],v,identity).identity_ok,false);
 });
 
 test('corroborating printout fields preserve matching names, qualified identifiers and clock times',()=>{

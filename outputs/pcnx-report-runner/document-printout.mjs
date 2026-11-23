@@ -16,23 +16,50 @@ const iso=s=>{const [m,d,y]=s.split('/');return `${y}-${m.padStart(2,'0')}-${d.p
 const date=String.raw`\d{1,2}/\d{1,2}/\d{4}`;
 const dateField=form=>form==='Progress Note Printout'?'Date of Service':'Medication Review Date';
 const clock=String.raw`:[0-5]\d(?::[0-5]\d)?`;
-const singleDate=new RegExp(String.raw`^(${date})(?:[^\S\r\n]+(?:(?:0?[1-9]|1[0-2])${clock}[^\S\r\n]*(?:AM|PM)|(?:[01]?\d|2[0-3])${clock}))?$`,'i');
+const time=String.raw`(?:(?:0?[1-9]|1[0-2])${clock}[^\S\r\n]*(?:AM|PM)|(?:[01]?\d|2[0-3])${clock})`;
+const weekdays=['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
+const dateValue=new RegExp(String.raw`^(${date})(?:(?:[^\S\r\n]+|,[^\S\r\n]*)(${time})(?:[^\S\r\n]*[-\p{Pd}−][^\S\r\n]*(${time}))?|[^\S\r\n]+\((${weekdays.join('|')})\)|(?:[^\S\r\n]*[-\p{Pd}−][^\S\r\n]*|[^\S\r\n]+(?:to|through|thru)[^\S\r\n]+)(${date}))?$`,'iu');
 const legacyDateValue=new RegExp(String.raw`^\s*(${date})(?![\p{L}\p{N}/]|[^\S\r\n]*(?:[-/,;|]|to\b)[^\S\r\n]*\d{1,4}[/.-])`,'iu');
 const serviceFields=String.raw`Date\s+of\s+Service|Service\s+Date(?:[ \t]*/[ \t]*Time)?|DOS`;
 const medicationField=String.raw`Medication\s+Review\s+Date`;
 const clinicalField=`${serviceFields}|${medicationField}`;
 const fieldSeparator=String.raw`(?:\s*[:=#]|\s+[-\p{Pd}−](?=\s|$)|\s+(?=\d{1,4}[/.-]))`;
-const neighboringField=new RegExp(String.raw`[^\S\r\n]+(?=(?:${clinicalField}|Provider(?: Name)?|Program(?: Completing Form)?|DOB|Date of Birth|Age|Phone|Telephone|Service (?:Type|Start Time|End Time)|Note(?: Type)?|Chart(?=[ \t]*#))\b${fieldSeparator})`,'iu');
+const visitField=String.raw`(Location|Duration|(?:Service )?(?:Start|End) Time|CPT Code)[ \t]*[:=][ \t]*`;
+const neighboringField=new RegExp(String.raw`[^\S\r\n]+(?=(?:${clinicalField}|Provider(?: Name)?|Program(?: Completing Form)?|DOB|Date of Birth|Age|Phone|Telephone|Service (?:Type|Start Time|End Time)|Note(?: Type)?|Chart(?=[ \t]*#))\b${fieldSeparator}|${visitField})`,'iu');
 const namedDate=String.raw`(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?[ \t]+\d{1,2}\b`;
 const continuedDate=new RegExp(String.raw`^(?:(?:[-\p{Pd}−/,;|+&]|(?:to|through|thru|until|and|or)\b)(?:$|[ \t]*(?:\d{1,4}[/.-]|${namedDate}))|\d{1,4}[/.-]\d{1,2}[/.-]\d{1,4}$|${namedDate}(?:,?[ \t]+\d{4})?$)`,'iu');
 const rescheduledDos=new RegExp(String.raw`^DOS[ \t]+${date}[ \t]+was[ \t]+(?:rescheduled|canceled|cancelled)\b`,'i');
+const visitDetail=new RegExp(String.raw`(?:^|[^\S\r\n]+)${visitField}`,'gi');
+const timeValue=new RegExp(String.raw`^${time}$`,'iu');
+const visitValue={duration:/^\d{1,4}(?:\s*min(?:ute)?s?)?$/i,'cpt code':/^[a-z0-9]{5}$/i};
+const dateInValue=new RegExp(String.raw`\b(?:\d{1,4}[/.-]\d{1,2}(?:[/.-]\d{1,4})?|${namedDate})`,'iu');
+function dateBoundary(line){
+ const neighbor=line.search(neighboringField);
+ return Math.min(neighbor<0?line.length:neighbor,patientNameFields(line)[0]?.index??line.length,patientIdFields(line)[0]?.index??line.length);
+}
+function visitDetailsAgree(tail){
+ for(const match of tail.matchAll(visitDetail)){
+  const rest=tail.slice(match.index+match[0].length),value=rest.slice(0,dateBoundary(rest)).trim();
+  const field=match[1].toLowerCase();
+  if(field==='location'? !value||dateInValue.test(value) : !(visitValue[field]??timeValue).test(value))return false;
+ }
+ return true;
+}
+const meridiem=s=>s.match(/(?:AM|PM)$/i)?.[0]?.toUpperCase();
+function seconds(s){
+ const [h,m,n=0]=s.match(/\d+/g).map(Number),period=meridiem(s);
+ return ((period?h%12+(period==='PM'?12:0):h)*60+m)*60+n;
+}
 function clinicalDateValue(tail){
- const [line,next='']=tail.trimStart().split(/\r?\n\s*/,2),neighbor=line.search(neighboringField);
- const boundary=Math.min(neighbor<0?line.length:neighbor,patientNameFields(line)[0]?.index??line.length,patientIdFields(line)[0]?.index??line.length);
- const value=line.slice(0,boundary).trim();
- // These fields describe one clinical date. A range or a wrapped second
- // date has no unambiguous value for the document metadata.
- return boundary<line.length||!continuedDate.test(next.trim())?value.match(singleDate)?.[1]??null:null;
+ const [line,next='',after='']=tail.trimStart().split(/\r?\n\s*/,3),end=dateBoundary(line);
+ const parsed=line.slice(0,end).trim().match(dateValue);
+ if(!parsed||continuedDate.test(next.trim())||continuedDate.test((next+' '+after).trim())||
+    !visitDetailsAgree(line.slice(end).trimStart()))return null;
+ const [,day,start,finish,weekday,lastDay]=parsed;
+ if(lastDay&&iso(lastDay)!==iso(day))return null;
+ if(weekday&&weekdays[new Date(iso(day)).getUTCDay()]?.toLowerCase()!==weekday.toLowerCase())return null;
+ if(finish&&(!!meridiem(start)!==!!meridiem(finish)||seconds(finish)<seconds(start)))return null;
+ return day;
 }
 function clinicalDates(text,field){
  const labels=field==='Date of Service'?serviceFields:medicationField;
@@ -52,24 +79,27 @@ const shortNameLabel=/^(?:Patient|Client)\s*[:=]$/i;
 const displayName=/^\p{Lu}[\p{L}\p{M}.'’-]*(?:[ ,]+\p{Lu}[\p{L}\p{M}.'’-]*)*$/u;
 const adjacentDob=new RegExp(String.raw`^DOB:\s*(?:${date})?$`,'i');
 const pageChrome=/^(?:(?:PROGRESS NOTE PRINTOUT|PATIENT MEDICATIONS PRINTOUT)(?:\s+(?:[-–]\s+)?\(?continued\)?)?|Page\s+\d+(?:\s*(?:of|\/)\s*\d+)?)$/i;
+const printedAt=new RegExp(String.raw`^Printed:\s*${date}(?:\s+${time})?$`,'iu');
+const numberedSection=/^(?:PROBLEM|GROUP SESSION) \([1-9]\d?\)$/;
 const pageField=new RegExp(String.raw`^(?:Parameters Selected|Provider(?: Name)?|Program(?: Completing Form)?|DOB|Date of Birth|${clinicalField})\b${fieldSeparator}`,'iu');
+const pageDate=new RegExp(String.raw`^(?:${clinicalField})\b${fieldSeparator}`,'iu');
 function pageHeadings(page){
  const headings=[];
- // The leading header can repeat on any PDF page. Stop at the first body
- // line so standalone names quoted later in a note stay narrative.
+ // Later tuples have heading meaning when they introduce a clinical date.
  const lines=page.split(/\r?\n/).map(s=>s.trim().replace(/[^\S\r\n]+/g,' ')).filter(Boolean);
+ let leading=true;
  for(let i=0;i<lines.length;i++){
   const line=lines[i];
-  if(rescheduledDos.test(line))break;
-  if(pageChrome.test(line)||pageField.test(line)||patientIdFields(line,true)[0]?.index===0)continue;
+  if(!rescheduledDos.test(line)&&(line===provider||pageChrome.test(line)||printedAt.test(line)||pageField.test(line)||patientIdFields(line,true)[0]?.index===0))continue;
   const name=patientNameFields(line)[0];
   if(name?.index===0&&(!shortNameLabel.test(name[0])||nativeHeading.test(line.slice(name[0].length).trim())))continue;
-  if(nativeHeading.test(line))headings.push(line);
-  else{
-   const next=lines[i+1]??'',wrapped=line+' '+next;
-   if(!wrappedHeadingId.test(next)||!nativeHeading.test(wrapped))break;
-   headings.push(wrapped);i++;
-  }
+  const next=lines[i+1]??'';
+  const wrapped=!nativeHeading.test(line)&&wrappedHeadingId.test(next)&&nativeHeading.test(line+' '+next);
+  const heading=wrapped?line+' '+next:line,following=lines[i+(wrapped?2:1)]??'';
+  const introducesDate=pageDate.test(following)&&!rescheduledDos.test(following);
+  if((leading||introducesDate)&&nativeHeading.test(heading)&&(!numberedSection.test(heading)||introducesDate))headings.push(heading);
+  else if(!numberedSection.test(heading))leading=false;
+  if(wrapped)i++;
  }
  return headings;
 }
