@@ -18,9 +18,12 @@ export function resolvePatient(candidates,v){
  const hits=candidates.filter(c=>v.patid?c.patid===canon(v.patid):nameKey(c.name)===nameKey(v.query));
  return hits.length===1&&(!v.expected_name||(v.patid?searchNameMatches(hits[0].name,v.expected_name):nameKey(hits[0].name)===nameKey(v.expected_name)))?hits[0]:null;
 }
+const workerDocumentActions=new Set(['discover','lookup','index','printout','profile','document','documents','loc','chart']);
+export const isWorkerDocumentAction=action=>workerDocumentActions.has(action);
+export const isDocumentAction=action=>action==='sage_lookup'||isWorkerDocumentAction(action);
 export function validateDocuments(v){
  if(v?.action==='sage_lookup')return {report:'patient-documents',...(validateSage(v)),programs:['ALL'],format:'json'};
- if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).some(k=>!['action','query','patid','form','start_date','end_date','expected_name','index_snapshot_id','document_id','document_ids','episode','loc_episode'].includes(k))||!['discover','lookup','index','printout','profile','document','documents','loc','chart'].includes(v.action))throw new ReportError('INVALID_REQUEST','Use a supported document action.');
+ if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).some(k=>!['action','query','patid','form','start_date','end_date','expected_name','index_snapshot_id','document_id','document_ids','episode','loc_episode'].includes(k))||!isDocumentAction(v.action))throw new ReportError('INVALID_REQUEST','Use a supported document action.');
  const allowed={discover:['action','form','patid','expected_name'],lookup:['action','query'],index:['action','patid','query','expected_name'],profile:['action','patid','query','expected_name'],loc:['action','patid','query','expected_name','episode'],chart:['action','patid','query','expected_name','loc_episode'],document:['action','index_snapshot_id','document_id'],documents:['action','index_snapshot_id','document_ids'],printout:['action','patid','form','start_date','end_date','expected_name']};if(Object.keys(v).some(k=>!allowed[v.action].includes(k)))throw new ReportError('INVALID_REQUEST','Unsupported fields for this document action.');
  if(v.form!==undefined&&!['Progress Note Printout','Patient Medications Printout'].includes(v.form))throw new ReportError('INVALID_REQUEST','Unsupported printout.');
  if((v.action==='lookup'||v.query!==undefined)&&(typeof v.query!=='string'||v.query.trim().length<2||v.query.length>100||/[\r\n\0]/.test(v.query)))throw new ReportError('INVALID_REQUEST','Supply a patient ID or name of 2 to 100 characters.');

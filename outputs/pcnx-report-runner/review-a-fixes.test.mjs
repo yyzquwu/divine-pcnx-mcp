@@ -24,7 +24,7 @@ class SyntheticWorkers extends BrowserWorkers{
   async acquire(id){if(this.active.has(id)||this.active.size>=this.capacity())throw new ReportError('BUSY','busy',409);const r={id,status:async()=>({state:'ready'})};this.active.set(id,{runner:r});return r;}
   async release(id,{preserve=false,interrupted=false}={}){const slot=this.active.get(id);if(!slot)return;this.active.delete(id);if(!interrupted&&(preserve||this.unsafe.has(id))){this.keep(id,slot.runner,preserve?'preserved':'not_at_home');return false;}return true;}
   // A harmless-looking window: the real classifier is replaced by a configured answer, and every call is recorded.
-  async autoCloseHeld(key,{job,error}={}){this.autoCalls.push({key,code:error?.code});if(!this.autoResult)return {closed:false,reason:'clean_home'};const r=this.autoResult;if(r.closed)this.forget(key);return r;}
+  async autoCloseHeld(key,{job,error}={}){this.autoCalls.push({key,code:error?.code});if(!this.autoResult)return {closed:false,reason:'clean_home'};const r=this.autoResult;if(r.closed)this.forget(key,r.verified===true);return r;}
 }
 async function fixture(t,{limit=4,policy={},runner={}}={}){
   const dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-review-a-')),file=path.join(dir,'alerts.jsonl');
@@ -111,7 +111,7 @@ test('fix 6: no auto-close after a sign-in failure, even for a harmless-looking 
 test('fix 7: the cluster rule counts a window already returned to the pool and sign-in outs',async t=>{
   const {q,s,workers}=await fixture(t);q.documents=async v=>{if(['A','B'].includes(v.query))throw review();return {};};
   const a=q.submit({...docs,query:'A'});void q.pump();await q.wait(a.id);await until(()=>!q.busy);
-  for(const k of [...workers.outs.keys()])workers.forget(k); // a person returned it to Home: back in the pool
+  for(const k of [...workers.outs.keys()])workers.forget(k,true); // a person returned it to Home: back in the pool
   assert.equal(workers.recentOuts(30*60000),1);
   const b=q.submit({...docs,query:'B'});await q.wait(b.id);await until(()=>!q.busy);
   assert.equal(s.job(b.id).worker_hold.reason,'second_worker_within_window');assert.equal(q.workerHoldGlobal,true);

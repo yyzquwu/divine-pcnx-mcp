@@ -1,5 +1,17 @@
 # PCNX Report Runner
 
+## Development changes since 0.18.52
+
+The service defaults to four isolated browser workers. Set `PCNX_BROWSER_WORKERS=1` to use the serial main-session runner. Submit independent requests together. Each live worker owns its own browser context, pages and downloads. Work within a single document batch stays ordered.
+
+While an earlier read runs, a newly waiting exclusive job allows ready reads to fill spare slots once. Later arrivals then wait for the exclusive job to finish. Billing, report discovery, historical eligibility and Sage Admission Client Search still run alone. A retained worker window reduces capacity and prevents exclusive work until review. Local validation of saved document references has its own bounded slots, so a slow file check leaves browser capacity for jobs that are ready.
+
+Saved-data queries, verified cache hits and file validation can finish without opening a browser. Fresh parallel chart and catalog jobs use reviewable Chrome windows. An unexpected form, verification prompt or popup can require a person to inspect the original window. The main session can run headlessly where its configured sign-in and recovery flow allows it.
+
+If a restart loses a worker's original window before verified teardown, the control page identifies the outstanding review. Check the affected work in PCNX, return the dedicated session to clean authenticated Home and acknowledge the review there. A completed result remains available. An interrupted operation with uncertain browser work receives a terminal status.
+
+To repeat the synthetic browser benchmark from this directory, install the pinned dependencies and run `node worker-throughput.bench.mjs --runner-root .`. The harness uses temporary state and compares the published and development runners on the same invented reports and lookups. Its timing output identifies the browser mode exercised.
+
 ## Version 0.18.49: unattended sign-in after an overnight expiry
 
 **Why.** On Nov 13 2026 the PCNX session expired overnight and the connector could not sign itself in again for about 5 hours:

@@ -135,6 +135,31 @@ test('a failed context close remains held and cannot release the queue',async t=
   const f=await fixture(t),r=await f.workers.acquire('retained'),close=r.ctx.close.bind(r.ctx);r.ctx.close=async()=>{throw Error('synthetic close failure');};
   assert.equal(await f.workers.release('retained'),false);assert.equal(f.workers.held.size,1);assert.equal(await f.workers.reviewResolved(),false);assert.equal(f.workers.held.size,1);r.ctx.close=close;assert.equal(await f.workers.reviewResolved(),true);
 });
+test('worker release retains roleless dialogs, auth prompts and lookalike Home routes until exact Home is verified',async t=>{
+  const f=await fixture(t),released=[];
+  f.workers.workerReviewRelease=(id,closed)=>released.push({id,closed});
+  const cases={
+    prime_dialog:'<div class="p-dialog">Fixture warning</div>',
+    prime_mask:'<div class="p-dialog-mask" style="position:fixed;inset:0"></div>',
+    native_dialog:'<dialog open style="display:none">Fixture warning</dialog>',
+    password:'<input type="password" aria-label="Fixture password">',
+    one_time_code:'<input autocomplete="one-time-code" aria-label="Fixture code">',
+    suffix:`${origin}/ignored/#/home`,
+    foreign:'https://fixture.invalid/#/home',
+  };
+  for(const [id,surface] of Object.entries(cases)){
+    const r=await f.workers.acquire(id),p=r.page,context=r.ctx;
+    if(surface.startsWith('<'))await p.setContent(home+surface);
+    else await p.goto(surface);
+    assert.equal((await r.shutdownSurface()).safe,false,id);
+    assert.equal(await f.workers.release(id),false,id);
+    assert.equal(f.workers.held.get(id),r);assert.equal(r.page,p);assert.equal(r.ctx,context);assert.equal(p.isClosed(),false);
+    assert.equal(await f.workers.reviewResolved(),false,id);
+    assert.deepEqual(released,[]);
+    await p.goto(`${origin}/#/home`);await p.setContent(home);
+    assert.equal(await f.workers.reviewResolved(),true,id);assert.equal(p.isClosed(),true);
+  }
+});
 test('parallel server resumes the same two jobs after the primary login spinner clears',async t=>{
   const f=await fixture(t),dir=await mkdtemp(path.join(os.tmpdir(),'parallel-server-'));
   await f.page.setContent(home+'<div role="dialog">Logging you in...</div>');

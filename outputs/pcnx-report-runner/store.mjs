@@ -66,6 +66,11 @@ export class Store {
       // Hold metadata column for databases created before durable hold details. Checked by schema rather than
       // a store_migrations marker so existing migration bookkeeping is unchanged.
       if(!this.db.prepare("SELECT 1 FROM pragma_table_info('queue_review_hold') WHERE name='d'").get())this.db.exec('ALTER TABLE queue_review_hold ADD COLUMN d TEXT');
+      if(!applied.get('active-worker-holds-v1')){
+        this.db.exec(`CREATE TABLE active_worker_holds (id TEXT PRIMARY KEY NOT NULL, job_id TEXT NOT NULL,
+          hold_since TEXT NOT NULL, phase TEXT NOT NULL CHECK(phase IN ('pending','held'))) STRICT`);
+        mark.run('active-worker-holds-v1',now());
+      }
       this.db.exec('COMMIT');
     } catch(e){this.db.exec('ROLLBACK');this.db.close();throw e;}
     }
@@ -106,6 +111,29 @@ export class Store {
   queueReview(value,meta) { if(value===true){this.reviewHold=true;const {changes}=this.stmt('INSERT OR IGNORE INTO queue_review_hold (id) VALUES (1)').run();if(changes&&meta)this.stmt('UPDATE queue_review_hold SET d=? WHERE id=1').run(JSON.stringify(meta));}else if(value===false){this.stmt('DELETE FROM queue_review_hold WHERE id=1').run();this.reviewHold=false;}return this.reviewHold||!!this.stmt('SELECT 1 FROM queue_review_hold WHERE id=1').get(); }
   // Metadata for an active report-date hold: { hold_since, code, job_id, report }. Null when no hold is recorded.
   queueHold() { try{const r=this.stmt('SELECT d FROM queue_review_hold WHERE id=1').get();return r?JSON.parse(r.d??'{}'):null;}catch{return null;} }
+  workerHolds() { return this.stmt('SELECT id,job_id,hold_since,phase FROM active_worker_holds ORDER BY rowid').all(); }
+  beginWorkerHold(id,jobId,since,phase='pending') {
+    this.stmt('INSERT INTO active_worker_holds VALUES (?,?,?,?)').run(id,jobId,since,phase);
+  }
+  retainWorkerHold(id) {
+    if(this.stmt("UPDATE active_worker_holds SET phase='held' WHERE id=? AND phase='pending'").run(id).changes!==1)throw Error('Worker hold checkpoint is missing.');
+  }
+  interruptWorkerJobs(holds) {
+    for(const {job_id} of holds){
+      const j=this.job(job_id);
+      if(!j||!['queued','running','waiting_sign_in'].includes(j.state))continue;
+      this.save({...j,state:'failed',code:'INTERRUPTED',message:'The worker surface required review before this request could finish. The service did not replay it.',finished_at:now()});
+    }
+  }
+  settleWorkerHolds(holds,{interrupt=false}={}) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try{
+      if(interrupt)this.interruptWorkerJobs(holds);
+      const remove=this.stmt('DELETE FROM active_worker_holds WHERE id=?');
+      for(const {id} of holds)if(remove.run(id).changes!==1)throw Error('Worker hold checkpoint is missing.');
+      this.db.exec('COMMIT');
+    }catch(e){this.db.exec('ROLLBACK');throw e;}
+  }
   jobs(v) { const ss=v===undefined?[]:states(v); return this.stmt(`SELECT d FROM jobs${v===undefined?'':` WHERE state IN (${ss.map(()=>'?').join(',')})`} ORDER BY rowid`).all(...ss).map(r=>JSON.parse(r.d)); }
   first(v) { const ss=states(v),r=this.stmt(`SELECT d FROM jobs WHERE state IN (${ss.map(()=>'?').join(',')}) ORDER BY rowid LIMIT 1`).get(...ss); return r ? JSON.parse(r.d) : undefined; }
   count(v) { const ss=states(v); return this.stmt(`SELECT COUNT(*) n FROM jobs WHERE state IN (${ss.map(()=>'?').join(',')})`).get(...ss).n; }

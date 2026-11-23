@@ -1,6 +1,7 @@
-import {Runner,ReportError,origin} from './report.mjs';
+import {Runner,ReportError,origin,AUTH_INPUT_SELECTOR} from './report.mjs';
 import {captureSession,installSessionStorage} from './session.mjs';
 import {reportById} from './catalog.mjs';
+import {isWorkerDocumentAction} from './documents.mjs';
 import {autoClose} from './harmless-close.mjs';
 import {settleOpeningOverlay} from './auth.mjs';
 import {reportCode,reportSurface} from './report-diagnostics.mjs';
@@ -12,7 +13,9 @@ export function workerCount(value=4){
   return Number(value);
 }
 // Billing, discovery and eligibility inquiries retain exclusive browser ownership.
-export const parallelRead=f=>f?.report==='patient-documents'&&f.action!=='sage_lookup'||!!reportById(f?.report);
+export const parallelRead=f=>f?.report==='patient-documents'
+  ? isWorkerDocumentAction(f.action)
+  : !!reportById(f?.report);
 
 // An additive, read-only final DOM fence. Native Home/auth proofs remain mandatory.
 async function teardownFence(pages){
@@ -34,6 +37,11 @@ async function teardownFence(pages){
  }catch{return false;}finally{clearTimeout(timer);}
 }
 
+async function workerHomeForClose(r,ctx,page){
+  const same=()=>r.ctx===ctx&&r.page===page&&ctx.pages().length===1&&ctx.pages()[0]===page&&!page.isClosed()&&page.url()===`${origin}/#/home`;
+  try{return same()&&await r.workerTeardownHome()&&await teardownFence([page])&&same();}catch{return false;}
+}
+
 export class BrowserWorkers {
   constructor(owner,limit=4,{autoClose=true}={}){this.owner=owner;this.limit=workerCount(limit);this.active=new Map();this.held=new Map();this.preparing=null;
     // 0.18.45: retained windows are keyed uniquely (a resumed job can be retained twice); outs are held windows taken
@@ -45,10 +53,10 @@ export class BrowserWorkers {
     auto_close:{enabled:this.autoCloseEnabled,closed:this.autoClosed,last:this.autoCloseLast}};}
   // Serializes review proofs: Connect's reviewResolved and the watch's resolveOuts never interleave.
   serial(fn){const run=this.lock.then(fn,fn);this.lock=run.catch(()=>{});return run;}
-  keep(id,r,reason){let key=id;if(this.held.has(key))key=`${id}#${++this.seq}`;this.held.set(key,r);this.heldKeys.set(id,key);this.reasons.set(key,reason);return key;}
+  keep(id,r,reason){let key=id;if(this.held.has(key))key=`${id}#${++this.seq}`;this.held.set(key,r);this.heldKeys.set(id,key);this.reasons.set(key,reason);this.workerReviewKeep?.(key,id,r);return key;}
   heldKey(id){const key=this.heldKeys.get(id);return key!==undefined&&this.held.has(key)?key:null;}
   heldReason(key){return this.reasons.get(key)??null;}
-  forget(key){this.held.delete(key);this.outs.delete(key);this.reasons.delete(key);this.autoTried.delete(key);for(const [id,k] of this.heldKeys)if(k===key)this.heldKeys.delete(id);}
+  forget(key,verified=false){this.workerReviewForget?.(key,verified);this.held.delete(key);this.outs.delete(key);this.reasons.delete(key);this.autoTried.delete(key);for(const [id,k] of this.heldKeys)if(k===key)this.heldKeys.delete(id);}
   // Review fix 7: every out is also logged (same object), so the cluster rule counts windows that already returned to the pool.
   markOut(key,meta){if(!this.held.has(key))return;const m={...meta};this.outs.set(key,m);this.outLog.push(m);const cut=Date.now()-864e5;this.outLog=this.outLog.filter(x=>Date.parse(x.since)>=cut);}
   // True when every retained window is a local out (none belongs to a global review hold).
@@ -86,7 +94,10 @@ export class BrowserWorkers {
   async requireHome(r,transition){
     const modal=await r.modalError();
     const extra=()=>r.ctx.pages().some(p=>p!==r.page&&!p.isClosed());
-    if(!modal&&!extra()&&!await r.isAuthenticated())throw new ReportError('SIGN_IN_REQUIRED','A browser worker needs renewed authentication.',409);
+    if(r.page&&!r.page.isClosed()&&await r.page.locator(AUTH_INPUT_SELECTOR).count()){
+      throw Object.assign(new ReportError('WORKER_REVIEW_REQUIRED','A worker verification prompt is open. Review its original window.',409),{worker_review_required:true});
+    }
+    if(!modal&&!extra()&&r.page?.url()===`${origin}/#/home`&&!await r.isAuthenticated())throw new ReportError('SIGN_IN_REQUIRED','A browser worker needs renewed authentication.',409);
     if(!modal&&await r.reportReviewResolved()&&!extra())return;
     const issue=modal??new ReportError('WORKER_REVIEW_REQUIRED','The authenticated worker has an unexpected form, dialog or page. Review its original window.',409);
     const held=transition?await settleOpeningOverlay(r,issue,transition):issue;
@@ -127,6 +138,7 @@ export class BrowserWorkers {
       r.headless=false;r.preserveTaskReview=true;r.auth={cfg:{auto_sign_in:false,reuse_session:false,headless:false},session:seed.snapshot};
       const browser=await this.reviewBrowser(seed);
       if(this.stopping)throw new ReportError('STOPPING','The worker pool is stopping.',503);
+      this.workerReviewBegin?.(id);
       r.ctx=await browser.newContext({acceptDownloads:true,storageState:seed.snapshot.storage_state});
       if(this.stopping)throw new ReportError('STOPPING','The worker pool is stopping.',503);
       r.ctx.setDefaultTimeout(25000);r.ctx.setDefaultNavigationTimeout(60000);
@@ -166,19 +178,21 @@ export class BrowserWorkers {
           e.report_failure={primary_stage:'report_setup',primary_code:reportCode(e.code),surface:await reportSurface(r?.page,{ownedPopupCount})};
         }catch{/* Diagnostic collection cannot change the held worker's outcome. */}
       }
-      else try{await slot.runner?.ctx?.close();}catch{this.keep(id,slot.runner,'cleanup_failed');e=new ReportError('WORKER_CLEANUP_FAILED','A worker session could not close and requires review.',409);}
+      else try{const context=r?.ctx;await context?.close();this.workerReviewRelease?.(id,!!context);}catch{this.keep(id,slot.runner,'cleanup_failed');e=new ReportError('WORKER_CLEANUP_FAILED','A worker session could not close and requires review.',409);}
       this.active.delete(id);throw e;
     }
   }
   async release(id,{preserve=false,interrupted=false}={}){
     const slot=this.active.get(id);if(!slot)return;
-    const r=slot.runner;
+    const r=slot.runner,context=r.ctx,page=r.page;
     try{
       if(!interrupted&&preserve){this.keep(id,r,'preserved');return false;}
-      // 0.18.45: the shutdown-surface reason is kept (a fixed enum) so a retained window says why it was retained.
-      const surface=interrupted?{safe:true}:await r.shutdownSurface();
-      if(!surface.safe){this.keep(id,r,surface.reason||'surface_unsafe');return false;}
-      await r.close();return true;
+      const cancelled=()=>interrupted&&context&&slot.cancelledContext===context;
+      const noSurface=!context&&!page&&!r.browser;
+      if((r.busy&&!interrupted)||(!noSurface&&!cancelled()&&!await workerHomeForClose(r,context,page)&&!cancelled())){
+        this.keep(id,r,'surface_unsafe');return false;
+      }
+      await r.close({context});this.workerReviewRelease?.(id,true);return true;
     }catch{this.keep(id,r,'close_failed');return false;}
     finally{this.active.delete(id);}
   }
@@ -186,15 +200,16 @@ export class BrowserWorkers {
   async autoCloseHeld(key,{job,error}={}){
     const r=this.held.get(key);
     if(!r)return {closed:false,reason:'not_held'};
+    if(this.workerReviewOwns?.(key,r)===false)return {closed:false,reason:'changed'};
     if(!this.autoCloseEnabled)return {closed:false,reason:'disabled'};
     if(this.autoTried.has(key))return {closed:false,reason:'already_tried'};
     this.autoTried.add(key);
     if(['cleanup_failed','close_failed'].includes(this.reasons.get(key)))return {closed:false,reason:'close_path_failed'};
     return this.serial(async()=>{
-      if(this.held.get(key)!==r)return {closed:false,reason:'changed'};
+      if(this.held.get(key)!==r||this.workerReviewOwns?.(key,r)===false)return {closed:false,reason:'changed'};
       const res=await autoClose(r,{job,error,owner:this.owner});
       if(res.closed){
-        this.forget(key);this.autoClosed++;
+        this.forget(key,res.verified===true);this.autoClosed++;
         this.autoCloseLast={at:new Date().toISOString(),rule:res.rule,code:error?.code??null,report:job?.filters?.report??null,home_verified:!!res.verified};
       }
       return res;
@@ -208,15 +223,16 @@ export class BrowserWorkers {
   async resolveOne(key){
     const r=this.held.get(key);
     if(!r?.ctx||typeof r.ctx.pages!=='function'||typeof r.workerTeardownHome!=='function')return false;
+    if(this.workerReviewOwns?.(key,r)===false)return false;
     let pages;
-    try{pages=[...r.ctx.pages()];if(new Set(pages).size!==pages.length||pages.some(p=>p.isClosed())||!pages.length&&!r.page?.isClosed())return false;}catch{return false;}
+    try{pages=[...r.ctx.pages()];if(!pages.includes(r.page)||new Set(pages).size!==pages.length||pages.some(p=>p.isClosed()))return false;}catch{return false;}
     const ctx=r.ctx,page=r.page,x={id:key,r,ctx,page,pages};
     const same=()=>{try{return this.held.get(key)===r&&r.ctx===ctx&&r.page===page&&ctx.pages().length===pages.length&&ctx.pages().every(p=>pages.includes(p)&&!p.isClosed())&&(pages.length>0||page?.isClosed());}catch{return false;}};
     try{if(!await this.proveHeld(x,same))return false;}catch{return false;}
     if(pages.length&&(!await teardownFence(pages)||!same()||pages.some(p=>p.url()!==origin+'/#/home')))return false;
     try{await r.close({context:ctx});}catch{return false;}
     if(this.held.get(key)!==r||!(r.ctx===null&&r.page===null||r.ctx===ctx&&r.page===page))return false;
-    this.forget(key);return true;
+    this.forget(key,true);return true;
   }
   // The single retained-worker Home proof: every captured page, the inventory rechecked around each read.
   async proveHeld(x,same){for(const p of x.pages){
@@ -231,8 +247,8 @@ export class BrowserWorkers {
     if(this.active.size)return false;
     const captured=[];
     try{for(const [id,r] of this.held){
-      if(!r?.ctx||typeof r.ctx.pages!=='function')return false;
-      const found=r.ctx.pages();if(!Array.isArray(found)||new Set(found).size!==found.length||found.some(p=>p.isClosed())||!found.length&&!r.page?.isClosed())return false;
+      if(!r?.ctx||typeof r.ctx.pages!=='function'||this.workerReviewOwns?.(id,r)===false)return false;
+      const found=r.ctx.pages();if(!Array.isArray(found)||!found.includes(r.page)||new Set(found).size!==found.length||found.some(p=>p.isClosed()))return false;
       captured.push({id,r,ctx:r.ctx,page:r.page,pages:[...found]});
     }}catch{return false;}
     const pending=new Map(captured.map(x=>[x.id,x.r]));
@@ -247,11 +263,34 @@ export class BrowserWorkers {
       if(!await teardownFence(remaining.flatMap(y=>y.pages))||remaining.some(y=>!same(y)||y.pages.some(p=>p.url()!==origin+'/#/home')))return false;
       try{await x.r.close({context:x.ctx});}catch{return false;}
       if(this.active.size||this.held.size!==pending.size||[...this.held].some(([id,r])=>pending.get(id)!==r)||!(x.r.ctx===null&&x.r.page===null||x.r.ctx===x.ctx&&x.r.page===x.page))return false;
-      this.forget(x.id);pending.delete(x.id);
+      this.forget(x.id,true);pending.delete(x.id);
     }
     return !this.active.size&&!this.held.size;
   }
-  async showReview(){for(const r of this.held.values())for(const p of r.ctx?.pages()||[])if(!p.isClosed())await p.bringToFront();}
-  async cancel(){this.stopping=true;for(const slot of this.active.values())await slot.runner?.ctx?.close();}
+  showReview(){return this.serial(async()=>{
+    for(const [key,r] of this.held){
+      const ctx=r.ctx;
+      if(!ctx||r.headless!==false)continue;
+      for(const p of ctx.pages()){
+        if(this.held.get(key)!==r||r.ctx!==ctx)break;
+        if(r.ownedPages?.has(p)&&!p.isClosed())await p.bringToFront();
+      }
+    }
+  });}
+  async cancel(){
+    const wasStopping=this.stopping;
+    this.stopping=true;
+    const outcomes=await Promise.allSettled([...this.active].map(async ([id,slot])=>{
+      const r=slot.runner,context=r?.ctx;
+      if(!context)return;
+      const safe=await workerHomeForClose(r,context,r.page);
+      if(this.active.get(id)!==slot)return;
+      if(!safe)throw new ReportError('WORKER_REVIEW_REQUIRED','A worker surface changed before it could close. Review its original window.',409);
+      slot.cancelledContext=context;
+      await context.close();
+    }));
+    const failed=outcomes.find(outcome=>outcome.status==='rejected');
+    if(failed){this.stopping=wasStopping;throw failed.reason;}
+  }
   async close(){this.stopping=true;for(const slot of this.active.values())await slot.runner?.close();for(const r of this.held.values())await r.close();if(this.browser&&this.browser!==this.owner.browser)await this.browser.close();this.browser=null;this.active.clear();this.held.clear();this.outs.clear();this.reasons.clear();this.heldKeys.clear();}
 }

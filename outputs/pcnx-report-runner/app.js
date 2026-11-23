@@ -3,7 +3,7 @@ const key = new URLSearchParams(location.hash.slice(1)).get('token');
 if (key) { sessionStorage.setItem('pcnx-token', key); history.replaceState(null, '', '/'); }
 const token = sessionStorage.getItem('pcnx-token') || '';
 let active = false, latest, catalog = [];
-let saved;
+let saved, workerReviewGeneration;
 async function savedStatus() {
   try {
     const {snapshots} = await (await api('/api/data/snapshots')).json();
@@ -34,9 +34,12 @@ async function api(url, body) {
 async function status() {
   try {
     const s = await (await api('/api/status')).json();
-    $('status').textContent = ({ ready: 'Ready to export', closed: s.auto_sign_in ? 'Automatic sign-in configured' : 'Not connected', sign_in_required: 'Sign-in needed', wrong_provider: 'Select Divine Healthcare', review_required: 'PCNX dialog open: review', running: 'Export in progress' })[s.state];
+    $('status').textContent = ({ ready: 'Ready to export', closed: s.auto_sign_in ? 'Automatic sign-in configured' : 'Not connected', sign_in_required: 'Sign-in needed', wrong_provider: 'Select Divine Healthcare', review_required: 'PCNX dialog open: review', report_review_required: 'PCNX review required', running: 'Export in progress' })[s.state];
     if (s.hold?.reason === 'sign_in') $('status').textContent = 'Waiting for PCNX Home';
-    $('session-message').textContent = s.hold?.reason === 'sign_in' ? s.hold.next_step : s.message;
+    workerReviewGeneration = s.worker_review?.generation;
+    $('worker-review-ack').hidden = !workerReviewGeneration;
+    $('open').textContent = workerReviewGeneration ? 'Open PCNX for review' : 'Connect PCNX';
+    $('session-message').textContent = s.worker_review?.message ?? (s.hold?.reason === 'sign_in' ? s.hold.next_step : s.message);
     $('run').disabled = active;
   } catch (e) { $('status').textContent = 'Connection unavailable'; $('session-message').textContent = e.message; $('run').disabled = true; }
   await savedStatus();
@@ -69,9 +72,23 @@ $('open').onclick = async () => {
   $('open').disabled = true;
   // 0.18.43: a person's click. The browser adds same-origin Origin and Sec-Fetch-Site headers, which the server requires
   // together with attended:true before it bypasses the automatic sign-in latch and budget.
-  try { await api('/api/session/open', { attended: true }); await status(); }
+  try {
+    if(workerReviewGeneration)await api('/api/session/worker-review',{action:'open',generation:workerReviewGeneration});
+    else await api('/api/session/open',{attended:true});
+    await status();
+  }
   catch (e) { message(e.message, true); }
   finally { $('open').disabled = false; }
+};
+$('worker-review-ack').onclick = async () => {
+  const generation=workerReviewGeneration;
+  if(!generation||!window.confirm('Have you reviewed the affected work in PCNX and returned the dedicated window to authenticated Home?'))return;
+  $('worker-review-ack').disabled=true;
+  try{
+    await api('/api/session/worker-review',{action:'acknowledge',generation});
+    message('Lost worker review acknowledged.');
+  }catch(e){message(e.message,true);}
+  finally{await status();$('worker-review-ack').disabled=false;}
 };
 $('scope').onchange = () => { $('program-list').hidden = $('scope').value === 'all'; };
 $('form').onsubmit = async e => {

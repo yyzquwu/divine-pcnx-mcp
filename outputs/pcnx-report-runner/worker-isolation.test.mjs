@@ -51,7 +51,7 @@ test('a second worker taken out within the window falls back to the global revie
   const b=q.submit({...f,query:'B'});await q.wait(b.id);await until(()=>!q.busy);const c=q.submit({...f,query:'C'});await q.pump();
   assert.equal(q.pauseReason,'report_review');assert.equal(q.workerHoldGlobal,true);assert.equal(s.job(b.id).worker_hold.reason,'second_worker_within_window');assert.equal(s.queueHold().job_id,b.id);
   assert.equal(s.job(c.id).state,'queued');assert.throws(()=>q.resume({reviewed:true}),e=>e.code==='WORKER_REVIEW_REQUIRED');
-  for(const k of [...workers.held.keys()])workers.forget(k);q.resume({reviewed:true});await q.wait(c.id);assert.equal(s.job(c.id).state,'complete');assert.equal(q.workerHoldGlobal,false);
+  for(const k of [...workers.held.keys()])workers.forget(k,true);q.resume({reviewed:true});await q.wait(c.id);assert.equal(s.job(c.id).state,'complete');assert.equal(q.workerHoldGlobal,false);
 });
 test('outs further apart than the window stay local until no worker is left',async t=>{
   const {q,s,workers}=await fixture(t,{limit:2});
@@ -87,7 +87,7 @@ test('exclusive work waits while a worker is out, reads pass it, and it runs fir
   const a=q.submit({...f,query:'A'});q.paused=false;await q.pump();await q.wait(a.id);
   const bill=q.submit({report:'check-eft',format:'pdf'}),r1=q.submit({...f,query:'R1'});await q.wait(r1.id);
   const deferredJob=s.job(bill.id);assert.equal(deferredJob.state,'queued');assert.ok(deferredJob.deferred_since);assert.match(deferredJob.message,/exclusive PCNX work/);assert.deepEqual(order,['A','R1']);
-  for(const k of [...workers.outs.keys()])workers.forget(k);void q.pump();await q.wait(bill.id);
+  for(const k of [...workers.outs.keys()])workers.forget(k,true);void q.pump();await q.wait(bill.id);
   assert.equal(s.job(bill.id).state,'complete');assert.equal(s.job(bill.id).deferred_since,undefined);assert.deepEqual(order,['A','R1','billing']);
 });
 test('isolate_worker_holds=false restores the 0.18.44 global review hold',async t=>{

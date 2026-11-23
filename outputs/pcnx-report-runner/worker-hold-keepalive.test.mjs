@@ -163,7 +163,7 @@ test('lock repair keeps refusing when the retained window is not provably apart 
   // A global review hold on a retained window.
   f.q.workerHoldGlobal=true;assert.equal(await skip(),'worker_retained');f.q.workerHoldGlobal=false;
   // A retained window that is not a local out (for example a global-hold window kept beside it).
-  const r={ctx:{browser:()=>({name:'other'})}};f.workers.keep('global-window',r,'surface_unsafe');assert.equal(await skip(),'worker_retained');f.workers.forget(f.workers.heldKey('global-window'));
+  const r={ctx:{browser:()=>({name:'other'})}};f.workers.keep('global-window',r,'surface_unsafe');assert.equal(await skip(),'worker_retained');f.workers.forget(f.workers.heldKey('global-window'),true);
   // Browser unknown (closed context, no browser(), or browser() throws): fail closed.
   const held=[...f.workers.held.values()][0],ctx=held.ctx;
   held.ctx=null;assert.equal(await skip(),'worker_retained');

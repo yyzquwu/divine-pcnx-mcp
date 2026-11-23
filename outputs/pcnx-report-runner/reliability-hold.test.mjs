@@ -86,6 +86,29 @@ test('no hold means no hold object',async()=>{
   }finally{await app?.close();await rm(stateDir,{recursive:true,force:true});}
 });
 
+test('an attended Connect keeps browser ownership until its final journal write settles',async()=>{
+  const stateDir=await mkdtemp(path.join(tmpdir(),'pcnx-connect-slot-'));
+  const journal=Promise.withResolvers(), release=Promise.withResolvers();
+  const runner={page:{},ctx:{},status:async()=>({state:'ready'}),connect:async()=>({state:'ready'}),
+    reportReviewResolved:async()=>true,close:async()=>{},run:async()=>({synthetic:true})};
+  const app=await createServer({port:0,stateDir,runner,alertWebhook:''});
+  let response,timer;
+  try{
+    const record=app.autoReconnect.noteAttendedConnect.bind(app.autoReconnect);
+    app.autoReconnect.noteAttendedConnect=async(...args)=>{journal.resolve();await release.promise;return record(...args);};
+    response=fetch(app.base+'/api/session/open',{method:'POST',headers:{'Content-Type':'application/json',
+      'X-PCNX-Token':app.token,Origin:app.base,'Sec-Fetch-Site':'same-origin'},body:JSON.stringify({interactive:false,attended:true})});
+    await Promise.race([journal.promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Connect missed final journal')),10000);})]);
+    assert.equal(app.queue.paused,false);
+    const job=app.queue.submit(filters);
+    await app.queue.pump();
+    assert.equal(app.store.job(job.id).state,'queued');
+    release.resolve();
+    assert.equal((await response).status,200);
+    assert.equal((await app.queue.wait(job.id,{timeoutMs:3000})).state,'complete');
+  }finally{clearTimeout(timer);release.resolve();await response;await app.close();await rm(stateDir,{recursive:true,force:true});}
+});
+
 test('the hold survives a store reopened from a database created before hold metadata existed',async()=>{
   const dir=await mkdtemp(path.join(tmpdir(),'pcnx-hold-legacy-')),file=path.join(dir,'reports.sqlite');
   try{

@@ -4,7 +4,7 @@ import { readFile, writeFile, stat } from 'node:fs/promises';
 import { createReadStream, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { Runner, ReportError, validate, provider, programs } from './report.mjs';
+import { Runner, ReportError, validate, provider, programs, origin } from './report.mjs';
 import { Vault, config as readConfig } from './vault.mjs';
 import { publicReports } from './catalog.mjs';
 import { publicBillingExports, billingReportIds } from './billing-expected.mjs';
@@ -26,7 +26,7 @@ import {BillingKernel} from './billing-kernel.mjs';
 import {authTelemetry} from './billing-auth.mjs';
 import {BrowserWorkers,workerCount} from './browser-workers.mjs';
 import {startKeepAlive,keepAliveMinutes} from './keep-alive.mjs';
-import {holdPolicy,startHoldWatch} from './hold-policy.mjs';
+import {holdPolicy,startHoldWatch,lostWorkerReviewMessage,lostWorkerReviewError,workerJournalError} from './hold-policy.mjs';
 import {startLockRepair,lockRepairEnabled,exclusiveConnectSlot} from './lock-repair.mjs';
 import {withCaller,takeBodyCaller,CALLER_HEADER} from './caller.mjs';
 import {configureFreshness,freshnessGlance,freshnessConfig} from './freshness.mjs';
@@ -41,7 +41,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   const capacity=workerCount(browserWorkers);
   for(const ms of [shutdownGraceMs,shutdownAbortMs])if(!Number.isSafeInteger(ms)||ms<0||ms>300000)throw new ReportError('INVALID_CONFIG','Shutdown time limits must be integers from 0 to 300000 milliseconds.');
   // Bind FIRST: duplicate launches cannot touch state, reconstruct jobs or recover browsers.
-  let handler, lease, closing, uninstallReconnect = () => {};
+  let handler, lease, store, closing, uninstallReconnect = () => {};
   // 0.18.45: each request carries its caller label (X-PCNX-Requested-By, or a body requested_by) to queue.submit.
   const server = http.createServer((req,res) => handler ? withCaller(req.headers[CALLER_HEADER],()=>handler(req,res)) : (res.writeHead(503),res.end()));
   await new Promise((resolve,reject) => { server.once('error',reject);server.listen(port,'127.0.0.1',resolve); });
@@ -51,10 +51,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   runner.billingOwnership = {kernel:ownershipKernel,owner:lease.owner,valid:lease.valid};
   const privateDir = path.join(stateDir, 'private');
   await new Vault(privateDir).secure();
-  const store = new Store(path.join(privateDir, 'reports.sqlite'));
-  const archive = await openArchive(store,privateDir);
-  const workflows = workflowBridge ?? await openWorkflows(privateDir);
-  const comparisons = new ComparisonWorker(path.join(privateDir,'reports.sqlite'));
+  store = new Store(path.join(privateDir, 'reports.sqlite'));
   const runInquiry = inquiry || (async (f,id) => {
     const dir=path.join(privateDir,'inquiries',id),r=await inquire({PATID:f.patid,month:f.month},undefined,dir);
     if (r.error?.includes('sign-in')) throw new ReportError('SIGN_IN_REQUIRED','PCNX sign-in is required.',409);
@@ -77,21 +74,32 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   uninstallReconnect=installAutoReconnect(reconnect);
   if(runner&&typeof runner==='object'&&!runner.autoReconnect)runner.autoReconnect=reconnect;
   const queue = new Queue(store, runner, downloads, runInquiry, {workers,alerts,policy:holdPolicy(reconnectConfig)});
+  const archive = await openArchive(store,privateDir);
+  const workflows = workflowBridge ?? await openWorkflows(privateDir);
+  const comparisons = new ComparisonWorker(path.join(privateDir,'reports.sqlite'));
   if(workers)workers.autoCloseEnabled=queue.policy.auto_close_harmless_windows; // 0.18.45 hold-policy.mjs
   runner.billingStateDir = privateDir;
   const billing = billingLifetime(runner);
-  try {await billing.cleanProfiles();} catch {queue.startHold('report_review',{code:'BILLING_SESSION_CLOSE_FAILED',job:{filters:{report:'eob-summary'}}});}
+  const billingJob={filters:{report:'eob-summary'}};
+  const workerReviewState=queue.workerReview.inspect();
+  const workerReviewBlocked=workerReviewState.fault||workerReviewState.lost.length>0;
+  if(!workerReviewBlocked)try {await billing.cleanProfiles();} catch {queue.startHold('report_review',{code:'BILLING_SESSION_CLOSE_FAILED',job:billingJob});}
   if(billing.unresolved()){
-    queue.startHold('report_review',{code:'INTERRUPTED',job:{filters:{report:'eob-summary'}}});
-    try{await billing.recover();}catch{/* Durable ownership and review remain; Connect can retry termination. */}
+    queue.startHold('report_review',{code:'INTERRUPTED',job:billingJob});
+    if(!workerReviewBlocked)try{await billing.recover();}catch{/* Durable ownership and review remain; Connect can retry termination. */}
   }
+  const workerGeneration=lost=>createHash('sha256').update(JSON.stringify([lease.owner.instance,...lost.map(r=>r.id).sort()])).digest('hex');
+  const lostReviewStatus=({lost,fault})=>fault?{state:'journal_unavailable',message:workerJournalError().message}:lost.length?{
+    state:'acknowledgment_required',generation:workerGeneration(lost),count:lost.length,hold_since:lost[0].hold_since,message:lostWorkerReviewMessage,
+    jobs:[...new Set(lost.map(r=>r.job_id))].map(id=>({id,report:store.job(id)?.filters?.report??null}))
+  }:null;
   const reviewPaused=()=>queue.paused&&queue.pauseReason==='report_review';
   const billingReview=()=>reviewPaused()&&[...billingReportIds,'billing-auth-probe'].includes(store.queueHold()?.report);
   // 0.18.0: billing runs on the shared session, so its review hold is released like any report review: verified clean Home.
   const billingReviewStep='Billing is held for review; no billing job is replayed. Call pcnx_connect to open the dedicated PCNX window, review PCNX server-side state without discarding or submitting anything, return the window to authenticated clean Home, then call pcnx_connect again (billing_recovery="catalog_only_after_review" is also accepted).';
   const pauseStatus=()=>({paused_for_sign_in:queue.paused&&!reviewPaused()||store.count(['waiting_sign_in'])>0,paused_for_report_review:reviewPaused()});
   const retainedWorkerReview=()=>!!(workers?.held.size&&(queue.workerHoldGlobal||!workers.outsLocal()));
-  const workerReviewMessage='A PCNX worker window is being kept for review. Check the worker window and the main PCNX window, return both to authenticated Home, then call pcnx_connect.';
+  const workerReviewMessage='Use Connect PCNX on the control page to bring retained worker windows forward. Return those windows to authenticated Home, then use Connect PCNX again to verify the main session.';
   const reviewMessage=()=>{
     if(retainedWorkerReview())return workerReviewMessage;
     if(store.queueHold()?.code==='REPORT_DATE_REVIEW_REQUIRED')return 'Review the report date warning in the dedicated PCNX window and return to Home before using Connect PCNX to resume queued reports.';
@@ -99,17 +107,17 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   };
   const nextSteps={report_review:'Open the visible PCNX window, resolve the dialog without discarding forms, return to Home, then call pcnx_connect.',sign_in:'In the dedicated PCNX window, complete sign-in and any verification prompt, then return to Home. The existing queue resumes automatically after clean authenticated Home is verified; use pcnx_connect if the window is not visible.',dialog_open:'A PCNX dialog is open on the signed-in dedicated page. Do not discard or submit anything: open the visible PCNX window, resolve the dialog, return to Home, then call pcnx_connect.'};
   // Hold details are durable: report-date holds are stored with the hold row, sign-in holds on the waiting job.
-  const holdStatus=()=>{
+  const holdStatus=(workerReview=lostReviewStatus(queue.workerReview.inspect()))=>{
     const p=pauseStatus();if(!p.paused_for_report_review&&!p.paused_for_sign_in)return null;
     const review=p.paused_for_report_review,meta=review?(store.queueHold()??{}):{},waiting=review?undefined:store.first(['waiting_sign_in']);
     const dialogOpen = runner.modalHint && runner.modalHint !== 'login';
     const wait = recovery.hold === recoverHold() ? recovery.waiting : null;
     let nextStep = 'PCNX is watching for Home and retries automatically when eligible. Keep the existing request. It resumes after sign-in is verified.';
-    if (review) nextStep = billingReview() ? billingReviewStep : retainedWorkerReview() ? workerReviewMessage : nextSteps.report_review;
+    if (review) nextStep = workerReview?.message ?? (billingReview() ? billingReviewStep : retainedWorkerReview() ? workerReviewMessage : nextSteps.report_review);
     else if (dialogOpen || wait === 'unexpected_page') nextStep = nextSteps.dialog_open;
     else if (reconnect.snapshot().needs_person) nextStep = reconnect.statusMessage();
     else if (runner.authPending || runner.passwordSubmission || ['no_saved_login','verification_required','saved_login_rejected','credential_outcome_unknown','person_needed'].includes(wait)) nextStep = nextSteps.sign_in;
-    return {...(review&&queue.holdAutoRelease?{auto_release:'verified_clean_home'}:{}),reason:review?'report_review':'sign_in',code:review?(meta.code??'REPORT_DATE_REVIEW_REQUIRED'):(waiting?.code??'SIGN_IN_REQUIRED'),hold_since:(review?meta.hold_since:waiting?.hold_since)??null,job_id:(review?meta.job_id:waiting?.id)??null,report:(review?meta.report:waiting?.filters?.report)??null,blocked_queued:store.count(['queued']),...(workers?{worker_windows_out:workers.status().out.length}:{}),next_step:nextStep,...(!review&&dialogOpen?{dialog_open:true}:{}),
+    return {...(review&&queue.holdAutoRelease?{auto_release:'verified_clean_home'}:{}),reason:review?'report_review':'sign_in',code:review?(meta.code??(workerReview?.state==='journal_unavailable'?'WORKER_HOLD_JOURNAL_UNAVAILABLE':workerReview?'WORKER_REVIEW_ACK_REQUIRED':'REPORT_DATE_REVIEW_REQUIRED')):(waiting?.code??'SIGN_IN_REQUIRED'),hold_since:(review?meta.hold_since??workerReview?.hold_since:waiting?.hold_since)??null,job_id:(review?meta.job_id:waiting?.id)??null,report:(review?meta.report:waiting?.filters?.report)??null,blocked_queued:store.count(['queued']),...(workers?{worker_windows_out:workers.status().out.length}:{}),next_step:nextStep,...(!review&&dialogOpen?{dialog_open:true}:{}),
       // 0.18.45 (H): recovery never ends. stopped is always null (kept for readers); waiting names a state only a person
       // can finish (no routing while it lasts, observation continues); next_at is the next attempt.
       ...(review?{}:{auto_recovery:{attempts:recovery.attempts,max:null,next_at:!recovery.next_at||recovery.waiting==='verification_required'?null:new Date(recovery.next_at).toISOString(),stopped:null,waiting:recovery.waiting,observing_home:!queue.closing,home_check_ms:autoRecoverPollMs,last:recovery.last,last_restart:recovery.restart??null}})};
@@ -118,6 +126,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   // ready or running session, and not over a review hold's own message).
   const reconnectMessage=(state,current)=>!current&&!['ready','running','report_review_required'].includes(state)?reconnect.statusMessage():null;
   const resumeVerified=async({probeBilling=false,reviewRecovery=null}={})=>{
+    queue.workerReview.requireAvailable();
     // 0.18.45: a worker window that is out of the pool (not under a global hold) does not block the resume.
     if(workers&&!await workers.reviewResolved()&&(queue.workerHoldGlobal||!workers.outsLocal()))throw new ReportError('WORKER_REVIEW_REQUIRED','Return every retained worker window to clean Home before resuming.',409);
     const reviewed=reviewPaused();
@@ -205,6 +214,8 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
       const hold=recoverHold();
       if(!hold){
         recovery={hold:null,attempts:0,next_at:null,stopped:null,waiting:null,last:recovery.last};
+        const workerReview=queue.workerReview.inspect();
+        if(workerReview.fault||workerReview.lost.length)return;
         // 0.18.46 (integration review): a resume can happen while the last route is still settling, when noteVerifiedHome
         // declines; the streak (retrying, backoff step) then outlived the verified Home. With no hold, nothing busy and the main
         // page verified at clean authenticated Home, end it here (noteVerifiedHome itself still refuses while anything routes).
@@ -287,12 +298,19 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   // and unless the browser surface is verified Home with no form or dialog. The check runs in the queue's browser slot,
   // so no job can start between it and the close. force_after_review skips only the hold and surface checks, for a person
   // who has looked at the window. A running export or connect still refuses.
+  const workerStopRefusal=force=>{
+    const review=queue.workerReview.inspect();
+    if(review.fault)return 'worker_hold_journal_unavailable';
+    if(!force&&queue.workerReview.liveHeldKeys(review.lost).length)return 'worker_review_required';
+    return null;
+  };
   const shutdownVerdict = async ({ force = false } = {}) => {
     const held = await queue.exclusive(async () => {
       if (runner.sessionRestoreBrowser?.isConnected()) return {safe:false,reason:'session_restore_browser_retained'};
+      const workerReason=workerStopRefusal(force);
+      if(workerReason)return {safe:false,reason:workerReason};
       if (connecting || store.count(['running']) || (!force && (queue.paused || store.count(['waiting_sign_in'])))) return { safe: false, reason: 'work_or_hold_active' };
       if (!force) {
-        if(workers?.held.size)return {safe:false,reason:'worker_review_required'};
         let surface = null;try { surface = await runner.shutdownSurface?.(); } catch {}
         if (!surface?.safe) return surface?.reason ? surface : { safe: false, reason: 'surface_unverifiable' };
       }
@@ -476,9 +494,10 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
         send(200,store.history(u.pathname.endsWith('/medications')?'medication-history':'diagnosis-history',await readBody(req)));return;
       }
       if (req.method === 'GET' && u.pathname === '/api/status') {
-        const status = reviewPaused()?{state:'report_review_required',message:reviewMessage(),...(runner.reportReviewStatus?{report_review_surface:await runner.reportReviewStatus()}: {})}:await runner.status();
+        const workerReview=lostReviewStatus(queue.workerReview.inspect());
+        const status = reviewPaused()?{state:'report_review_required',message:workerReview?.message??reviewMessage(),...(runner.reportReviewStatus?{report_review_surface:await runner.reportReviewStatus()}: {})}:await runner.status();
         const current = store.first(['running']);
-          send(200, { ...status, version, session_reuse_idle:true, browser_workers:workers?.status()??{limit:1,active:queue.active.size,review_required:0,isolation:'serial'},current_jobs:[...queue.active.keys()], billing_auth:authTelemetry(current?.performance?.auth || (store.queueHold()?.job_id ? store.job(store.queueHold().job_id)?.performance?.auth : null) || runner.billingAuthTelemetry), database_archive:archive?.status()??{enabled:false}, ...pauseStatus(), queued: store.count(['queued']), hold: holdStatus(), ...(queue.paused && !reviewPaused() && status.state === 'ready' ? { message: 'Signed in. Return to clean Home; the existing queue resumes automatically after verification.' } : {}), ...(current ? { current_job: current.id, message: current.message,...(!queue.paused?{state:'running'}:{}) } : {}), auto_reconnect: reconnect.snapshot(), keep_alive: {...keepAlive.state}, hold_policy: {...queue.policy, ...holdWatch.state}, lock_repair: {...lockRepair.state}, ...statusExtras(store,[...queue.active.keys()]), ...(reconnectMessage(status.state, current) ? { message: reconnectMessage(status.state, current) } : {}) }); return;
+          send(200, { ...status, version, session_reuse_idle:true, browser_workers:workers?.status()??{limit:1,active:queue.active.size,review_required:0,isolation:'serial'},current_jobs:[...queue.active.keys()], billing_auth:authTelemetry(current?.performance?.auth || (store.queueHold()?.job_id ? store.job(store.queueHold().job_id)?.performance?.auth : null) || runner.billingAuthTelemetry), database_archive:archive?.status()??{enabled:false}, ...pauseStatus(), queued: store.count(['queued']), hold: holdStatus(workerReview), ...(workerReview?{worker_review:workerReview}:{}), ...(queue.paused && !reviewPaused() && status.state === 'ready' ? { message: 'Signed in. Return to clean Home; the existing queue resumes automatically after verification.' } : {}), ...(current ? { current_job: current.id, message: current.message,...(!queue.paused?{state:'running'}:{}) } : {}), auto_reconnect: reconnect.snapshot(), keep_alive: {...keepAlive.state}, hold_policy: {...queue.policy, ...holdWatch.state}, lock_repair: {...lockRepair.state}, ...statusExtras(store,[...queue.active.keys()]), ...(reconnectMessage(status.state, current) ? { message: reconnectMessage(status.state, current) } : {}) }); return;
       }
       if (req.method === 'POST' && u.pathname === '/api/session/reuse') {
         const input = await readBody(req);
@@ -488,6 +507,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
           !store.count(['queued','running','waiting_sign_in']) && !workers?.active.size && !workers?.held.size &&
             !billing.unresolved(); // Session routing must preserve, not enable, disabled billing.
         const result = await queue.exclusive(async () => {
+          queue.workerReview.requireAvailable();
           if (!idle()) throw new ReportError('BUSY','PCNX session reuse requires an idle connector without holds.',409);
           try { await runner.restoreSessionOnly(idle); }
           catch (e) {
@@ -502,6 +522,68 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
         if (!result) throw new ReportError('BUSY','Wait for the current operation to finish.',409);
         send(200,result.value);return;
       }
+      if(req.method==='POST'&&u.pathname==='/api/session/worker-review'){
+        if(req.headers.origin!==base||req.headers['sec-fetch-site']!=='same-origin')throw new ReportError('FORBIDDEN','Use the local PCNX control page to review a lost worker surface.',403);
+        const v=await readBody(req);
+        if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).length!==2||!['open','acknowledge'].includes(v.action)||typeof v.generation!=='string'||!/^[a-f0-9]{64}$/.test(v.generation))throw new ReportError('INVALID_REQUEST','Select a worker review action for the current hold.');
+        const current=()=>{
+          const s=queue.workerReview.inspect();
+          if(s.fault)throw workerJournalError();
+          if(!s.lost.length||workerGeneration(s.lost)!==v.generation)throw new ReportError('WORKER_REVIEW_CHANGED','The worker review changed. Check connection for the current review.',409);
+          if(queue.closing||!lease?.valid?.()||runner.sessionRestoreBrowser?.isConnected())throw new ReportError('WORKER_REVIEW_UNAVAILABLE','The connector cannot verify ownership of a clean Home surface.',409);
+          return s.lost;
+        };
+        const result=await queue.exclusive(async()=>{
+          if(connecting)throw new ReportError('BUSY','Wait for the current connection to finish.',409);
+          const lost=current();
+          connecting=true;
+          try{
+            if(v.action==='open'){
+              const page=runner.page,ctx=runner.ctx,open=page&&!page.isClosed();
+              if(open&&runner.headless!==true)await page.bringToFront();
+              else if(!open||!await runner.reportReviewResolved?.()){
+                const keys=queue.workerReview.liveHeldKeys(lost);
+                if(keys.length){
+                  await workers.serial(async()=>{for(const key of keys)await workers.resolveOne(key);});
+                  if(queue.workerReview.liveHeldKeys(current()).length){
+                    await workers.showReview();
+                    throw new ReportError('WORKER_REVIEW_REQUIRED',workerReviewMessage,409);
+                  }
+                }
+                const clear=open? page.url()===origin+'/#/home'&&!runner.authPending&&!runner.passwordSubmission&&await runner.unattendedSurfaceClear?.():
+                  !ctx?.pages().some(p=>!p.isClosed());
+                if(!clear||page!==runner.page||ctx!==runner.ctx)throw new ReportError('WORKER_REVIEW_UNAVAILABLE','The dedicated PCNX browser still has an unverified surface. Preserve it and return it to Home.',409);
+                current();
+                const authority=reconnect.beginAttended();
+                authority.bound=()=>!queue.closing&&lease?.valid?.()===true&&authority.page===runner.page&&authority.ctx===runner.ctx;
+                try{await runner.open({interactive:true,attended:authority});}
+                finally{reconnect.endAttended(authority);}
+              }
+              current();
+              return {state:'worker_review_required',message:lostWorkerReviewMessage};
+            }
+            const proof=await runner.attendedHomeProof?.({liveAuth:true});
+            try{
+              if(!proof||!await proof.refresh()||!proof.valid())throw new ReportError('WORKER_REVIEW_HOME_REQUIRED','Verify clean authenticated PCNX Home before acknowledging the lost worker review.',409);
+              const readyToClear=current();
+              if(!proof.valid())throw new ReportError('WORKER_REVIEW_HOME_REQUIRED','The PCNX Home surface changed during verification. Check Home and retry.',409);
+              const review=store.queueReview();
+              queue.workerReview.acknowledge(readyToClear);
+              alertHold(alerts,{event:'pcnx_worker_review_acknowledged',code:'WORKER_REVIEW_ACK_REQUIRED',since:readyToClear[0].hold_since,count:readyToClear.length});
+              if(!review&&billing.unresolved())queue.startHold('report_review',{code:'INTERRUPTED',job:billingJob});
+              else if(!review){
+                const waiting=store.count(['waiting_sign_in'])>0;
+                queue.workerHoldGlobal=false;
+                queue.pauseReason=waiting?'sign_in':null;
+                queue.paused=waiting;
+              }
+              return {state:'worker_review_acknowledged',paused_for_report_review:reviewPaused(),paused_for_sign_in:pauseStatus().paused_for_sign_in};
+            }finally{await proof?.dispose();}
+          }finally{connecting=false;}
+        });
+        if(!result)throw new ReportError('BUSY','Wait for the current operation to finish.',409);
+        send(200,result.value);return;
+      }
       if (req.method === 'POST' && u.pathname === '/api/session/open') {
         const v = !req.headers['transfer-encoding'] && (!req.headers['content-length'] || req.headers['content-length'] === '0') ? {} : await readBody(req);
         if (!v || typeof v !== 'object' || Array.isArray(v) || Object.keys(v).some(k => !['interactive','billing_recovery','attended'].includes(k)) || v.interactive !== undefined && typeof v.interactive !== 'boolean' || v.attended !== undefined && typeof v.attended !== 'boolean' || v.billing_recovery !== undefined && !['catalog_only_after_review','enable'].includes(v.billing_recovery)) throw new ReportError('INVALID_REQUEST','Supply optional interactive and billing_recovery="catalog_only_after_review" or "enable" after reviewing server-side state.');
@@ -512,96 +594,109 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
         const refuseConnect = async e => { if (attended) await reconnect.noteAttendedConnect(null,{outcome:'failed'}); throw e; };
         // Checked synchronously with the slot claim below, so no shutdown can close the browser between the two.
         if (queue.closing) await refuseConnect(stoppingError());
+        try{queue.workerReview.requireAvailable();}catch(e){await refuseConnect(e);}
         if (runner.sessionRestoreBrowser?.isConnected()) await refuseConnect(new ReportError('SESSION_REUSE_CLEANUP_UNVERIFIED','The owned session probe requires browser review.',409));
-        if (queue.busy || connecting) await refuseConnect(new ReportError('BUSY', 'Wait for the current operation to finish.', 409));
-        const paused = queue.paused;
-        clearTimeout(verificationTimer);
-        connecting = true;
-        queue.paused = true;
-        // One request, one authority, captured at arrival: the current stop generation is the only one it can clear.
-        let authority = null, attendedCleared = false, reviewRecovery = null;
-        if (attended) {
-          endAttended(); authority = reconnect.beginAttended();
-          // Re-checked on every action of this request's routing pass, with the page and context routingAttempt binds.
-          authority.hold = recoverHold();
-          authority.bound = () => !queue.closing && recoverHold() === authority.hold && lease?.valid?.() === true && authority.page === runner.page && authority.ctx === runner.ctx;
-        }
-        const noteAttended = async outcome => { if (authority && !authority.noted) { authority.noted = true; await reconnect.noteAttendedConnect(authority,{outcome,cleared:attendedCleared}); } };
-        try {
-          await billing.recover(); // Orphaned isolated-billing Job Objects from older releases only; 0.18.0 starts none.
-          if(workers?.held.size){await workers.showReview();if(!await workers.reviewResolved()&&(queue.workerHoldGlobal||!workers.outsLocal()))throw new ReportError('WORKER_REVIEW_REQUIRED',workerReviewMessage,409);}
-          if(authority&&v.billing_recovery!=='catalog_only_after_review'&&runner instanceof Runner&&runner.taskAuthInvalid?.context===runner.ctx&&runner.taskAuthInvalid?.anchor===runner.page&&reviewPaused()&&store.queueHold()?.code==='WORKER_REVIEW_REQUIRED'&&!workers?.held.size){
-            const hold=JSON.stringify(store.queueHold()),bound=authority.bound;
-            authority.bound=()=>bound()&&reviewPaused()&&JSON.stringify(store.queueHold())===hold&&!workers?.held.size;
-            Object.assign(authority,{page:runner.page,ctx:runner.ctx});
-            reviewRecovery=await runner.recoverReviewedHome(authority);
-          }
-          // Kept for client compatibility. It releases a review hold after the dedicated window is verified at clean Home;
-          // it no longer disables billing (billing has no separate session to disable).
-          if(v.billing_recovery==='catalog_only_after_review'){
-            if(!reviewPaused()&&!billing.state.disabled)throw new ReportError('INVALID_REQUEST','No review hold is active.');
-            if(!await runner.reportReviewResolved?.())throw new ReportError('BILLING_HOME_REVIEW_REQUIRED','The dedicated PCNX window is not verified at clean authenticated Home. '+billingReviewStep,409);
-            if(billing.state.disabled){billing.state.disabled=false;billing.save();}
-            queue.resume({reviewed:true});
-            await noteAttended('verified_home');
-            send(200,{state:'ready',billing_disabled:false,...(workers?{worker_windows_out:workers.status().out.length}:{}),message:'Queue released after explicit review at verified clean Home. Billing runs on the shared session; failed billing jobs are never replayed.'});return;
-          }
-          if(reviewPaused()&&runner.page&&!runner.page.isClosed()&&!await runner.reportReviewResolved?.())throw new ReportError(store.queueHold()?.code??'WORKER_REVIEW_REQUIRED',reviewMessage(),409);
-          const options={interactive:v.interactive ?? true,...(authority?{attended:authority}:{})};
-          // 0.18.45 (H): an unattended Connect (MCP pcnx_connect, scripts) is an explicit request: an earlier failure never
-          // refuses it (no backoff, no budget; the minimum gap stays). While a verification prompt may be waiting it starts
-          // nothing that could send another prompt and answers with the ordinary not-ready status and sign-in hold.
-          const run=()=>runner.connect?runner.connect(options):runner.open(options);
-          // 0.18.45 (h2): after a failure, an explicit Connect that the gate would admit first restarts the connector's own sign-in
-          // surface (own stale popup without a prompt closed, own stuck sign-in Home reloaded), so its own popup cannot refuse it.
-          if(!authority&&!reviewRecovery&&reconnect.failures&&!reconnect.check('sign_in',{explicit:true})){await restartOwnSignIn(runner).catch(()=>{});runner.idleReloadPage=null;}
-          let s;
-          if(reviewRecovery)s=await runner.status();
-          else try{s=await (authority?run():explicitRequest(run));}
-          catch(e){if(authority||!isRefusal(e)||e.code!==RECONNECT.VERIFICATION)throw e;s={...await runner.status(),code:e.code,message:e.message,auto_reconnect:reconnect.snapshot()};}
-          let attendedOutcome = 'not_ready';
-          if (s.state === 'ready') {
-            // An attended Connect that ends at verified clean Home clears the latch, including on an already signed-in page.
-            if (authority) {
-              // Bind before the awaited proof, including the already-Home path with no routing scope.
-              if (authority.page === undefined) Object.assign(authority,{page:runner.page,ctx:runner.ctx});
-              if ((runner instanceof Runner || (await runner.reportReviewResolved?.()) === true) && reconnect.attendedBound(authority)) {
-                attendedCleared = await clearAttended(authority);
-                if (reconnect.attendedBound(authority) && !reconnect.stopped) attendedOutcome = 'verified_home';
-              }
-              if (attendedOutcome !== 'verified_home') throw new ReportError('SIGN_IN_REQUIRED','Attended Home authority ended; the stop and idle claim remain held.',409);
-            }
-            await resumeVerified({probeBilling:v.billing_recovery==='enable',reviewRecovery});
-          }
-          else {
-            const since=new Date().toISOString(),j = store.first(['queued']);
-            queue.startHold('sign_in',{code:'SIGN_IN_REQUIRED',job:j,since});
-            if (j) {store.save({ ...j, state: 'waiting_sign_in', code: 'SIGN_IN_REQUIRED', hold_since: since, message: holdStatus()?.next_step || signInWaitMessage });queue.notify(j.id);}
-            // The window is now waiting for the person at a prompt: the authority lives on, bound to this page, context and
-            // hold, only to observe the finish. Any other not-ready outcome is a failure and ends it.
-            if (authority && (runner.authPending || ['mfa_required','credentials_required','identifier_required','account_prompt'].includes(runner.taskAuthDiagnostics?.reason))) {
-              Object.assign(authority,{page:runner.page,ctx:runner.ctx,hold:recoverHold()});attendedAuthority=authority;
-            }
-            if(s.session_surface?.browser_visible&&runner.finishVerification)watchVerification();
-          }
-          await noteAttended(attendedOutcome);
-          // Review fix 5: a Connect never looks like a full recovery while a worker window is still out of the pool.
-          send(200,{...s,...(workers?{worker_windows_out:workers.status().out.length}:{})});
-        } catch (e) {
-          await noteAttended('failed');
-          queue.paused = paused || e.code === 'SIGN_IN_REQUIRED';
-          if(billing.unresolved())queue.startHold('report_review',{code:e.code,job:{filters:{report:'eob-summary'}}});
-          if (e.code === 'SIGN_IN_REQUIRED'&&!reviewPaused()) {
-            const since=new Date().toISOString(),j = store.first(['queued']);
-            queue.startHold('sign_in',{code:e.code,job:j,since});
-            if (j) {store.save({...j,state:'waiting_sign_in',code:e.code,hold_since:since,message:holdStatus()?.next_step || signInWaitMessage});queue.notify(j.id);}
-          }
-          // A signed-in page behind the exact missing-date dialog is the report-date review hold, not a sign-in problem.
-          if (e.code === 'REPORT_DATE_REVIEW_REQUIRED' && !reviewPaused()) queue.startHold('report_review', { code: e.code, job: store.first(['queued']) });
-          if (!queue.paused) setImmediate(() => queue.pump());
-          throw e;
-        } finally { try{await reviewRecovery?.dispose();}finally{connecting = false; if (authority && attendedAuthority !== authority) reconnect.endAttended(authority);} }
+        // resumeVerified can wake the queue before this request finishes its journal and Home proof.
+        // Keep browser ownership through that final cleanup as well.
+        if (connecting || !await queue.exclusive(connectSession)) await refuseConnect(new ReportError('BUSY', 'Wait for the current operation to finish.', 409));
         return;
+        async function connectSession() {
+          const paused = queue.paused;
+          clearTimeout(verificationTimer);
+          connecting = true;
+          queue.paused = true;
+          // One request, one authority, captured at arrival: the current stop generation is the only one it can clear.
+          let authority = null, attendedCleared = false, reviewRecovery = null;
+          if (attended) {
+            endAttended(); authority = reconnect.beginAttended();
+            // Re-checked on every action of this request's routing pass, with the page and context routingAttempt binds.
+            authority.hold = recoverHold();
+            authority.bound = () => !queue.closing && recoverHold() === authority.hold && lease?.valid?.() === true && authority.page === runner.page && authority.ctx === runner.ctx;
+          }
+          const noteAttended = async outcome => { if (authority && !authority.noted) { authority.noted = true; await reconnect.noteAttendedConnect(authority,{outcome,cleared:attendedCleared}); } };
+          try {
+            await billing.recover(); // Orphaned isolated-billing Job Objects from older releases only; 0.18.0 starts none.
+            queue.workerReview.requireAvailable();
+            const workerReviewPending=workers?.held.size>0&&!await workers.reviewResolved();
+            queue.workerReview.requireAvailable();
+            if(workerReviewPending){
+              const present=attended&&v.interactive!==false;
+              if(present)await workers.showReview();
+              if(present||queue.workerHoldGlobal||!workers.outsLocal())throw new ReportError('WORKER_REVIEW_REQUIRED',workerReviewMessage,409);
+            }
+            if(authority&&v.billing_recovery!=='catalog_only_after_review'&&runner instanceof Runner&&runner.taskAuthInvalid?.context===runner.ctx&&runner.taskAuthInvalid?.anchor===runner.page&&reviewPaused()&&store.queueHold()?.code==='WORKER_REVIEW_REQUIRED'&&!workers?.held.size){
+              const hold=JSON.stringify(store.queueHold()),bound=authority.bound;
+              authority.bound=()=>bound()&&reviewPaused()&&JSON.stringify(store.queueHold())===hold&&!workers?.held.size;
+              Object.assign(authority,{page:runner.page,ctx:runner.ctx});
+              reviewRecovery=await runner.recoverReviewedHome(authority);
+            }
+            // Kept for client compatibility. It releases a review hold after the dedicated window is verified at clean Home;
+            // it no longer disables billing (billing has no separate session to disable).
+            if(v.billing_recovery==='catalog_only_after_review'){
+              if(!reviewPaused()&&!billing.state.disabled)throw new ReportError('INVALID_REQUEST','No review hold is active.');
+              if(!await runner.reportReviewResolved?.())throw new ReportError('BILLING_HOME_REVIEW_REQUIRED','The dedicated PCNX window is not verified at clean authenticated Home. '+billingReviewStep,409);
+              if(billing.state.disabled){billing.state.disabled=false;billing.save();}
+              queue.resume({reviewed:true});
+              await noteAttended('verified_home');
+              send(200,{state:'ready',billing_disabled:false,...(workers?{worker_windows_out:workers.status().out.length}:{}),message:'Queue released after explicit review at verified clean Home. Billing runs on the shared session; failed billing jobs are never replayed.'});return;
+            }
+            if(reviewPaused()&&runner.page&&!runner.page.isClosed()&&!await runner.reportReviewResolved?.())throw new ReportError(store.queueHold()?.code??'WORKER_REVIEW_REQUIRED',reviewMessage(),409);
+            const options={interactive:v.interactive ?? attended,...(authority?{attended:authority}:{})};
+            // 0.18.45 (H): an unattended Connect (MCP pcnx_connect, scripts) is an explicit request: an earlier failure never
+            // refuses it (no backoff, no budget; the minimum gap stays). While a verification prompt may be waiting it starts
+            // nothing that could send another prompt and answers with the ordinary not-ready status and sign-in hold.
+            const run=()=>runner.connect?runner.connect(options):runner.open(options);
+            // 0.18.45 (h2): after a failure, an explicit Connect that the gate would admit first restarts the connector's own sign-in
+            // surface (own stale popup without a prompt closed, own stuck sign-in Home reloaded), so its own popup cannot refuse it.
+            if(!authority&&!reviewRecovery&&reconnect.failures&&!reconnect.check('sign_in',{explicit:true})){await restartOwnSignIn(runner).catch(()=>{});runner.idleReloadPage=null;}
+            let s;
+            if(reviewRecovery)s=await runner.status();
+            else try{s=await (authority?run():explicitRequest(run));}
+            catch(e){if(authority||!isRefusal(e)||e.code!==RECONNECT.VERIFICATION)throw e;s={...await runner.status(),code:e.code,message:e.message,auto_reconnect:reconnect.snapshot()};}
+            let attendedOutcome = 'not_ready';
+            if (s.state === 'ready') {
+              // An attended Connect that ends at verified clean Home clears the latch, including on an already signed-in page.
+              if (authority) {
+                // Bind before the awaited proof, including the already-Home path with no routing scope.
+                if (authority.page === undefined) Object.assign(authority,{page:runner.page,ctx:runner.ctx});
+                if ((runner instanceof Runner || (await runner.reportReviewResolved?.()) === true) && reconnect.attendedBound(authority)) {
+                  attendedCleared = await clearAttended(authority);
+                  if (reconnect.attendedBound(authority) && !reconnect.stopped) attendedOutcome = 'verified_home';
+                }
+                if (attendedOutcome !== 'verified_home') throw new ReportError('SIGN_IN_REQUIRED','Attended Home authority ended; the stop and idle claim remain held.',409);
+              }
+              await resumeVerified({probeBilling:v.billing_recovery==='enable',reviewRecovery});
+            }
+            else {
+              const since=new Date().toISOString(),j = store.first(['queued']);
+              queue.startHold('sign_in',{code:'SIGN_IN_REQUIRED',job:j,since});
+              if (j) {store.save({ ...j, state: 'waiting_sign_in', code: 'SIGN_IN_REQUIRED', hold_since: since, message: holdStatus()?.next_step || signInWaitMessage });queue.notify(j.id);}
+              // The window is now waiting for the person at a prompt: the authority lives on, bound to this page, context and
+              // hold, only to observe the finish. Any other not-ready outcome is a failure and ends it.
+              if (authority && (runner.authPending || ['mfa_required','credentials_required','identifier_required','account_prompt'].includes(runner.taskAuthDiagnostics?.reason))) {
+                Object.assign(authority,{page:runner.page,ctx:runner.ctx,hold:recoverHold()});attendedAuthority=authority;
+              }
+              if(s.session_surface?.browser_visible&&runner.finishVerification)watchVerification();
+            }
+            await noteAttended(attendedOutcome);
+            // Review fix 5: a Connect never looks like a full recovery while a worker window is still out of the pool.
+            send(200,{...s,...(workers?{worker_windows_out:workers.status().out.length}:{})});
+          } catch (e) {
+            await noteAttended('failed');
+            queue.paused = paused || e.code === 'SIGN_IN_REQUIRED';
+            queue.workerReview.inspect();
+            if(billing.unresolved())queue.startHold('report_review',{code:e.code,job:{filters:{report:'eob-summary'}}});
+            if (e.code === 'SIGN_IN_REQUIRED'&&!reviewPaused()) {
+              const since=new Date().toISOString(),j = store.first(['queued']);
+              queue.startHold('sign_in',{code:e.code,job:j,since});
+              if (j) {store.save({...j,state:'waiting_sign_in',code:e.code,hold_since:since,message:holdStatus()?.next_step || signInWaitMessage});queue.notify(j.id);}
+            }
+            // A signed-in page behind the exact missing-date dialog is the report-date review hold, not a sign-in problem.
+            if (e.code === 'REPORT_DATE_REVIEW_REQUIRED' && !reviewPaused()) queue.startHold('report_review', { code: e.code, job: store.first(['queued']) });
+            if (!queue.paused) setImmediate(() => queue.pump());
+            throw e;
+          } finally { try{await reviewRecovery?.dispose();}finally{connecting = false; if (authority && attendedAuthority !== authority) reconnect.endAttended(authority);} }
+        }
       }
       if (req.method === 'POST' && u.pathname === '/api/service/stop') {
         // Same guard as /admin/shutdown. A body-less request is an ordinary stop. {"force_after_review": true} is the
@@ -610,7 +705,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
         const force = hasBody && (await readBody(req))?.force_after_review === true;
         const verdict = await shutdownVerdict({ force });
         if (!verdict.safe) { refuseShutdown(send, verdict); return; }
-        send(200, { state: 'stopping', ...(force ? { forced_after_review: true } : {}) }); setTimeout(() => app.close().catch(() => {}), 100); return;
+        send(200, { state: 'stopping', ...(force ? { forced_after_review: true } : {}) }); setTimeout(() => app.close({forceWorkerReview:force}).catch(() => {}), 100); return;
       }
       if (req.method === 'POST' && u.pathname === '/admin/shutdown') {
         // Upgrade handover. Refuse unless the browser is verifiably idle (see shutdownVerdict).
@@ -696,22 +791,38 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   let abortWork,browserCloseWork;
   const drain=async ms=>{const end=Date.now()+ms;while((connecting||queue.busy)&&Date.now()<end)await new Promise(r=>setTimeout(r,10));return !connecting&&!queue.busy;};
   const boundedClose=async fn=>{let timer;try{const done=await Promise.race([Promise.resolve().then(fn).then(()=>true),new Promise(resolve=>{timer=setTimeout(()=>resolve(false),shutdownAbortMs);})]);if(!done)throw new ReportError('SHUTDOWN_INCOMPLETE','Browser shutdown did not settle in time. The service remains closed to new work and retains its database and ownership lease.',503);}finally{clearTimeout(timer);}};
-  app = { server, runner, store, queue, workers, archive, workflows, comparisons, token, base, autoReconnect: reconnect, keepAlive, close: () => closing ??= (async () => {
-    queue.closing=true;clearTimeout(verificationTimer);clearTimeout(recoverTimer);keepAlive.stop();holdWatch.stop();lockRepair.stop();
+  const refuseWorkerStop=reason=>{
+    queue.closing=false;
+    scheduleRecover();
+    if(runner.authPending&&!reviewPaused())watchVerification();
+    setImmediate(()=>queue.pump());
+    throw new ReportError('SHUTDOWN_WORKER_REVIEW_REQUIRED',reason==='worker_hold_journal_unavailable'?workerJournalError().message:'A worker window could still require review. The service and its recovery controls remain available.',409);
+  };
+  app = { server, runner, store, queue, workers, archive, workflows, comparisons, token, base, autoReconnect: reconnect, keepAlive, close: ({forceWorkerReview=false}={}) => closing ??= (async () => {
+    const guard=()=>{const reason=workerStopRefusal(forceWorkerReview);if(reason)refuseWorkerStop(reason);};
+    guard();queue.closing=true;
     if(abortWork)await boundedClose(()=>abortWork);
     if(!await drain(shutdownGraceMs)){
-      queue.interruptActive();
-      abortWork ||= Promise.allSettled([workers?.cancel(),runner.close(),billing.recover()]).then(results=>{const failed=results.find(r=>r.status==='rejected');if(failed)throw failed.reason;}).catch(e=>{abortWork=null;throw e;});
-      await boundedClose(()=>abortWork);
+      guard();
+      abortWork ||= (async()=>{
+        if(workers)await workers.cancel(()=>queue.interruptActive());
+        else queue.interruptActive();
+        guard();
+        await runner.close();
+        if(!queue.workerReview.inspect().lost.length)await billing.recover();
+      })().catch(e=>{abortWork=null;throw e;});
+      try{await boundedClose(()=>abortWork);}
+      catch(e){if(e.code==='WORKER_REVIEW_REQUIRED')refuseWorkerStop('worker_review_required');throw e;}
       if(!await drain(shutdownAbortMs))throw new ReportError('SHUTDOWN_INCOMPLETE','Browser shutdown did not settle in time. The service remains closed to new work and retains its database and ownership lease.',503);
     }
-    browserCloseWork ||= Promise.resolve().then(async()=>{await workers?.close();await runner.close();}).catch(e=>{browserCloseWork=null;throw e;});
+    guard();clearTimeout(verificationTimer);clearTimeout(recoverTimer);keepAlive.stop();holdWatch.stop();lockRepair.stop();
+    browserCloseWork ||= Promise.resolve().then(async()=>{if(workers)await workers.serial(()=>workers.close());await runner.close();}).catch(e=>{browserCloseWork=null;throw e;});
     await boundedClose(()=>browserCloseWork);await workflows?.close();await comparisons.close();server.closeAllConnections();await new Promise(r=>server.close(r));await archive?.close();store.close();await lease.release();uninstallReconnect();
   })().catch(e=>{closing=null;throw e;}) };
   setImmediate(() => queue.pump());
   scheduleRecover();
   return app;
-  } catch(e) { uninstallReconnect();server.closeAllConnections();await new Promise(r=>server.close(r));await lease?.release();throw e; }
+  } catch(e) { uninstallReconnect();server.closeAllConnections();await new Promise(r=>server.close(r));store?.close();await lease?.release();throw e; }
 }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   // Unset or empty variables keep the createServer defaults. A relative value stops the server before it binds.

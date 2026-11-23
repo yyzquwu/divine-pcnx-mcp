@@ -9,6 +9,102 @@
 //    itself is closed through the worker's designed teardown, then clean Home is proven.
 // Alerts carry event, kind, code, since and report only (alertHold), never patient data.
 import {alertHold} from './queue.mjs';
+import {randomUUID} from 'node:crypto';
+import {ReportError} from './report.mjs';
+
+export const lostWorkerReviewMessage='The original PCNX worker surface is unavailable. Review the affected work in PCNX, return the dedicated window to clean authenticated Home, then acknowledge the lost worker review in the PCNX control page.';
+export const workerJournalError=()=>new ReportError('WORKER_HOLD_JOURNAL_UNAVAILABLE','The worker review journal is unavailable. Keep the service and its browser open for review.',503);
+export const lostWorkerReviewError=()=>new ReportError('WORKER_REVIEW_ACK_REQUIRED',lostWorkerReviewMessage,409);
+
+function originalClosed(r){
+  try{
+    const ctx=r?.ctx;
+    return !!ctx&&(ctx.browser?.()?.isConnected?.()===false||r.page?.isClosed()===true&&ctx.pages().length===0);
+  }catch{return false;}
+}
+
+// One checkpoint per opened worker context. A service instance can prove ownership of its
+// own live surfaces only. Checkpoints from an earlier process always need lost-surface review.
+export function workerReviewJournal(queue){
+  const {store,workers}=queue,pending=new Map(),held=new Map();
+  const enabled=typeof store.workerHolds==='function';
+  let restored;
+  try{restored=enabled?store.workerHolds():[];}catch{throw workerJournalError();}
+  if(restored.length)store.interruptWorkerJobs(restored);
+  let fault=false;
+  const pause=()=>{queue.paused=true;queue.pauseReason='report_review';queue.holdAutoRelease=false;};
+  const fail=()=>{
+    if(!fault)alertHold(queue.alerts,{event:'pcnx_hold_started',kind:'worker_journal',code:'WORKER_HOLD_JOURNAL_UNAVAILABLE',since:new Date().toISOString()});
+    fault=true;pause();
+  };
+  const write=fn=>{try{fn();return true;}catch{fail();return false;}};
+  const begin=(jobId,phase)=>{
+    const row={id:randomUUID(),job_id:jobId,hold_since:new Date().toISOString()};
+    store.beginWorkerHold(row.id,row.job_id,row.hold_since,phase);return row;
+  };
+  const inspect=()=>{
+    let lost=[];
+    if(enabled&&!fault){
+      try{
+        const rows=store.workerHolds(),known=new Map([...pending.values(),...held.values()].map(row=>[row.id,row]));
+        for(const row of rows){
+          const live=known.get(row.id);
+          if(!live||Object.hasOwn(live,'key')&&(!workers.held.has(live.key)||originalClosed(live)))lost.push(row);
+          known.delete(row.id);
+        }
+        if(known.size)fail();
+      }catch{fail();}
+    }
+    if(lost.length)pause();
+    return {lost,fault};
+  };
+  if(enabled&&workers){
+    workers.workerReviewBegin=jobId=>{
+      if(fault)throw workerJournalError();
+      if(!write(()=>pending.set(jobId,begin(jobId,'pending'))))throw workerJournalError();
+    };
+    workers.workerReviewRelease=(jobId,closed)=>{
+      const row=pending.get(jobId);
+      if(!row)return;
+      if(closed)write(()=>store.settleWorkerHolds([row]));
+      pending.delete(jobId);
+      if(!closed)pause();
+    };
+    workers.workerReviewKeep=(key,jobId,r)=>{
+      write(()=>{
+        let row=pending.get(jobId);
+        if(row){store.retainWorkerHold(row.id);pending.delete(jobId);}
+        else row=begin(jobId,'held');
+        held.set(key,{...row,key,ctx:r?.ctx,page:r?.page});
+      });
+    };
+    workers.workerReviewOwns=(key,r)=>{
+      const row=held.get(key);
+      return !fault&&!!row&&row.ctx===r?.ctx&&row.page===r?.page;
+    };
+    workers.workerReviewForget=(key,verified)=>{
+      const row=held.get(key);
+      if(!row)return;
+      if(verified)write(()=>store.settleWorkerHolds([row],{interrupt:true}));
+      held.delete(key);
+      if(!verified)pause();
+    };
+  }
+  const liveHeldKeys=lost=>{
+    const ids=new Set(lost.map(r=>r.id));
+    return !workers?[]:[...workers.held.keys()].filter(key=>!ids.has(held.get(key)?.id));
+  };
+  return {
+    inspect,liveHeldKeys,
+    requireAvailable(){const s=inspect();if(s.fault)throw workerJournalError();if(s.lost.length)throw lostWorkerReviewError();},
+    acknowledge(lost){
+      if(!write(()=>store.settleWorkerHolds(lost,{interrupt:true})))throw workerJournalError();
+      // Remove local bookkeeping for an original that is already conclusively gone.
+      const ids=new Set(lost.map(r=>r.id));
+      for(const [key,row] of held)if(ids.has(row.id)){held.delete(key);workers.forget(key);}
+    }
+  };
+}
 
 export const HOLD_DEFAULTS=Object.freeze({hold_wait_max_hours:12,worker_hold_window_minutes:30,auto_close_harmless_windows:true,isolate_worker_holds:true});
 const int=(v,lo,hi,dflt)=>Number.isInteger(v)&&v>=lo&&v<=hi?v:dflt;
@@ -32,9 +128,9 @@ export const MAX_SURFACE_REQUEUES=3;
 // Bounded waiting. A job that is waiting for sign-in, queued behind a hold, or deferred behind a retained worker
 // window, and has waited longer than the bound, ends HOLD_WAIT_EXPIRED. A queued job's wait counts from the later of its
 // creation and the current hold's start, so an old job never expires moments after a new hold begins.
-export function expireWaiting(queue,{now=Date.now()}={}){
+export function expireWaiting(queue,{now=Date.now(),workerHoldSince=null}={}){
   const policy=queue.policy??holdPolicy(),bound=policy.hold_wait_max_hours*3600000,expired=[];
-  const hold=Date.parse(queue.store.queueHold?.()?.hold_since??queue.store.first?.(['waiting_sign_in'])?.hold_since??'');
+  const hold=Date.parse(queue.store.queueHold?.()?.hold_since??workerHoldSince??queue.store.first?.(['waiting_sign_in'])?.hold_since??'');
   for(const j of queue.store.jobs(['queued','waiting_sign_in'])){
     const blocked=j.state==='waiting_sign_in'||queue.paused||!!j.deferred_since;
     const created=Date.parse(j.created_at);
@@ -71,6 +167,7 @@ export function escalateStarved(queue,{now=Date.now()}={}){
 // out of the pool (local), or today's global review hold.
 export async function settleWorkerHold(queue,j,key,error){
   const w=queue.workers,policy=queue.policy??holdPolicy(),since=new Date().toISOString(),report=j.filters?.report??null;
+  if(queue.workerReview?.inspect().fault)return;
   const auth=error?.code==='SIGN_IN_REQUIRED'||!!error?.worker_auth_failed;
   const code=MAIN_SURFACE_CODES.has(error?.code)||error?.code==='WORKER_CLEANUP_FAILED'?error.code:'WORKER_REVIEW_REQUIRED';
   const capable=typeof w?.markOut==='function';
@@ -123,9 +220,12 @@ export function startHoldWatch({queue,runner,workers,resume,reconnect=null,isCon
   const tick=async()=>{
     if(running||queue.closing)return;running=true;
     try{
-      expireWaiting(queue,{now:now()});
+      const workerReview=queue.workerReview?.inspect();
+      if(workerReview?.fault)return;
+      expireWaiting(queue,{now:now(),workerHoldSince:workerReview?.lost[0]?.hold_since});
       escalateStarved(queue,{now:now()});
       if(workers?.outs?.size&&!isConnecting()){const n=await workers.resolveOuts?.();if(n){state.returned_to_pool+=n;setImmediate(()=>queue.pump());}}
+      if(workerReview?.fault||workerReview?.lost.length)return;
       const hold=queue.store.queueHold?.();
       if(queue.holdAutoRelease&&queue.paused&&queue.pauseReason==='report_review'&&hold&&signInClear()&&!isConnecting()&&!queue.busy&&!(queue.workerHoldGlobal&&workers?.held?.size)){
         const ok=await runner.reportReviewResolved?.().catch(()=>false)&&(await runner.status?.().catch(()=>({})))?.state==='ready';

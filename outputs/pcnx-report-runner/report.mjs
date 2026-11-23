@@ -27,6 +27,7 @@ const mainSurface=e=>{if(e&&typeof e==='object'&&['UNEXPECTED_OPEN_FORM','WORKER
 export const origin = 'https://lasapcpcnx.netsmartcloud.com';
 // Any visible dialog, modal or overlay on a PCNX page.
 export const DIALOG_SELECTOR = '[role="dialog"]:visible,[role="alertdialog"]:visible,dialog[open],.p-dialog:visible,.p-dialog-mask:visible,.p-confirm-dialog:visible,.modal.show:visible';
+export const AUTH_INPUT_SELECTOR = 'input[type="password"]:visible,input[autocomplete="one-time-code"]:visible';
 export const provider = 'DIVINE HEALTHCARE SERVICES, INC.';
 export const programs = [
   'DIVI 1200 Walnut Ave', 'DIVI 17303 Bixby Ave', 'DIVI 2211 Cherry Ave',
@@ -395,7 +396,7 @@ export class Runner {
   async restoreSessionOnly(canAdopt) {
     const refused = () => new ReportError('SESSION_REUSE_UNAVAILABLE','No reusable PCNX session was verified at clean Home.',409);
     const clearAuth = async page => !await page.getByRole('button',{name:'Login with Enterprise Credentials',exact:true}).isVisible() &&
-      await page.locator('input[type="password"]:visible,input[autocomplete="one-time-code"]:visible').count() === 0;
+      await page.locator(AUTH_INPUT_SELECTOR).count() === 0;
     if (this.busy || this.authPending || this.passwordSubmission || this.taskAuthInvalid || this.sessionRestoreBrowser?.isConnected()) throw refused();
     if (this.page && !this.page.isClosed()) {
       let recovered=false;
@@ -631,7 +632,7 @@ export class Runner {
       },key);
       const refresh=async()=>{
         try{
-          const home=()=>liveAuth?homeProof(this,{},liveAuthenticated,async p=>!await p.getByRole('button',{name:'Login with Enterprise Credentials',exact:true}).isVisible()&&await p.locator('input[type="password"]:visible,input[autocomplete="one-time-code"]:visible').count()===0):this.reportReviewResolved();
+          const home=()=>liveAuth?homeProof(this,{},liveAuthenticated,async p=>!await p.getByRole('button',{name:'Login with Enterprise Credentials',exact:true}).isVisible()&&await p.locator(AUTH_INPUT_SELECTOR).count()===0):this.reportReviewResolved();
           if(!valid()||!await home()){invalidate();return false;}
           const unchanged=await page.evaluate(k=>!!window[k]&&window[k].unchanged(),key);
           if(!unchanged)invalidate();
@@ -674,9 +675,9 @@ export class Runner {
     }catch(e){await dispose();throw e;}
   }
   async reportReviewResolved(options){return homeProof(this,options,p=>this.isAuthenticated(p));}
-  // Only held-worker teardown may use live evidence without making an invalidated session reusable.
+  // Worker teardown can use live evidence without making an invalidated session reusable.
   async workerTeardownHome(options){
-    return homeProof(this,options,liveAuthenticated,async p=>!await p.getByRole('button',{name:'Login with Enterprise Credentials',exact:true}).isVisible());
+    return homeProof(this,options,liveAuthenticated,async p=>!await p.getByRole('button',{name:'Login with Enterprise Credentials',exact:true}).isVisible()&&await p.locator(AUTH_INPUT_SELECTOR).count()===0);
   }
   async reportReviewStatus(){
     const [surface,home_verified]=await Promise.all([reportSurface(this.page),this.reportReviewResolved()]);
@@ -882,7 +883,7 @@ export class Runner {
     }
   }
   // Read-only verdict for shutdown: true only when closing the browser cannot discard a form or dialog. Uses the
-  // same Home check as status() (session_surface.at_home and discard_visible). Anything unverifiable is unsafe.
+  // same authentication check as status(), with the exact Home URL and independent surface checks.
   async shutdownSurface(){
     if(this.busy)return {safe:false,reason:'browser_busy'};
     if(!this.browser&&!this.ctx&&!this.page)return {safe:true,reason:'not_launched'};
@@ -890,9 +891,11 @@ export class Runner {
     if(!p||p.isClosed()||!context)return {safe:false,reason:'surface_unknown'};
     if(context.pages().some(q=>q!==p&&!q.isClosed()))return {safe:false,reason:'extra_pages_open'};
     const surface=(await this.status()).session_surface;
-    if(!surface?.at_home)return {safe:false,reason:'not_at_home'};
+    if(!surface?.at_home||p.url()!==`${origin}/#/home`)return {safe:false,reason:'not_at_home'};
     if(surface.discard_visible||await p.locator('[id^="nxSubmitButton_"]:visible').count())return {safe:false,reason:'form_open'};
-    if(await p.locator('[role="dialog"]:visible,[role="alertdialog"]:visible').count())return {safe:false,reason:'dialog_open'};
+    if(await p.locator(DIALOG_SELECTOR).count())return {safe:false,reason:'dialog_open'};
+    if(await p.locator(AUTH_INPUT_SELECTOR).count())return {safe:false,reason:'auth_input_open'};
+    if(this.busy||this.ctx!==context||this.page!==p||p.isClosed()||p.url()!==`${origin}/#/home`||context.pages().some(q=>q!==p&&!q.isClosed()))return {safe:false,reason:'surface_unknown'};
     return {safe:true,reason:'home'};
   }
   async close() { if(this.sessionRestoreBrowser?.isConnected())fail('SESSION_REUSE_CLEANUP_UNVERIFIED','The owned session probe requires browser review.',409);const browser=this.browser,context=this.ctx,page=this.page,auth=this.auth;if(auth?.cfg.reuse_session&&context&&page)try{await this.saveSession({page,context,auth});}catch{}await browser?.close();if(this.browser===browser){this.browser=null;this.ctx=null;this.page=null;this.taskSeed=null;} }

@@ -1,6 +1,6 @@
 # Divine PCNX MCP — Windows download
 
-Source candidate: **0.17.15**, based on the installed 0.17.14 release, fixes false Home-verification timeouts and distinguishes browser-review holds from genuine report-date warnings. Home proof remains bounded and verifies authentication, dialogs/forms, page/context ownership and retained-page inventories. Existing intake, billing, privacy and date-entry safeguards are preserved. Release validation and activation receipts identify the exact installed package.
+This development branch starts from Windows release **0.18.52**. The [runner guide](outputs/pcnx-report-runner/README.md) describes scheduling, worker windows and recovery in the development version.
 
 ## Other machine
 

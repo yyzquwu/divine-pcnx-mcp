@@ -9,6 +9,7 @@ import {Runner,origin} from './report.mjs';
 import {createServer} from './server.mjs';
 import {BrowserWorkers} from './browser-workers.mjs';
 import {Store} from './store.mjs';
+import {registerCompact} from './mcp-compact.mjs';
 
 const home='<div>AVPM | DIVI | Synthetic only</div><button>Logout</button><input aria-label="What can I help you find?">';
 const filters={report:'patient-documents',action:'lookup',query:'SYNTHETIC',format:'json',programs:['ALL']};
@@ -24,20 +25,56 @@ async function fixture(t,{visible=false,...options}={}){
   const pw={chromium:{launch:async opts=>{assert.equal(opts.headless,false);launches++;if(!visible)return browser;workerBrowser=await chromium.launch(opts);configure(workerBrowser);return workerBrowser;}}};
   const r=new Runner(dir,pw);Object.assign(r,{ctx,page,browser,headless:true,auth:{cfg:{reuse_session:false,auto_sign_in:false,headless:true}}});r.open=async()=>r.status();
   const app=await createServer({port:0,stateDir:dir,downloads:dir,runner:r,browserWorkers:4,alertWebhook:'',...options});
-  t.after(async()=>{try{await app.close();}finally{await workerBrowser?.close();await browser.close();}});
+  t.after(async()=>{try{await app.close({forceWorkerReview:true});}finally{await workerBrowser?.close();await browser.close();}});
   return {app,r,page,browser,dir,workerBrowser:()=>workerBrowser,launches:()=>launches};
 }
 test('a headless anchor uses a real visible original worker window that can be reviewed and resumed',async t=>{
-  const f=await fixture(t,{visible:true});let worker;
-  f.app.queue.documents=async(v,id,u,w)=>{worker=w;await w.page.evaluate(()=>document.body.insertAdjacentHTML('beforeend','<div role="dialog">Start Date missing</div>'));return {cleanup_warning:'Synthetic warning'};};
+  const f=await fixture(t,{visible:true});let worker,runs=0;
+  f.app.queue.documents=async(v,id,u,w)=>{worker=w;runs++;await w.page.evaluate(()=>document.body.insertAdjacentHTML('beforeend','<div role="dialog">Start Date missing <input aria-label="Retained value" value="fixture"><button onclick="this.parentElement.remove()">Done</button></div>'));return {cleanup_warning:'Synthetic warning'};};
   const j=f.app.queue.submit(filters);await f.app.queue.wait(j.id);await until(()=>!f.app.queue.busy);
   assert.equal(f.app.workers.held.size,1);assert.equal(worker.headless,false);assert.notEqual(worker.ctx.browser(),f.browser);assert.equal(f.launches(),1);
   assert.ok(!(await worker.page.evaluate(()=>navigator.userAgent)).includes('HeadlessChrome'));assert.ok((await f.page.evaluate(()=>navigator.userAgent)).includes('HeadlessChrome'));
-  // 0.18.45: the retained window is out of the pool only; Connect and other work are not blocked by it.
   assert.equal(f.app.queue.paused,false);assert.equal(f.app.workers.outs.size,1);
-  const held=await fetch(f.app.base+'/api/session/open',{method:'POST',headers:{'X-PCNX-Token':f.app.token,'Content-Type':'application/json'},body:JSON.stringify({interactive:false})});assert.equal(held.status,200);assert.equal(worker.page.isClosed(),false);assert.equal(f.app.workers.held.size,1);
-  await worker.page.evaluate(()=>document.querySelector('[role="dialog"]').remove());
-  assert.equal(await f.app.workers.resolveOuts(),1);assert.equal(f.app.queue.paused,false);assert.equal(f.app.workers.held.size,0);assert.equal(worker.ctx,null);assert.equal((await f.r.status()).state,'ready');
+  assert.equal(f.app.store.workerHolds().length,1);
+  const original=worker.page,context=worker.ctx,focus=original.bringToFront.bind(original),show=f.app.workers.showReview.bind(f.app.workers);
+  let showCalls=0,workerFocus=0,anchorFocus=0;
+  f.app.workers.showReview=async()=>{showCalls++;await show();};
+  original.bringToFront=async()=>{workerFocus++;await focus();};
+  f.page.bringToFront=async()=>{anchorFocus++;};
+  const connect=(body,headers={})=>fetch(f.app.base+'/api/session/open',{method:'POST',headers:{'X-PCNX-Token':f.app.token,'Content-Type':'application/json',...headers},body:JSON.stringify(body)});
+  const sameOrigin={Origin:f.app.base,'Sec-Fetch-Site':'same-origin'};
+  for(const body of [{interactive:false},{attended:true,interactive:false},{}]){
+    const response=await connect(body,sameOrigin);assert.equal(response.status,200);
+    assert.equal((await response.json()).worker_windows_out,1);
+  }
+  assert.deepEqual([showCalls,workerFocus,anchorFocus],[0,0,0]);
+  const response=await connect({attended:true},sameOrigin);assert.equal(response.status,409);
+  assert.equal((await response.json()).code,'WORKER_REVIEW_REQUIRED');
+  assert.deepEqual([showCalls,workerFocus,anchorFocus],[1,1,0]);
+  assert.equal(worker.page,original);assert.equal(worker.ctx,context);
+  assert.equal(await original.getByRole('textbox',{name:'Retained value'}).inputValue(),'fixture');
+  await original.getByRole('button',{name:'Done'}).click();
+  assert.equal(await f.app.workers.resolveOuts(),1);assert.equal(f.app.queue.paused,false);assert.equal(f.app.workers.held.size,0);assert.equal(f.app.store.workerHolds().length,0);assert.equal(worker.ctx,null);assert.equal((await f.r.status()).state,'ready');assert.equal(runs,1);assert.equal(f.launches(),1);
+});
+test('default callable MCP Connect stays in the background and manual Connect remains interactive',async t=>{
+  const f=await fixture(t),opens=[];
+  let focus=0;
+  f.page.bringToFront=async()=>{focus++;};
+  f.r.open=async({interactive})=>{
+    opens.push(interactive);
+    if(!interactive)return {state:'sign_in_required'};
+    await f.page.bringToFront();return f.r.status();
+  };
+  const api=async(url,body)=>{
+    const response=await fetch(f.app.base+url,{method:'POST',headers:{'X-PCNX-Token':f.app.token,'Content-Type':'application/json'},body:JSON.stringify(body)});
+    assert.equal(response.status,200);return response.json();
+  };
+  const tools=new Map();registerCompact({registerTool:(name,_config,handler)=>tools.set(name,handler)},{api});
+  const result=await tools.get('pcnx_connect')({});
+  assert.equal(JSON.parse(result.content[0].text).state,'sign_in_required');
+  assert.deepEqual(opens,[false]);assert.equal(focus,0);
+  assert.equal((await api('/api/session/open',{interactive:true})).state,'ready');
+  assert.deepEqual(opens,[false,false,true]);assert.equal(focus,1);
 });
 for(const kind of ['date','form','extra-page','popup','bootstrap-throw'])test(`authenticated ${kind} during bootstrap is retained as durable review without invalidating auth`,async t=>{
   const f=await fixture(t);let owned;

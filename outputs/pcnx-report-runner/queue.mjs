@@ -8,7 +8,8 @@ import {reportFailure} from './report-diagnostics.mjs';
 import {billingReportIds} from './billing-expected.mjs';
 import {lifetimeError} from './billing-lifetime.mjs';
 import {parallelRead} from './browser-workers.mjs';
-import {holdPolicy,settleWorkerHold,MAX_SURFACE_REQUEUES} from './hold-policy.mjs';
+import {isDocumentAction} from './documents.mjs';
+import {holdPolicy,settleWorkerHold,workerReviewJournal,MAX_SURFACE_REQUEUES} from './hold-policy.mjs';
 import {savedSnapshot} from './freshness.mjs';
 import {callerSlug,currentCaller} from './caller.mjs';
 import {noteReuse,noteJoin,withCallers} from './usage.mjs';
@@ -45,15 +46,18 @@ export function alertHold(alerts = {}, {event, kind, code, since, report, count}
 // the attempt budget. report.mjs moves the stage to process_click immediately before the Process click, so this stage
 // means no report was submitted or exported. Any later stage, or a mismatch with no stage, stays a single failure.
 const preSubmitFilterMismatch = e => e.code === 'FILTER_MISMATCH' && e.report_failure?.primary_stage === 'report_filters';
+const savedReference = f => f?.report==='patient-documents'&&['document','documents'].includes(f.action);
 
 export class Queue {
   constructor(store, runner, dir, inquiry, {alerts = {},workers=null,policy} = {}) {
     this.waiters=new Map();
-    this.active=new Map();this.workers=workers;
+    this.active=new Map();this.workers=workers;this.readBarrier=null;
+    this.validating=new Set();this.validated=new Set();
     // 0.18.45 (hold-policy.mjs): bounded waits, worker-local holds and the owner's harmless-window allow-list.
     this.policy=policy??holdPolicy();this.workerHoldGlobal=false;this.holdAutoRelease=false;
     this.holdStats={expired:0,last_expired_at:null,surface_requeues:0,auto_closed:0,auto_released:0,last_auto_release_at:null,returned_to_pool:0};
     Object.assign(this, { store, runner, dir, inquiry, alerts, busy: false, paused: false, closing: false });
+    this.workerReview=workerReviewJournal(this);
     for (const j of store.jobs(['running'])) {
       if(BILLING_REPORTS.has(j.filters?.report)){
         store.save({...j,state:'failed',code:'INTERRUPTED',process_outcome_unknown:true,message:'Service restarted during billing. Process may have been accepted. No replay; review the interrupted job and PCNX before resuming.',finished_at:new Date().toISOString()});
@@ -71,9 +75,12 @@ export class Queue {
     this.paused = store.count(['waiting_sign_in']) > 0;
     this.pauseReason=store.queueReview?.()?'report_review':this.paused?'sign_in':null;
     if(this.pauseReason==='report_review')this.paused=true;
+    this.workerReview.inspect();
   }
   get closing(){return this._closing;}
-  get busy(){return this._exclusive||this.active.size>0;}
+  // Local validations only count as busy during shutdown, when they may still need the Store.
+  get busy(){return this._exclusive||this.active.size>0||this.closing&&this.validating.size>0;}
+  workerCapacity(){return this.workers?(typeof this.workers.capacity==='function'?this.workers.capacity():this.workers.limit):1;}
   set busy(value){this._exclusive=value;}
   set closing(value){this._closing=value;if(value)for(const id of this.waiters.keys())this.notify(id);}
   notify(id){for(const fn of [...(this.waiters.get(id)||[])])fn();}
@@ -94,7 +101,7 @@ export class Queue {
     // 0.18.45: only a review hold that began, and stayed, as a main-window surface may release on verified clean Home.
     // Review fix 1: never on top of a sign-in pause (evaluated before pauseReason changes): sign-in keeps its own release.
     if(reason==='report_review')this.holdAutoRelease=fresh?(!!autoRelease&&this.pauseReason!=='sign_in'):this.holdAutoRelease&&!!autoRelease;
-    this.paused=true;this.pauseReason=reason;
+    this.paused=true;this.pauseReason=reason;this.validated=new Set();
     let saved=true;
     if(reason==='report_review'){try{this.store.queueReview?.(true,{hold_since:since,code,job_id:job?.id??null,report});}catch{saved=false;}}
     if(fresh)alertHold(this.alerts,{event:'pcnx_hold_started',code,since,report});
@@ -115,35 +122,76 @@ export class Queue {
     boundExport(filters);
     if (this.store.count(['queued','waiting_sign_in']) >= 30) throw new ReportError('QUEUE_FULL', 'Up to 30 exports may wait. Try again after they finish.', 429);
     const j = this.store.save({ id: randomUUID(), filters, state: 'queued', priority, requested_by: by, message: this.paused ? this.pauseReason==='report_review'?(this.store.queueHold()?.code==='REPORT_DATE_REVIEW_REQUIRED'?'Queued; the owned PCNX report date warning requires review.':'Queued; a PCNX browser surface requires review.'):'Queued; PCNX needs sign-in attention.' : 'Queued for export', created_at: new Date().toISOString(), attempts: 0 });
-    setImmediate(() => this.pump());
+    // A full pool can latch its first waiting exclusive before a later submit changes the ranked queue.
+    if(this.workers&&this.active.size&&this.active.size>=this.workerCapacity()&&!parallelRead(filters))void this.pump();
+    else setImmediate(() => this.pump());
     return j;
   }
   async pump() {
     if (this._exclusive || this.paused || this.closing) return;
+    try{this.workerReview.requireAvailable();}
+    catch(error){
+      if(!this.paused||!['WORKER_REVIEW_ACK_REQUIRED','WORKER_HOLD_JOURNAL_UNAVAILABLE'].includes(error?.code))this.startHold('report_review',{code:'WORKER_HOLD_JOURNAL_UNAVAILABLE'});
+      return;
+    }
     if(this.runner.billingLifetime?.unresolved()){this.startHold('report_review',{code:'BILLING_SESSION_CLOSE_FAILED',job:{filters:{report:'eob-summary'}}});return;}
+    if([...this.active.values()].some(x=>!x.parallel))return;
     // Aged work wins FIFO after five minutes, bounding starvation while a new
     // interactive request can pass recent backfills. Never preempt active work.
     const cutoff=Date.now()-300000,rank={interactive:0,operational:1,backfill:2};
     const score=j=>Date.parse(j.created_at)<=cutoff?-1:rank[j.priority]??0;
     // Submission caps this list at 30. Stable sorting preserves the Store's
     // insertion order within each class and its lightweight adapter contract.
-    const pending=this.store.jobs(['queued']).sort((a,b)=>score(a)-score(b)),started=[];
+    const pending=this.store.jobs(['queued']).sort((a,b)=>score(a)-score(b)),started=[],ready=[];
+    const queuedIds=new Set(pending.map(j=>j.id));
+    for(const id of this.validated)if(!queuedIds.has(id))this.validated.delete(id);
+    // Saved-reference checks use local storage. Keep their jobs queued for coalescing, cap concurrent checks
+    // independently of browser reservations, and return verified jobs to the ranked browser queue.
+    for(const j of pending){
+      if(!this.workers||!this.preflight||!savedReference(j.filters)||this.validated.has(j.id))ready.push(j);
+      else if(this.validating.size<this.workers.limit&&!this.validating.has(j.id))started.push(this.validate(j));
+    }
     // 0.18.45: a worker window out of the pool lowers capacity. Exclusive work never runs beside a retained window, so
     // while one is out it waits in place and reads may pass it; it runs first once the window is resolved.
-    const limit=this.workers?(typeof this.workers.capacity==='function'?this.workers.capacity():this.workers.limit):1,outs=!!this.workers?.outsLocal?.();
-    for(const j of pending){
+    const limit=this.workerCapacity(),outs=!!this.workers?.outsLocal?.();
+    // The barrier belongs to this process's active reservations. Once latched, it wins over later priority changes
+    // and gets no more read admissions after the first pass. Restart reconstructs the queue with no active slots.
+    const barrier=pending.find(j=>j.id===this.readBarrier);
+    if(!barrier)this.readBarrier=null;
+    const candidates=barrier&&!outs?(this.active.size?[]:[barrier]):ready;
+    for(const j of candidates){
       const parallel=!!this.workers&&parallelRead(j.filters);
       if(!parallel&&outs){if(!j.deferred_since){j.deferred_since=new Date().toISOString();j.message='Waiting: exclusive PCNX work starts only when no worker window is retained for review. Other read requests continue meanwhile.';this.store.save(j);}continue;}
-      if(this.active.size>=limit||[...this.active.values()].some(x=>!x.parallel)||!parallel&&this.active.size)break;
+      if(!parallel&&this.active.size){
+        this.readBarrier??=j.id;
+        if(this.active.size<limit)continue;
+        break;
+      }
+      if(this.active.size>=limit)break;
       this.active.set(j.id,{parallel});
       // Reserve synchronously so reentrant pumps cannot select this job twice.
       j.state='running';this.store.save(j);
+      this.validated.delete(j.id);
       started.push(this.execute(j,parallel));
-      if(!parallel)break;
+      if(!parallel){this.readBarrier=null;break;}
     }
     await Promise.all(started);
   }
-  async execute(j,parallel){
+  async validate(j){
+    this.validating.add(j.id);
+    const validated=this.validated;
+    try{
+      await this.preflight(j.filters);
+      if(!this.paused&&!this.closing&&this.validated===validated)validated.add(j.id);
+    }catch(error){
+      const current=this.closing||this.validated!==validated?null:this.store.job(j.id);
+      if(current?.state==='queued')await this.execute(current,true,{error});
+    }finally{
+      this.validating.delete(j.id);
+      if(!this.closing)setImmediate(()=>this.pump());
+    }
+  }
+  async execute(j,parallel,preflightFailure=null){
     let worker=null,lastError,deferHold=false;delete j.deferred_since;
     const interrupted=()=>this.active.get(j.id)?.interrupted;
     const checkInterrupt=()=>{if(interrupted())throw new ReportError('INTERRUPTED','The service interrupted this unfinished operation after its shutdown grace period.',503);};
@@ -152,8 +200,10 @@ export class Queue {
         delete j.report_failure;
         const at=new Date().toISOString();Object.assign(j, { state: 'running', message: 'Connecting to PCNX', attempts: j.attempts + 1,started_at:j.started_at||at,last_started_at:at,performance:{attempt:j.attempts+1} }); this.store.save(j);
         try {
+          if(preflightFailure)throw preflightFailure.error;
+          if(j.filters.report==='patient-documents'&&!isDocumentAction(j.filters.action))throw new ReportError('INVALID_REQUEST','Use a supported document action.');
           if(parallel&&!worker){
-            await this.preflight?.(j.filters);
+            if(!savedReference(j.filters))await this.preflight?.(j.filters);
             checkInterrupt();
             if(!this.paused&&!this.closing)worker=await this.workers.acquire(j.id);
             checkInterrupt();
@@ -268,6 +318,7 @@ export class Queue {
   }
   resume({reviewed=false}={}) {
     if(this.active.size)throw new ReportError('BUSY','Wait for all active workers to finish before resuming.',409);
+    this.workerReview.requireAvailable();
     // 0.18.45: windows out of the pool do not block a resume; windows under a global review hold still do.
     if(this.workers?.held.size&&(this.workerHoldGlobal||!this.workers.outsLocal?.()))throw new ReportError('WORKER_REVIEW_REQUIRED','Return every retained worker window to Home before resuming.',409);
     if(this.runner.billingLifetime?.unresolved())throw lifetimeError();
@@ -276,7 +327,7 @@ export class Queue {
       if(BILLING_REPORTS.has(j.filters?.report)&&mayHaveProcessed(j)){this.store.save({...j,state:'failed',code:'INTERRUPTED',message:'A billing attempt that may have clicked Process never resumes. Submit a new request if needed.',finished_at:new Date().toISOString()});continue;}
       delete j.code; delete j.hold_since; delete j.auto_reconnect_code; this.store.save({ ...j, state: 'queued', message: 'Sign-in complete; queued for export' });
     }
-    this.store.queueReview?.(false);this.pauseReason=null;this.paused = false;this.workerHoldGlobal=false;this.holdAutoRelease=false; setImmediate(() => this.pump());
+    this.store.queueReview?.(false);this.pauseReason=null;this.paused = false;this.workerHoldGlobal=false;this.holdAutoRelease=false;this.validated=new Set(); setImmediate(() => this.pump());
   }
   wait(id,{timeoutMs=0,signal}={}) {
     return new Promise((resolve,reject)=>{
