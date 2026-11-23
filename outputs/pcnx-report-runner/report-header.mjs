@@ -73,7 +73,7 @@ const dateParameter = new RegExp(String.raw`\b(${dateLabel})\s*:`, 'gi');
 const dateValue = /^(?:(\d{1,2})\/(\d{1,2})\/(\d{4})(?![\d/])|(\d{4}-\d{2}-\d{2})(?![\d-]))/;
 const namedDate = new RegExp(String.raw`^(${MONTH_RX})\.?\s+(\d{1,2}),?\s+(\d{4})(?!\d)`, 'i');
 const printedClock = /^(?:T|\s+)(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:\s*(am|pm))?(?![\d:a-z]|\.\d|[+-]\d\d:)/i;
-const isRange = label => /range|admission|^from$/i.test(label);
+const isRange = label => /range|admission|^from$|^reporting period$/i.test(label);
 const isEnd = label => /\bend\s+date$/i.test(label);
 const toDate = /^(?:[-–—]|(?:to|through|thru)\b\s*:?)\s*/i;
 
@@ -235,7 +235,8 @@ const literal = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\
 const envelopeLabel = String.raw`(?:parameters?\s+selected|date)\s*:`;
 const envelope = new RegExp('^' + envelopeLabel, 'i');
 const countyPatientDelimiter = new RegExp(String.raw`(^${envelopeLabel}\s*|[,;]\s*)(${countyPatientLabels.map(literal).join('|')})(?=[\s,;=]|$)(?!\s*:)\s*=?\s*`, 'gi');
-const dateLabels = spec => dateLabel + (spec.id === 'county-aid-code' ? '|from' : '');
+const dateLabels = spec => dateLabel + '|reporting period' + (spec.id === 'county-aid-code' ? '|from' : '');
+const catalogStartPhrase = new RegExp(String.raw`^\s*(?:starting|beginning)\s+(?:on\s+)?(?=${DATE_LIKE.source})`, 'iu');
 const unpunctuatedBasis = spec => spec.basis_header ? String.raw`(${literal(basisLabel(spec))})\s+(?=[^:\s])` : '';
 
 function parameterLabels(spec) {
@@ -257,7 +258,7 @@ export function catalogWorkbookMarkers(spec) {
   return {
     marker: new RegExp(String.raw`^\s*(?:(?:${labels})(?=\s*(?::|$))|(?:${headings})\s*$|${envelopeLabel}${basis ? '|' + basis : ''})`, 'im'),
     continuation: new RegExp(String.raw`^\s*(?:${labels})[\t ]*:?\s*$`, 'im'),
-    dateFields: new RegExp(String.raw`(?<![\w/])(?:${dateLabels(spec)})(?=[\t ]*(?::|$))${titleRange}|${catalogIntervalLead.source}`, 'im'),
+    dateFields: new RegExp(String.raw`(?<![\w/])(?:${dateLabels(spec)})(?=[\t ]*(?::|$))${titleRange}|${catalogIntervalLead.source}|${catalogStartPhrase.source}`, 'imu'),
     dateFollow: new RegExp(dateFollow.source + '|' + catalogDateSuffix.source, 'i'),
     metadataDate: DATE_LIKE,
     recordId: catalogSectionRecord(spec),
@@ -335,7 +336,7 @@ const trimValue = value => value.trim().replace(/[,;]\s*$/, '');
 
 function* printedFields(rows, bare, inline, plainBasis, dateName, patientNames) {
   const read = (row = []) => row.flatMap((cell, column) => lines(cell).map(line => {
-    let text = normalize(plainBasis ? line.replace(plainBasis, '$1: ') : line);
+    let text = normalize(plainBasis ? line.replace(plainBasis, '$1: ') : line).replace(catalogStartPhrase, 'Start Date: ');
     if (patientNames.size && envelope.test(text)) text = text.replace(countyPatientDelimiter, '$1$2: ');
     if (bare.test(text)) return { column, text, fields: [{ label: key(text), value: '' }] };
     const found = [...text.matchAll(inline)];

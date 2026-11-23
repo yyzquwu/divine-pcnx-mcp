@@ -376,6 +376,7 @@ test('catalog title and date annotations preserve only explicit boundaries', asy
       await assert.rejects(verify([title],['Date Range: '+range+' '+wider+' '+suffix]),{code:'REPORT_MISMATCH'});
     }
     await verify([title+' by Program'],['Date Range: '+range]);
+    await verify([title],['Date Range: '+range],['Reporting period: '+range],['starting 10/01/2026']);
     await verify([title+' for '+range]);
     await assert.rejects(verify([title+' for '+range],[wider]),{code:'REPORT_MISMATCH'});
     await assert.rejects(verify([title],['Date Range: '+range,stamped,wider]),{code:'REPORT_MISMATCH'});
@@ -385,6 +386,7 @@ test('catalog title and date annotations preserve only explicit boundaries', asy
     for (const additional of [
       [[''],[wider]],
       [['Prior period 10/05/2026 - 10/08/2026']],
+      [['starting 01/01/2025']],
       [['Prior period','10/05/2026','through','10/08/2026']],
       [['Prior period'],[''],['10/05/2026'],['through 10/08/2026']],
       [['Print Date: 11/23/2026'],['Comparison period: 10/05/2026 until 10/08/2026']],
