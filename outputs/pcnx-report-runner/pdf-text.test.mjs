@@ -60,13 +60,20 @@ c.endForm()
 c.drawString(20, 800, 'Page 5 of 5')
 c.doForm('scan')
 c.showPage()
+c.beginForm('marks')
+c.line(20, 700, 40, 700)
+c.endForm()
+c.drawString(20, 800, 'Page 6 of 6')
+c.doForm('marks')
+c.showPage()
 c.save()`,file],opts);
- const expected=['text','blank','uninspectable','uninspectable','uninspectable'];
+ const expected=['text','blank','uninspectable','uninspectable','uninspectable','uninspectable'];
  const fallbackPages=await read(file,'--inspect');
  const primary=JSON.parse((await run(pdfPython(),[script,file,'--inspect'],opts)).stdout.trim().slice('PCNX_PDF_JSON='.length));
  assert.deepEqual(fallbackPages.map(p=>p.coverage),expected);
  assert.deepEqual(primary.map(p=>p.coverage),expected);
  assert.match(fallbackPages[4].text,/Page 5 of 5/);
+ assert.match(fallbackPages[5].text,/Page 6 of 6/);
 });
 
 test('a broken PyMuPDF dependency is not silently treated as an absent PyMuPDF package',async()=>{
