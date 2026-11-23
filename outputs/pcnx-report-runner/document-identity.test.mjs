@@ -163,6 +163,8 @@ test('unqualified patient headings are checked throughout each printout page',()
   '\r\n  ALPHA EXAMPLE ( 000123 )\r\nContinuation.',
   'ALPHA\u00a0EXAMPLE (\u00a0000123\u00a0)\nContinuation.',
   'Alpha Example (000123)\nContinuation.',
+  'Alpha Example(000123) DOB: 01/02/1988\nContinuation.',
+  'DOB: 01/02/1988 Alpha Example [000123]\nContinuation.',
   'Page 2 of 2\nAlpha Example\n(000123)\nContinuation.',
   'Alpha Example (\n000123)\nContinuation.',
   'Page 2 of 2\nEXAMPLE, ALPHA [00123]\nContinuation.',
@@ -190,6 +192,10 @@ test('unqualified patient headings are checked throughout each printout page',()
   'Continuation.\nBravo Example (000999)\nDate of Service: 07/09/2026',
   'Continuation.\nBravo Example (000999)\nContinuation.',
   'Continuation.\nbravo example (000999)\nContinuation.',
+  'Continuation.\nBravo Example(000999)\nContinuation.',
+  'Continuation.\nBravo Example (000999) DOB: 01/02/1988\nContinuation.',
+  'Continuation.\nBravo Example\n[000999] Age: 42\nContinuation.',
+  'DOB: 01/02/1988 Bravo Example (000999)\nContinuation.',
   'CONFIDENTIAL PATIENT INFORMATION\nBravo Example (000999)\nContinuation.',
   'Page 2 of 3\nPrinted by SYNTHETIC USER\nBravo Example (000999)\nContinuation.',
   'Continuation.\nBRAVO EXAMPLE (000999)\nProgram: Synthetic Program\nContinuation.',
@@ -205,6 +211,14 @@ test('printout parameter suffixes distinguish printed metadata from range extens
  for(const suffix of ['Printed: 11/23/2026 9:15 AM','(Date of Service)','Page 1 of 3','inclusive'])assert.equal(check(suffix),true,suffix);
  for(const suffix of ['and 7/10/2026 - 7/11/2026','(Medication Review Date)','inclusive 7/10/2026',
   'Printed: 11/23/2026 9:15 AM and 7/10/2026 - 7/11/2026'])assert.equal(check(suffix),false,suffix);
+});
+test('printed parameter ranges include contiguous intervals and stop at independent details',()=>{
+ const check=(...rows)=>verifyPrintout([{text:[v.form.toUpperCase(),params,...rows,'Provider: '+provider,
+  'Patient Name (PATID): '+patient,'Date of Service: 07/08/2026'].join('\n')}],v,identity).dates_ok;
+ for(const rows of [['  7/10/2026 - 7/11/2026'],['inclusive','  7/10/2026 - 7/11/2026'],
+  ['or','7/10/2026 - 7/11/2026'],['Jul 10, 2026','- Jul 11, 2026']])assert.equal(check(...rows),false,rows.join('\n'));
+ for(const rows of [['Printed: 11/23/2026 9:15 AM','Visit history','7/10/2026 - 7/11/2026'],
+  ['7/10/2026 synthetic follow-up entry.'],['and 2 other entries followed.']])assert.equal(check(...rows),true,rows.join('\n'));
 });
 test('catalogued patient fields distinguish chart IDs, episode suffixes and qualified IDs',()=>{
  const text=[v.form.toUpperCase(),params,'Provider: '+provider,'Patient Name (PATID): '+patient,'Date of Service: 07/08/2026','Note: Synthetic narrative.'].join('\n');

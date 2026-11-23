@@ -50,14 +50,24 @@ for(const [name,continuation,review,extra] of [
  ]],
  ['different patient heading',[[other,'Date of Service: 07/09/2026']],{identity:false,dates:true}],
  ['different patient between narrative lines',[['Narrative continues.',other,'Narrative continues.']],{identity:false,dates:true}],
+ ['different patient with adjacent demographics',[['Clinical Documentation - continued',other+'   DOB: 01/02/1988','Note Type: Individual']],{identity:false,dates:true}],
+ ['different patient with a tight chart identifier',[['Clinical Documentation - continued','BRAVO EXAMPLE(000999)','Note Type: Individual']],{identity:false,dates:true}],
+ ['matching demographic header with independent dated detail',[['Clinical Documentation - continued','ALPHA EXAMPLE(000123) DOB: 01/02/1988',
+  'The fictional note continued.']],null,{formatRows:['Printed: 11/23/2026 9:15 AM','Prior visit summary','7/10/2026 - 7/11/2026'],
+  continuationText:'The fictional note continued.'}],
  ['an unlabelled site-shaped tuple',[['Synthetic Program (4401)']],{identity:false,dates:true}],
  ['qualified staff and site with ordinary numbered prose',[['EXAMPLE, JANE LMFT (12345)','Program: Synthetic Program (4401)',
   'Client attended group and completed worksheet (3)']],null,{inlineRange:' Printed: 11/23/2026 9:15 AM',continuationText:'completed worksheet (3)'}],
  ['different patient heading across clinical fields',[['Clinical Documentation',other,'Note Type: Individual','Date of Service: 07/09/2026']],{identity:false,dates:true}],
  ['two printed parameter ranges',[],{identity:true,dates:false},{inlineRange:' and 7/10/2026 - 7/11/2026'}],
  ['a wrapped printed parameter extension',[],{identity:true,dates:false},{wrappedRange:['and','7/10/2026 - 7/11/2026']}],
+ ['a competing standalone parameter range',[],{identity:true,dates:false},{wrappedRange:['     7/10/2026 - 7/11/2026']}],
  ['an ambiguous later date on the same page',[],{identity:true,dates:true},{append:secondNote.slice(2)}],
  ['two signed notes starting on one page',[[numbered,'Second note continued.',secondSigner]],null,{append:secondNote}],
+ ['a second note preamble whose date crosses the page break',[[numbered,...secondNote.slice(2),'Second note continued.',secondSigner]],
+  null,{append:secondNote.slice(0,2),crossesBreak:true}],
+ ['competing new-note preambles across the page break',[[...secondNote.slice(0,1),'Note Type: Competing preamble',...secondNote.slice(2),secondSigner]],
+  {identity:true,dates:true},{append:secondNote.slice(0,2)}],
  ['service interval through an outside date',[['Date of Service: 07/09/2026 through 07/10/2026']],{identity:true,dates:false}],
  ['an image-only clinical page',[[other,'Date of Service: 07/10/2026']],{identity:false,dates:false,scan:true}],
  ['a raster clinical page with an extractable number',[[other,'Date of Service: 07/10/2026']],{identity:false,dates:false,scan:true,numbered:true}],
@@ -77,6 +87,7 @@ for(const [name,continuation,review,extra] of [
  const opening=[...first,...(extra?.append??[])];
  if(extra?.inlineRange)opening[1]+=extra.inlineRange;
  if(extra?.wrappedRange)opening.splice(2,0,...extra.wrappedRange);
+ if(extra?.formatRows)opening.splice(2,0,...extra.formatRows);
  await render.setContent(paragraphs(opening)+continuation.map(lines=>pageBreak(paragraphs(lines))).join(''));
  if(review?.scan)await render.evaluate(({lines,pageNumber})=>{
   const canvas=document.createElement('canvas'),drawing=canvas.getContext('2d');
@@ -164,6 +175,11 @@ for(const [name,continuation,review,extra] of [
    await save([{...originalDocs[0],last_page:2}]);
    const obsolete=await read(1);
    assert.deepEqual([obsolete.status,obsolete.data.code],[409,'DOCUMENT_IDENTITY_REVIEW']);
+   if(extra.crossesBreak){
+    await save([originalDocs[0],{...originalDocs[1],first_page:2,note_type:null}]);
+    const lostPreamble=await read(1);
+    assert.deepEqual([lostPreamble.status,lostPreamble.data.code],[409,'DOCUMENT_IDENTITY_REVIEW']);
+   }
    await save(undefined);
    const derived=await read(1);
    assert.equal(derived.status,200);
