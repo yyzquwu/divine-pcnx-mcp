@@ -30,7 +30,7 @@ try{
   const r=new Runner('unused');r.ctx=ctx;r.page=b;r.taskAuthInvalid={context:ctx,anchor:a};r.passwordSubmission={synthetic:true};r.taskSeed={synthetic:true};r.authPending=true;
   const marker=r.taskAuthInvalid,pw=r.passwordSubmission,seed=r.taskSeed;let closed=0;
   r.close=async({context=r.ctx}={})=>{assert.equal(r.ctx,context);const page=r.page;await context.close();if(r.ctx===context&&r.page===page){r.ctx=null;r.page=null;}closed++;};
-  const w=new BrowserWorkers(r);w.held.set('synthetic',r);assert.equal(await r.isAuthenticated(a),false);
+  const w=new BrowserWorkers(r);w.keep('synthetic',r,'preserved');assert.equal(await r.isAuthenticated(a),false);
   const ok=await w.reviewResolved();assert.equal(ok,kind==='clean',kind);assert.equal(closed,kind==='clean'?1:0,kind);
   assert.equal(r.taskAuthInvalid,marker);assert.equal(r.passwordSubmission,pw);assert.equal(r.taskSeed,seed);assert.equal(r.authPending,true);
   results.push({kind,ok,closed,held:w.held.size,bReads,statePreserved:true});await ctx.close();

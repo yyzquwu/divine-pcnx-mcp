@@ -30,7 +30,7 @@ test('real dialogs, forms, authentication failures and extra pages remain blocke
 test('worker startup rejects extra pages while review verifies every retained Home page',async()=>{
  const r=home(),p=r.page,q={...p};r.modalError=async()=>null;r.ctx.pages=()=>[p,q];
  const w=new BrowserWorkers(r);await assert.rejects(w.requireHome(r),e=>e.code==='WORKER_REVIEW_REQUIRED');
- let closed=false;r.close=async()=>{closed=true;};w.held.set('synthetic',r);
+ let closed=false;r.close=async()=>{closed=true;p.isClosed=q.isClosed=()=>true;r.ctx.pages=()=>[];};w.keep('synthetic',r,'preserved');
  assert.equal(await w.reviewResolved(),true);assert.equal(closed,true);assert.equal(w.held.size,0);
 });
 test('a late unreviewed page or missing context retains the worker without closing it',async()=>{
@@ -39,21 +39,22 @@ test('a late unreviewed page or missing context retains the worker without closi
   r.close=async()=>{closed=true;};
   if(kind==='missing_context')r.ctx=null;
   else r.workerTeardownHome=async()=>{if(kind==='new_page')pages.push({...p,url:()=>origin+'/#/form/PRIVATE_SYNTHETIC'});else r.ctx={pages:()=>[p]};return true;};
-  const w=new BrowserWorkers(r);w.held.set('synthetic',r);
+  const w=new BrowserWorkers(r);w.keep('synthetic',r,'preserved');
   assert.equal(await w.reviewResolved(),false,kind);assert.equal(closed,false,kind);assert.equal(w.held.size,1,kind);
  }
 });
 test('review fences copied page inventories, unreadable contexts and newly held workers',async()=>{
  for(const kind of ['late_page','unreadable','new_worker']){
-  const r=home(),pages=[r.page];r.ctx.pages=()=>pages;let closed=false;const w=new BrowserWorkers(r);w.held.set('one',r);r.close=async()=>{closed=true;};
+  const r=home(),pages=[r.page];r.ctx.pages=()=>pages;let closed=false;const w=new BrowserWorkers(r);w.keep('one',r,'preserved');r.close=async()=>{closed=true;};
   r.workerTeardownHome=async()=>{if(kind==='late_page')pages.push({...r.page});else if(kind==='unreadable')r.ctx.pages=()=>{throw Error('PRIVATE_SYNTHETIC');};else w.held.set('two',home());return true;};
   assert.equal(await w.reviewResolved(),false,kind);assert.equal(closed,false,kind);assert.ok(w.held.has('one'),kind);
  }
 });
-test('an operator-closed retained page with a readable empty context can release safely',async()=>{
- const r=home();r.page.isClosed=()=>true;r.ctx.pages=()=>[];let closed=false;r.close=async()=>{closed=true;};
- const w=new BrowserWorkers(r);w.held.set('one',r);assert.equal(await w.reviewResolved(),true);assert.equal(closed,true);assert.equal(w.held.size,0);
- const live=home();live.ctx.pages=()=>[];const v=new BrowserWorkers(live);v.held.set('live',live);assert.equal(await v.reviewResolved(),false);assert.equal(v.held.size,1);
+test('an externally closed original and an unreadable inventory both require review',async()=>{
+ const r=home(),w=new BrowserWorkers(r);w.keep('one',r,'preserved');
+ r.page.isClosed=()=>true;r.ctx.pages=()=>[];let closed=false;r.close=async()=>{closed=true;};
+ assert.equal(await w.reviewResolved(),false);assert.equal(closed,false);assert.equal(w.held.size,1);
+ const live=home(),v=new BrowserWorkers(live);v.keep('live',live,'preserved');live.ctx.pages=()=>[];assert.equal(await v.reviewResolved(),false);assert.equal(v.held.size,1);
 });
 test('ownership, route and modal changes during authentication cannot pass',async()=>{
  for(const kind of ['context','page','route','dialog']){

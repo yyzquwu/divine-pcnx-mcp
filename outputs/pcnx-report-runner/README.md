@@ -16,6 +16,8 @@ Use the current release’s rollback script when changing versions. It checks th
 
 To repeat the synthetic browser benchmark from this directory, install the pinned dependencies and run `node worker-throughput.bench.mjs --runner-root .`. The harness uses temporary state and compares the published and development runners on the same invented reports and lookups. Its timing output identifies the browser mode exercised.
 
+For the two queue changes specifically, run `node queue-admission.bench.mjs <published-runner-directory> <candidate-runner-directory>`. It measures when an unrelated read starts behind a waiting exclusive job or four pending file checks. The fixture exercises the real queue and SQLite store with controlled worker delays.
+
 ## Version 0.18.49: unattended sign-in after an overnight expiry
 
 **Why.** On Nov 13 2026 the PCNX session expired overnight and the connector could not sign itself in again for about 5 hours:
@@ -720,7 +722,7 @@ Base address: `http://127.0.0.1:4127`. All API calls require `X-PCNX-Token` from
 |---|---|---|
 | GET | `/api/reports` | Report IDs, formats, date bases, purposes and program names |
 | GET | `/api/status` | Connection/readiness status |
-| POST | `/api/session/open` | Reuses a valid session or opens PCNX for sign-in; optional boolean `interactive` defaults to true |
+| POST | `/api/session/open` | Reuses a valid session or opens PCNX for sign-in. The control page defaults to interactive presentation for an attended request. MCP and script calls default to background operation. |
 | POST | `/api/reports/export` | Starts a job; returns HTTP 202 and job ID |
 | POST | `/api/reports/download` | Waits for generation and returns CSV or XLSX directly |
 | GET | `/api/jobs/{id}` | Status, actual filters, file details and CSV row counts |
