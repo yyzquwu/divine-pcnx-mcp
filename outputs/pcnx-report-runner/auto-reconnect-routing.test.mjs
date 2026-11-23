@@ -56,7 +56,13 @@ function surface({ signed = false, outcome = 'success', lockedSurface = true } =
   const page = {
     url: () => st.url, isClosed: () => st.closed, bringToFront: async () => { st.fronted++; }, reload: async () => {}, goto: async () => {}, close: async () => { st.closed = true; }, on() {}, off() {}, opener: async () => null, waitForNavigation: async () => {},
     mainFrame:()=>page,exposeBinding:async(name,fn)=>{renderer[name]=receipt=>Promise.resolve(fn({frame:page},receipt));},
-    evaluate: async (fn,arg) => fn === lockedHome ? !st.signed && st.lockedSurface : evaluate(fn,undefined,arg),
+    evaluate: async (fn, arg) => {
+      if (arg?.blockers && arg.href) {
+        const stable = !arg.mutationKey || renderer.window[arg.mutationKey]?.unchanged() === true;
+        return { home: st.url === arg.href, logout: st.signed, divine: st.signed, clear: stable && !st.dialog && !st.emailInput };
+      }
+      return fn === lockedHome ? !st.signed && st.lockedSurface : evaluate(fn,undefined,arg);
+    },
     context: () => { st.contextReads++; return ctx; },
     getByRole: (role, o = {}) => role === 'button' && o.name === 'Logout' ? control(() => st.signed) : role === 'button' && o.name === 'Login with Enterprise Credentials' ? enterprise() : control(() => false),
     getByText: () => control(() => false),

@@ -72,7 +72,13 @@ function world({ popupView = 'pinned_id', popupArm = { safe: false }, mainDialog
     reload: async () => { w.reloads++; st.dialog = false; st.enterpriseHidden = false; },
     on: (n, fn) => { if (n === 'popup') listeners.add(fn); }, off: (n, fn) => { if (n === 'popup') listeners.delete(fn); },
     mainFrame: () => page, exposeBinding: async (name, fn) => { renderer[name] = receipt => Promise.resolve(fn({ frame: page }, receipt)); },
-    evaluate: async (fn, arg) => fn === lockedHome ? false : fn.name === 'surfaceFence' && arg === undefined ? !st.dialog || w.mainDialogBenign : run(fn, undefined, arg),
+    evaluate: async (fn, arg) => {
+      if (arg?.blockers && arg.href) {
+        const stable = !arg.mutationKey || renderer.window[arg.mutationKey]?.unchanged() === true;
+        return { home: st.url === arg.href, logout: st.signed, divine: st.signed, clear: stable && !(st.dialog && !st.signed) };
+      }
+      return fn === lockedHome ? false : fn.name === 'surfaceFence' && arg === undefined ? !st.dialog || w.mainDialogBenign : run(fn, undefined, arg);
+    },
     context: () => ctx,
     getByRole: (role, o = {}) => role === 'button' && o.name === 'Logout' ? control(() => st.signed) : role === 'button' && o.name === 'Login with Enterprise Credentials' ? enterprise() : control(() => false),
     getByText: () => control(() => false),
