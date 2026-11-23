@@ -1,3 +1,4 @@
+import {shadowFreeContext} from './synthetic-shadow.fixture.mjs';
 import './test-routing-exemption.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -43,7 +44,7 @@ test('a failed durable hold write keeps the queue paused in memory and does not 
  const j=await q.wait(q.submit(filters).id);assert.equal(j.state,'failed');assert.equal(j.code,'REPORT_DATE_REVIEW_REQUIRED');assert.equal(q.paused,true);assert.equal(q.pauseReason,'report_review');assert.equal(s.queueReview(),true);assert.match(j.message,/could not be saved/);q.submit({...filters,start_date:'2026-10-02'});await q.pump();assert.equal(runs,1);
 });
 test('review resolution requires exact authenticated Home without dialogs/forms and bounds unavailable reads',async()=>{
- const r=new Runner('unused');let route=origin+'/#/form/report',modal=0,discard=false,auth=true,reads=0;const p={url:()=>route,isClosed:()=>false,locator:()=>({count:async()=>{reads++;return modal;}}),getByRole:()=>({isVisible:async()=>discard}),evaluate:async(_,args)=>({home:route===args.href,logout:auth,divine:auth,clear:!modal&&!discard})};Object.assign(r,{page:p,isAuthenticated:async()=>auth});
+ const r=new Runner('unused');let route=origin+'/#/form/report',modal=0,discard=false,auth=true,reads=0;const p={context:()=>shadowFreeContext,url:()=>route,isClosed:()=>false,locator:()=>({count:async()=>{reads++;return modal;}}),getByRole:()=>({isVisible:async()=>discard}),evaluate:async(_,args)=>({home:route===args.href,logout:auth,divine:auth,clear:!modal&&!discard})};Object.assign(r,{page:p,isAuthenticated:async()=>auth});
  r.ctx={pages:()=>[p]};assert.equal(await r.reportReviewResolved(),false);assert.equal(reads,0);route=origin+'/#/home';assert.equal(await r.reportReviewResolved(),true);modal=1;assert.equal(await r.reportReviewResolved(),false);modal=0;discard=true;assert.equal(await r.reportReviewResolved(),false);discard=false;auth=false;assert.equal(await r.reportReviewResolved(),false);
  p.locator=()=>({count:()=>new Promise(()=>{})});const start=performance.now();assert.equal(await r.reportReviewResolved({timeoutMs:500}),false);assert.ok(performance.now()-start<1500);
 });

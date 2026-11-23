@@ -1,3 +1,4 @@
+import {shadowFreeContext} from './synthetic-shadow.fixture.mjs';
 import './test-routing-exemption.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -7,7 +8,7 @@ import {BrowserWorkers} from './browser-workers.mjs';
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
 function fixture(n=2){
  const r=new Runner('unused'),s={url:origin+'/#/home',logout:true,provider:true,enterprise:false,discard:false,modal:0,reads:0,actions:0},pages=[];
- const page=()=>({isClosed:()=>false,url:()=>s.url,locator:sel=>({count:async()=>s.modal,innerText:async()=>{s.reads++;await s.onRead?.();return s.provider?'AVPM | DIVI | Synthetic provider':'AVPM | OTHER | Other provider';}}),getByRole:(_,o)=>({isVisible:async()=>o.name==='Logout'?s.logout:o.name==='Discard'?s.discard:o.name==='Login with Enterprise Credentials'?s.enterprise:false}),evaluate:async()=>({home:s.url===origin+'/#/home',logout:s.logout,divine:s.provider,clear:!s.modal&&!s.discard&&!s.enterprise}),reload:()=>{s.actions++;throw Error('No reload');},goto:()=>{s.actions++;throw Error('No navigation');}});
+ const page=()=>({context:()=>shadowFreeContext,isClosed:()=>false,url:()=>s.url,locator:sel=>({count:async()=>s.modal,innerText:async()=>{s.reads++;await s.onRead?.();return s.provider?'AVPM | DIVI | Synthetic provider':'AVPM | OTHER | Other provider';}}),getByRole:(_,o)=>({isVisible:async()=>o.name==='Logout'?s.logout:o.name==='Discard'?s.discard:o.name==='Login with Enterprise Credentials'?s.enterprise:false}),evaluate:async()=>({home:s.url===origin+'/#/home',logout:s.logout,divine:s.provider,clear:!s.modal&&!s.discard&&!s.enterprise}),reload:()=>{s.actions++;throw Error('No reload');},goto:()=>{s.actions++;throw Error('No navigation');}});
  for(let i=0;i<n;i++)pages.push(page());
  r.page=pages[0];r.ctx={pages:()=>pages};r.taskAuthInvalid={context:r.ctx,anchor:r.page};r.passwordSubmission={sentinel:true};r.taskSeed={sentinel:true};r.authPending=true;
  let closed=0;r.close=async()=>{closed++;for(const p of pages)p.isClosed=()=>true;r.ctx.pages=()=>[];};

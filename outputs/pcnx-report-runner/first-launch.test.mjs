@@ -1,3 +1,4 @@
+import {shadowFreeContext} from './synthetic-shadow.fixture.mjs';
 // 0.18.45 (h2): first browser launch after a handover (Nov 12 11:06Z). Pass 1 clicks Enterprise; the owned Netsmart popup
 // stops at the pinned-identifier step and the Next action is refused (surface_changed) with the popup still open. Then
 // the connector must, with no person and nothing typed, either see the in-flight sign-in finish (verified Home resumes
@@ -70,7 +71,7 @@ function world({ popupView = 'pinned_id', popupArm = { safe: false }, mainDialog
     if (w.enterpriseClicks > 1 && w.retry === 'success') { st.signed = true; return; } // the restarted sign-in completes
     st.enterpriseHidden = true; st.dialog = true; openPopup(); // PCNX waits behind its sign-in dialog while the popup works
   } });
-  const ctx = { on() {}, off() {}, pages: () => [page, ...w.popups.filter(p => !p.closed)], addInitScript: async () => {}, setDefaultTimeout() {}, setDefaultNavigationTimeout() {}, storageState: async () => ({ cookies: [], origins: [] }), newPage: async () => page, close: async () => {} };
+  const ctx = { ...shadowFreeContext, on() {}, off() {}, pages: () => [page, ...w.popups.filter(p => !p.closed)], addInitScript: async () => {}, setDefaultTimeout() {}, setDefaultNavigationTimeout() {}, storageState: async () => ({ cookies: [], origins: [] }), newPage: async () => page, close: async () => {} };
   const page = {
     url: () => st.url, isClosed: () => false, bringToFront: async () => {}, goto: async () => {}, close: async () => {}, opener: async () => null, waitForNavigation: async () => {},
     reload: async () => { w.reloads++; st.dialog = false; st.enterpriseHidden = false; },

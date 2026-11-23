@@ -142,7 +142,7 @@ test('shutdown retry keeps prior in-flight billing teardown attached until it se
   const j=app.queue.submit(filters);await until(()=>entered);await assert.rejects(app.close(),e=>e.code==='SHUTDOWN_INCOMPLETE');body.resolve();await until(()=>!app.queue.busy);
   await assert.rejects(app.close(),e=>e.code==='SHUTDOWN_INCOMPLETE');assert.equal(settled,false);assert.equal(app.server.listening,true);assert.equal(app.store.job(j.id).code,'INTERRUPTED');billing.resolve();await app.close();assert.equal(settled,true);assert.equal(app.server.listening,false);
 });
-for(const kind of ['warning','popup','form','draft form','unverified frame'])test(`real document ${kind} appearing after startup is preserved during release`,async t=>{
+for(const kind of ['warning','popup','form','draft form','unowned input','replaced search','unverified frame'])test(`real document ${kind} appearing after startup is preserved during release`,async t=>{
   const f=await fixture(t);const bootstrap=f.r.bootstrapTaskSession;let calls=0,anchor,task;
   f.r.bootstrapTaskSession=async(p,ready,options)=>{
     const result=await bootstrap(p,ready,options);
@@ -153,7 +153,14 @@ for(const kind of ['warning','popup','form','draft form','unverified frame'])tes
       await p.evaluate(kind=>document.querySelector('input').addEventListener('input',event=>{
         document.querySelector('#candidate').hidden=!event.target.value;
         if(!event.target.value)return;
+        if(kind==='replaced search'){
+          const replacement=event.target.cloneNode(true);
+          replacement.value=event.target.value;
+          event.target.replaceWith(replacement);
+          return;
+        }
         const html={warning:'<div role="dialog">Start Date missing</div>',form:'<button>Discard</button><button id="nxSubmitButton_unknown">Process</button>',
+          'unowned input':'<input value="Synthetic draft">',
           'draft form':'<form><textarea>Unsaved synthetic note</textarea><button>Save draft</button></form>',
           'unverified frame':'<iframe sandbox srcdoc="<input autocomplete=one-time-code>"></iframe>'};
         if(kind==='popup')window.open('/warning');else document.body.insertAdjacentHTML('beforeend',html[kind]);

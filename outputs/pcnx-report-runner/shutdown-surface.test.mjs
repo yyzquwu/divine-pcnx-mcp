@@ -1,10 +1,11 @@
+import {shadowFreeContext} from './synthetic-shadow.fixture.mjs';
 import './test-routing-exemption.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {Runner,origin} from './report.mjs';
 
 function fakePage({url=`${origin}/#/home`,closed=false,submit=0,dialog=0,authInput=0,late=false}={}){
-  return {isClosed:()=>closed,url:()=>url,
+  return {context:()=>shadowFreeContext,isClosed:()=>closed,url:()=>url,
     locator:sel=>({count:async()=>Number(!!(sel.includes('nxSubmit')&&submit||sel.includes('dialog')&&dialog||sel.includes('autocomplete')&&authInput)),innerText:async()=>'AVPM | DIVI | Synthetic'}),
     getByRole:(_,{name})=>({isVisible:async()=>name==='Logout'}),
     evaluate:async(_,args)=>({home:url===args.href,logout:true,divine:true,clear:!submit&&!dialog&&!authInput&&!late})};

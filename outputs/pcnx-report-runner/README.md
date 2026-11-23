@@ -4,11 +4,13 @@
 
 The service defaults to four isolated browser workers. Set `PCNX_BROWSER_WORKERS=1` to use the serial main-session runner. Submit independent requests together. Each live worker owns its own browser context, pages and downloads. Work within a single document batch stays ordered.
 
-While an earlier read runs, a newly waiting exclusive job allows ready reads to fill spare slots once. Later arrivals then wait for the exclusive job to finish. Billing, report discovery, historical eligibility and Sage Admission Client Search still run alone. A retained worker window reduces capacity and prevents exclusive work until review. Local validation of saved document references has its own bounded slots, so a slow file check leaves browser capacity for jobs that are ready.
+While an earlier read runs, a newly waiting exclusive job allows ready reads to fill spare slots once. The exclusive job waits for that group to drain, so one long admitted read can extend its wait. Later arrivals wait for the exclusive job to finish. Billing, report discovery, historical eligibility and Sage Admission Client Search still run alone. A retained worker window reduces capacity and prevents exclusive work until review. Local validation of saved document references has its own bounded slots, so a slow file check leaves browser capacity for jobs that are ready.
 
 Saved-data queries, verified cache hits and file validation can finish without opening a browser. Fresh parallel chart and catalog jobs use reviewable Chrome windows. An unexpected form, verification prompt or popup can require a person to inspect the original window. The main session can run headlessly where its configured sign-in and recovery flow allows it.
 
 A visible embedded page can contain a verification prompt or unfinished work that the surrounding Home page does not show. The connector preserves that surface for review. It also checks a document tab immediately before closing it, including forms that appeared after the read began.
+
+Clean Home also requires clear editable text fields. A document lookup may close its own Home tab with its original query still in the same input. A changed or replaced input requires review. The Chromium check for closed author shadow roots uses the worker’s existing private browser connection. A closed root, an unavailable check, or a document beyond the scan budget requires review.
 
 An ordinary MCP Connect request runs in the background. Use the control page’s Connect button for attended review. The Windows Connect script explicitly requests an interactive sign-in. Running the connector in a separate Windows desktop session would require provisioning that session for its vault identity and giving the operator access to its original windows. The synthetic benchmark uses a headless browser override for timing and records the mode that the service requested.
 

@@ -1,3 +1,4 @@
+import {shadowFreeContext} from './synthetic-shadow.fixture.mjs';
 // 0.18.43 auto-reconnect latch: integration tests. A real Runner, real auth.mjs routing and the real server, on a fully
 // synthetic PCNX surface (plain objects, no browser). State is in temp directories; the server binds port 0.
 import test from 'node:test';
@@ -52,7 +53,7 @@ function surface({ signed = false, outcome = 'success', lockedSurface = true } =
     for(const capture of [...captures]){capture(event);if(event.blocked)return;}
     st.clicks++; if (st.outcome === 'success') st.signed = true; else if (st.outcome === 'none') return; else { st.url = MFA_PAGE; st.body = st.outcome === 'mfa' ? 'Approve sign in request' : ''; st.emailInput = st.outcome === 'credentials'; }
   } });
-  const ctx = { on(){},off(){},pages: () => [page], addInitScript: async () => {}, setDefaultTimeout() {}, setDefaultNavigationTimeout() {}, storageState: async () => ({ cookies: [], origins: [] }), newPage: async () => page, close: async () => {} };
+  const ctx = { ...shadowFreeContext, on(){},off(){},pages: () => [page], addInitScript: async () => {}, setDefaultTimeout() {}, setDefaultNavigationTimeout() {}, storageState: async () => ({ cookies: [], origins: [] }), newPage: async () => page, close: async () => {} };
   const page = {
     url: () => st.url, isClosed: () => st.closed, bringToFront: async () => { st.fronted++; }, reload: async () => {}, goto: async () => {}, close: async () => { st.closed = true; }, on() {}, off() {}, opener: async () => null, waitForNavigation: async () => {},
     mainFrame:()=>page,exposeBinding:async(name,fn)=>{renderer[name]=receipt=>Promise.resolve(fn({frame:page},receipt));},

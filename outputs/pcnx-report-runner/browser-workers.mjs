@@ -1,4 +1,5 @@
 import {Runner,ReportError,origin,HOME_URL,homeSurfaceBlocked,homeDomVerified} from './report.mjs';
+import {opaqueShadowClear} from './opaque-shadow.mjs';
 import {captureSession,installSessionStorage} from './session.mjs';
 import {reportById} from './catalog.mjs';
 import {isWorkerDocumentAction} from './documents.mjs';
@@ -154,7 +155,7 @@ export class BrowserWorkers {
         if(alone())return null;
         if(context.pages().every(p=>p===page||!p.isClosed()&&p.url()==='about:blank'))return Object.assign(review(),{worker_blank_startup_popup:true});
       }
-      if(await page.locator('#app-login-niam-login-button:visible').count()===1&&await page.evaluate(lockedHome,{idleLogin:true})&&alone()){
+      if(await page.locator('#app-login-niam-login-button:visible').count()===1&&await opaqueShadowClear(page)&&await page.evaluate(lockedHome,{idleLogin:true})&&alone()){
         return Object.assign(new ReportError('SIGN_IN_REQUIRED','A browser worker needs renewed authentication.',409),{worker_auth_failed:true});
       }
       return review();

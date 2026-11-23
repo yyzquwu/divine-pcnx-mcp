@@ -1,3 +1,4 @@
+import {shadowFreeContext} from './synthetic-shadow.fixture.mjs';
 import './test-routing-exemption.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -10,7 +11,7 @@ import {BrowserWorkers} from './browser-workers.mjs';
 
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
 function home({slow=0}={}){
- const r=new Runner('unused'),p={evaluate:async()=>({home:true,logout:true,divine:true,clear:true}),url:()=>origin+'/#/home',isClosed:()=>false,
+ const r=new Runner('unused'),p={context:()=>shadowFreeContext,evaluate:async()=>({home:true,logout:true,divine:true,clear:true}),url:()=>origin+'/#/home',isClosed:()=>false,
   locator:()=>({count:async()=>{await delay(slow);return 0;},innerText:async()=>{await delay(slow);return 'AVPM | DIVI | Synthetic';}}),
   getByRole:(_,o)=>({isVisible:async()=>{await delay(slow);return o.name==='What can I help you find?'||o.name==='Logout';}})};
  r.page=p;r.ctx={pages:()=>[p]};r.isAuthenticated=async()=>{await delay(slow);return true;};return r;

@@ -1,3 +1,4 @@
+import {shadowFreeContext} from './synthetic-shadow.fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,rm} from 'node:fs/promises';
@@ -141,7 +142,7 @@ test('lost surface requires current attended acknowledgment and a stable Home, w
 
 function syntheticSurface(){
   let home=false,closed=false;
-  const page={url:()=>origin+'/#/home',isClosed:()=>closed,evaluate:async()=>({home,logout:home,divine:home,clear:home})};
+  const page={context:()=>shadowFreeContext,url:()=>origin+'/#/home',isClosed:()=>closed,evaluate:async()=>({home,logout:home,divine:home,clear:home})};
   const ctx={pages:()=>closed?[]:[page]};
   const r={page,ctx,workerTeardownHome:async()=>home,close:async()=>{closed=true;r.ctx=null;r.page=null;}};
   return {r,toHome:()=>{home=true;},closeOriginal:()=>{closed=true;},closed:()=>closed};
@@ -151,7 +152,7 @@ function multiSurface(count=2){
   const state={home:true,closes:0,shown:0,beforeProof:null,beforeClose:null};
   const pages=Array.from({length:count},()=>{
     let closed=false;
-    return {url:()=>origin+'/#/home',isClosed:()=>closed,remove:()=>{closed=true;},
+    return {context:()=>shadowFreeContext,url:()=>origin+'/#/home',isClosed:()=>closed,remove:()=>{closed=true;},
       evaluate:async()=>({home:state.home,logout:true,divine:true,clear:state.home}),
       bringToFront:async()=>{assert.equal(closed,false);state.shown++;}};
   });

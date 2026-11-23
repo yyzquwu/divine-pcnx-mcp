@@ -1,3 +1,4 @@
+import {shadowFreeContext} from './synthetic-shadow.fixture.mjs';
 // 0.18.46 integration: the first-launch sign-in sequence (Nov 12 11:06Z) on one running in-process instance with every
 // 0.18.45 part active (hold watch, lock repair, freshness, usage, worker pool of 1). Synthetic surface copied from
 // first-launch.test.mjs (no browser, no PCNX, nothing typed); temp state, port 0.
@@ -66,7 +67,7 @@ function world({ popupView = 'pinned_id', popupArm = { safe: false }, mainDialog
     if (w.enterpriseClicks > 1 && w.retry === 'success') { st.signed = true; return; } // the restarted sign-in completes
     st.enterpriseHidden = true; st.dialog = true; openPopup(); // PCNX waits behind its sign-in dialog while the popup works
   } });
-  const ctx = { on() {}, off() {}, pages: () => [page, ...w.popups.filter(p => !p.closed)], addInitScript: async () => {}, setDefaultTimeout() {}, setDefaultNavigationTimeout() {}, storageState: async () => ({ cookies: [], origins: [] }), newPage: async () => page, close: async () => {} };
+  const ctx = { ...shadowFreeContext, on() {}, off() {}, pages: () => [page, ...w.popups.filter(p => !p.closed)], addInitScript: async () => {}, setDefaultTimeout() {}, setDefaultNavigationTimeout() {}, storageState: async () => ({ cookies: [], origins: [] }), newPage: async () => page, close: async () => {} };
   const page = {
     url: () => st.url, isClosed: () => false, bringToFront: async () => {}, goto: async () => {}, close: async () => {}, opener: async () => null, waitForNavigation: async () => {},
     reload: async () => { w.reloads++; st.dialog = false; st.enterpriseHidden = false; },

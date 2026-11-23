@@ -1,3 +1,4 @@
+import {shadowFreeContext} from './synthetic-shadow.fixture.mjs';
 import './test-routing-exemption.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -7,7 +8,7 @@ import {Runner,origin,DIALOG_SELECTOR} from './report.mjs';
 for(const mode of ['clean','before','source_launch','target_bootstrap','source_target_auth','target_extra_page','source_discard'])test(`background handoff preserves review surfaces: ${mode}`,async()=>{
   const st={dialog:mode==='before',discard:false,closed:false},ns={dialog:false,discard:false,closed:false},events=[];
   let extra=false;
-  const page=(s,target=false)=>({isClosed:()=>s.closed,url:()=>origin+'/#/home',
+  const page=(s,target=false)=>({context:()=>shadowFreeContext,isClosed:()=>s.closed,url:()=>origin+'/#/home',
     getByRole:(_,{name}={})=>({isVisible:async()=>name==='Logout'||name==='Discard'&&s.discard}),
     locator:sel=>({count:async()=>sel.includes(DIALOG_SELECTOR)&&s.dialog?1:0,innerText:async()=>{if(target&&mode==='source_target_auth')st.dialog=true;return 'AVPM | DIVI | Synthetic';},first:()=>({innerText:async()=>'Review this session'})}),
     evaluate:async(_,args)=>args?.href?{home:true,logout:true,divine:true,clear:!s.dialog&&!s.discard}:{origin,entries:[]},goto:async()=>{},on(){},off(){}});

@@ -21,6 +21,7 @@ import {readCatalogHeader,readControlDefaults,dateShapes} from './report-header.
 import {withTitleOverride} from './report-title-overrides.mjs'; // workstream J
 import {runStarted,viewerWaitState} from './report-viewer-wait.mjs'; // workstream J: blank-viewer diagnosis
 import {isBlankProgramRequest,BLANK_PROGRAMS,blankProgramSelection} from './program-scope.mjs';
+import {opaqueShadowClear} from './opaque-shadow.mjs';
 // 0.18.45: tags a main-window surface met before a job opened anything (hold-policy.mjs uses the same codes).
 const mainSurface=e=>{if(e&&typeof e==='object'&&['UNEXPECTED_OPEN_FORM','WORKER_REVIEW_REQUIRED','REPORT_DATE_REVIEW_REQUIRED'].includes(e.code))e.main_surface=true;return e;};
 
@@ -41,6 +42,7 @@ export const TASK_AUTH_INPUT_SELECTOR = visibleSelectors(HOME_BLOCKERS.auth);
 const HOME_FORM_SELECTOR = visibleSelectors(HOME_BLOCKERS.forms);
 const EMBEDDED_SELECTOR = visibleSelectors(HOME_BLOCKERS.embedded);
 const HOME_LOGIN_SELECTOR = visibleSelectors(HOME_BLOCKERS.login);
+const TEXT_FIELDS='input:not([type]),input[type="text"],input[type="search"],input[type="tel"],input[type="url"],input[type="number"]';
 export async function homeSurfaceBlocked(page,{allowLogin=false,allowDialogs=false}={}){
   const controls=[HOME_FORM_SELECTOR,EMBEDDED_SELECTOR,visibleSelectors(HOME_BLOCKERS.editors),TASK_AUTH_INPUT_SELECTOR,...(allowDialogs?[]:[DIALOG_SELECTOR]),...(allowLogin?[]:[HOME_LOGIN_SELECTOR])];
   return await page.locator(controls.join(',')).count()>0
@@ -50,11 +52,17 @@ export async function homeSurfaceBlocked(page,{allowLogin=false,allowDialogs=fal
 
 // One renderer turn immediately before a document tab is closed. The tab can still be on its
 // read-only chart route or on the specific printout form opened by this request.
-async function taskCloseClear(page,{href,ownedSubmitId,ownedForm,signedOut=false,checkCompletion=false}){
+async function taskCloseClear(page,{href,ownedSubmitId,ownedForm,ownedSearch,signedOut=false,checkCompletion=false}){
   const printout=['Progress Note Printout','Patient Medications Printout'].includes(ownedForm)?ownedSubmitId:null;
   const buttons='button:visible,[role="button"]:visible,input[type="button"]:visible,input[type="submit"]:visible';
   const fields='textarea:not([readonly]):visible,[contenteditable]:not([contenteditable="false"]):visible';
-  return await page.locator([DIALOG_SELECTOR,TASK_AUTH_INPUT_SELECTOR,HOME_FORM_SELECTOR,EMBEDDED_SELECTOR,HOME_LOGIN_SELECTOR,buttons,fields].join(',')).evaluateAll((els,{href,printout,blockers,signedOut,checkCompletion})=>{
+  // A lookup leaves its own query on Home. Only the original input with that exact value is owned.
+  const isHome=href===HOME_URL;
+  const search=isHome&&ownedSearch&&await ownedSearch.element.evaluate(e=>e.isConnected).catch(()=>false)?ownedSearch:null;
+  const selectors=[DIALOG_SELECTOR,TASK_AUTH_INPUT_SELECTOR,HOME_FORM_SELECTOR,EMBEDDED_SELECTOR,HOME_LOGIN_SELECTOR,buttons,fields];
+  if(isHome)selectors.push(visibleSelectors(TEXT_FIELDS));
+  if(!await opaqueShadowClear(page))return false;
+  return await page.locator(selectors.join(',')).evaluateAll((els,{href,printout,blockers,signedOut,checkCompletion,isHome,search,textFields})=>{
     if(location.href!==href||els.some(e=>e.matches(blockers.auth+','+blockers.embedded)||!checkCompletion&&e.matches(blockers.dialogs)))return false;
     const submits=els.filter(e=>e.id.startsWith('nxSubmitButton_'));
     const own=!!printout&&submits.length===1&&submits[0].id===printout;
@@ -62,6 +70,7 @@ async function taskCloseClear(page,{href,ownedSubmitId,ownedForm,signedOut=false
     const forms=els.filter(e=>e.matches('form,[role="form"]'));
     if(forms.length&&(!own||forms.length!==1||!forms[0].contains(submits[0])&&submits[0].form!==forms[0]))return false;
     return els.every(e=>{
+      if(isHome&&e.matches(textFields)&&!e.readOnly&&!e.disabled&&e.value.trim()&&!(search&&e===search.element&&e.value===search.value))return false;
       if(e.matches('textarea,[contenteditable]')&&String(e.value??e.textContent??'').trim())return false;
       const label=(e.getAttribute('aria-labelledby')?.trim().split(/\s+/).map(id=>e.getRootNode().getElementById(id)?.textContent??'').join(' ')
         ||e.getAttribute('aria-label')||e.innerText||e.value||'').trim().replace(/\s+/g,' ');
@@ -69,7 +78,7 @@ async function taskCloseClear(page,{href,ownedSubmitId,ownedForm,signedOut=false
       return own&&e===submits[0]||!e.matches('button,[role="button"],input[type="button"],input[type="submit"]')||
         !/^(?:save|submit|sign|finali[sz]e)\b/i.test(label)&&(label!=='Discard'||own);
     });
-  },{href,printout,blockers:HOME_BLOCKERS,signedOut,checkCompletion})===true;
+  },{href,printout,blockers:HOME_BLOCKERS,signedOut,checkCompletion,isHome,search,textFields:TEXT_FIELDS})===true;
 }
 export const provider = 'DIVINE HEALTHCARE SERVICES, INC.';
 export const programs = [
@@ -187,7 +196,8 @@ async function liveAuthenticated(page){
 
 // One renderer turn for the final route, authentication, blockers and optional attended mutation check.
 export async function homeDomVerified(page,mutationKey){
-  const proof=await page.evaluate(({href,blockers,mutationKey})=>{
+  if(!await opaqueShadowClear(page))return false;
+  const proof=await page.evaluate(({href,blockers,mutationKey,textFields})=>{
     const visible=e=>{
       if(!e.isConnected)return false;
       const s=getComputedStyle(e);
@@ -213,11 +223,12 @@ export async function homeDomVerified(page,mutationKey){
     };
     const buttons=all('button,[role~="button"],summary,input[type="button"],input[type="submit"],input[type="reset"],input[type="image"]').filter(visible);
     const clear=!all(Object.values(blockers).join(',')).some(e=>e.matches('dialog[open]')||visible(e))
+      &&!all(textFields).some(e=>visible(e)&&!e.readOnly&&!e.disabled&&e.value.trim())
       &&!buttons.some(e=>['Discard','Login with Enterprise Credentials'].includes(name(e))||/^(?:save|submit|sign|finali[sz]e)\b/i.test(name(e)));
     return {home:location.href===href,logout:buttons.some(e=>!hiddenFromRole(e)&&name(e)==='Logout'),
       divine:/AVPM\s*\|\s*DIVI\s*\|/.test(document.body?.innerText||''),
       clear:clear&&(!mutationKey||window[mutationKey]?.unchanged()===true)};
-  },{href:HOME_URL,blockers:HOME_BLOCKERS,mutationKey});
+  },{href:HOME_URL,blockers:HOME_BLOCKERS,mutationKey,textFields:TEXT_FIELDS});
   return !!proof&&Object.keys(proof).length===4&&['home','logout','divine','clear'].every(k=>proof[k]===true);
 }
 async function homeProof(r,{timeoutMs=3000,allowedPages}={},auth){
@@ -394,7 +405,7 @@ export class Runner {
       }catch{/* An unreadable surface requires review. */}
       return hold();
     };
-    const release=async({ownedSubmitId,ownedForm,requiredHome=false}={})=>{
+    const release=async({ownedSubmitId,ownedForm,ownedSearch,requiredHome=false}={})=>{
       if(released||preserved)return;
       released=true;
       try{
@@ -420,7 +431,7 @@ export class Runner {
         if(worker){
           const href=page.url();
           const final=await reviewError(options);if(final)throw final;
-          if(!owns()||new URL(href).origin!==origin||!await taskCloseClear(page,{href,ownedSubmitId,ownedForm,signedOut})||!owns()||page.url()!==href)throw hold();
+          if(!owns()||new URL(href).origin!==origin||!await opaqueShadowClear(anchor)||!await taskCloseClear(page,{href,ownedSubmitId,ownedForm,ownedSearch,signedOut})||!owns()||page.url()!==href)throw hold();
           await page.close();
           if(this.ctx!==context||this.page!==page||anchor.isClosed()||context.pages().length!==1||context.pages()[0]!==anchor)throw hold();
           this.page=anchor;

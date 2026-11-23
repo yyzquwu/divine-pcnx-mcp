@@ -58,7 +58,14 @@ export async function documents(r,v,id,dir,update,store){
  if((await r.status()).state!=='ready')throw new ReportError('SIGN_IN_REQUIRED','Complete normal PCNX verification.',409);
  await r.guardReportForm();
  mark('preflight_ms','Preparing a dedicated PCNX page');
- const task=await r.acquireTaskPage(),p=task.page;let identity=null,chartSummary=null;
+ const task=await r.acquireTaskPage(),p=task.page;let identity=null,chartSummary=null,ownedSearch=null;
+ const fillSearch=async(search,value)=>{
+   if(r.preserveTaskReview){
+     await ownedSearch?.element.dispose();
+     ownedSearch={element:await search.evaluateHandle(element=>element),value};
+   }
+   await search.fill(value);
+ };
  r.busy=true;
  try{
   mark('task_page_ms','Inspecting approved PCNX document controls');
@@ -66,7 +73,7 @@ export async function documents(r,v,id,dir,update,store){
   guard(p);if(!p.url().endsWith('/home')||await discard.isVisible())throw new ReportError('FORM_OPEN','The owned document page did not open at an empty PCNX Home.',409);
   if(['lookup','index','profile','document','documents','loc','chart'].includes(v.action)||v.patid){
    const query=v.patid||v.query,search=p.getByRole('textbox',{name:'What can I help you find?',exact:true});await search.fill('');
-   await p.getByRole('row').filter({hasText:/\(\d+\)/}).first().waitFor({state:'hidden'});await search.fill(query);
+   await p.getByRole('row').filter({hasText:/\(\d+\)/}).first().waitFor({state:'hidden'});await fillSearch(search,query);
    const resultPattern=v.patid?new RegExp(`\\(0*${canon(v.patid)}\\)`):/\(\d+\)/;
    await p.getByRole('row').filter({hasText:resultPattern}).first().waitFor({state:'visible',timeout:30000}).catch(()=>{});
    guard(p);if(await search.inputValue()!==query)throw new ReportError('SEARCH_CHANGED','Patient search changed before results were captured.',409);
@@ -116,7 +123,7 @@ export async function documents(r,v,id,dir,update,store){
    if(['lookup','index'].includes(v.action))return {snapshot_id:id,source_file:file,sha256:createHash('sha256').update(b).digest('hex'),url:data.url,generated_at:data.generated_at,candidates,identity,identity_verified:data.identity_verified,records:data.entries?.length,coverage:data.coverage||{longitudinal_completeness:false,limitations:['Search candidates only; no chart selected. Search completeness is not established.']}};
   }
   if(v.form){
-   await p.getByRole('textbox',{name:'What can I help you find?',exact:true}).fill(v.form);
+   await fillSearch(p.getByRole('textbox',{name:'What can I help you find?',exact:true}),v.form);
    const row=p.getByRole('row').filter({has:p.getByRole('button',{name:`Undock ${v.form}`,exact:true})});
    guard(p);await row.getByText(v.form,{exact:true}).click();await p.getByRole('button',{name:'Process',exact:true}).waitFor({state:'visible',timeout:25000});
    const submits=await p.locator('[id^="nxSubmitButton_"]:visible').evaluateAll(es=>es.map(e=>e.id));if(submits.length===1)ownedSubmitId=submits[0];
@@ -139,5 +146,5 @@ export async function documents(r,v,id,dir,update,store){
   // A detached/redirected owned page must not hide the operation's original error.
   try{guard(p);await mkdir(dir,{recursive:true});await writeFile(path.join(dir,`${id}.failure.json`),JSON.stringify({url:p.url(),controls:await p.locator('body').ariaSnapshot(),error:String(e.message),...(e.document_diagnostics?{document_diagnostics:e.document_diagnostics}:{}),generated_at:new Date().toISOString()},null,2));}catch{}
   throw e;
- }finally{try{await task.release({ownedSubmitId,ownedForm:v.form});}finally{r.busy=false;}}
+ }finally{try{await task.release({ownedSubmitId,ownedForm:v.form,ownedSearch});}finally{r.busy=false;await ownedSearch?.element.dispose().catch(()=>{});}}
 }

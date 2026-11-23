@@ -9,6 +9,7 @@
 import {origin,dateText,HOME_URL,HOME_BLOCKERS,homeDomVerified,homeSurfaceBlocked} from './report.mjs';
 import {reportById} from './catalog.mjs';
 import {futureDateWarningShape} from './report-date-confirmation.mjs';
+import {opaqueShadowClear} from './opaque-shadow.mjs';
 
 export const VIEWER_URL=/^https:\/\/lasapcnx\.netsmartcloud\.com\/AvatarNX-ReportViewer\/View\.aspx(?:\?|$)/;
 // The named list. Each entry's identification rule is in pageKind below and in the release notes.
@@ -80,14 +81,15 @@ export async function pageKind(p,{anchor,task=false,job,error}){
   if(p.isClosed())return 'unknown';
   const f=job?.filters||{},spec=reportById(f.report),docs=f.report==='patient-documents'&&DOC_ACTIONS.has(f.action),printout=docs&&f.action==='printout';
   const url=p.url();
+  const blankPopup=!anchor&&url==='about:blank',viewer=!anchor&&VIEWER_URL.test(url);
+  if(!blankPopup&&!viewer){let u;try{u=new URL(url);}catch{return 'unknown';}if(u.origin!==origin)return 'unknown';}
+  if(url===HOME_URL&&!await homeSurfaceBlocked(p)&&await homeDomVerified(p))return 'home_clean';
+  if(!await opaqueShadowClear(p)||p.url()!==url)return 'unknown';
   // blank_popup: a page this job's context opened that never left about:blank and shows nothing.
-  if(!anchor&&url==='about:blank')return await blank(p)?'blank_popup':'unknown';
+  if(blankPopup)return await blank(p)?'blank_popup':'unknown';
   // own_report_viewer: the exact PCNX report viewer (catalog export or document printout), no dialog over it.
   const inspect=()=>p.evaluate(probe,{href:url,blockers:HOME_BLOCKERS});
-  if(!anchor&&VIEWER_URL.test(url))return (spec||printout)&&await inspect().then(s=>s.route&&!s.dialogs&&!s.auth&&!s.forms)?'own_report_viewer':'unknown';
-  let u;try{u=new URL(url);}catch{return 'unknown';}
-  if(u.origin!==origin)return 'unknown';
-  if(url===HOME_URL&&!await homeSurfaceBlocked(p)&&await homeDomVerified(p))return 'home_clean';
+  if(viewer)return (spec||printout)&&await inspect().then(s=>s.route&&!s.dialogs&&!s.auth&&!s.forms)?'own_report_viewer':'unknown';
   const s=await inspect();
   if(!s.route||s.auth)return 'unknown';
   // own_report_form / own_report_date_warning: the job's own catalog form on the worker's anchor page, pinned by

@@ -24,6 +24,11 @@ const prompts={
   ariaModal:'<div aria-modal="true">Synthetic review</div>',
   modal:'<div class="p-dialog" style="display:contents"><span>Synthetic review</span></div>',
   form:'<form><input aria-label="Pending synthetic field"></form>',
+  namedForm:'<section role="form">Pending synthetic edits</section>',
+  text:'<input value="Synthetic draft">',
+  textArea:'<textarea>Synthetic draft</textarea>',
+  save:'<button>Save draft</button>',
+  submit:'<button>Submit</button>',
   embeddedOtp:'<iframe title="Synthetic verification" srcdoc="<input autocomplete=one-time-code>"></iframe>',
   opaqueFrame:'<iframe sandbox title="Synthetic verification" srcdoc="<form><input type=email></form>"></iframe>',
   enterprise:'<button id="app-login-niam-unlock-button">Unlock</button>'
@@ -86,7 +91,11 @@ test('watcher retains the original worker and durable checkpoint for every start
     assert.equal(context,ctx);await ctx.close();Object.assign(worker,{ctx:null,page:null});
   }});
   await surface(page);
-  await page.setContent('<button id="app-login-niam-login-button">Login with Enterprise Credentials</button>');
+  const login='<button id="app-login-niam-login-button">Login with Enterprise Credentials</button>';
+  await page.setContent(login+'<div id="verification"></div>');
+  await page.evaluate(()=>document.getElementById('verification').attachShadow({mode:'closed'}).innerHTML='<input autocomplete="one-time-code">');
+  await assert.rejects(app.workers.requireHome(worker),{worker_review_required:true});
+  await page.setContent(login);
   await assert.rejects(app.workers.requireHome(worker),{code:'SIGN_IN_REQUIRED',worker_auth_failed:true});
   const key=app.workers.keep('watch-synthetic',worker,'preserved');
   app.workers.markOut(key,{job_id:key,since:new Date().toISOString()});
