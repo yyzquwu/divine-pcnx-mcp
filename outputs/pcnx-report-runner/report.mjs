@@ -168,12 +168,18 @@ const invalidWorkbook=()=>fail('INVALID_DOWNLOAD', 'The download did not contain
 export async function inspectExportAsync(data,format='xlsx',spec){
   if(format==='csv'||data.length<100)return inspectExport(data,format,spec);
   if(data.length>maxWorkbookBytes)invalidWorkbook();
-  const valid=await new Promise((resolve,reject)=>{
-    const worker=new Worker(new URL('./ooxml.mjs',import.meta.url),{workerData:{catalogWorkbook:data},execArgv:[]});
-    worker.once('message',resolve);
-    worker.once('error',reject);
-    worker.once('exit',()=>reject(new Error('Workbook validation ended before returning a result.')));
+  // ZIP size and expansion are bounded by the parser. Bound the validator's JS heap and lifetime too.
+  const worker=new Worker(new URL('./ooxml.mjs',import.meta.url),{
+    workerData:{catalogWorkbook:data},execArgv:[],resourceLimits:{maxOldGenerationSizeMb:512}
   });
+  const unavailable=()=>new ReportError('WORKBOOK_VALIDATION_UNAVAILABLE','Workbook verification did not finish within its resource limits.',503);
+  let timer,expired=false;
+  const valid=await new Promise((resolve,reject)=>{
+    timer=setTimeout(()=>{expired=true;worker.terminate().catch(reject);},120000);
+    worker.once('message',value=>{if(!expired)resolve(value);});
+    worker.once('error',err=>reject(err.code==='ERR_WORKER_OUT_OF_MEMORY'?unavailable():err));
+    worker.once('exit',()=>reject(unavailable()));
+  }).finally(()=>clearTimeout(timer));
   if(!valid)invalidWorkbook();
   return {bytes:data.length,csv:null};
 }

@@ -16,6 +16,15 @@ const change = (bytes, edit) => {
   return copy;
 };
 
+test('a validation deadline stops the worker without marking a readable workbook corrupt', async t => {
+  const bytes = zipWorkbook();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const check = inspectExportAsync(bytes);
+  t.mock.timers.tick(120000);
+  await assert.rejects(check, { code: 'WORKBOOK_VALIDATION_UNAVAILABLE', status: 503 });
+  assert.equal(inspectExport(bytes).bytes, bytes.length);
+});
+
 test('catalog accepts stored, deflated and streamed workbooks, including an empty worksheet', async () => {
   const blank = { ...workbookParts, [sheetPath]: workbookParts[sheetPath].replace(/<sheetData>.*<\/sheetData>/, '<sheetData/>') };
   for (const data of [zipWorkbook(), zipWorkbook(workbookParts, { compressed: true }),
