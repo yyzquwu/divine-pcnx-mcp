@@ -2,7 +2,7 @@ import { Worker } from 'node:worker_threads';
 import { ReportError } from './report.mjs';
 
 export const MiB = 1024 * 1024;
-export const smallCsvBytes = MiB;
+export const smallCsvBytes = 2 * MiB;
 export const maxCsvBytes = 64 * MiB;
 export const csvUnavailable = () => new ReportError('CSV_VALIDATION_UNAVAILABLE',
   'CSV verification exceeded a supported resource limit. The source requires review.', 503);
@@ -14,7 +14,9 @@ export const isValidationUnavailable = code => ['CSV_VALIDATION_UNAVAILABLE','WO
 // Keep small CSVs responsive while a large CSV or a workbook expands. Workbook
 // admission cannot use compressed size as a proxy for the validator's memory.
 const lanes = Array.from({length:2},()=>({running:false,queue:[],responses:0}));
-const validationLane = (format,size) => lanes[format === 'csv' && size <= smallCsvBytes ? 0 : 1];
+const compactCsv = (format,size) => format === 'csv' && size <= smallCsvBytes;
+const validationLane = (format,size) => lanes[compactCsv(format,size) ? 0 : 1];
+const aborted = () => new ReportError('REQUEST_ABORTED','The download request was closed.',499);
 export function downloadAdmission(format,size,send) {
   const lane = validationLane(format,size);
   if (lane.responses >= 2) {
@@ -27,7 +29,6 @@ export function downloadAdmission(format,size,send) {
 }
 export function admitValidation(format, size, validate, {signal}={}) {
   const lane = validationLane(format,size);
-  const aborted = () => new ReportError('REQUEST_ABORTED','The download request was closed.',499);
   if (signal?.aborted) return Promise.reject(aborted());
   return new Promise((resolve, reject) => {
     const queue = lane.queue;
@@ -53,21 +54,83 @@ export function admitValidation(format, size, validate, {signal}={}) {
   });
 }
 
-export async function runValidator(data, options, {transfer=false,returnData=false}={}) {
+const workerModule=new URL('./catalog-validation-thread.mjs',import.meta.url);
+const compactIdleMs=5000;
+let compact;
+function retireCompact(state) {
+  clearTimeout(state.timer);
+  if (!state.stopping) {
+    state.stopping=true;
+    void state.worker.terminate().catch(()=>{});
+  }
+  return state.exited;
+}
+export async function closeIdleCatalogValidator() {
+  if (compact && !compact.busy) await retireCompact(compact);
+}
+async function acquireCompact(signal) {
+  while (compact?.stopping) await compact.exited;
+  if (signal?.aborted) throw aborted();
+  if (!compact) {
+    const worker=new Worker(workerModule,{execArgv:[],resourceLimits:{maxOldGenerationSizeMb:96}});
+    const state={worker,busy:false,stopping:false,timer:null};
+    state.exited=new Promise(resolve=>worker.once('exit',()=>{
+      clearTimeout(state.timer);
+      if (compact===state) compact=undefined;
+      resolve();
+    }));
+    // Keep an error listener even while idle. The per-request listener handles active failures.
+    worker.on('error',()=>void retireCompact(state));
+    compact=state;
+  }
+  const state=compact;
+  if (state.busy) throw new Error('Compact CSV validator was used without lane admission.');
+  clearTimeout(state.timer);
+  state.busy=true;
+  state.worker.ref();
+  return state;
+}
+
+async function workerValidation(data, options, {transfer=false,returnData=false,signal}={}, state) {
+  if (signal?.aborted) throw aborted();
   const unavailable = validationUnavailable(options.format);
-  const worker = new Worker(new URL('./catalog-validation-thread.mjs',import.meta.url),{
-    workerData:{data,options,returnData}, transferList:transfer?[data.buffer]:[], execArgv:[],
-    resourceLimits:{maxOldGenerationSizeMb:options.format === 'csv' && data.length <= smallCsvBytes ? 96 : 512}
+  const payload={data,options,returnData}, transferList=transfer?[data.buffer]:[];
+  const worker=state?.worker??new Worker(workerModule,{
+    workerData:payload,transferList,execArgv:[],resourceLimits:{maxOldGenerationSizeMb:512}
   });
-  let timer, expired = false, response, failure;
-  await new Promise(resolve => {
-    timer = setTimeout(() => { expired = true; void worker.terminate().catch(()=>{}); },120000);
-    worker.on('message', value => { response = value; });
-    worker.once('error', error => { failure = error; });
-    // Release the slot only after the worker exits and releases its memory.
-    worker.once('exit', resolve);
-  }).finally(() => clearTimeout(timer));
-  if (expired || failure?.code === 'ERR_WORKER_OUT_OF_MEMORY' || (!response && !failure)) throw unavailable;
+  let response,failure,expired=false,canceled=false;
+  let finish;
+  const exit=()=>finish();
+  const message=value=>{
+    response=value;
+    if(state&&!expired&&!canceled&&!failure)finish();
+  };
+  const error=value=>{failure=value;};
+  const stop=()=>{if(state)void retireCompact(state);else void worker.terminate().catch(()=>{});};
+  const abort=()=>{canceled=true;stop();};
+  const timer=setTimeout(()=>{expired=true;stop();},120000);
+  try {
+    await new Promise((resolve,reject)=>{
+      finish=resolve;
+      worker.once('exit',exit);
+      worker.once('error',error);
+      worker.once('message',message);
+      signal?.addEventListener('abort',abort,{once:true});
+      if (signal?.aborted) abort();
+      else if(state) {
+        try{worker.postMessage(payload,transferList);}catch(e){reject(e);}
+      }
+    });
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort',abort);
+    worker.off('exit',exit);
+    worker.off('error',error);
+    worker.off('message',message);
+  }
+  if (canceled) throw aborted();
+  if (expired || (!response && !failure)) throw unavailable;
+  if (failure?.code==='ERR_WORKER_OUT_OF_MEMORY' && !state) throw unavailable;
   if (failure) throw failure;
   if (response.error) {
     const {code,message,status,review_reason} = response.error;
@@ -77,4 +140,27 @@ export async function runValidator(data, options, {transfer=false,returnData=fal
   }
   const bytes = response.data;
   return bytes ? {...response.result, data:Buffer.from(bytes.buffer,bytes.byteOffset,bytes.byteLength)} : response.result;
+}
+
+export async function runValidator(data, options, settings={}) {
+  if (!compactCsv(options.format,data.length)) return workerValidation(data,options,settings);
+  const state=await acquireCompact(settings.signal);
+  const canRetry=data.length>MiB;
+  try {
+    try {
+      // Preserve one bounded retry input for CSVs previously admitted to the full-heap lane.
+      return await workerValidation(data,options,canRetry?{...settings,transfer:false}:settings,state);
+    } finally {
+      state.busy=false;
+      if (compact===state && !state.stopping) {
+        state.worker.unref();
+        state.timer=setTimeout(()=>void retireCompact(state),compactIdleMs);
+        state.timer.unref?.();
+      }
+    }
+  } catch (error) {
+    if (error.code!=='ERR_WORKER_OUT_OF_MEMORY') throw error;
+    if (!canRetry) throw csvUnavailable();
+    return admitValidation('csv',maxCsvBytes,()=>workerValidation(data,options,settings),{signal:settings.signal});
+  }
 }

@@ -6,8 +6,9 @@ import { assertCatalogCsv, CatalogSectionMismatch, CsvSchemaError, dateScope } f
 import { inspectCatalogParameters, catalogWorkbookMarkers } from './report-header.mjs';
 import { workbookUnavailable } from './catalog-validation.mjs';
 
-const {data:source,options,returnData} = workerData;
-const data = Buffer.from(source.buffer,source.byteOffset,source.byteLength);
+function validate({data:source,options,returnData}) {
+const {buffer,byteOffset,byteLength}=source;
+const data = Buffer.from(buffer,byteOffset,byteLength);
 const {format,spec,catalog,workbookRows} = options;
 try {
   let csv, rows;
@@ -56,3 +57,7 @@ try {
   const {code,message,status,review_reason} = saved;
   parentPort.postMessage({error:{code,message,status,review_reason}});
 }
+}
+
+if (workerData) validate(workerData);
+else parentPort.on('message',validate);

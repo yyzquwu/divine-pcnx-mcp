@@ -8,6 +8,7 @@ import { Runner, ReportError, validate, provider, programs, origin, inspectCatal
 import { Vault, config as readConfig } from './vault.mjs';
 import { publicReports, reportById } from './catalog.mjs';
 import { catalogResultScope, completedCatalogMatches } from './catalog-evidence.mjs';
+import { closeIdleCatalogValidator } from './catalog-validation.mjs';
 import { publicBillingExports, billingReportIds } from './billing-expected.mjs';
 import { Store } from './store.mjs';
 import { Queue, alertHold, signInWaitMessage } from './queue.mjs';
@@ -949,12 +950,12 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
     }
     if(!browserCloseWork)guard();clearTimeout(verificationTimer);clearTimeout(recoverTimer);keepAlive.stop();holdWatch.stop();lockRepair.stop();
     browserCloseWork ||= Promise.resolve().then(async()=>{if(workers)await workers.serial(()=>workers.close());await runner.close();}).catch(e=>{browserCloseWork=null;throw e;});
-    await boundedClose(()=>browserCloseWork);await workflows?.close();await comparisons.close();server.closeAllConnections();await new Promise(r=>server.close(r));await archive?.close();store.close();await lease.release();uninstallReconnect();
+    await boundedClose(()=>browserCloseWork);await workflows?.close();await comparisons.close();server.closeAllConnections();await new Promise(r=>server.close(r));await closeIdleCatalogValidator();await archive?.close();store.close();await lease.release();uninstallReconnect();
   })().catch(e=>{closing=null;throw e;}) };
   setImmediate(() => queue.pump());
   scheduleRecover();
   return app;
-  } catch(e) { uninstallReconnect();server.closeAllConnections();await new Promise(r=>server.close(r));store?.close();await lease?.release();throw e; }
+  } catch(e) { uninstallReconnect();server.closeAllConnections();await new Promise(r=>server.close(r));await closeIdleCatalogValidator();store?.close();await lease?.release();throw e; }
 }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   // Unset or empty variables keep the createServer defaults. A relative value stops the server before it binds.

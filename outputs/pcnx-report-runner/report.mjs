@@ -215,7 +215,7 @@ export function inspectCatalogFile(file,v,spec=reportById(v.report),scope,{befor
   return withCatalogFile(file,v.format,async data=>{
     const expected = beforeInspect ? await beforeInspect(data) : scope;
     if (expected === null) return null;
-    return runValidator(data,catalogOptions(v,spec,expected),{transfer:true,returnData:true});
+    return runValidator(data,catalogOptions(v,spec,expected),{transfer:true,returnData:true,signal});
   },{send,signal});
 }
 export async function verifyFile(file,format='xlsx',spec){return (await readExport(file,format,spec)).bytes;}
