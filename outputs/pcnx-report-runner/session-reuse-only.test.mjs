@@ -12,6 +12,7 @@ import {chromium} from 'playwright';
 function fixture({authenticated=true,dialog=false,closeFails=false}={}) {
   const calls=[];
   const page={url:()=>`${origin}/#/home`,isClosed:()=>false,goto:async()=>calls.push('navigate'),
+    evaluate:async()=>({home:true,logout:authenticated,divine:authenticated,clear:!dialog}),
     getByRole:(_, {name})=>({isVisible:async()=>authenticated&&name==='Logout',click:async()=>assert.fail('Unexpected click')}),
     locator:s=>({count:async()=>dialog&&s.includes('dialog')?1:0,innerText:async()=>authenticated?'AVPM | DIVI | Fixture':'Sign in'})};
   const ctx={pages:()=>[page],newPage:async()=>page,addInitScript:async()=>{},setDefaultTimeout(){},setDefaultNavigationTimeout(){}};

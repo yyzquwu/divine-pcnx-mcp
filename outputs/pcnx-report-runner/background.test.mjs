@@ -81,7 +81,7 @@ test('automatic login routing and verified headless handoff',async t=>{
   });
   for(const mode of ['success','challenge','form_changed','extra_page'])await t.test(`visible to headless handoff: ${mode}`,async()=>{
     const f=await fixture(home);let candidate,closes=0,launches=0,saves=0;
-    const old={close:async()=>{closes++;await f.ctx.close();}};
+    const old={contexts:()=>[f.ctx],close:async()=>{closes++;await f.ctx.close();}};
     Object.assign(f.r,{browser:old,headless:false,pw:{chromium:{launch:async options=>{
       assert.equal(options.headless,true);launches++;
       return {newContext:async opts=>{candidate=await browser.newContext(opts);await candidate.route('**/*',route=>route.fulfill({contentType:'text/html',body:mode==='challenge'?'Sign in':home}));return candidate;},on:()=>{},close:async()=>candidate?.close()};

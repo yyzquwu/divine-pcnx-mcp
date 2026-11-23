@@ -233,6 +233,8 @@ test('a foreign page in the retained inventory cannot pass teardown by reaching 
   surface.r.ownedPages=new Set([surface.pages[0]]);
   const key=pool.keep('foreign',surface.r,'preserved');
   pool.markOut(key,{job_id:'foreign',since:at()});
+  await pool.presentHeldReview(()=>true);
+  assert.equal(surface.state.shown,1);
   assert.equal(await pool.resolveOuts(),0);
   assert.equal(await pool.reviewResolved(),false);
   assert.equal(surface.state.closes,0);
@@ -468,7 +470,7 @@ test('shutdown timeout leaves an active unverified worker and its shared browser
   const {app}=await f.launch(main,{shutdownGraceMs:1,shutdownAbortMs:1000}),surface=syntheticSurface();
   const id='active-surface',active={parallel:true};
   app.workers.workerReviewBegin(id);
-  app.workers.active.set(id,{runner:surface.r});
+  app.workers.active.set(id,{runner:surface.r,original:Object.freeze({ctx:surface.r.ctx,page:surface.r.page})});
   app.queue.active.set(id,active);
   try{
     await assert.rejects(app.close(),{code:'SHUTDOWN_WORKER_REVIEW_REQUIRED'});

@@ -25,10 +25,25 @@ import {isBlankProgramRequest,BLANK_PROGRAMS,blankProgramSelection} from './prog
 const mainSurface=e=>{if(e&&typeof e==='object'&&['UNEXPECTED_OPEN_FORM','WORKER_REVIEW_REQUIRED','REPORT_DATE_REVIEW_REQUIRED'].includes(e.code))e.main_surface=true;return e;};
 
 export const origin = 'https://lasapcpcnx.netsmartcloud.com';
+export const HOME_URL = `${origin}/#/home`;
+export const HOME_BLOCKERS = Object.freeze({
+  dialogs:'[role="dialog"],[role="alertdialog"],[aria-modal="true"],dialog[open],.p-dialog,.p-dialog-mask,.p-confirm-dialog,.modal.show',
+  forms:'[id^="nxSubmitButton_"],form',
+  auth:'input[type="password"],input[type="email"],input[autocomplete~="username" i],input[autocomplete~="one-time-code" i],input[autocomplete~="current-password" i],input[autocomplete~="new-password" i],#idp-discovery-username',
+  login:'#app-login-niam-unlock-button,#app-login-niam-login-button'
+});
+const visibleSelectors = s => s.split(',').map(sel=>sel==='dialog[open]'?sel:`${sel}:visible`).join(',');
 // Any visible dialog, modal or overlay on a PCNX page.
-export const DIALOG_SELECTOR = '[role="dialog"]:visible,[role="alertdialog"]:visible,dialog[open],.p-dialog:visible,.p-dialog-mask:visible,.p-confirm-dialog:visible,.modal.show:visible';
-export const AUTH_INPUT_SELECTOR = 'input[type="password"]:visible,input[autocomplete="one-time-code"]:visible';
-export const TASK_AUTH_INPUT_SELECTOR = `${AUTH_INPUT_SELECTOR},input[type="email"]:visible,input[autocomplete~="username" i]:visible,input[autocomplete~="one-time-code" i]:visible,input[autocomplete~="current-password" i]:visible,input[autocomplete~="new-password" i]:visible,#idp-discovery-username:visible`;
+export const DIALOG_SELECTOR = visibleSelectors(HOME_BLOCKERS.dialogs);
+export const TASK_AUTH_INPUT_SELECTOR = visibleSelectors(HOME_BLOCKERS.auth);
+const HOME_FORM_SELECTOR = visibleSelectors(HOME_BLOCKERS.forms);
+const HOME_LOGIN_SELECTOR = visibleSelectors(HOME_BLOCKERS.login);
+export async function homeSurfaceBlocked(page,{allowLogin=false,allowDialogs=false}={}){
+  const controls=[HOME_FORM_SELECTOR,TASK_AUTH_INPUT_SELECTOR,...(allowDialogs?[]:[DIALOG_SELECTOR]),...(allowLogin?[]:[HOME_LOGIN_SELECTOR])];
+  return await page.locator(controls.join(',')).count()>0
+    || await page.getByRole('button',{name:'Discard',exact:true}).isVisible()
+    || !allowLogin&&await page.getByRole('button',{name:'Login with Enterprise Credentials',exact:true}).isVisible();
+}
 export const provider = 'DIVINE HEALTHCARE SERVICES, INC.';
 export const programs = [
   'DIVI 1200 Walnut Ave', 'DIVI 17303 Bixby Ave', 'DIVI 2211 Cherry Ave',
@@ -140,20 +155,55 @@ export async function findReport(r,p,spec,{timeout=8000}={}){
 }
 
 async function liveAuthenticated(page){
-  return !!page&&!page.isClosed()&&new URL(page.url()).origin===origin&&await page.locator('#app-login-niam-unlock-button:visible,#app-login-niam-login-button:visible').count()===0&&await page.getByRole('button',{name:'Logout',exact:true}).isVisible()&&/AVPM\s*\|\s*DIVI\s*\|/.test(await page.locator('body').innerText());
+  return !!page&&!page.isClosed()&&new URL(page.url()).origin===origin&&await page.locator(HOME_LOGIN_SELECTOR).count()===0&&await page.getByRole('button',{name:'Logout',exact:true}).isVisible()&&/AVPM\s*\|\s*DIVI\s*\|/.test(await page.locator('body').innerText());
 }
-async function homeProof(r,{timeoutMs=3000,allowedPages}={},auth,clearAuth=async()=>true){
+
+// One renderer turn for the final route, authentication, blockers and optional attended mutation check.
+export async function homeDomVerified(page,mutationKey){
+  const proof=await page.evaluate(({href,blockers,mutationKey})=>{
+    const visible=e=>{
+      if(!e.isConnected)return false;
+      const s=getComputedStyle(e);
+      if(s.visibility!=='visible')return false;
+      if(s.display==='contents')return [...e.childNodes].some(n=>{
+        if(n.nodeType===1)return visible(n);
+        if(n.nodeType!==3)return false;
+        const range=document.createRange();range.selectNode(n);
+        const r=range.getBoundingClientRect();return r.width>0&&r.height>0;
+      });
+      if(!e.checkVisibility())return false;
+      const r=e.getBoundingClientRect();return r.width>0&&r.height>0;
+    };
+    const roots=[document];
+    for(const root of roots)for(const el of root.querySelectorAll('*'))if(el.shadowRoot)roots.push(el.shadowRoot);
+    const all=selector=>roots.flatMap(root=>[...root.querySelectorAll(selector)]);
+    const name=e=>(e.getAttribute('aria-labelledby')?.trim().split(/\s+/).map(id=>e.getRootNode().getElementById(id)?.textContent||'').join(' ')
+      ||e.getAttribute('aria-label')||e.innerText||(e instanceof HTMLInputElement?e.value:'')||'').replace(/\s+/g,' ').trim();
+    const hiddenFromRole=e=>{
+      for(let node=e;node;node=node.parentElement??node.getRootNode().host)
+        if(node.matches('[aria-hidden="true"],[inert]'))return true;
+      return false;
+    };
+    const buttons=all('button,[role~="button"],summary,input[type="button"],input[type="submit"],input[type="reset"],input[type="image"]').filter(visible);
+    const clear=!all(Object.values(blockers).join(',')).some(e=>e.matches('dialog[open]')||visible(e))
+      &&!buttons.some(e=>['Discard','Login with Enterprise Credentials'].includes(name(e)));
+    return {home:location.href===href,logout:buttons.some(e=>!hiddenFromRole(e)&&name(e)==='Logout'),
+      divine:/AVPM\s*\|\s*DIVI\s*\|/.test(document.body?.innerText||''),
+      clear:clear&&(!mutationKey||window[mutationKey]?.unchanged()===true)};
+  },{href:HOME_URL,blockers:HOME_BLOCKERS,mutationKey});
+  return !!proof&&Object.keys(proof).length===4&&['home','logout','divine','clear'].every(k=>proof[k]===true);
+}
+async function homeProof(r,{timeoutMs=3000,allowedPages}={},auth){
     const p=r.page,ctx=r.ctx;
     const budget=Number.isSafeInteger(timeoutMs)&&timeoutMs>=50&&timeoutMs<=3000?timeoutMs:3000,started=performance.now();
     const pages=allowedPages===undefined?[p]:Array.isArray(allowedPages)?[...allowedPages]:allowedPages;
-    const owned=()=>!!p&&!!ctx&&!p.isClosed()&&r.page===p&&r.ctx===ctx&&p.url()===`${origin}/#/home`&&Array.isArray(pages)&&pages.includes(p)&&new Set(pages).size===pages.length&&ctx.pages().every(q=>pages.includes(q))&&pages.every(q=>q.isClosed()||ctx.pages().includes(q));
-    const clear=async()=>await p.locator(`${DIALOG_SELECTOR},[id^="nxSubmitButton_"]:visible`).count()===0&&!await p.getByRole('button',{name:'Discard',exact:true}).isVisible()&&await clearAuth(p);
+    const owned=()=>!!p&&!!ctx&&!p.isClosed()&&r.page===p&&r.ctx===ctx&&p.url()===HOME_URL&&Array.isArray(pages)&&pages.includes(p)&&new Set(pages).size===pages.length&&ctx.pages().every(q=>pages.includes(q))&&pages.every(q=>q.isClosed()||ctx.pages().includes(q));
     let timer,result;
     try{result=await Promise.race([(async()=>{
       if(!owned())return 'ownership_or_route';
-      if(!await clear())return 'dialog_or_form';
+      if(await homeSurfaceBlocked(p))return 'dialog_or_form';
       if(!await auth(p))return 'authentication';
-      if(!owned()||!await clear()||!owned())return 'surface_changed';
+      if(!owned()||await homeSurfaceBlocked(p)||!await homeDomVerified(p)||!owned())return 'surface_changed';
       return 'verified';
     })(),new Promise(resolve=>{timer=setTimeout(()=>resolve('timed_out'),budget);})]);}
     catch{result='unavailable';}finally{clearTimeout(timer);}
@@ -260,8 +310,12 @@ export class Runner {
   }
   async acquireTaskPage(){
     try{await this.background();}catch(e){throw this.preserveTaskReview?e:mainSurface(e);} // 0.18.45: main window not clean before this task opened anything
-    const context=this.ctx,anchor=this.page;
     const worker=this.preserveTaskReview;
+    const {ctx:context,page:anchor}=this.workerOrigin??this;
+    if(worker&&this.taskReviewOrigin)throw Object.assign(new ReportError('WORKER_REVIEW_REQUIRED','The existing document task requires review in its original window.',409),{worker_review_required:true});
+    const taskOrigin=worker?{ctx:context,page:anchor,taskPage:null,pages:anchor?[anchor]:[]}:null;
+    if(taskOrigin)this.taskReviewOrigin=taskOrigin;
+    const clearTask=()=>{if(taskOrigin&&this.taskReviewOrigin===taskOrigin)this.taskReviewOrigin=null;};
     let page,baseline,seed,released=false,acquired=false,preserved=false,popups=[],signedOut=false;
     const inventory=(allowBlankPopup=false)=>{
       if(this.ctx!==context||!context||!anchor||anchor.isClosed()||page?.isClosed())return false;
@@ -274,9 +328,9 @@ export class Runner {
       preserved=true;
       if(worker){
         if(!acquired&&!allowBlankPopup)this.requiresManualStartupReview=true;
-        const pages=new Set([anchor,page].filter(Boolean));
+        const pages=new Set(taskOrigin.pages);
         try{for(const p of context.pages())pages.add(p);}catch{}
-        this.taskReviewOrigin={ctx:context,page:page??anchor,pages:[...pages]};
+        taskOrigin.pages=[...pages];
       }
       return Object.assign(issue??new ReportError('WORKER_REVIEW_REQUIRED',message,409),{worker_review_required:true});
     };
@@ -342,6 +396,7 @@ export class Runner {
           await page.close();
           if(this.ctx!==context||this.page!==page||anchor.isClosed()||context.pages().length!==1||context.pages()[0]!==anchor)throw hold();
           this.page=anchor;
+          clearTask();
         }
         if(this.ctx===context){
           if(authLost||signedOut){this.taskAuthInvalid={context,anchor};this.authMessage='The task lost its PCNX session. The connector will verify the dedicated Home session before the next live request.';}
@@ -368,6 +423,7 @@ export class Runner {
       baseline={...this.auth?.session?.session_storage,...await sessionStorage(context,anchor,{pages:[]})};seed=this.mergeTaskSeed(baseline,anchor,context);
       if(worker&&(!owns()||!await anchorClear()||!owns()))throw hold();
       page=await context.newPage();
+      if(taskOrigin){taskOrigin.taskPage=page;taskOrigin.pages.push(page);}
       if(worker&&(this.page!==anchor||!inventory()))throw hold();
       if(worker)this.page=page;
       this.authStats.task_pages++;
@@ -389,6 +445,7 @@ export class Runner {
         await release();
         if(worker&&signedOut&&e?.code!=='SIGN_IN_REQUIRED')throw taskSignIn();
       }else if(worker&&!signedOut)throw hold();
+      else clearTask();
       throw e;
     }
   }
@@ -471,12 +528,10 @@ export class Runner {
   }
   async restoreSessionOnly(canAdopt) {
     const refused = () => new ReportError('SESSION_REUSE_UNAVAILABLE','No reusable PCNX session was verified at clean Home.',409);
-    const clearAuth = async page => !await page.getByRole('button',{name:'Login with Enterprise Credentials',exact:true}).isVisible() &&
-      await page.locator(AUTH_INPUT_SELECTOR).count() === 0;
     if (this.busy || this.authPending || this.passwordSubmission || this.taskAuthInvalid || this.sessionRestoreBrowser?.isConnected()) throw refused();
     if (this.page && !this.page.isClosed()) {
       let recovered=false;
-      if(!await homeProof(this,{},liveAuthenticated,clearAuth)){
+      if(!await homeProof(this,{},liveAuthenticated)){
         if(!this.auth?.cfg.session_identifier_sha256||!canAdopt()||this.ctx.pages().some(p=>p!==this.page&&!p.isClosed()))throw refused();
         const locked=await this.page.evaluate(lockedHome).catch(()=>false);
         if(!locked&&!await this.page.evaluate(lockedHome,{allowLogin:true}).catch(()=>false))throw refused();
@@ -488,12 +543,12 @@ export class Runner {
           const routed=await this.bootstrapTaskSession(this.page,()=>this.isAuthenticated(),{identifierHash:this.auth.cfg.session_identifier_sha256,canContinue:canAdopt});
           this.taskAuthDiagnostics=routed.diagnostics;
           if(!routed.ready)throw refused();
-          if (!await homeProof(this,{},liveAuthenticated,clearAuth) || !canAdopt()) throw refused();
+          if (!await homeProof(this,{},liveAuthenticated) || !canAdopt()) throw refused();
           proven=true;
         });
         recovered=true;
       }
-      if (!await homeProof(this,{},liveAuthenticated,clearAuth) || !canAdopt()) throw refused();
+      if (!await homeProof(this,{},liveAuthenticated) || !canAdopt()) throw refused();
       this.idleReloadPage=null;this.authPending=false;this.authMessage='';
       if(recovered)await this.saveSession();
       return;
@@ -526,7 +581,7 @@ export class Runner {
       }
       const probe = {page,ctx};
       const deadline = performance.now()+5000;
-      while (!await homeProof(probe,{timeoutMs:Math.max(50,Math.min(3000,Math.floor(deadline-performance.now())))},liveAuthenticated,clearAuth)) {
+      while (!await homeProof(probe,{timeoutMs:Math.max(50,Math.min(3000,Math.floor(deadline-performance.now())))},liveAuthenticated)) {
         if (probe.homeCheck.state!=='authentication' || performance.now()>=deadline || !canAdopt()) throw refused();
         await new Promise(resolve=>setTimeout(resolve,100));
       }
@@ -562,7 +617,9 @@ export class Runner {
     if(this.headless!==false||!this.browser||this.auth?.cfg.headless===false)return;
     if(this.busy)fail('BUSY','Wait for the current operation before returning to background mode.',409);
     const browser=this.browser,context=this.ctx,page=this.page;
-    const safe=async()=>this.browser===browser&&this.ctx===context&&this.page===page&&!page.isClosed()&&page.url()===`${origin}/#/home`&&await this.isAuthenticated(page)&&!await page.getByRole('button',{name:'Discard',exact:true}).isVisible()&&await page.locator('[id^="nxSubmitButton_"]:visible').count()===0&&await page.locator(DIALOG_SELECTOR).count()===0&&context.pages().every(p=>p===page||p.isClosed())&&this.browser===browser&&this.ctx===context&&this.page===page&&page.url()===`${origin}/#/home`;
+    const onlyHome=(ctx,p)=>!!ctx&&!!p&&!p.isClosed()&&p.url()===HOME_URL&&ctx.pages().includes(p)&&ctx.pages().every(q=>q===p||q.isClosed());
+    const source=()=>this.browser===browser&&this.ctx===context&&this.page===page&&onlyHome(context,page)&&browser.contexts().length===1&&browser.contexts()[0]===context;
+    const safe=async()=>source()&&await this.reportReviewResolved()&&source();
     if(!await safe())fail('UNEXPECTED_OPEN_FORM','Background handoff requires the dedicated PCNX session at Home with no other open pages. Existing pages were preserved.',409);
     const snapshot=await captureSession(context,page,{pages:[]});
     snapshot.session_storage=this.mergeTaskSeed({...this.auth.session?.session_storage,...snapshot.session_storage},page,context);
@@ -576,7 +633,9 @@ export class Runner {
       const restored=await this.bootstrapTaskSession(p,()=>this.isAuthenticated(p),{propagate:true});
       if(!restored.ready)fail('SIGN_IN_REQUIRED','The background session could not be verified. The existing sign-in window was preserved.',409);
       for(const popup of restored.popups)await popup.close();
-      if(!await this.isAuthenticated(p)||p.url()!==`${origin}/#/home`||await p.getByRole('button',{name:'Discard',exact:true}).isVisible()||await p.locator('[id^="nxSubmitButton_"]:visible').count()||await p.locator(DIALOG_SELECTOR).count()||ctx.pages().some(q=>q!==p&&!q.isClosed())||!await safe())fail('UNEXPECTED_OPEN_FORM','The sign-in session changed during background handoff. Existing pages were preserved.',409);
+      if(!await homeProof({ctx,page:p},{},q=>this.isAuthenticated(q))||!await safe()
+        ||!await homeDomVerified(p)||!await homeDomVerified(page)||!onlyHome(ctx,p)||!source())
+        fail('UNEXPECTED_OPEN_FORM','The sign-in session changed during background handoff. Existing pages were preserved.',409);
       // The visible session is closed only after the replacement is authenticated.
       await browser.close();this.browser=next;this.ctx=ctx;this.page=p;this.headless=true;this.taskSeed=null;this.taskAuthInvalid=null;this.authPending=false;
       next.on('disconnected',()=>{if(this.browser===next){this.ctx=null;this.page=null;}});
@@ -671,7 +730,7 @@ export class Runner {
     const invalidate=()=>{live=false;};
     const bindings=[];
     const on=(obj,event,fn)=>{obj.on(event,fn);bindings.push([obj,event,fn]);};
-    const valid=()=>live&&this.page===page&&this.ctx===ctx&&!page.isClosed()&&page.url()===`${origin}/#/home`&&ctx.pages().length===1&&ctx.pages()[0]===page;
+    const valid=()=>live&&this.page===page&&this.ctx===ctx&&!page.isClosed()&&page.url()===HOME_URL&&ctx.pages().length===1&&ctx.pages()[0]===page;
     const dispose=async()=>{
       live=false;for(const [obj,event,fn] of bindings)obj.off(event,fn);
       await page?.evaluate(k=>{window[k]?.dispose();delete window[k];},key).catch(()=>{});
@@ -708,9 +767,9 @@ export class Runner {
       },key);
       const refresh=async()=>{
         try{
-          const home=()=>liveAuth?homeProof(this,{},liveAuthenticated,async p=>!await p.getByRole('button',{name:'Login with Enterprise Credentials',exact:true}).isVisible()&&await p.locator(AUTH_INPUT_SELECTOR).count()===0):this.reportReviewResolved();
+          const home=()=>liveAuth?homeProof(this,{},liveAuthenticated):this.reportReviewResolved();
           if(!valid()||!await home()){invalidate();return false;}
-          const unchanged=await page.evaluate(k=>!!window[k]&&window[k].unchanged(),key);
+          const unchanged=await homeDomVerified(page,key);
           if(!unchanged)invalidate();
           return unchanged&&valid();
         }catch{invalidate();return false;}
@@ -753,7 +812,7 @@ export class Runner {
   async reportReviewResolved(options){return homeProof(this,options,p=>this.isAuthenticated(p));}
   // Worker teardown can use live evidence without making an invalidated session reusable.
   async workerTeardownHome(options){
-    return homeProof(this,options,liveAuthenticated,async p=>!await p.getByRole('button',{name:'Login with Enterprise Credentials',exact:true}).isVisible()&&await p.locator(AUTH_INPUT_SELECTOR).count()===0);
+    return homeProof(this,options,liveAuthenticated);
   }
   async reportReviewStatus(){
     const [surface,home_verified]=await Promise.all([reportSurface(this.page),this.reportReviewResolved()]);
@@ -958,20 +1017,20 @@ export class Runner {
       if(result&&!cleanup)mark('report_cleanup_ms','Report saved; PCNX returned to Home');
     }
   }
-  // Read-only verdict for shutdown: true only when closing the browser cannot discard a form or dialog. Uses the
-  // same authentication check as status(), with the exact Home URL and independent surface checks.
+  // Read-only verdict for shutdown, with the same final Home evidence used by worker teardown.
   async shutdownSurface(){
     if(this.busy)return {safe:false,reason:'browser_busy'};
     if(!this.browser&&!this.ctx&&!this.page)return {safe:true,reason:'not_launched'};
-    const p=this.page,context=this.ctx;
+    const p=this.page,context=this.ctx,browser=this.browser;
     if(!p||p.isClosed()||!context)return {safe:false,reason:'surface_unknown'};
     if(context.pages().some(q=>q!==p&&!q.isClosed()))return {safe:false,reason:'extra_pages_open'};
     const surface=(await this.status()).session_surface;
-    if(!surface?.at_home||p.url()!==`${origin}/#/home`)return {safe:false,reason:'not_at_home'};
-    if(surface.discard_visible||await p.locator('[id^="nxSubmitButton_"]:visible').count())return {safe:false,reason:'form_open'};
+    if(!surface?.at_home||p.url()!==HOME_URL)return {safe:false,reason:'not_at_home'};
+    if(surface.discard_visible||await p.locator(HOME_FORM_SELECTOR).count())return {safe:false,reason:'form_open'};
     if(await p.locator(DIALOG_SELECTOR).count())return {safe:false,reason:'dialog_open'};
-    if(await p.locator(AUTH_INPUT_SELECTOR).count())return {safe:false,reason:'auth_input_open'};
-    if(this.busy||this.ctx!==context||this.page!==p||p.isClosed()||p.url()!==`${origin}/#/home`||context.pages().some(q=>q!==p&&!q.isClosed()))return {safe:false,reason:'surface_unknown'};
+    if(await p.locator(TASK_AUTH_INPUT_SELECTOR).count())return {safe:false,reason:'auth_input_open'};
+    if(!await homeProof(this,{allowedPages:context.pages()},liveAuthenticated)||this.busy||this.browser!==browser||
+      this.ctx!==context||this.page!==p||p.isClosed()||p.url()!==HOME_URL||context.pages().some(q=>q!==p&&!q.isClosed()))return {safe:false,reason:'surface_unknown'};
     return {safe:true,reason:'home'};
   }
   async close() { if(this.sessionRestoreBrowser?.isConnected())fail('SESSION_REUSE_CLEANUP_UNVERIFIED','The owned session probe requires browser review.',409);const browser=this.browser,context=this.ctx,page=this.page,auth=this.auth;if(auth?.cfg.reuse_session&&context&&page)try{await this.saveSession({page,context,auth});}catch{}await browser?.close();if(this.browser===browser){this.browser=null;this.ctx=null;this.page=null;this.taskSeed=null;} }

@@ -15,18 +15,20 @@ const tick=()=>new Promise(r=>setImmediate(r));
 const deferred=()=>{let resolve;return {promise:new Promise(r=>resolve=r),resolve};};
 async function until(fn){for(let i=0;i<500&&!fn();i++)await tick();assert.ok(fn());}
 const review=()=>Object.assign(new ReportError('WORKER_REVIEW_REQUIRED','Synthetic own-window surface.',409),{worker_review_required:true});
-// Real BrowserWorkers bookkeeping (keys, outs, capacity, auto-close gate) with synthetic contexts: nothing to close, so
-// the allow-list classifier finds no window and the hold rules decide.
+// Model a present worker page outside the auto-close allow-list. Queue tests below control its disposition.
 class SyntheticWorkers extends BrowserWorkers{
   constructor(limit){super({},limit);this.unsafe=new Set();this.closed=[];}
-  async acquire(id){if(this.active.has(id)||this.active.size>=this.capacity())throw new ReportError('BUSY','busy',409);const r={id,status:async()=>({state:'ready'})};this.active.set(id,{runner:r});return r;}
+  async acquire(id){if(this.active.has(id)||this.active.size>=this.capacity())throw new ReportError('BUSY','busy',409);
+    const page={isClosed:()=>false},r={id,page,ctx:{pages:()=>[page]},status:async()=>({state:'ready'})};
+    this.active.set(id,{runner:r});return r;}
   async release(id,{preserve=false,interrupted=false}={}){const slot=this.active.get(id);if(!slot)return;this.active.delete(id);if(!interrupted&&(preserve||this.unsafe.has(id))){this.keep(id,slot.runner,preserve?'preserved':'not_at_home');return false;}this.closed.push(id);return true;}
 }
 async function fixture(t,{limit=4,policy={}}={}){
   const dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-isolation-')),file=path.join(dir,'alerts.jsonl');
   const s=new Store(':memory:'),owner={status:async()=>({state:'ready'}),close:async()=>{},billingLifetime:{state:{},unresolved:()=>false}},workers=new SyntheticWorkers(limit);
   const q=new Queue(s,owner,'unused',async()=>({verified:true}),{workers,alerts:{file},policy:holdPolicy(policy)});q.paused=true;
-  t.after(async()=>{q.closing=true;while(q.busy)await tick();s.close();});
+  const wait=q.wait.bind(q);q.wait=(id,options)=>wait(id,{timeoutMs:5000,...options});
+  t.after(async()=>{q.closing=true;try{await until(()=>!q.busy);}finally{s.close();}});
   const alerts=async()=>(await readFile(file,'utf8').catch(()=>'')).split('\n').filter(Boolean).map(l=>JSON.parse(l));
   return {q,s,workers,owner,alerts};
 }

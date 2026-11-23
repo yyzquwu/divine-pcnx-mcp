@@ -10,7 +10,7 @@ Saved-data queries, verified cache hits and file validation can finish without o
 
 An ordinary MCP Connect request runs in the background. Use the control page’s Connect button for attended review. The Windows Connect script explicitly requests an interactive sign-in. Running the connector in a separate Windows desktop session would require provisioning that session for its vault identity and giving the operator access to its original windows. The synthetic benchmark uses a headless browser override for timing and records the mode that the service requested.
 
-If a restart loses a worker's original window before verified teardown, the control page identifies the outstanding review. Check the affected work in PCNX, return the dedicated session to clean authenticated Home and acknowledge the review there. A completed result remains available. An interrupted operation with uncertain browser work receives a terminal status.
+If a restart or manual window closure loses an original worker page before verified teardown, the queue pauses and the control page identifies the outstanding review. Use **Open PCNX for review**, inspect the affected work and return all surviving original pages and the dedicated session to clean authenticated Home before acknowledgment. A completed result remains available. A checkpoint on an uncertain active attempt prevents automatic replay of that attempt, including a catalog read.
 
 Use the current release’s rollback script when changing versions. It checks the stopped service’s SQLite worker journal before repointing either registration. An outstanding checkpoint requires recovery in the source release first. Older release scripts predate this check.
 

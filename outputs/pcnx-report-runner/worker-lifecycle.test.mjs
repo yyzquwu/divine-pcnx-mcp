@@ -1,5 +1,5 @@
 import './test-routing-exemption.mjs';
-import test from 'node:test';
+import test,{afterEach} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,mkdir} from 'node:fs/promises';
 import path from 'node:path';
@@ -12,6 +12,10 @@ import {createServer} from './server.mjs';
 import {BrowserWorkers} from './browser-workers.mjs';
 import {Store} from './store.mjs';
 import {buildServer} from './mcp-server.mjs';
+import {closeVaultWorkers} from './vault.mjs';
+
+// Each service fixture has its own temporary vault. Retire its Windows helper before the next service starts.
+afterEach(closeVaultWorkers);
 
 const home='<div>AVPM | DIVI | Synthetic only</div><button>Logout</button><input aria-label="What can I help you find?">';
 const filters={report:'patient-documents',action:'lookup',query:'SYNTHETIC',format:'json',programs:['ALL']};
@@ -121,10 +125,10 @@ test('an idle browser teardown is bounded and a later retry releases retained ow
   await until(()=>f.r.browser===null);f.r.close=original;await f.app.close();assert.equal(f.app.server.listening,false);
 });
 for(const kind of ['date','form','popup','bootstrap-throw'])test(`real document ${kind} startup retains the task and review surfaces until verified resolution`,async t=>{
-  const f=await fixture(t);const bootstrap=f.r.bootstrapTaskSession;let calls=0,task,popup;
-  f.r.bootstrapTaskSession=async(p,ready,options)=>{const result=await bootstrap(p,ready,options);if(++calls===2){task=p;if(kind==='popup'){const pending=p.waitForEvent('popup');await p.evaluate(()=>window.open('/warning'));popup=await pending;await popup.waitForLoadState('domcontentloaded');await popup.evaluate(()=>document.body.insertAdjacentHTML('beforeend','<div role="dialog">Start Date missing</div>'));result.popups.push(popup);}else if(kind==='form')await p.evaluate(()=>{location.hash='/form/unexpected';document.body.insertAdjacentHTML('beforeend','<button>Discard</button><button id="nxSubmitButton_unknown">Process</button>');});else await p.evaluate(()=>document.body.insertAdjacentHTML('beforeend','<div role="dialog">Start Date missing</div>'));if(kind==='bootstrap-throw')throw Error('Synthetic task bootstrap interruption');}return result;};
+  const f=await fixture(t);const bootstrap=f.r.bootstrapTaskSession;let calls=0,anchor,task,popup;
+  f.r.bootstrapTaskSession=async(p,ready,options)=>{const result=await bootstrap(p,ready,options);if(++calls===1)anchor=p;if(calls===2){task=p;if(kind==='popup'){const pending=p.waitForEvent('popup');await p.evaluate(()=>window.open('/warning'));popup=await pending;await popup.waitForLoadState('domcontentloaded');await popup.evaluate(()=>document.body.insertAdjacentHTML('beforeend','<div role="dialog">Start Date missing</div>'));result.popups.push(popup);}else if(kind==='form')await p.evaluate(()=>{location.hash='/form/unexpected';document.body.insertAdjacentHTML('beforeend','<button>Discard</button><button id="nxSubmitButton_unknown">Process</button>');});else await p.evaluate(()=>document.body.insertAdjacentHTML('beforeend','<div role="dialog">Start Date missing</div>'));if(kind==='bootstrap-throw')throw Error('Synthetic task bootstrap interruption');}return result;};
   const j=f.app.queue.submit(filters),done=await f.app.queue.wait(j.id);await until(()=>!f.app.queue.busy);
-  assert.equal(done.state,'failed');assert.equal(f.app.queue.pauseReason,null);assert.equal(f.app.workers.outs.size,1);assert.equal(f.app.workers.held.size,1);const held=[...f.app.workers.held.values()][0];assert.equal(held.page,task);assert.equal(task.isClosed(),false);if(popup)assert.equal(popup.isClosed(),false);assert.equal(f.r.taskAuthInvalid,undefined);
+  assert.equal(done.state,'failed');assert.equal(f.app.queue.pauseReason,null);assert.equal(f.app.workers.outs.size,1);assert.equal(f.app.workers.held.size,1);const held=[...f.app.workers.held.values()][0];assert.ok(held.page===anchor);assert.ok(anchor!==task);assert.equal(anchor.isClosed(),false);assert.ok(f.app.workers.heldSurface(f.app.workers.heldKey(j.id)).pages.includes(task));assert.equal(task.isClosed(),false);if(popup)assert.equal(popup.isClosed(),false);assert.equal(f.r.taskAuthInvalid,undefined);
   assert.equal(await f.app.workers.reviewResolved(),false);if(popup)await popup.goto(origin+'/#/home');if(kind==='form'){await task.goto(origin+'/#/home');await task.reload();}else await task.evaluate(()=>document.querySelector('[role="dialog"]')?.remove());
   let resolved=false;const end=Date.now()+10000;while(Date.now()<end&&!resolved){resolved=await f.app.workers.reviewResolved();if(!resolved)await tick();}assert.equal(resolved,true);f.app.queue.resume({reviewed:true});assert.equal(f.app.queue.paused,false);assert.equal(f.app.store.job(j.id).state,'failed');
 });
@@ -137,10 +141,10 @@ test('shutdown retry keeps prior in-flight billing teardown attached until it se
   await assert.rejects(app.close(),e=>e.code==='SHUTDOWN_INCOMPLETE');assert.equal(settled,false);assert.equal(app.server.listening,true);assert.equal(app.store.job(j.id).code,'INTERRUPTED');billing.resolve();await app.close();assert.equal(settled,true);assert.equal(app.server.listening,false);
 });
 for(const kind of ['warning','popup','form'])test(`real document ${kind} appearing after startup is preserved during release`,async t=>{
-  const f=await fixture(t);const bootstrap=f.r.bootstrapTaskSession;let calls=0,task;
-  f.r.bootstrapTaskSession=async(p,ready,options)=>{const result=await bootstrap(p,ready,options);if(++calls===2){task=p;await p.setContent(home.replace('<input aria-label="What can I help you find?">',`<input aria-label="What can I help you find?" oninput="candidate.hidden=!this.value;if(this.value){${kind==='popup'?"window.open('/warning')":kind==='form'?"document.body.insertAdjacentHTML('beforeend','<button>Discard</button><button id=nxSubmitButton_unknown>Process</button>')":"document.body.insertAdjacentHTML('beforeend','<div role=dialog>Start Date missing</div>')"}}"><table id="candidate" hidden><tr><td>SYNTHETIC EXAMPLE (00123)</td></tr></table>`));}return result;};
+  const f=await fixture(t);const bootstrap=f.r.bootstrapTaskSession;let calls=0,anchor,task;
+  f.r.bootstrapTaskSession=async(p,ready,options)=>{const result=await bootstrap(p,ready,options);if(++calls===1)anchor=p;if(calls===2){task=p;await p.setContent(home.replace('<input aria-label="What can I help you find?">',`<input aria-label="What can I help you find?" oninput="candidate.hidden=!this.value;if(this.value){${kind==='popup'?"window.open('/warning')":kind==='form'?"document.body.insertAdjacentHTML('beforeend','<button>Discard</button><button id=nxSubmitButton_unknown>Process</button>')":"document.body.insertAdjacentHTML('beforeend','<div role=dialog>Start Date missing</div>')"}}"><table id="candidate" hidden><tr><td>SYNTHETIC EXAMPLE (00123)</td></tr></table>`));}return result;};
   const j=f.app.queue.submit(filters),done=await f.app.queue.wait(j.id);await until(()=>!f.app.queue.busy);
-  assert.equal(done.state,'failed');assert.equal(f.app.queue.pauseReason,null);assert.equal(f.app.workers.outs.size,1);assert.equal(f.app.workers.held.size,1);const held=[...f.app.workers.held.values()][0];assert.equal(held.page,task);assert.equal(task.isClosed(),false);assert.equal(f.r.taskAuthInvalid,undefined);assert.equal(await f.app.workers.reviewResolved(),false);
+  assert.equal(done.state,'failed');assert.equal(f.app.queue.pauseReason,null);assert.equal(f.app.workers.outs.size,1);assert.equal(f.app.workers.held.size,1);const held=[...f.app.workers.held.values()][0];assert.ok(held.page===anchor);assert.ok(anchor!==task);assert.equal(anchor.isClosed(),false);assert.ok(f.app.workers.heldSurface(f.app.workers.heldKey(j.id)).pages.includes(task));assert.equal(task.isClosed(),false);assert.equal(f.r.taskAuthInvalid,undefined);assert.equal(await f.app.workers.reviewResolved(),false);
 });
 for(const kind of ['readonly-chart','owned-printout'])test(`${kind} task cleanup still succeeds without a review hold`,async t=>{
   const f=await fixture(t);

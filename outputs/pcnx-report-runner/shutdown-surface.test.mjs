@@ -3,8 +3,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {Runner,origin} from './report.mjs';
 
-// Stub page: a locator's count() answers the submit-control and dialog selectors from the fixture state.
-const fakePage=({url=`${origin}/#/home`,closed=false,submit=0,dialog=0}={})=>({isClosed:()=>closed,url:()=>url,locator:sel=>({count:async()=>sel.includes('nxSubmit')?submit:dialog})});
+function fakePage({url=`${origin}/#/home`,closed=false,submit=0,dialog=0,authInput=0,late=false}={}){
+  return {isClosed:()=>closed,url:()=>url,
+    locator:sel=>({count:async()=>Number(!!(sel.includes('nxSubmit')&&submit||sel.includes('dialog')&&dialog||sel.includes('autocomplete')&&authInput)),innerText:async()=>'AVPM | DIVI | Synthetic'}),
+    getByRole:(_,{name})=>({isVisible:async()=>name==='Logout'}),
+    evaluate:async(_,args)=>({home:url===args.href,logout:true,divine:true,clear:!submit&&!dialog&&!authInput&&!late})};
+}
 
 // Runner whose status() reports a fixed session surface; no Chrome, no vault, no network.
 function runnerWith({page=null,pages=null,surface={at_home:true,discard_visible:false},busy=false,browser=true}={}){
@@ -36,6 +40,8 @@ test('a page that is not at verified Home, or shows a discard control, a submit 
   assert.deepEqual(await runnerWith({page:fakePage(),surface:{at_home:true,discard_visible:true}}).shutdownSurface(),{safe:false,reason:'form_open'});
   assert.deepEqual(await runnerWith({page:fakePage({submit:1})}).shutdownSurface(),{safe:false,reason:'form_open'});
   assert.deepEqual(await runnerWith({page:fakePage({dialog:1})}).shutdownSurface(),{safe:false,reason:'dialog_open'});
+  assert.deepEqual(await runnerWith({page:fakePage({authInput:1})}).shutdownSurface(),{safe:false,reason:'auth_input_open'});
+  assert.deepEqual(await runnerWith({page:fakePage({late:true})}).shutdownSurface(),{safe:false,reason:'surface_unknown'});
 });
 
 test('a verified Home surface with no form, dialog or extra page is safe',async()=>{

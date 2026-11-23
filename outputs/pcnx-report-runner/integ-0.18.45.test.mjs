@@ -41,7 +41,8 @@ class SyntheticWorkers extends BrowserWorkers {
   constructor(limit, run) { super({}, limit); this.runFn = run; this.ran = []; }
   async acquire(id) {
     if (this.active.has(id) || this.active.size >= this.capacity()) throw new ReportError('BUSY', 'busy', 409);
-    const r = { id, status: async () => ({ state: 'ready' }), close: async () => {}, run: async (f, jid, update) => { this.ran.push(jid); return this.runFn(f, jid, update); } };
+    const page={isClosed:()=>false};
+    const r = { id, page, ctx:{pages:()=>[page]}, status: async () => ({ state: 'ready' }), close: async () => {}, run: async (f, jid, update) => { this.ran.push(jid); return this.runFn(f, jid, update); } };
     this.active.set(id, { runner: r }); return r;
   }
   async release(id, { preserve = false, interrupted = false } = {}) {
@@ -75,6 +76,8 @@ async function server() {
   const mcp = buildServer({ api, toolset: 'compact' }), [ct, st] = InMemoryTransport.createLinkedPair(); await mcp.connect(st);
   const client = new Client({ name: 'integ-test', version: '1' }); await client.connect(ct);
   const tool = async (name, args = {}) => { const r = await client.callTool({ name, arguments: args }); assert.equal(r.isError, undefined, `${name}: ${r.content?.[0]?.text}`); return JSON.parse(r.content[0].text); };
+  const wait=app.queue.wait.bind(app.queue);
+  app.queue.wait=(id,options)=>wait(id,{timeoutMs:10000,...options});
   return { app, ctl, call, workers, tool, close: async () => { await client.close(); await app.close(); } };
 }
 

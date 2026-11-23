@@ -1,4 +1,4 @@
-import {Runner,ReportError,origin,DIALOG_SELECTOR,TASK_AUTH_INPUT_SELECTOR} from './report.mjs';
+import {Runner,ReportError,origin,HOME_URL,homeSurfaceBlocked,homeDomVerified} from './report.mjs';
 import {captureSession,installSessionStorage} from './session.mjs';
 import {reportById} from './catalog.mjs';
 import {isWorkerDocumentAction} from './documents.mjs';
@@ -22,19 +22,8 @@ export const parallelRead=f=>f?.report==='patient-documents'
 async function teardownFence(pages){
  const start=performance.now();let timer;
  try{
-  const proof=await Promise.race([Promise.all(pages.map(p=>p.evaluate(({href})=>{
-   const visible=e=>{
-    if(!e.isConnected)return false;const s=getComputedStyle(e);
-    if(s.display==='contents')return [...e.childNodes].some(n=>{if(n.nodeType===1)return visible(n);if(n.nodeType!==3)return false;const range=document.createRange();range.selectNode(n);const r=range.getBoundingClientRect();return r.width>0&&r.height>0;});
-    if(s.visibility!=='visible'||!e.checkVisibility())return false;
-    const r=e.getBoundingClientRect();return r.width>0&&r.height>0;
-   };
-   const name=e=>(e.getAttribute('aria-labelledby')?.split(/\s+/).map(id=>document.getElementById(id)?.textContent||'').join(' ')||e.getAttribute('aria-label')||e.innerText||e.value||'').replace(/\s+/g,' ').trim();
-   const buttons=[...document.querySelectorAll('button,[role="button"],input[type="button"],input[type="submit"]')].filter(visible);
-   const controls='[role="dialog"],[role="alertdialog"],dialog[open],.p-dialog,.p-dialog-mask,.p-confirm-dialog,.modal.show,[id^="nxSubmitButton_"],input[type="password"],input[autocomplete="one-time-code"]';
-   return {home:location.href===href,logout:buttons.some(e=>!e.closest('[aria-hidden="true"],[inert]')&&name(e)==='Logout'),divine:/AVPM\s*\|\s*DIVI\s*\|/.test(document.body?.innerText||''),clear:!document.querySelector('dialog[open]')&&![...document.querySelectorAll(controls)].some(visible)&&!buttons.some(e=>['Discard','Login with Enterprise Credentials'].includes(name(e)))};
-  },{href:origin+'/#/home'}))),new Promise(resolve=>{timer=setTimeout(()=>resolve(null),3000);})]);
-  return performance.now()-start<3000&&Array.isArray(proof)&&proof.length===pages.length&&proof.every(x=>x&&Object.keys(x).length===4&&['home','logout','divine','clear'].every(k=>x[k]===true));
+  const proof=await Promise.race([Promise.all(pages.map(p=>homeDomVerified(p))),new Promise(resolve=>{timer=setTimeout(()=>resolve(null),3000);})]);
+  return performance.now()-start<3000&&proof?.every(ok=>ok===true)===true;
  }catch{return false;}finally{clearTimeout(timer);}
 }
 
@@ -66,7 +55,7 @@ export class BrowserWorkers {
       const found=original?.pages??ctx?.pages();
       if(Array.isArray(found)&&new Set(found).size===found.length)pages=[...new Set([...found,...(page?[page]:[])])];
     }catch{/* An unreadable inventory cannot prove a lost or clean surface. */}
-    this.retained.set(key,{r,ctx,page,pages,missing:new Set(),gone:false,proving:null,closing:false});
+    this.retained.set(key,{r,ctx,page,pages,noInitialPage:original?.noInitialPage===true,missing:new Set(),gone:false,proving:null,closing:false});
     this.held.set(key,r);this.heldKeys.set(id,key);this.reasons.set(key,reason);this.workerReviewKeep?.(key,id);return key;
   }
   heldKey(id){const key=this.heldKeys.get(id);return key!==undefined&&this.held.has(key)?key:null;}
@@ -76,12 +65,19 @@ export class BrowserWorkers {
     const hold=this.retained.get(key);
     if(!hold)return null;
     const {r,ctx,page,pages,missing}=hold;
-    const state={loss:missing.size,gone:false,reviewable:false,pages:[]};
+    const state={loss:missing.size||(hold.noInitialPage?1:0),gone:false,reviewable:false,pages:[]};
     if(hold.closing)return state;
     try{
-      if(!ctx||!pages?.length)return state;
-      const disconnected=ctx.browser?.()?.isConnected?.()===false;
+      if(!ctx)return state;
+      const browser=ctx.browser?.(),disconnected=browser?.isConnected?.()===false;
+      if(!pages?.length&&disconnected)return {...state,loss:Math.max(1,state.loss),gone:this.held.get(key)===r};
+      if(!pages)return state;
       const live=disconnected?[]:ctx.pages().filter(p=>!p.isClosed());
+      if(hold.noInitialPage&&!pages.length){
+        const owned=this.held.get(key)===r&&r.ctx===ctx&&!r.page,absent=disconnected||browser?.contexts?.().includes(ctx)===false;
+        return {...state,gone:!live.length&&absent&&(owned||!r.ctx&&!r.page),reviewable:owned&&!absent&&!live.length};
+      }
+      if(!pages.length)return state;
       if(!disconnected&&new Set(live).size!==live.length)return state;
       if(hold.gone)return {...state,gone:live.length===0&&this.held.get(key)===r&&
         (r.ctx===null&&r.page===null||r.ctx===ctx&&r.page===page)};
@@ -92,9 +88,11 @@ export class BrowserWorkers {
       const retained=this.held.get(key)===r;
       const owned=retained&&r?.ctx===ctx&&originalAnchor;
       const exact=live.every(p=>pages.includes(p)&&!missing.has(p));
+      const allLost=confirmedLoss&&!live.length&&missing.size===pages.length;
+      const emptyOwned=allLost&&owned&&browser?.contexts?.().includes(ctx)===true&&!disconnected;
       return {loss:missing.size,
-        gone:retained&&confirmedLoss&&live.length===0&&missing.size===pages.length&&(owned||r.ctx===null&&r.page===null),
-        reviewable:owned&&confirmedLoss&&exact&&live.length>0,pages:live.filter(p=>pages.includes(p)&&!missing.has(p))};
+        gone:retained&&allLost&&!emptyOwned&&(owned||r.ctx===null&&r.page===null),
+        reviewable:owned&&confirmedLoss&&exact&&(live.length>0||emptyOwned),pages:live.filter(p=>pages.includes(p)&&!missing.has(p))};
     }catch{return state;}
   }
   presentHeldReview(guard){
@@ -103,7 +101,7 @@ export class BrowserWorkers {
         if(hold.r?.headless!==false)continue;
         for(const p of this.heldSurface(key).pages){
           guard();
-          if(!this.heldSurface(key).pages.includes(p))continue;
+          if(!this.heldSurface(key).pages.includes(p)||hold.r.ownedPages&&!hold.r.ownedPages.has(p))continue;
           try{await p.bringToFront();}catch{if(this.heldSurface(key).pages.includes(p))throw new ReportError('WORKER_REVIEW_WINDOW_REQUIRED','Focus the surviving worker window and return its original pages to clean authenticated Home.',409);}
         }
       }
@@ -145,16 +143,14 @@ export class BrowserWorkers {
   }
   async requireHome(r,{context=r.ctx,page=r.page,restoredPopups,canContinue=()=>true}={}){
     const review=()=>new ReportError('WORKER_REVIEW_REQUIRED','The worker startup surface requires review in its original window.',409);
-    const owns=()=>context&&page&&r.ctx===context&&r.page===page&&!page.isClosed()&&context.pages().includes(page)&&page.url()===`${origin}/#/home`;
+    const owns=()=>context&&page&&r.ctx===context&&r.page===page&&!page.isClosed()&&context.pages().includes(page)&&page.url()===HOME_URL;
     const alone=()=>owns()&&context.pages().length===1;
-    const fields=async()=>await page.locator(`${TASK_AUTH_INPUT_SELECTOR},[id^="nxSubmitButton_"]:visible,form:visible`).count()||await page.getByRole('button',{name:'Discard',exact:true}).isVisible();
     const inspect=async()=>{
       if(!owns())return review();
       const modal=await r.modalError(page);
-      if(modal||await fields()||await page.locator(DIALOG_SELECTOR).count())return modal??review();
+      if(modal||await homeSurfaceBlocked(page,{allowLogin:true}))return modal??review();
       const pages=context.pages();
-      const enterprise=page.getByRole('button',{name:'Login with Enterprise Credentials',exact:true});
-      if(await r.reportReviewResolved({allowedPages:pages})&&!await enterprise.isVisible()&&!await fields()&&!await page.locator(DIALOG_SELECTOR).count()&&owns()){
+      if(await r.reportReviewResolved({allowedPages:pages})&&owns()){
         if(alone())return null;
         if(context.pages().every(p=>p===page||!p.isClosed()&&p.url()==='about:blank'))return Object.assign(review(),{worker_blank_startup_popup:true});
       }
@@ -166,7 +162,7 @@ export class BrowserWorkers {
     let issue;
     try{
       issue=await inspect();
-      if(issue&&!issue.worker_auth_failed&&restoredPopups&&owns()&&!await fields()){
+      if(issue&&!issue.worker_auth_failed&&restoredPopups&&owns()&&!await homeSurfaceBlocked(page,{allowLogin:true,allowDialogs:true})){
         const remaining=await settleOpeningOverlay(r,issue,{restoredPopups,canContinue});
         issue=!remaining||remaining.worker_blank_startup_popup?await inspect():remaining;
       }
@@ -203,7 +199,7 @@ export class BrowserWorkers {
     const slot={runner:null};const first=this.active.size===0;
     // prepare needs to see an empty pool for the first session restore.
     const ready=first?this.prepare():null;this.active.set(id,slot);
-    let browser,context,page,began=false,openingPage=false;
+    let browser,context,page,began=false;
     try{
       const seed=await (ready||this.prepare()),owner=this.owner;
       if(owner.browser!==seed.browser||owner.ctx!==seed.context||owner.page!==seed.page)throw new ReportError('SIGN_IN_REQUIRED','The main session changed during worker preparation.',409);
@@ -216,6 +212,7 @@ export class BrowserWorkers {
       context=await browser.newContext({acceptDownloads:true,storageState:seed.snapshot.storage_state});
       if(r.ctx||r.page)throw new ReportError('WORKER_REVIEW_REQUIRED','The worker context changed during creation.',409);
       r.ctx=context;
+      r.close=async({context=r.ctx}={})=>{if(r.ctx!==context)throw new ReportError('WORKER_REVIEW_REQUIRED','The worker context changed before teardown.',409);const page=r.page;await context?.close();if(r.ctx===context&&r.page===page){r.ctx=null;r.page=null;}};
       if(this.stopping)throw new ReportError('STOPPING','The worker pool is stopping.',503);
       r.ctx.setDefaultTimeout(25000);r.ctx.setDefaultNavigationTimeout(60000);
       // Provenance (0.18.45, review fix 3): owned means opened by the connector, as in auth.mjs routing: the anchor and task pages the
@@ -228,9 +225,7 @@ export class BrowserWorkers {
       r.canConnect=async()=>false;r.canAutoSignIn=async()=>false;r.saveSession=async()=>false;r.background=async()=>{};
       // A worker never launches a browser, reads credentials or updates the owner's session cache.
       r.open=async()=>{if(!await r.isAuthenticated())throw new ReportError('SIGN_IN_REQUIRED','A browser worker needs renewed authentication.',409);return r.status();};
-      r.close=async({context=r.ctx}={})=>{if(r.ctx!==context)throw new ReportError('WORKER_REVIEW_REQUIRED','The worker context changed before teardown.',409);const page=r.page;await context?.close();if(r.ctx===context&&r.page===page){r.ctx=null;r.page=null;}};
       if(r.ctx!==context||r.page||context.pages().length)throw new ReportError('WORKER_REVIEW_REQUIRED','The worker context changed before opening its startup page.',409);
-      openingPage=true;
       page=await context.newPage();
       if(r.ctx!==context||r.page)throw new ReportError('WORKER_REVIEW_REQUIRED','The worker window changed while opening its startup page.',409);
       r.page=page;await page.goto(`${origin}/#/home`,{waitUntil:'domcontentloaded'});
@@ -245,16 +240,27 @@ export class BrowserWorkers {
       // An owned authentication transition may briefly remain after Home reports a restored session.
       await this.requireHome(r,{context,page,restoredPopups:restored.popups??[],canContinue});
       if(!canContinue())throw Object.assign(new ReportError('WORKER_REVIEW_REQUIRED','The worker session changed during startup. Review its original window.',409),{worker_review_required:true});
+      // The task may change r.page; only the original worker Home can qualify for teardown.
+      const original=Object.freeze({ctx:context,page});
+      Object.defineProperty(slot,'original',{value:original});
+      Object.defineProperty(r,'workerOrigin',{value:original});
       return r;
     }catch(e){
       const r=slot.runner;
+      // No context handle returned, and no page was opened by this request. Keep the
+      // durable checkpoint available to attended recovery instead of inventing a held window.
+      if(began&&!context){
+        this.workerReviewRelease?.(id,false);
+        this.active.delete(id);
+        throw new ReportError('WORKER_REVIEW_ACK_REQUIRED','Worker context creation could not be verified. Review this interrupted request on the control page.',409);
+      }
       const original=()=>{
-        let pages=[];try{pages=[...context.pages()];}catch{}
-        if(page&&!pages.includes(page))pages.unshift(page);
-        return {ctx:context,page,pages};
+        let pages=null;try{pages=[...context.pages()];}catch{}
+        if(page&&pages&&!pages.includes(page))pages.unshift(page);
+        return {ctx:context,page:page??r.page,pages,noInitialPage:!!context&&!page&&!r.page&&pages?.length===0};
       };
       const safeEmpty=()=>{
-        try{return context&&r.ctx===context&&!openingPage&&!r.page&&browser.contexts().includes(context)&&context.pages().length===0;}catch{return false;}
+        try{return context&&r.ctx===context&&!r.page&&browser.contexts().includes(context)&&context.pages().length===0;}catch{return false;}
       };
       if(began&&!e?.worker_review_required)try{
         if(page)try{await this.requireHome(r,{context,page});}catch(surface){
@@ -276,29 +282,45 @@ export class BrowserWorkers {
       }
       else if(began)try{
         await context.close();
-        if(r.ctx!==context||(r.page??undefined)!==page||context.pages().length)throw Error('Worker ownership changed during startup cleanup.');
+        if(r.ctx!==context||(r.page??undefined)!==page||context.pages().length||!page&&browser.contexts().includes(context))throw Error('Worker ownership changed during startup cleanup.');
         this.workerReviewRelease?.(id,true);
       }catch{this.keep(id,r,'cleanup_failed',original());e=new ReportError('WORKER_CLEANUP_FAILED','A worker session could not close and requires review.',409);}
       this.active.delete(id);throw e;
     }
   }
+  retainActive(id,slot,reason,{finished=false}={}){
+    const {runner:r,original:{ctx,page}}=slot,task=r.taskReviewOrigin;
+    const existing=this.retained.get(slot.heldKey);
+    const pages=new Set([page,...(existing?.pages??[]),...(task?.ctx===ctx?task.pages:[])]);
+    try{for(const p of ctx.pages())pages.add(p);}catch{/* Keep the pages already recorded. */}
+    // A finished document can leave the runner pointing at its now-retained task page.
+    if(finished&&task?.taskPage&&task.ctx===ctx&&r.ctx===ctx&&r.page===task.taskPage&&!page.isClosed())r.page=page;
+    if(existing)existing.pages=[...pages];
+    else slot.heldKey=this.keep(id,r,reason,{ctx,page,pages:[...pages]});
+  }
+  activeHome({runner:r,original}){
+    return !!original&&!r.taskReviewOrigin&&workerAtHome(r,original.ctx,original.page);
+  }
+  closeActive(slot){
+    const {runner:r,original:{ctx,page}}=slot;
+    return slot.closePromise??=(async()=>{
+      await r.close({context:ctx});
+      if(!page.isClosed()||ctx.pages().length||!(r.ctx===null&&r.page===null||r.ctx===ctx&&r.page===page))throw Error('Worker ownership changed during teardown.');
+    })();
+  }
   async release(id,{preserve=false,interrupted=false}={}){
     const slot=this.active.get(id);if(!slot)return;
-    const r=slot.runner,context=r.ctx,page=r.page;
+    const {runner:r,original}=slot;
+    const hold=reason=>{this.retainActive(id,slot,reason,{finished:true});return false;};
     try{
-      if(!interrupted&&preserve){this.keep(id,r,'preserved');return false;}
-      const cancellation=()=>interrupted&&context&&slot.cancellation?.context===context?slot.cancellation.closed:null;
-      const noSurface=!context&&!page&&!r.browser;
-      let cancelled=cancellation();
-      const verified=(!r.busy||interrupted)&&(noSurface||!!cancelled||await workerHomeForClose(r,context,page));
-      cancelled??=cancellation();
-      if(cancelled)await cancelled;
-      if(!verified&&!cancelled){
-        this.keep(id,r,'surface_unsafe');return false;
-      }
-      await r.close({context});this.workerReviewRelease?.(id,true);return true;
-    }catch{this.keep(id,r,'close_failed');return false;}
-    finally{this.active.delete(id);}
+      if(!original)return false; // Acquisition still owns startup and its checkpoint.
+      if(slot.heldKey||!interrupted&&preserve)return hold('preserved');
+      const verified=slot.closePromise||(!r.busy||interrupted)&&this.activeHome(slot)&&await workerHomeForClose(r,original.ctx,original.page);
+      if(!slot.closePromise&&(!verified||!this.activeHome(slot)))return hold('surface_unsafe');
+      await this.closeActive(slot);
+      this.workerReviewRelease?.(id,true);return true;
+    }catch{return hold('close_failed');}
+    finally{if(original&&this.active.get(id)===slot)this.active.delete(id);}
   }
   // 0.18.45 (owner's allow-list): one attempt per retained window. Never after a failed close; see harmless-close.mjs.
   async autoCloseHeld(key,{job,error}={}){
@@ -358,7 +380,7 @@ export class BrowserWorkers {
     hold.closing=true;
     try{
       await r.close({context:ctx});
-      if(!pages.every(p=>p.isClosed())||ctx.pages().length)return false;
+      if(!pages.every(p=>p.isClosed())||ctx.pages().length||!pages.length&&ctx.browser?.()?.contexts?.().includes(ctx))return false;
       if(loss){
         // Acknowledgment owns this teardown. Keep its durable row until all
         // surviving contexts have closed and main Home still proves clean.
@@ -436,31 +458,34 @@ export class BrowserWorkers {
   async cancel(onVerified=()=>{}){
     const wasStopping=this.stopping;
     try{
-      const workers=[...this.active].map(([id,slot])=>({id,slot,r:slot.runner,ctx:slot.runner?.ctx,page:slot.runner?.page}));
-      const active=w=>this.active.get(w.id)===w.slot;
-      const same=({r,ctx,page})=>workerAtHome(r,ctx,page);
-      const refuse=()=>{throw new ReportError('WORKER_REVIEW_REQUIRED','A worker surface could not be verified before shutdown. Review its original window.',409);};
-      if(workers.some(w=>!w.ctx||!w.page))refuse();
-      const proofs=await Promise.allSettled(workers.map(async w=>same(w)&&await w.r.workerTeardownHome()));
-      if(workers.some((w,i)=>active(w)&&proofs[i].value!==true))refuse();
-      const pending=workers.filter(active);
-      if(!await teardownFence(pending.map(w=>w.page)))refuse();
-      const closing=pending.filter(active);
-      if(closing.length!==this.active.size||closing.some(w=>!same(w)))refuse();
+      const workers=[...this.active],active=([id,slot])=>this.active.get(id)===slot;
+      const needsProof=entry=>active(entry)&&!entry[1].closePromise;
+      const refuse=()=>{
+        for(const [id,slot] of this.active){
+          const original=slot.original;
+          if(!original||slot.closePromise)continue;
+          try{
+            const {ctx,page}=original;
+            if(page.isClosed()||ctx.browser?.()?.isConnected?.()===false||!ctx.pages().includes(page))this.retainActive(id,slot,'original_lost');
+          }catch{/* Release still owns an unreadable active slot. */}
+        }
+        throw new ReportError('WORKER_REVIEW_REQUIRED','A worker surface could not be verified before shutdown. Review its original window.',409);
+      };
+      if(workers.some(entry=>needsProof(entry)&&!this.activeHome(entry[1])))refuse();
+      const proofs=await Promise.allSettled(workers.map(async entry=>needsProof(entry)&&await entry[1].runner.workerTeardownHome()));
+      if(workers.some((entry,i)=>needsProof(entry)&&proofs[i].value!==true))refuse();
+      const pending=workers.filter(needsProof);
+      if(!await teardownFence(pending.map(([,slot])=>slot.original.page)))refuse();
+      const closing=workers.filter(active);
+      if(closing.length!==this.active.size||closing.some(([,slot])=>!slot.closePromise&&!this.activeHome(slot)))refuse();
       this.stopping=true;
       onVerified();
-      const outcomes=await Promise.allSettled(closing.map(async ({slot,ctx})=>{
-        try{
-          const closed=ctx.close();
-          slot.cancellation={context:ctx,closed};
-          await closed;
-        }catch{
-          slot.cancellation=null;
-          refuse();
-        }
+      const outcomes=await Promise.allSettled(closing.map(async ([,slot])=>{
+        const closed=this.closeActive(slot);
+        try{await closed;}catch(e){if(slot.closePromise===closed)slot.closePromise=null;throw e;}
       }));
       const failed=outcomes.find(outcome=>outcome.status==='rejected');
-      if(failed)throw failed.reason;
+      if(failed)refuse();
       // The caller can reopen admission only after all cancellation closes settle.
       return ()=>{this.stopping=wasStopping;};
     }catch(e){this.stopping=wasStopping;throw e;}

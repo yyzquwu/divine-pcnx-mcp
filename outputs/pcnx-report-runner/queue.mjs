@@ -312,12 +312,12 @@ export class Queue {
       try{
         let key=null;
         if(worker){
-          const released=await this.workers.release(j.id,{interrupted:!!interrupted(),preserve:deferHold||!!j.result?.review_required||!!j.result?.cleanup_warning||lastError?.code==='REPORT_DATE_REVIEW_REQUIRED'});
+          const released=await this.workers.release(j.id,{interrupted:!!interrupted(),preserve:deferHold||!!lastError?.worker_review_required||!!j.result?.review_required||!!j.result?.cleanup_warning||lastError?.code==='REPORT_DATE_REVIEW_REQUIRED'});
           if(!released)key=this.workers.heldKey?this.workers.heldKey(j.id):interrupted()?null:j.id;
         }else if(deferHold||interrupted())key=this.workers?.heldKey?.(j.id)??null;
         if(key!==null){
           // 0.18.45 (hold-policy.mjs): closed as a harmless own window, out of the pool, or today's global review hold.
-          if(!interrupted()&&this.policy.isolate_worker_holds&&typeof this.workers.markOut==='function')await settleWorkerHold(this,j,key,lastError);
+          if(!interrupted()&&!this.workers.heldSurface?.(key)?.loss&&this.policy.isolate_worker_holds&&typeof this.workers.markOut==='function')await settleWorkerHold(this,j,key,lastError);
           else{this.workerHoldGlobal=true;j.cleanup_warning='A parallel worker window requires review before more work can start.';this.store.save(j);this.startHold('report_review',{code:'WORKER_REVIEW_REQUIRED',job:j});}
         }
       }finally{this.active.delete(j.id);this.notify(j.id);if(!this.closing)setImmediate(()=>this.pump());}
