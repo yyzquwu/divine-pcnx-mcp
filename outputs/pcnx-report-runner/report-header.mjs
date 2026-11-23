@@ -16,7 +16,7 @@
 // {Month} (several are given names). A patient name, identifier or date of birth therefore cannot appear, whatever the layout.
 import { headerMatches } from './report.mjs';
 import { requiredColumns } from './catalog-plans-drafts.mjs';
-import { catalogTitles, catalogWorkbookIdentifiers, scanCatalogSections } from './csv.mjs';
+import { catalogTitles, catalogWorkbookIdentifiers, censusProgramLine, scanCatalogSections } from './csv.mjs';
 import { workbookFormulaScope, workbookFormulaValue } from './ooxml.mjs';
 import { isBlankProgramRequest } from './program-scope.mjs';
 
@@ -167,7 +167,8 @@ export function catalogWorkbookMarkers(spec) {
   const basis = unpunctuatedBasis(spec);
   return {
     marker: new RegExp(String.raw`^\s*(?:(?:${labels})(?=\s*(?::|$))|(?:${headings})\s*$|${envelopeLabel}${basis ? '|' + basis : ''})`, 'im'),
-    continuation: new RegExp(String.raw`^\s*(?:${labels})[\t ]*:?\s*$`, 'im')
+    continuation: new RegExp(String.raw`^\s*(?:${labels})[\t ]*:?\s*$`, 'im'),
+    ...(spec.id === 'census' ? { neighbors: censusProgramLine } : {})
   };
 }
 
@@ -268,19 +269,26 @@ export function inspectCatalogParameters(source, spec, v, { provider, programs, 
   const basis = unpunctuatedBasis(spec), plainBasis = basis && new RegExp('^' + basis, 'i');
   const historyCsv = spec.history && !workbook;
   let metadataProof = false, tables = 0, uncoveredTable = false, historyDates = false, workbookSchema;
-  const sheets = workbook ? source.map(rows => scanCatalogSections(rows, spec, true)) : [{ sections: source.sections }];
-  for (const { sections, canonical } of sheets) {
+  const sheets = workbook ? source.map(rows => scanCatalogSections(rows, spec, true)) : [source];
+  const censusRecords = sheets.some(sheet => sheet.layout.censusRecords);
+  const groupScope = new Set(expectedPrograms?.map(key));
+  for (const { sections, canonical, layout } of sheets) {
     if (canonical) {
       if (workbookSchema && (workbookSchema.size !== canonical.length || canonical.some(name => !workbookSchema.has(name)))) return { matches: false };
       workbookSchema ??= new Set(canonical);
     }
-    let tableScope = false;
+    let tableScope = false, printedPrograms = false;
     for (const { title, rows, table } of sections) {
       const seen = new Set();
       let start = false, end = false, rangeHeading = false;
       if (workbook && (table?.includes(workbookFormulaScope) || rows.some(row => row.includes(workbookFormulaScope)))) return { matches: false };
       if (table?.some(cell => lines(cell).some(line => [...line.matchAll(inline)].length))) return { matches: false };
-      for (const { label, value } of printedFields(rows, bare, inline, plainBasis, dateName, workbook)) {
+      const metadata = layout.summaryHeaders.size || layout.groupPrograms.size ? rows.map(row => {
+        if (censusRecords && layout.summaryHeaders.has(row)) return [];
+        const group = layout.groupPrograms.get(row);
+        return group && printedPrograms && (groupScope.has('all') || groupScope.has(group)) ? [] : row;
+      }) : rows;
+      for (const { label, value } of printedFields(metadata, bare, inline, plainBasis, dateName, workbook)) {
         if (workbook && value.includes(workbookFormulaValue)) return { matches: false };
         if (dateName.test(label)) {
           if (!value && isRange(label)) { rangeHeading = true; continue; }
@@ -299,6 +307,7 @@ export function inspectCatalogParameters(source, spec, v, { provider, programs, 
       if (table) {
         if (!tables && historyCsv) historyDates = headerMatches(rows.flat().join(' '), v);
         if (title) tableScope = verified;
+        if (title || seen.has('program')) printedPrograms = seen.has('program');
         uncoveredTable ||= !tableScope;
         tables++;
       } else metadataProof ||= verified;

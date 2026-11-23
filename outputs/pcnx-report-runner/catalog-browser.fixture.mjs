@@ -9,16 +9,18 @@ const spec=reportById('progress-note-status'),vo='https://lasapcnx.netsmartcloud
 export const filters={report:spec.id,start_date:'2026-10-01',end_date:'2026-10-02',programs:['ALL'],format:'csv'};
 export const csv='"Progress Note Status Report"\r\n"Patient ID","Patient Name","Date of Service","Status"\r\n"00123","Fictional Person","10/01/2026","Final"\r\n';
 const auth='<div>AVPM | DIVI | Fictional provider</div><button>Logout</button>';
-const home=auth+`<input aria-label="What can I help you find?" oninput="candidate.hidden=!['123','456'].includes(this.value);candidate.querySelector('td').textContent=this.value==='123'?'ALPHA EXAMPLE (000123)':'BETA EXAMPLE (000456)'"><table hidden id="candidate"><tr><td>ALPHA EXAMPLE (000123)</td></tr></table><div role="row"><button>Undock ${spec.form}</button><span onclick="window.form()">${spec.form}</span></div>`;
-export const form=auth+`<button onclick="window.home()">Discard</button><button id="nxSubmitButton_${spec.form_id}" onclick="window.run()">Process</button><button>Select Provider(s) Clear</button><div role="option" class="ui-state-highlight">${provider}</div><div role="option" class="ui-state-highlight">${programs[0]}</div><input aria-label="PATID [Leave Blank to Select All] search"><input aria-label="Start Date date"><input aria-label="End Date date"><button>Select Program(s) [Leave Blank to Select All] Clear</button><button>Select Program(s) [Leave Blank to Select All] All</button>`;
+const homeMarkup=report=>auth+`<input aria-label="What can I help you find?" oninput="candidate.hidden=!['123','456'].includes(this.value);candidate.querySelector('td').textContent=this.value==='123'?'ALPHA EXAMPLE (000123)':'BETA EXAMPLE (000456)'"><table hidden id="candidate"><tr><td>ALPHA EXAMPLE (000123)</td></tr></table><div role="row"><button>Undock ${report.form}</button><span onclick="window.form()">${report.form}</span></div>`;
+const formMarkup=report=>auth+`<button onclick="window.home()">Discard</button><button id="nxSubmitButton_${report.form_id}" onclick="window.run()">Process</button><button>${report.provider} Clear</button><div role="option" class="ui-state-highlight">${provider}</div>${report.program?`<div role="option" class="ui-state-highlight">${programs[0]}</div>`:''}<input aria-label="${report.patient}"><input aria-label="${report.start}"><input aria-label="${report.end}">${report.program?`<button>${report.program} Clear</button><button>${report.program} All</button>`:''}`;
+export const form=formMarkup(spec);
 export {auth};
-export const dialog=`<div role="alertdialog" aria-label="Form Return"><p>${spec.form} has completed. Do you wish to return to form?</p><button onclick="window.form()">Yes</button></div>`;
+const dialogMarkup=report=>`<div role="alertdialog" aria-label="Form Return"><p>${report.form} has completed. Do you wish to return to form?</p><button onclick="window.form()">Yes</button></div>`;
+export const dialog=dialogMarkup(spec);
 const controls='<button onclick="document.querySelector(\'#options\').hidden=false">Export</button><iframe id="report_iframe" src="/heading"></iframe><div id="options" hidden><select id="FormatOptions"><option>Separated Values (CSV)</option></select><input id="Delimiter"><input id="Separator"><label><input type="radio">Isolate Page/Report Sections</label><label><input type="radio">Isolate Group Sections</label><label><input type="checkbox">Preserve Date Formatting</label><label><input type="checkbox">Preserve Number Formatting</label><button onclick="location.href=\'/download\'">Ok</button></div>';
 
 export const catalogBrowser=()=>chromium.launch({channel:'chrome',headless:true,args:['--disable-background-networking','--disable-component-update',
   '--disable-sync','--no-pings','--disable-quic','--proxy-server=http://127.0.0.1:9','--host-resolver-rules=MAP * ~NOTFOUND']});
 
-export async function fixture(t,{homeDelay=0,parallel=false,holdControls,retainQuery=false,download=()=>csv,missingPopup=false,
+export async function fixture(t,{report=spec,homeDelay=0,parallel=false,holdControls,retainQuery=false,download=()=>csv,missingPopup=false,
  browser:provided,processMode='inline',attachment,heading=()=>'<p>Date Range: 10/01/2026 - 10/02/2026</p>',
  okAction="location.href='/download'",controlScript='',nativeSubmit=false}={}){
  const browser=provided??await catalogBrowser();
@@ -27,9 +29,10 @@ export async function fixture(t,{homeDelay=0,parallel=false,holdControls,retainQ
  t.after(async()=>{await (provided?ctx:browser).close();await rm(dir,{recursive:true,force:true});});
  const viewer=vo+'/AvatarNX-ReportViewer/View.aspx?synthetic';
  const button='document.querySelector("[id^=nxSubmitButton_]")';
- const markup=['inline','named','bound-blank','blank-inline','stale-blank-inline'].includes(processMode)?form:form.replace(' onclick="window.run()"','');
+ const baseForm=formMarkup(report), home=homeMarkup(report);
+ const markup=['inline','named','bound-blank','blank-inline','stale-blank-inline'].includes(processMode)?baseForm:baseForm.replace(' onclick="window.run()"','');
  const bind=processMode==='delegated'?`if(!window.bound){window.bound=true;document.addEventListener('click',e=>{if(e.target===${button})window.run();})}`:
-   markup===form?'':`${button}.addEventListener('click',window.run);`;
+   markup===baseForm?'':`${button}.addEventListener('click',window.run);`;
  const staleBlank=processMode.startsWith('stale-blank');
  const staleListener=processMode==='listener-old-microtask';
  const previous=staleListener?`let releaseOld;new Promise(resolve=>{releaseOld=resolve}).then(()=>window.open(${JSON.stringify(viewer.replace('synthetic','old'))}));`:
@@ -40,7 +43,7 @@ export async function fixture(t,{homeDelay=0,parallel=false,holdControls,retainQ
    `const popup=window.open('about:blank');setTimeout(()=>{popup.location.href=${JSON.stringify(viewer)};},80);`:processMode==='bound-blank'?
    `window.open('about:blank','pcnxReportViewer');window.open(${JSON.stringify(viewer)},'pcnxReportViewer');`:
    `window.open(${JSON.stringify(viewer)}${processMode==='named'?",'pcnxReportViewer'":''})`;
- const main=`<script>${previous}window.home=()=>{location.hash='/home';document.body.innerHTML=${JSON.stringify(home)}};window.form=()=>{location.hash='/form/report';document.body.innerHTML=${JSON.stringify(markup)};${bind}};window.run=()=>{document.body.innerHTML=${JSON.stringify(dialog)};${missingPopup?'':open}};onload=home;</script>`;
+ const main=`<script>${previous}window.home=()=>{location.hash='/home';document.body.innerHTML=${JSON.stringify(home)}};window.form=()=>{location.hash='/form/report';document.body.innerHTML=${JSON.stringify(markup)};${bind}};window.run=()=>{document.body.innerHTML=${JSON.stringify(dialogMarkup(report))};${missingPopup?'':open}};onload=home;</script>`;
  const options=(nativeSubmit?`<form id="aspnetForm" method="post" action="/download">
     <input type="hidden" name="__VIEWSTATE" value="fixture">${controls.replace(/<button onclick="location[^>]+>Ok/,'<button id="submit" type="submit">Ok').replace('<button onclick=', '<button type="button" onclick=')}</form>`:
     controls.replace("location.href='/download'",okAction))+controlScript;

@@ -42,7 +42,7 @@ try {
   }
   if (csv) {
     // Report capture, restart recovery and download use only this metadata.
-    const {rows,dataRows,sections,...summary} = csv;
+    const {rows,dataRows,sections,layout,...summary} = csv;
     result.csv = summary;
   }
   parentPort.postMessage({result,...(returnData ? {data} : {})},returnData ? [data.buffer] : []);

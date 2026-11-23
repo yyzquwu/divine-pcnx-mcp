@@ -57,6 +57,34 @@ export const catalogWorkbookIdentifiers = [...new Set(reports.flatMap(workbookId
 const knownIds = new Set(catalogWorkbookIdentifiers.map(norm));
 const emptyLine = /^(?:no data found|no records found)\b/i;
 const countyParameters = /^parameters?\s+selected(?:\s*:|\s*$)/i;
+const censusColumns = ['Patient ID', 'Program', 'Patient Status', 'Site Admission Date', 'Date of Discharge'];
+const censusKeys = censusColumns.map(norm);
+export const censusProgramLine = /^\s*program\s*:\s*([^\r\n]+?)\s*$/i;
+const summaryName = /^[^:\r\n]+$/;
+
+function censusSummaryHeader(names, next = []) {
+  const named = names.flatMap((name, index) => name ? [index] : []);
+  const [program, clients] = named;
+  return named.length === 2 && names[program] === 'program' && names[clients] === 'clients' &&
+    next.filter(cell => cell.trim()).length === 2 && summaryName.test(next[program]?.trim() ?? '') &&
+    /^\d+$/.test(next[clients]?.trim() ?? '');
+}
+
+// The active Census schema binds the group's label to the next record and a
+// continuation's Program cell to the immediately preceding record.
+function censusGroupProgram(rows, at, { width, id, program, status }, workbook) {
+  const row = rows[at];
+  const populated = row.flatMap((cell, index) => cell.trim() ? [index] : []);
+  if (populated.length !== 1) return;
+  const [atColumn] = populated, match = censusProgramLine.exec(row[atColumn]);
+  if (!match || /[\r\n]/.test(row[atColumn]) || /[:;,]/.test(match[1])) return;
+  const record = r => r && (workbook ? r.length <= width : r.length === width) &&
+    /^\d+$/.test(r[id]?.trim() ?? '') && r[program]?.trim() && r[status]?.trim();
+  const next = rows[at + 1], previous = rows[at - 1], label = norm(match[1]);
+  if (!record(next)) return;
+  if (atColumn === 0 && row.length < width && norm(next[program]) === label) return label;
+  if (atColumn === program && (workbook || row.length === width) && record(previous) && norm(previous[program]) === label) return label;
+}
 
 // Catalog metadata and detail tables share one row stream. A repeated heading
 // starts a new section and an uncaptioned repeated table must use the same columns.
@@ -64,8 +92,10 @@ export function scanCatalogSections(rows, spec, workbook = false) {
   const ownTitles = new Set(reportTitles(spec).map(titleKey));
   const ids = new Set((workbook ? workbookIds(spec) : catalogIdentifierLabels(spec)).map(norm));
   const recordId = catalogRecordIdentifier(spec);
-  const sections = [], details = [];
+  const sections = [], details = [], summaryHeaders = new Set(), groupPrograms = new Map();
+  const census = spec.id === 'census';
   let section = { title: false, rows: [] }, canonical, columns, order, id = -1, header = -1, sawTitle = false;
+  let censusTable, censusRecords = false;
   const finish = () => {
     if (section.rows.length || section.table) sections.push(section);
     section = { title: false, rows: [] };
@@ -80,16 +110,18 @@ export function scanCatalogSections(rows, spec, workbook = false) {
         if (row.length !== columns.length) throw new CsvSchemaError('A client record has an unexpected column count.');
         details.push(order ? order.map(index => row[index]) : row);
       }
+      if (censusTable && row[censusTable.program]?.trim() && row[censusTable.status]?.trim()) censusRecords = true;
       continue;
     }
+    const names = row.map(norm);
     const rowTitles = [row.join(' '), ...row.flatMap(cell => [cell, ...cell.split(/\r\n?|\n/)])]
       .map(titleKey).filter(name => ownTitles.has(name) || titles.has(name));
     if (rowTitles.some(name => !ownTitles.has(name))) throw new CatalogSectionMismatch('Wrong report in a catalog section.');
-    if (rowTitles.length) {
+    const printedOutput = census && /^report output\s*:?$/.test(names.find(Boolean) ?? '');
+    if (rowTitles.length && !printedOutput) {
       if (section.title || header >= 0) finish();
       section.title = sawTitle = true;
     }
-    const names = row.map(norm);
     const indices = names.flatMap((name, index) => ids.has(name) ? [index] : []);
     const hasHeader = indices.length && (names.filter(Boolean).length > 1 || !workbook) ||
       names.some(name => knownIds.has(name)) && names.filter(Boolean).length >= 3;
@@ -119,6 +151,8 @@ export function scanCatalogSections(rows, spec, workbook = false) {
       id = indices[0];
       if (header < 0) header = i;
       columns = names;
+      censusTable = census && censusKeys.every(name => names.includes(name)) ?
+        { width: names.length, id, program: names.indexOf('program'), status: names.indexOf('patient status') } : null;
       section.table = row;
       finish();
       continue;
@@ -129,15 +163,22 @@ export function scanCatalogSections(rows, spec, workbook = false) {
         /^(add|edit|delete|review)$/i.test(row[columns.indexOf('audit value')]?.trim() ?? '')) {
       throw new CsvSchemaError('Financial eligibility audit row has an invalid client identifier.');
     }
+    if (census && !section.title) {
+      if (censusSummaryHeader(names, rows[i + 1])) summaryHeaders.add(row);
+      if (censusTable) {
+        const program = censusGroupProgram(rows, i, censusTable, workbook);
+        if (program) groupPrograms.set(row, program);
+      }
+    }
     section.rows.push(row);
   }
   finish();
-  return { sections, details, header, sawTitle, canonical };
+  return { sections, details, header, sawTitle, canonical, layout: { summaryHeaders, groupPrograms, censusRecords } };
 }
 
 const importColumns = {
   ...requiredColumns,
-  census: ['Patient ID', 'Program', 'Patient Status', 'Site Admission Date', 'Date of Discharge'],
+  census: censusColumns,
   'authorization-status': ['Member ID', 'Program', 'Request Status', 'Begin Date', 'End Date']
 };
 export function assertCatalogCsv(csv, spec) {
@@ -154,9 +195,9 @@ export function inspectCsv(data, spec) {
   if (/<!doctype\s+html|<html\b|<body\b/i.test(text)) throw new Error('HTML is not a CSV report.');
   const rows = parseCsv(text, true);
   const charset = data[0] === 0xff && data[1] === 0xfe ? 'utf-16le' : 'utf-8';
-  const { sections, details: dataRows, header, sawTitle, canonical } = scanCatalogSections(rows, spec);
+  const { sections, details: dataRows, header, sawTitle, canonical, layout } = scanCatalogSections(rows, spec);
   if (!sawTitle && spec.id !== 'county-aid-code') throw new Error('Wrong report.');
-  if (spec.history) return { ...inspectHistory(rows, spec), sections, charset };
+  if (spec.history) return { ...inspectHistory(rows, spec), sections, charset, layout };
   const metadata = sections.flatMap(section => section.rows);
   const batchStatus = spec.status && metadata.flat().join(' ').match(/batch status(?:\s*:\s*|\s+)(open|closed|submitted)\b/i)?.[1].toLowerCase();
   const totals = spec.status ? metadata.filter(r => norm(r[0] || '') === 'totals:') : [];
@@ -170,7 +211,7 @@ export function inspectCsv(data, spec) {
   if (spec.id === 'financial-eligibility-change' && !empty && !['client','audit value','date of change','episode number','guarantor','guarantor plan','plan level start date','plan level end date','coverage effective date','coverage expiration date'].every(c => canonical.includes(c))) throw new Error('Financial eligibility audit columns missing.');
   if (spec.id === 'county-aid-code' && !empty && (!sections[0]?.rows.some(row => row.some(cell => countyParameters.test(cell.trim()))) ||
     !['patid-ep','eligibility period','271 posted date'].every(c => canonical.includes(c)) || !canonical.some(x => /^eligibil[i]?ty info$/.test(x)))) throw new Error('Eligibility report columns or parameter header missing.');
-  return { rows, sections, header, dataRows, empty: empty || dataRows.length === 0, empty_marker: zeroServices ? 'Services: 0' : emptyMarker ? 'No Data Found' : null, source_batch_status: batchStatus || null, records: dataRows.length, charset };
+  return { rows, sections, header, dataRows, empty: empty || dataRows.length === 0, empty_marker: zeroServices ? 'Services: 0' : emptyMarker ? 'No Data Found' : null, source_batch_status: batchStatus || null, records: dataRows.length, charset, layout };
 }
 export function dateScope(csv, field, filters) {
   if (csv.header < 0 || !field) return null;

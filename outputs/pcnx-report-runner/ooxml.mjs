@@ -534,7 +534,12 @@ function retainRow(row, rows, evidence) {
 }
 
 function sheetProof(part, refs, rows, evidence) {
-  let sheetData = 0, rowNumber = 0, nextContextRow = 0;
+  let sheetData = 0, rowNumber = 0, nextContextRow = 0, previousRow, lastRetained = 0;
+  const keep = (row, number) => {
+    if (evidence.neighbors && lastRetained && number > lastRetained + 1) rows.push([]);
+    lastRetained = number;
+    return retainRow(row, rows, evidence);
+  };
   return readPart(part, 'worksheet', sheetType, (e, attrs, parents) => {
     if (e.uri !== parents[0].uri) return;
     if (parents.length === 1 && e.name === 'sheetData') sheetData++;
@@ -554,9 +559,12 @@ function sheetProof(part, refs, rows, evidence) {
       e.end = () => {
         const row = e.row, context = nextContextRow === rowNumber;
         // An empty boundary keeps a later retained row from becoming an unrelated label's value.
-        if (nextContextRow && rowNumber > nextContextRow) rows.push([]);
+        if (!evidence.neighbors && nextContextRow && rowNumber > nextContextRow) rows.push([]);
+        if (row.neighbors && previousRow?.number === rowNumber - 1 && previousRow.number > lastRetained &&
+          keep(previousRow.row, previousRow.number) === false) return false;
         nextContextRow = row.continuation ? rowNumber + 1 : 0;
-        if (context || row.match && row.width) return retainRow(row, rows, evidence);
+        if (evidence.neighbors) previousRow = { row, number: rowNumber };
+        if (context || row.match && row.width) return keep(row, rowNumber);
       };
       return;
     }
@@ -599,10 +607,11 @@ function sheetProof(part, refs, rows, evidence) {
         }
         if (evidence && (!cell.formula || evidence.marker) && value !== '') {
           const r = row.row;
-          if (!cell.formula && evidence.marker && (!r.match || evidence.continuation && !r.continuation)) {
+          if (!cell.formula && evidence.marker && (!r.match || evidence.continuation && !r.continuation || evidence.neighbors && !r.neighbors)) {
             const flags = shared ? evidence.sharedFlags(value) : evidence.textFlags(value);
             r.match ||= !!flags;
             r.continuation ||= !!(flags & 2);
+            r.neighbors ||= !!(flags & 4);
           }
           if (cell.formula) r.chars += value.length;
           else if (!shared) {
@@ -663,8 +672,9 @@ function makeEvidence(collectRows) {
   const stateless = pattern => pattern && new RegExp(pattern.source, pattern.flags.replace(/[gy]/g, ''));
   const marker = stateless(collectRows instanceof RegExp ? collectRows : collectRows.marker);
   const continuation = stateless(collectRows.continuation);
-  const textFlags = value => continuation?.test(value) ? 3 : +marker.test(value);
-  return { marker, continuation, textFlags, needed: new Set(), strings: new Map(), calendarFormats: new Set(),
+  const neighbors = stateless(collectRows.neighbors);
+  const textFlags = value => neighbors?.test(value) ? 7 : continuation?.test(value) ? 3 : +marker.test(value);
+  return { marker, continuation, neighbors, textFlags, needed: new Set(), strings: new Map(), calendarFormats: new Set(),
     baseCalendarStyles: new Set(), calendarStyles: new Set(), cells: 0, chars: 0, sharedFlags: () => 0,
     addChars(n) { if ((this.chars += n) > MiB) throw new WorkbookLimit(); } };
 }
@@ -724,7 +734,7 @@ function packageProof(data, entries, collectRows) {
     if (!part) return false;
     if (evidence?.marker) {
       // Use a bounded bitset for marker kinds. Keep string text only for cells in retained rows.
-      const bits = evidence.continuation ? 2 : 1, perByte = 8 / bits, mask = (1 << bits) - 1;
+      const bits = evidence.neighbors ? 4 : evidence.continuation ? 2 : 1, perByte = 8 / bits, mask = (1 << bits) - 1;
       const markers = Buffer.alloc(Math.ceil(part.length / (5 * perByte)));
       evidence.sharedFlags = index => markers[Math.floor(index / perByte)] >> (index % perByte * bits) & mask;
       if (!sharedStringsProof(part, counts, () => true, (index, value) => {

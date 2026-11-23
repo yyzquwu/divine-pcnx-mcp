@@ -308,6 +308,48 @@ test('catalog scope checks vertical native dates and report titles and refuses f
   }
 });
 
+test('Census layout needs a bound table and physical neighbors before body labels can be treated as detail', async () => {
+  const filters = {report:'census',start_date:'2026-10-01',end_date:'2026-10-31',programs:['ALL']};
+  const provider = 'DIVINE HEALTHCARE SERVICES, INC.';
+  const metadata = [
+    ['Census Report'], ['Start Date:', '', '10/1/2026'], ['End Date:', '', '10/31/2026'],
+    ['Provider:', '', provider], ['Program(s):', '', 'All'], ['Report Output', 'Census Report'],
+    ['Report Criteria', 'All Active Clients During Selected Date Range']
+  ];
+  const columns = ['Patient ID','Program','Patient Status','Site Admission Date','Date of Discharge'];
+  const a = ['123','Synthetic Site A','Active','10/2/2026',''], b = ['456','Synthetic Site B','Active','10/3/2026',''];
+  const group = ['Program: Synthetic Site A'], continuation = ['',group[0],'','',''];
+  const summary = [['Program','Clients'], ['Synthetic Site A','1']];
+  const csv = rows => Buffer.from(rows.map(row => row?.map(value => `"${value}"`).join(',') ?? '').join('\r\n'));
+  const workbook = rows => {
+    const rowXml = rows.map((row, index) => {
+      const n = index + 1;
+      const cells = row?.map((value, col) => value &&
+        `<c r="${String.fromCharCode(65 + col)}${n}" t="inlineStr"><is><t>${value}</t></is></c>`).join('');
+      return cells ? `<row r="${n}">${cells}</row>` : '';
+    }).join('');
+    return zipWorkbook({ ...workbookParts,
+      [sheetPath]: workbookParts[sheetPath].replace(/<sheetData>.*<\/sheetData>/s, `<sheetData>${rowXml}</sheetData>`) });
+  };
+  for (const [format, encode] of [['csv',csv],['xlsx',workbook]]) {
+    const verify = rows => inspectCatalogResult(encode(rows),{...filters,format},undefined,{
+      programs:['Synthetic Site A','Synthetic Site B'],scopeRequired:true
+    });
+    const positive = await verify([...metadata,columns,group,a,continuation,b,...summary]);
+    assert.equal(positive.scopeVerified,true,format);
+    if (positive.csv) assert.equal(positive.csv.records,2);
+    for (const rows of [
+      [...metadata,columns,group,undefined,a,b],
+      [...metadata,columns,a,undefined,continuation,b],
+      [...metadata,columns,a,b,group],
+      [...metadata,columns,['Program(s): Synthetic Site A'],a,b],
+      [...metadata,columns,['Program: Fictional Other Site'],[a[0],'Fictional Other Site',...a.slice(2)],b],
+      [...metadata,columns,a,b,summary[0],['Synthetic Site A','unverified']],
+      [...metadata,columns,a,b,...summary,['Provider: Fictional Other Provider']]
+    ]) await assert.rejects(verify(rows),{code:'REPORT_MISMATCH'},format);
+  }
+});
+
 test('catalog requires a readable workbook linked to a declared, well-formed worksheet', async t => {
   const dir = await mkdtemp(path.join(tmpdir(), 'catalog-xlsx-'));
   t.after(() => rm(dir, { recursive: true, force: true }));

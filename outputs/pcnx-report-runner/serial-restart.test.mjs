@@ -1,3 +1,4 @@
+import './test-routing-exemption.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { link, mkdtemp, mkdir, readFile, rm, stat, truncate, writeFile } from 'node:fs/promises';
@@ -10,6 +11,9 @@ import { createServer } from './server.mjs';
 import { origin, provider, ReportError, Runner, HOME_BLOCKERS } from './report.mjs';
 import { originalViewerPages, watchReportViewer } from './report-viewer-proof.mjs';
 import { Store } from './store.mjs';
+import { Queue } from './queue.mjs';
+import { reportById } from './catalog.mjs';
+import { catalogBrowser, fixture as browserFixture } from './catalog-browser.fixture.mjs';
 import { maxWorkbookBytes } from './ooxml.mjs';
 import { admitValidation, maxCsvBytes } from './catalog-validation.mjs';
 import { brokenStylesParts, catalogFormulaWorkbook, emptyFillParts, missingCellStyleParts, misspelledFillAttributeParts, referencedStyleParts, sheetPath, solidFillParts, workbookParts, zipWorkbook } from './workbook-fixture.mjs';
@@ -733,6 +737,94 @@ test('linked styles are checked during recovery and before serving legacy catalo
     assert.equal(unavailable.status,503);
     assert.equal(unavailable.headers.get('content-disposition'),null);
     assert.equal((await unavailable.json()).code,'WORKBOOK_VALIDATION_UNAVAILABLE');
+    await app.close();
+  }
+});
+
+test('County and Aid Code captures the packaged From header and verifies each saved read', {timeout:240000}, async t=>{
+  const f=await fixture(t), browser=await catalogBrowser(), spec=reportById('county-aid-code');
+  t.after(()=>browser.close());
+  const filters={report:spec.id,start_date:'2026-01-01',end_date:'2026-07-31',programs:['ALL'],format:'csv'};
+  const header=`Parameters Selected: PATID: N/A, Provider: ${provider}, From: 1/1/2026 to 7/31/2026`;
+  const source=`"${header}"\r\n"Patid-Ep","271 Posted Date","Eligibility Period","Eligibilty Info"\r\n`+
+    '"00123-1","1/2/2026","01/01/2026 - 01/31/2026","Active Coverage"\r\n'+
+    '"00123-2","1/3/2026","01/01/2026 - 01/31/2026","Active Coverage"\r\n'+
+    '"00456-1","1/4/2026","01/01/2026 - 01/31/2026","Inactive"\r\n';
+  const cases=[
+    ['matching output',source,null],
+    ['different provider',source.replace(provider,'Fictional Other Provider'),'REPORT_MISMATCH'],
+    ['previous-year From interval',source.replace('From: 1/1/2026 to 7/31/2026','From: 1/1/2025 to 7/31/2025'),'REPORT_MISMATCH'],
+    ['additional From interval',source.replace(header,header+' and 1/1/2025 to 7/31/2025'),'REPORT_MISMATCH'],
+    ['changed eligibility columns',source.replace('Eligibility Period','Unknown Period'),'INVALID_DOWNLOAD']
+  ];
+  let captured, interrupted;
+  for(const [name,body,code] of cases)await t.test(name,async t=>{
+    // The viewer is correct in every case. The attachment has to prove its own metadata and schema.
+    const {r}=await browserFixture(t,{report:spec,browser,heading:()=>`<p>${header}</p>`,download:()=>body});
+    const store=code?new Store(':memory:'):f.open();
+    t.after(()=>store.close());
+    if(!code)r.dir=f.dir;
+    const queue=new Queue(store,r,r.dir), original=r.run.bind(r);
+    r.run=(filters,id,...args)=>{
+      if(!code)interrupted=structuredClone(store.job(id));
+      return original(filters,id,...args);
+    };
+    const saved=await queue.wait(queue.submit(filters).id,{timeoutMs:30000});
+    assert.equal(saved.state,code?'failed':'complete',JSON.stringify(saved.report_failure));
+    if(code){
+      assert.equal(saved.code,code);
+      assert.equal(saved.report_failure.primary_stage,'validate_report');
+      assert.equal(store.batch(saved.id),null);
+      assert.deepEqual(store.db.prepare('SELECT count(*) n FROM archive_outbox').get().n,0);
+      return;
+    }
+    captured=saved;
+    assert.equal(saved.result.records,3);
+    assert.equal(store.batch(saved.id).unique_clients,2);
+    assert.deepEqual(store.query(spec.id,{patid:'00123'}).rows.map(row=>row['Patid-Ep']),['00123-1','00123-2']);
+    assert.equal(await readFile(fileFor(f,saved),'utf8'),body);
+  });
+  assert.ok(captured && interrupted);
+  assert.equal(JSON.parse(await readFile(fileFor(f,captured)+'.json','utf8')).catalog_capture.id,captured.id);
+  const rejected=[];
+  const seed=f.open();
+  try {
+    for(const [label,body,code] of cases.slice(1)){
+      const legacy=job(randomUUID(),filters), pending=job(randomUUID(),filters), data=Buffer.from(body);
+      await writeFile(fileFor(f,legacy),data);
+      seed.save({...legacy,state:'complete',result:{name:path.basename(fileFor(f,legacy)),bytes:data.length,format:'csv'},finished_at:at()});
+      await publish(f,pending,data,{records:3});
+      seed.save(pending);
+      rejected.push({label,legacy,pending,data,code});
+    }
+  } finally { seed.close(); }
+  for(const phase of ['complete','interrupted','restarted']){
+    if(phase==='interrupted'){
+      const reset=f.open();
+      try {
+        for(const sql of ['DELETE FROM rows WHERE batch=?','DELETE FROM archive_outbox WHERE snapshot_id=?','DELETE FROM batches WHERE id=?'])
+          reset.db.prepare(sql).run(captured.id);
+        reset.save(interrupted);
+      } finally { reset.close(); }
+    }
+    const fake=syntheticRunner(),{app}=await f.launch(fake.runner);
+    const get=id=>fetch(`${app.base}/api/jobs/${id}/download`,{headers:{'X-PCNX-Token':app.token}});
+    const response=await get(captured.id);
+    assert.equal(app.store.job(captured.id).state,'complete',phase);
+    assert.equal(response.status,200,phase);
+    assert.equal(await response.text(),source);
+    assert.deepEqual(app.store.query(spec.id,{patid:'00123'}).rows.map(row=>row['Patid-Ep']),['00123-1','00123-2']);
+    assert.equal(app.store.db.prepare('SELECT count(*) n FROM archive_outbox').get().n,1);
+    for(const {label,legacy,pending,data,code} of rejected){
+      const refusal=await get(legacy.id);
+      assert.equal(refusal.status,502,label);
+      assert.equal(refusal.headers.get('Content-Disposition'),null);
+      assert.equal((await refusal.json()).code,code,label);
+      assert.equal(app.store.job(pending.id).code,code,label);
+      assert.equal(app.store.batch(pending.id),null);
+      assert.deepEqual(await readFile(fileFor(f,pending)),data);
+    }
+    assert.deepEqual(fake.state.runs,[]);
     await app.close();
   }
 });
