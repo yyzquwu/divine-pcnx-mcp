@@ -16,16 +16,18 @@ export const sameChartPatient=(a,b)=>validPatid(a?.patid)&&validPatid(b?.patid)&
 // The report catalog uses Client ID and Member ID for chart IDs, and PATID-EP
 // for a chart ID plus episode. Qualified insurance and contact fields have their own IDs.
 const patientIdLabel=String.raw`PATID(?:\s*-\s*EP)?|(?:PATIENT|CLIENT|MEMBER)\s+ID(?:\s+NUMBER)?|MRN(?:[ \t]+NO)?|MEDICAL\s+RECORD\s+NUMBER`;
+const printoutIdLabel=patientIdLabel+String.raw`|CHART(?=[ \t]*#)`;
 const patientNameLabel=String.raw`\b(?:(?:Patient|Client)\s+Name(?:\s*\(\s*(?:PATID|ID)\s*\)(?:\s*[:=])?|\s*[:=])|(?:Patient|Client)\s*[:=])`;
 const idSeparator=String.raw`(?:\s*#(?:\s*[:=])?|\s*[:=]|(?<=NO)\.[ \t]*(?=\d)|[ \t]+-[ \t]+(?=\d)|\s+(?=[([]?[^\S\r\n]*\d))`;
 const idToken=String.raw`\d+(?:\s*-\s*\d+)?`;
 const idValue=String.raw`(?:\(\s*(${idToken})\s*\)|\[\s*(${idToken})\s*\]|(${idToken}))(?![\p{L}\p{N}./-]|[^\S\r\n]*(?:[/,;|+-][^\S\r\n]*\d|\d{3}[- ]\d{4}\b))`;
 const idField=labels=>String.raw`\b(${labels})\b${idSeparator}\s*(?:${idValue})?`;
 const rawIdFields=new RegExp(idField(patientIdLabel),'giu');
+const printoutIdFields=new RegExp(idField(printoutIdLabel),'giu');
 const identityMarkers=new RegExp(String.raw`(?:[([][^\S\r\n]*)?${idField(patientIdLabel+'|ID')}|\([ \t]*(\d+)[ \t]*\)|\[[ \t]*(\d+)[ \t]*\]`,'giu');
-const startsWithPrintoutValue=new RegExp(String.raw`^\s*(?:${patientNameLabel}|${idField(patientIdLabel)}|(?:Parameters Selected|DOB|Date of Birth|Age|Phone|Telephone)\s*[:=]|(?:Date of Service|Service Date|DOS|Medication Review Date)\s*(?:[:=#]|\d))`,'iu');
+const startsWithPrintoutValue=new RegExp(String.raw`^\s*(?:${patientNameLabel}|${idField(printoutIdLabel)}|(?:Parameters Selected|DOB|Date of Birth|Age|Phone|Telephone)\s*[:=]|(?:Date of Service|Service Date(?:[ \t]*/[ \t]*Time)?|DOS|Medication Review Date)\s*(?:[:=#\p{Pd}−]|\d))`,'iu');
 const contactRole=String.raw`Guardian|Parent|Guarantor|Subscriber|Emergency[ \t]+Contact|Responsible[ \t]+Party`;
-const ancillaryRole=String.raw`(?:Insurance(?:[ \t]+(?:Plan|Company|Policy))?|Insurer|Payer|Payor|Policy(?:[ \t]+Holder)?|Coverage|${contactRole}|Provider|Program|Service|Episode|Encounter|Facility|Site|Document)`;
+const ancillaryRole=String.raw`(?:Insurance(?:[ \t]+(?:Plan|Company|Policy))?|Insurer|Medi-Cal|Payer|Payor|Policy(?:[ \t]+Holder)?|Coverage|${contactRole}|Provider|Program|Service|Episode|Encounter|Facility|Site|Document)`;
 const qualifierSeparator=String.raw`(?:[ \t]+|[ \t]*[:=]\s*)`;
 const qualifier=new RegExp(String.raw`\b${ancillaryRole}${qualifierSeparator}$`,'iu');
 const ancillaryId=String.raw`(?:\([^)\r\n]*\)|\[[^\]\r\n]*\]|[^\s,;|]+)`;
@@ -33,8 +35,8 @@ const contactTuple=String.raw`[\p{L}\p{M}.,'’-]+(?:[ \t]+[\p{L}\p{M}.,'’-]+)
 const ancillaryIdentity=new RegExp([
  String.raw`\b${ancillaryRole}${qualifierSeparator}(?:${patientNameLabel}|Name\s*[:=])\s*${contactTuple}`,
  String.raw`\b${ancillaryRole}${qualifierSeparator}(?:${patientIdLabel}|(?:Group[ \t]+)?ID|Number)${idSeparator}\s*${ancillaryId}`,
- String.raw`\b(?:Policy|Insurance|Payer|Payor|${contactRole})\s*#\s*[:=]?\s*${ancillaryId}`,
- String.raw`\b(?:${contactRole}|Policy Holder)\s*[:=]\s*${contactTuple}`
+ String.raw`\b(?:Policy|Insurance|Payer|Payor|Episode|${contactRole})\s*#\s*[:=]?\s*${ancillaryId}`,
+ String.raw`\b(?:${contactRole}|Policy Holder|Program(?: Completing Form)?)\s*[:=]\s*${contactTuple}`
 ].join('|'),'giu');
 const demographics=/(?:\b(?:Phone|Telephone)\s*[:=]?\s*)?\(\d{3}\)[ \t]*\d{3}[- ]\d{4}(?!\d)|\bAge\s*[:=]?\s*\(\d{1,3}\)|\(?\bAge\s*[:=]\s*\d{1,3}(?!\d)\)?|\(Age\s+\d{1,3}\)|\b(?:DOB|Date of Birth)\s*[:=]\s*\(?\d{1,2}\/\d{1,2}\/\d{4}\)?/giu;
 const withoutAncillary=text=>text.replace(ancillaryIdentity,' ').replace(demographics,' ');
@@ -51,7 +53,7 @@ const fields=(text,pattern,printed)=>[...text.matchAll(pattern)].filter(hit=>
  !qualifier.test(text.slice(Math.max(0,hit.index-120),hit.index))&&(!printed||printoutFieldAt(text,hit.index)));
 const rawNameFields=new RegExp(patientNameLabel,'giu');
 export const patientNameFields=(text,printed=false)=>fields(text,rawNameFields,printed);
-export const patientIdFields=(text,printed=false)=>fields(text,rawIdFields,printed);
+export const patientIdFields=(text,printed=false)=>fields(text,printed?printoutIdFields:rawIdFields,printed);
 function idFromHit([,label,round,square,plain,bareRound,bareSquare]){
  const id=round??square??plain??bareRound??bareSquare;
  return /EP$/i.test(label??'')?id?.match(/^(\d+)\s*-\s*\d+$/)?.[1]:id;
@@ -87,16 +89,28 @@ export function chartHeaderPatient(text){
 export function selectedChartPatient(text){
  return patientLabelIdentity(text);
 }
-function searchSourceMatches(text,expected){
- const subject=patientLabelIdentity(text);
- return !!subject&&canon(subject.patid)===canon(expected.patid)&&searchNameMatches(subject.name,expected.name);
+const searchCounts=/(?<=[)\]])\s+(?:Episode|Visits)[ \t]+\([ \t]*(?:0|[1-9]\d{0,4})[ \t]*\)/g;
+const searchAlias=new RegExp(String.raw`(?<=[)\]])\s+Alias[ \t]*:[ \t]*(${contactTuple})`,'giu');
+function searchSourceMatches(text,expected,searchName){
+ const matches=value=>{
+  const subject=patientLabelIdentity(value);
+  return !!subject&&canon(subject.patid)===canon(expected.patid)&&searchNameMatches(subject.name,expected.name);
+ };
+ const source=text.replace(searchCounts,' ').replace(searchAlias,(field,value)=>{
+  const alias=patientValueIdentity(value);
+  return alias&&canon(alias.patid)===canon(expected.patid)?' ':field;
+ });
+ // Legacy search evidence flattens cells. A leading row number or status
+ // can be removed only when the independently captured search name agrees.
+ return matches(source)||typeof searchName==='string'&&searchNameMatches(searchName,expected.name)&&
+  matches(source.replace(/^\s*(?:\d+|Active|Inactive)\s+/i,''));
 }
 export const savedChartIdentityMatches=(actual,expected)=>sameChartPatient(actual,expected)&&
  (actual.episode_scope===undefined||actual.episode_scope===expected.episode_scope)&&
  (actual.verified_in_chart_header===undefined||actual.verified_in_chart_header===true)&&
  (actual.source_patid===undefined||validPatid(actual.source_patid)&&canon(actual.source_patid)===canon(expected.patid))&&
  (actual.search_name===undefined||typeof actual.search_name==='string'&&searchNameMatches(actual.search_name,expected.name))&&
- (actual.source_text===undefined||searchSourceMatches(actual.source_text,expected))&&
+ (actual.source_text===undefined||typeof actual.source_text==='string'&&searchSourceMatches(actual.source_text,expected,actual.search_name))&&
  (actual.header===undefined||typeof actual.header==='string'&&sameChartPatient(chartHeaderPatient(actual.header),expected))&&
  (actual.selected_client===undefined||sameChartPatient(selectedChartPatient(actual.selected_client),expected))&&
  (actual.selected_client_verified===undefined||actual.selected_client_verified===true)&&
@@ -105,7 +119,7 @@ export const savedChartIdentityMatches=(actual,expected)=>sameChartPatient(actua
 export function chartIdentityMatches(header,hit,v){
  const patient=chartHeaderPatient(header);
  return sameChartPatient(patient,{patid:hit.patid,name:v.expected_name||hit.name})&&searchNameMatches(hit.name,patient.name)&&
-  (hit.source_text===undefined||searchSourceMatches(hit.source_text,patient));
+  (hit.source_text===undefined||typeof hit.source_text==='string'&&searchSourceMatches(hit.source_text,patient,hit.name));
 }
 export async function verifyChartContext(p,identity,{requiredSelection=false,episodeValue}={}){
  guard(p);

@@ -11,7 +11,7 @@ import {documentCoverage} from './document-coverage.mjs';
 import {resolveDocument} from './document-detail.mjs';
 import {printout,verifyPrintout} from './document-printout.mjs';
 import {readDocuments} from './document-store.mjs';
-import {resolvePatient,validateDocuments} from './documents.mjs';
+import {chartIdentityMatches,resolvePatient,savedChartIdentityMatches,validateDocuments} from './documents.mjs';
 import {origin,provider} from './report.mjs';
 import {viewerOrigin} from './report-viewer-proof.mjs';
 import {Store} from './store.mjs';
@@ -47,6 +47,13 @@ test('saved index records use one identity contract across index, detail, batch 
   d.snapshot_id=j.result.snapshot_id=j.id;d.attempt=j.result.attempt=jobAttempt(j);
  });
  for(const read of good.reads)await read();
+ const ancillary=await create((d,j)=>{
+  d.identity.search_name='EXAMPLE, ALPHA';
+  d.identity.source_text='Active '+patient+' Episode (2) Visits (12) Alias: EXAMPLE, AL (123) Guardian: EXAMPLE, BRAVO (999)';
+  d.candidates=[{patid:'123',name:d.identity.search_name,source_text:d.identity.source_text}];
+  j.result.candidates=structuredClone(d.candidates);
+ });
+ for(const read of ancillary.reads)await read();
  const numeric=await create((d,j)=>{j.filters=validateDocuments({action:'index',query:' 000123 ',expected_name:'Alpha Example'});});
  for(const read of numeric.reads)await read();
  assert.deepEqual(resolvePatient([identity],{query:' 000123 '}),identity);
@@ -69,6 +76,7 @@ test('saved index records use one identity contract across index, detail, batch 
   ['separate unlabelled identity in raw search result','IDENTITY_MISMATCH',d=>{d.identity.source_text='EXAMPLE, ALPHA (123) / EXAMPLE, BRAVO (999)';}],
   ['raw search result belongs to a different patient','IDENTITY_MISMATCH',d=>{d.identity.source_text='EXAMPLE, BRAVO (999)';}],
   ['same patient ID with another raw search name','IDENTITY_MISMATCH',d=>{d.identity.source_text='EXAMPLE, ALPHA (123) / EXAMPLE, BRAVO (123)';}],
+  ['row prefix and count cannot conceal a conflicting patient','IDENTITY_MISMATCH',d=>{d.identity.search_name='EXAMPLE, ALPHA';d.identity.source_text='Active '+patient+' Visits (12) EXAMPLE, BRAVO (999)';}],
   ['episode-field patient conflict in raw search result','IDENTITY_MISMATCH',d=>{d.identity.source_text='Client Name (PATID): EXAMPLE, ALPHA (123) PATID-EP: 999-123';}],
   ['explicit PATID in repeated selected search result','IDENTITY_MISMATCH',d=>{d.candidates=[{patid:'123',name:'EXAMPLE, ALPHA',source_text:'EXAMPLE, ALPHA (123) PATID=999'}];}],
   ['completion candidate has a separate MRN conflict','IDENTITY_MISMATCH',(d,j)=>{const c={patid:'123',name:'EXAMPLE, ALPHA',source_text:'EXAMPLE, ALPHA (123)'};d.candidates=[c];j.result.candidates=[{...c,source_text:c.source_text+' MRN=999'}];}],
@@ -126,6 +134,48 @@ const vendorConflicts=[
  'MRN - 456','MRN No. 456','Patient ID Number: 456','Client ID: 456','Member ID: 456','Client: EXAMPLE, BRAVO (456)',
  'Patient Name (ID): EXAMPLE, BRAVO (456)','PATID-EP: 456-123'
 ];
+test('search evidence distinguishes named ancillary cells from ambiguous numeric values',()=>{
+ const search_name='EXAMPLE, ALPHA';
+ const hit=source_text=>({patid:identity.patid,name:search_name,source_text});
+ const saved=(source_text,name=search_name)=>savedChartIdentityMatches({...identity,source_text,search_name:name},identity);
+ for(const source of [
+  patient+' Episode (2)',patient+' Visits (12)',patient+' Alias: EXAMPLE, AL (000123)',
+  '1 '+patient,'Active '+patient,patient+' Program: SYNTHETIC PROGRAM (7042)',
+  patient+' Guardian: EXAMPLE, PARENT (000777)'
+ ]){
+  assert.equal(chartIdentityMatches(patient,hit(source),v),true,source);
+  assert.equal(saved(source),true,source);
+ }
+ for(const source of [
+  patient+' (36)',patient+' SYNTHETIC PROGRAM (7042)',patient+' Alias: EXAMPLE, AL (000999)',
+  'Active '+patient+' Visits (12) EXAMPLE, BRAVO (000999)',patient+' Episode (2) MRN: 000999',
+  patient+' EXAMPLE, EPISODE (000999)',patient+' EXAMPLE, VISITS (000999)'
+ ]){
+  assert.equal(chartIdentityMatches(patient,hit(source),v),false,source);
+  assert.equal(saved(source),false,source);
+ }
+ assert.equal(savedChartIdentityMatches({...identity,source_text:'Active '+patient},identity),false);
+});
+test('native printout headings are checked in the leading area of each page',()=>{
+ const first=[v.form.toUpperCase(),params,'Provider: '+provider,'Patient Name (PATID): '+patient,'Date of Service: 07/08/2026'].join('\n');
+ const check=second=>verifyPrintout([{text:first},{text:second}],v,identity).identity_ok;
+ for(const text of [
+  '\r\n  ALPHA EXAMPLE ( 000123 )\r\nContinuation.',
+  'ALPHA\u00a0EXAMPLE (\u00a0000123\u00a0)\nContinuation.',
+  'Page 2 of 2\nEXAMPLE, ALPHA [00123]\nContinuation.',
+  'Continuation.\nBRAVO EXAMPLE (000999)\nThe clinician discussed that name in the note.',
+  'Client: reported feeling better.\nBRAVO EXAMPLE (000999)\nThe clinician discussed that name in the note.',
+  'Note: BRAVO EXAMPLE (000999)\nContinuation.'
+ ])assert.equal(check(text),true,text);
+ for(const text of [
+  'BRAVO EXAMPLE (000999)\nDate of Service: 07/09/2026',
+  'BRAVO\u00a0EXAMPLE (\u00a0000999\u00a0)',
+  'Page 2 / 2\nPROGRESS NOTE PRINTOUT - Continued\nEXAMPLE, BRAVO (000123)',
+  'ALPHA EXAMPLE (000123)\nProvider: '+provider+'\nBRAVO EXAMPLE [000999]',
+  'Chart #: 000999'
+ ])assert.equal(check(text),false,text);
+ assert.equal(check('Chart #: 000123\nContinuation.'),true);
+});
 test('catalogued patient fields distinguish chart IDs, episode suffixes and qualified IDs',()=>{
  const text=[v.form.toUpperCase(),params,'Provider: '+provider,'Patient Name (PATID): '+patient,'Date of Service: 07/08/2026','Note: Synthetic narrative.'].join('\n');
  const check=extra=>verifyPrintout([{text},{text:extra}],v,identity).identity_ok;
@@ -172,11 +222,35 @@ test('all clinical-date labels are validated independently across both printout 
  for(const [form,field] of [[v.form,'Date of Service'],['Patient Medications Printout','Medication Review Date']]){
   const prefix=[form.toUpperCase(),params,'Provider: '+provider,'Patient Name (PATID): '+patient,field+': 07/08/2026'].join('\n');
   const check=text=>verifyPrintout([{text:prefix+'\n'+text}],{...v,form},identity);
-  const good=check(field.toUpperCase().replace(' ','\n')+' =\n07/09/2026');
+  const good=check(field.toUpperCase().replace(' ','\n')+' =\n 07/09/2026    Provider: '+provider+'\nAnd the note continues.');
   assert.equal(good.identity_ok,true);assert.equal(good.dates_ok,true);
   assert.deepEqual(good.document_dates,['2026-07-08','2026-07-09']);
-  for(const value of ['07/10/2026','','07/09/2026x','07/09/2026 - 07/10/2026'])assert.equal(check(field.toUpperCase()+': '+value).dates_ok,false,value);
+  assert.equal(check(field+' - 07/09/2026').dates_ok,true);
+  assert.equal(check(field+' - 07/10/2026').dates_ok,false);
+  for(const value of [
+   '07/10/2026','','07/09/2026x','07/09/2026 - 07/10/2026','07/09/2026 – 07/10/2026',
+   '07/09/2026 through 07/10/2026','07/08/2026 through 07/09/2026','07/09/2026 through',
+   '07/09/2026\nthrough 07/10/2026','07/09/2026\nthrough\n07/10/2026','07/09/2026\n07/10/2026'
+  ])assert.equal(check(field.toUpperCase()+': '+value).dates_ok,false,value);
  }
+});
+
+test('corroborating printout fields preserve matching names, qualified identifiers and clock times',()=>{
+ const prefix=[v.form.toUpperCase(),params,'Provider: '+provider].join('\n')+'\n';
+ const date='Date of Service: 07/08/2026';
+ const check=(header,extra='')=>verifyPrintout([{text:prefix+[header,date,extra].join('\n')}],v,identity);
+ const complete='Patient Name (PATID): '+patient;
+ for(const value of ['Client: ALPHA EXAMPLE','Patient Name: EXAMPLE, ALPHA','Guardian: EXAMPLE, PARENT (000777)','Medi-Cal Member ID: 91234567A'])
+  assert.equal(check(complete,value).identity_ok,true,value);
+ for(const value of ['Client: BRAVO EXAMPLE','Patient Name: EXAMPLE, BRAVO','Client: Doing Well Today','Member ID: 91234567A','MRN: 000123-2','MRN: N/A'])
+  assert.equal(check(complete,value).identity_ok,false,value);
+ assert.equal(check('Patient Name: EXAMPLE, ALPHA').identity_ok,false);
+ assert.equal(check(complete+'    Program: Synthetic Program (4401)    Episode #: (2)').identity_ok,true);
+ for(const value of ['DOS 07/01/2026 was rescheduled per client request.','Date of Service: 07/08/2026 10:30 AM','Service Date/Time: 07/08/2026 10:00'])
+  assert.equal(check(complete,value).dates_ok,true,value);
+ for(const value of ['DOS: 07/01/2026 was rescheduled per client request.','Service Date/Time: 07/10/2026 10:00','Date of Service: 07/08/2026 10:30 AM through 07/10/2026'])
+  assert.equal(check(complete,value).dates_ok,false,value);
+ assert.equal(check(complete,'Service Date/Time: 07/09/2026 MRN: 000999').identity_ok,false);
 });
 
 test('printout job only accepts matching form and PDF identity and dates',async t=>{
@@ -236,6 +310,11 @@ test('printout job only accepts matching form and PDF identity and dates',async 
     }
     for(const extra of ['Date of Service: 07/08/2026    Patient Name (PATID): EXAMPLE, BRAVO (123)','MRN=999','Patient Name (PATID):','DATE OF SERVICE: 07/10/2026','Service Date 07/10/2026',...vendorConflicts]){
      const changed=structuredClone(d);changed.pages[0].text+='\n'+extra;
+     await save(changed);await assert.rejects(readDocuments(store,dir,{snapshot_id:id}),{code:'DOCUMENT_IDENTITY_REVIEW'});
+    }
+    for(const text of ['BRAVO EXAMPLE (000999)\nDate of Service: 07/09/2026','Date of Service: 07/09/2026 through 07/10/2026']){
+     const changed=structuredClone(d);changed.pages.push({page:2,text});
+     changed.verification.document_dates=['2026-07-08','2026-07-09'];
      await save(changed);await assert.rejects(readDocuments(store,dir,{snapshot_id:id}),{code:'DOCUMENT_IDENTITY_REVIEW'});
     }
     await save(d);assert.equal((await readDocuments(store,dir,{snapshot_id:id})).rows.length,1);saved=d;original=pdf;
