@@ -31,9 +31,15 @@ test('offline rollback refuses an acquired-worker checkpoint before changing eit
  const seed=new Store(db);
  seed.save({id:'catalog',state:'running',attempts:1,filters:{report:'census',programs:['ALL']}});
  seed.beginWorkerHold('marker','catalog',new Date().toISOString());seed.close();
- const rollback=()=>ps(rollbackScript,['-To',path.basename(target),'-ReleasesRoot',releases,'-ClaudeConfigPath',cfg,'-CodexConfigPath',codex,'-WaitSeconds','15'],{PCNX_NODE:process.execPath});
+ const rollback=(...extra)=>ps(rollbackScript,['-To',path.basename(target),'-ReleasesRoot',releases,'-ClaudeConfigPath',cfg,'-CodexConfigPath',codex,'-WaitSeconds','15',...extra],{PCNX_NODE:process.execPath});
  await assert.rejects(rollback(),/worker review checkpoint is outstanding/i);
+ await assert.rejects(rollback('-StateDir',path.join(dir,'empty-destination')),/worker review checkpoint is outstanding/i);
  assert.deepEqual(await Promise.all([readFile(cfg,'utf8'),readFile(codex,'utf8')]),original);
+ const splitClaude=claudeJson(current,{state:path.join(dir,'other-source'),downloads});
+ await writeFile(cfg,splitClaude);
+ await assert.rejects(rollback('-StateDir',path.join(dir,'empty-destination')),/worker review checkpoint is outstanding/i);
+ assert.deepEqual(await Promise.all([readFile(cfg,'utf8'),readFile(codex,'utf8')]),[splitClaude,original[1]]);
+ await writeFile(cfg,original[0]);
  assert.equal(await exists(path.join(target,'outputs','pcnx-report-runner','synthetic-connection.json')),false);
  const settled=new Store(db);settled.settleWorkerHolds(settled.workerHolds(),{interrupt:true});settled.close();
  const result=await rollback();

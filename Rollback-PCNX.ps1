@@ -94,11 +94,14 @@ $plan = "Re-point Claude Code and Codex to $To ($($target.Version)); $stateNote;
 if (!$PSCmdlet.ShouldProcess($To, $plan)) { Write-Output "WhatIf: $plan"; return }
 if ($stateSwitch) { Write-Warning $stateNote }
 if ($downloadsSwitch) { Write-Warning $downloadsNote }
-if ($stateSwitch) { Assert-PCNXWorkerReviewClean $targetState }
+$sourceStates = @(@($loc.RegisteredStateDirs) + @($curState) | ForEach-Object { Get-PCNXCanonicalPath $_ } | Sort-Object -Unique)
+foreach ($state in (@($sourceStates) + @($targetState) | Sort-Object -Unique)) { Assert-PCNXWorkerReviewClean $state }
 
 # 1. Graceful handover first. A busy (409) or old service throws here, before any config is touched.
-$handover = Invoke-PCNXHandover -StateDir $curState -TargetVersion $target.Version -TargetApp $targetApp -SourceApp (Join-Path $currentRoot 'outputs\pcnx-report-runner') -WaitSeconds $WaitSeconds
-Write-Output "Service handover: $handover."
+foreach ($state in $sourceStates) {
+    $handover = Invoke-PCNXHandover -StateDir $state -TargetVersion $target.Version -TargetApp $targetApp -SourceApp (Join-Path $currentRoot 'outputs\pcnx-report-runner') -WaitSeconds $WaitSeconds
+    Write-Output "Service handover: $handover."
+}
 
 # 2. Re-point registrations that exist. Each write keeps a backup.
 if ($claude) {

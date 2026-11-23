@@ -1034,10 +1034,11 @@ function Get-PCNXCurrentLocations {
     param([string]$ClaudeConfigPath, [string]$CodexConfigPath, [switch]$IgnoreState, [switch]$IgnoreDownloads)
     $reg = Get-PCNXRegistrations -ClaudeConfigPath $ClaudeConfigPath -CodexConfigPath $CodexConfigPath
     $regs = @($reg.Claude, $reg.Codex) | Where-Object { $_ }
-    $result = [pscustomobject]@{ StateDir = $null; DownloadsDir = $null }
+    $result = [pscustomobject]@{ StateDir = $null; DownloadsDir = $null; RegisteredStateDirs = @() }
     if (!$regs) { return $result }
+    $states = @($regs | ForEach-Object { Get-PCNXRegisteredStateDir $_ })
+    $result.RegisteredStateDirs = @($states | ForEach-Object { Get-PCNXCanonicalPath $_ } | Sort-Object -Unique)
     if (!$IgnoreState) {
-        $states = @($regs | ForEach-Object { Get-PCNXRegisteredStateDir $_ })
         $canon = @($states | ForEach-Object { (Get-PCNXCanonicalPath $_).TrimEnd('\') })
         if (@($canon | Where-Object { $_ -ne $canon[0] }).Count) {
             throw "Claude Code and Codex point to different PCNX state folders: $($states[0]) and $($states[1]). Nothing was changed. Choose the folder to keep and re-run with -StateDir <folder>."
