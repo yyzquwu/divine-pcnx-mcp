@@ -174,8 +174,10 @@ export async function settleWorkerHold(queue,j,key,error){
     queue.store.save(j);
   };
   if(!capable||!policy.isolate_worker_holds)return global('isolation_disabled');
+  // A captured preview can lose its identity or binding even when the remaining chart looks harmless.
+  const documentCleanupNeedsReview=report==='patient-documents'&&['document','documents'].includes(j.filters.action)&&j.result?.review_required===true;
   // 3. The owner's allow-list: one attempt, never after an authentication failure or a failed close.
-  if(policy.auto_close_harmless_windows&&!auth&&typeof w.autoCloseHeld==='function'){
+  if(policy.auto_close_harmless_windows&&!auth&&!documentCleanupNeedsReview&&typeof w.autoCloseHeld==='function'){
     const r=await w.autoCloseHeld(key,{job:j,error});
     // Review fix 4: a close that failed or met a changed window is a failed worker close: today's global hold.
     if(['close_failed','changed'].includes(r.reason))return global('auto_close_'+r.reason);

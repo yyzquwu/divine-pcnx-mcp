@@ -28,6 +28,9 @@ const prompts={
   form:'<form><input aria-label="Pending synthetic field"></form>',
   namedForm:'<section role="form">Pending synthetic edits</section>',
   text:'<input value="Synthetic draft">',
+  emptyType:'<input type="" value="Synthetic draft">',
+  unknownType:'<input type="synthetic-type" value="Synthetic draft">',
+  dateInput:'<input type="date" value="2025-01-02">',
   textArea:'<textarea>Synthetic draft</textarea>',
   save:'<button>Save draft</button>',
   submit:'<button>Submit</button>',
@@ -40,11 +43,13 @@ async function fixture(t,{lost=false}={}){
   const dir=await mkdtemp(path.join(tmpdir(),'pcnx-home-proof-parity-')),browsers=[];
   let app;
   t.after(async()=>{
-    try{await app?.close({forceWorkerReview:true});}
-    finally{
-      if(app?.server.listening){app.server.closeAllConnections();app.server.close();}
-      await Promise.all(browsers.map(b=>b.close()));await rm(dir,{recursive:true,force:true});
-    }
+    // The test owns these browsers, including deliberately retained synthetic pages.
+    // Dispose them after the final assertion before closing the temporary service.
+    try{
+      for(const browser of browsers){for(const ctx of browser.contexts())await ctx.close();await browser.close();}
+      await app?.close({forceWorkerReview:true});
+      await rm(dir,{recursive:true,force:true,maxRetries:3,retryDelay:100});
+    }finally{if(app?.server.listening){app.server.closeAllConnections();app.server.close();}}
   });
   const launch=async()=>{
     const browser=await chromium.launch({channel:'chrome',headless:true,args:[

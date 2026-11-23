@@ -18,7 +18,7 @@ export const csvFor = job => '"Progress Note Status Report"\r\n"Patient ID","Pat
 
 function appPage({auth, home, form, dialog, viewerOrigin, marker: [markerKey, markerValue]}) {
   if (sessionStorage.getItem(markerKey) !== markerValue) return;
-  let tag;
+  let tag, search;
   const focus = () => ({focused: document.hasFocus(), visibility: document.visibilityState});
   const call = (route, params) => fetch('/_synthetic/' + route + '?' + new URLSearchParams({...params, ...focus()}));
   const mark = stage => {
@@ -29,8 +29,10 @@ function appPage({auth, home, form, dialog, viewerOrigin, marker: [markerKey, ma
     tag = null;
     location.hash = '/home';
     document.body.innerHTML = auth + home;
-    const search = document.querySelector('input'), hit = document.querySelector('tr');
-    search.addEventListener('input', async () => {
+    const mounted = document.querySelector('input'), hit = document.querySelector('tr');
+    if (search) mounted.replaceWith(search);
+    else search = mounted;
+    search.oninput = async () => {
       const query = search.value;
       hit.hidden = true;
       if (!/^91000[1-8]$/.test(query)) return;
@@ -42,7 +44,7 @@ function appPage({auth, home, form, dialog, viewerOrigin, marker: [markerKey, ma
       hit.firstChild.textContent = `${result.name} (${result.query})`;
       hit.hidden = false;
       mark('search-rendered');
-    });
+    };
   };
   window.form = () => {
     location.hash = '/form/report';

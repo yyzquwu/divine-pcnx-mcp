@@ -61,7 +61,7 @@ export async function opaqueShadowClear(page,{frameUrls,frameProbe,frameInputs}=
         frames.push(tree.frame);
         return !frameUrls||(!tree.childFrames||tree.childFrames.every(collect));
       }
-      if(!current()||!collect(frameTree)||frameUrls&&(frames.length!==frameUrls.length||frames.some((f,i)=>f.url!==frameUrls[i])))return false;
+      if(!current()||!collect(frameTree)||frameUrls&&(frames.length!==frameUrls.length||frames.some((f,i)=>f.url+(f.urlFragment??'')!==frameUrls[i])))return false;
       const scans=await Promise.all(frames.map(async(frame,i)=>{
         if(!frame.id||!frame.loaderId)return false;
         const {executionContextId}=await session.send('Page.createIsolatedWorld',{frameId:frame.id,worldName:'pcnx-opaque-shadow'});

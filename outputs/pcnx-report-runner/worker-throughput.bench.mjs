@@ -169,6 +169,12 @@ function isolatedChromium(fixture, origin, event, browsers) {
     event('browser-launch-start', {launch, requested: request, effective: actual});
     const browser = await chromium.launch(actual);
     browsers.add(browser);
+    const closeBrowser = browser.close.bind(browser);
+    browser.close = async (...args) => {
+      event('browser-close-start', {launch});
+      try { return await closeBrowser(...args); }
+      finally { event('browser-close-end', {launch}); }
+    };
     browser.on('disconnected', () => event('browser-disconnected', {launch}));
     const protocol = await browser.newBrowserCDPSession();
     let relevantFlags;
@@ -375,7 +381,7 @@ async function measure(ref, capacity, repetition) {
     for (const restore of restores) restore();
     const closeOwnedBrowsers = () => Promise.allSettled([...browsers].map(browser => browser.close()));
     if (app?.queue.busy) await closeOwnedBrowsers();
-    try { await app?.close(); } catch (error) {
+    try { event('service-close-start'); await app?.close(); event('service-close-end'); } catch (error) {
       event('service-close-error', {code: error.code ?? error.name});
       failure ??= {code: error.code ?? error.name, message: error.message};
       await closeOwnedBrowsers();

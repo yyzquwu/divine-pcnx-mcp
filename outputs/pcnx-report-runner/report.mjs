@@ -20,7 +20,7 @@ import {gatedBootstrap,routingAttempt,guardFor,isRefusal,noteRoutingFailure,rout
 import {readCatalogHeader,readControlDefaults,dateShapes} from './report-header.mjs'; // workstream J
 import {withTitleOverride} from './report-title-overrides.mjs'; // workstream J
 import {runStarted,viewerWaitState} from './report-viewer-wait.mjs'; // workstream J: blank-viewer diagnosis
-import {viewerUrl,watchReportViewer} from './report-viewer-proof.mjs';
+import {viewerUrl,wasReportViewer,watchReportViewer} from './report-viewer-proof.mjs';
 import {isBlankProgramRequest,BLANK_PROGRAMS,blankProgramSelection} from './program-scope.mjs';
 import {opaqueShadowClear} from './opaque-shadow.mjs';
 // 0.18.45: tags a main-window surface met before a job opened anything (hold-policy.mjs uses the same codes).
@@ -43,7 +43,8 @@ export const TASK_AUTH_INPUT_SELECTOR = visibleSelectors(HOME_BLOCKERS.auth);
 const HOME_FORM_SELECTOR = visibleSelectors(HOME_BLOCKERS.forms);
 const EMBEDDED_SELECTOR = visibleSelectors(HOME_BLOCKERS.embedded);
 const HOME_LOGIN_SELECTOR = visibleSelectors(HOME_BLOCKERS.login);
-const TEXT_FIELDS='input:not([type]),input[type="text"],input[type="search"],input[type="tel"],input[type="url"],input[type="number"]';
+const TEXT_FIELDS='input'+['hidden','button','submit','reset','image','checkbox','radio','color','range'].map(type=>`:not([type="${type}" i])`).join('');
+const reportSearches=new WeakMap();
 export async function homeSurfaceBlocked(page,{allowLogin=false,allowDialogs=false}={}){
   const controls=[HOME_FORM_SELECTOR,EMBEDDED_SELECTOR,visibleSelectors(HOME_BLOCKERS.editors),TASK_AUTH_INPUT_SELECTOR,...(allowDialogs?[]:[DIALOG_SELECTOR]),...(allowLogin?[]:[HOME_LOGIN_SELECTOR])];
   return await page.locator(controls.join(',')).count()>0
@@ -172,14 +173,32 @@ export async function findReport(r,p,spec,{timeout=8000}={}){
   const safe=async()=>r.page===p&&r.ctx===context&&!p.isClosed()&&p.url()===`${origin}/#/home`&&!await p.getByRole('button',{name:'Discard',exact:true}).isVisible()&&await p.locator('[id^="nxSubmitButton_"]:visible').count()===0&&await r.isAuthenticated(p);
   for(let attempt=0;attempt<2;attempt++){
     if(!await safe())fail('UNEXPECTED_OPEN_FORM','Report search requires authenticated Home. The current page was preserved.',409);
-    // A repeated query can leave PCNX's autocomplete closed; reset its value first.
-    await search.fill('');await search.fill(spec.form);
+    const input=await search.evaluateHandle(e=>e);
+    try{
+      if(!await homeDomVerified(p)||!await safe())fail('UNEXPECTED_OPEN_FORM','Report search requires clean Home. Existing fields were preserved.',409);
+      const prior=reportSearches.get(p);
+      if(!await input.evaluate((e,receipt)=>e.isConnected&&(e.value===''||receipt?.owns(e)),prior??null))
+        fail('UNEXPECTED_OPEN_FORM','The Home search field changed. Its text was preserved.',409);
+      // Re-open autocomplete only on the same field whose previous query the connector owns.
+      if(await input.inputValue())await input.fill('');
+      await input.fill(spec.form);
+      if(prior){await prior.evaluate(r=>r.dispose()).catch(()=>{});await prior.dispose().catch(()=>{});}
+      const receipt=await input.evaluateHandle((e,title)=>{
+        let active=true;
+        // A normal blur commits the query with a change event. A later input
+        // invalidates ownership even when someone retypes the same title.
+        const dispose=()=>{active=false;e.removeEventListener('input',dispose,true);};
+        e.addEventListener('input',dispose,true);
+        return {owns:node=>active&&node===e&&e.isConnected&&e.value===title,connected:()=>e.isConnected,dispose};
+      },spec.form);
+      reportSearches.set(p,receipt);
+    }finally{await input.dispose().catch(()=>{});}
     const row=p.getByRole('row').filter({has:p.getByRole('button',{name:`Undock ${spec.form}`,exact:true})});
     try{await row.getByText(spec.form,{exact:true}).click({timeout});return;}
     catch(e){
       if(e.name!=='TimeoutError'||attempt)throw e;
       if(await process.isVisible())return;
-      if(!await safe()||await search.inputValue()!==spec.form)fail('UNEXPECTED_OPEN_FORM','Report search changed before recovery. The current page was preserved.',409);
+      if(!await safe()||await search.inputValue()!==spec.form||!await homeDomVerified(p))fail('UNEXPECTED_OPEN_FORM','Report search changed before recovery. The current page was preserved.',409);
       await p.reload({waitUntil:'domcontentloaded'});
       // Propagation: the page was verified authenticated Home (safe()) just before this reload.
       const restored=await r.bootstrapTaskSession(p,()=>r.isAuthenticated(p),{propagate:true});
@@ -198,7 +217,12 @@ async function liveAuthenticated(page){
 // One renderer turn for the final route, authentication, blockers and optional attended mutation check.
 export async function homeDomVerified(page,mutationKey){
   if(!await opaqueShadowClear(page))return false;
-  const proof=await page.evaluate(({href,blockers,mutationKey,textFields})=>{
+  let search=reportSearches.get(page);
+  if(search&&!await search.evaluate(r=>r.connected()).catch(()=>false)){
+    if(reportSearches.get(page)===search)reportSearches.delete(page);
+    await search.evaluate(r=>r.dispose()).catch(()=>{});await search.dispose().catch(()=>{});search=null;
+  }
+  const proof=await page.evaluate(({href,blockers,mutationKey,textFields,search})=>{
     const visible=e=>{
       if(!e.isConnected)return false;
       const s=getComputedStyle(e);
@@ -224,12 +248,12 @@ export async function homeDomVerified(page,mutationKey){
     };
     const buttons=all('button,[role~="button"],summary,input[type="button"],input[type="submit"],input[type="reset"],input[type="image"]').filter(visible);
     const clear=!all(Object.values(blockers).join(',')).some(e=>e.matches('dialog[open]')||visible(e))
-      &&!all(textFields).some(e=>visible(e)&&!e.readOnly&&!e.disabled&&e.value.trim())
+      &&!all(textFields).some(e=>visible(e)&&!e.readOnly&&!e.disabled&&e.value.trim()&&!search?.owns(e))
       &&!buttons.some(e=>['Discard','Login with Enterprise Credentials'].includes(name(e))||/^(?:save|submit|sign|finali[sz]e)\b/i.test(name(e)));
     return {home:location.href===href,logout:buttons.some(e=>!hiddenFromRole(e)&&name(e)==='Logout'),
       divine:/AVPM\s*\|\s*DIVI\s*\|/.test(document.body?.innerText||''),
       clear:clear&&(!mutationKey||window[mutationKey]?.unchanged()===true)};
-  },{href:HOME_URL,blockers:HOME_BLOCKERS,mutationKey,textFields:TEXT_FIELDS});
+  },{href:HOME_URL,blockers:HOME_BLOCKERS,mutationKey,textFields:TEXT_FIELDS,search:search??null});
   return !!proof&&Object.keys(proof).length===4&&['home','logout','divine','clear'].every(k=>proof[k]===true);
 }
 async function homeProof(r,{timeoutMs=3000,allowedPages}={},auth){
@@ -317,7 +341,8 @@ export class Runner {
     if(!reuseOnly)await this.background();
     const p=this.page,context=this.ctx;
     if(!context||!await rd(this.isAuthenticated(p))){const held=await rd(this.modalError(p));if(held)throw held;fail('SIGN_IN_REQUIRED','PCNX sign-in is required before opening a report.',409);}
-    if(context.pages().some(page=>page!==p&&!page.isClosed()))throw Object.assign(new ReportError('WORKER_REVIEW_REQUIRED','An unexpected page is open in the report session. Review its original window.',409),{worker_review_required:true});
+    const originals=new Set(context.pages());
+    if([...originals].some(page=>page!==p&&!page.isClosed()&&(this.preserveTaskReview||wasReportViewer(page))))throw Object.assign(new ReportError('WORKER_REVIEW_REQUIRED','An unexpected page is open in the report session. Review its original window.',409),{worker_review_required:true});
     const home=async()=>p.url()===`${origin}/#/home`&&!await rd(p.getByRole('button',{name:'Discard',exact:true}).isVisible())&&await rd(p.locator('[id^="nxSubmitButton_"]:visible').count())===0;
     if(!await home())fail('UNEXPECTED_OPEN_FORM','Return the dedicated PCNX page to Home before exporting. The existing form was preserved.',409);
     const popups=new Set();let released=false,step='close_viewer';
@@ -327,7 +352,7 @@ export class Runner {
       if(released)return;released=true;
       try{
         if(preserveSurface)return;
-        if(context.pages().some(page=>page!==p&&!page.isClosed()))throw Object.assign(new ReportError('WORKER_REVIEW_REQUIRED','The report left an unexpected page. Review its original window.',409),{worker_review_required:true});
+        if(context.pages().some(page=>!originals.has(page)&&!page.isClosed()))throw Object.assign(new ReportError('WORKER_REVIEW_REQUIRED','The report left an unexpected page. Review its original window.',409),{worker_review_required:true});
         if(this.ctx!==context||this.page!==p||p.isClosed())fail('REPORT_CLEANUP_FAILED','The report session changed before it could return Home.',502);
         step='return_form';await returnReportPage(this,p,spec);
         if(!await this.isAuthenticated(p)){const held=await this.modalError(p);if(held)throw held;fail('SIGN_IN_REQUIRED','PCNX requires verification. The browser was kept open.',409);}

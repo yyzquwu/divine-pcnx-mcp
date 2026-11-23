@@ -22,14 +22,19 @@ const dialog=`<div role="alertdialog" aria-label="Form Return"><p>${spec.form} h
 const main=`<script>window.home=()=>{location.hash='/home';document.body.innerHTML=${JSON.stringify(home)}};window.form=()=>{location.hash='/form/report';document.body.innerHTML=${JSON.stringify(form)}};window.run=()=>{document.body.innerHTML=${JSON.stringify(dialog)};window.open('${vo}/AvatarNX-ReportViewer/View.aspx?synthetic')};onload=home;</script>`;
 const controls='<button onclick="document.querySelector(\'#options\').hidden=false">Export</button><iframe id="report_iframe" src="/heading"></iframe><div id="options" hidden><select id="FormatOptions"><option>Separated Values (CSV)</option></select><input id="Delimiter"><input id="Separator"><label><input type="radio">Isolate Page/Report Sections</label><label><input type="radio">Isolate Group Sections</label><label><input type="checkbox">Preserve Date Formatting</label><label><input type="checkbox">Preserve Number Formatting</label><button onclick="location.href=\'/download\'">Ok</button></div>';
 
-async function fixture(t,{homeDelay=0,parallel=false,holdControls}={}){
+async function fixture(t,{homeDelay=0,parallel=false,holdControls,retainQuery=false}={}){
  const browser=await chromium.launch({channel:'chrome',headless:true}),ctx=await browser.newContext({acceptDownloads:true});t.after(()=>browser.close());
  const routeHandler=async route=>{
   const u=new URL(route.request().url());
   if(u.pathname==='/controls')await holdControls?.();
   if(u.pathname==='/download')return route.fulfill({contentType:'text/csv',headers:{'Content-Disposition':'attachment; filename="synthetic.csv"'},body:csv});
   const app=homeDelay?main.replace('location.hash=\'/home\';document.body.innerHTML=',`location.hash='/home';document.body.innerHTML='<p>Loading</p>';setTimeout(()=>document.body.innerHTML=`).replace('};window.form=',`,${homeDelay})};window.form=`):main;
-  return route.fulfill({contentType:'text/html',body:u.origin===origin?app:u.pathname==='/controls'?controls:u.pathname==='/heading'?'<p>Date Range: 10/01/2026 - 10/02/2026</p>':'<iframe id="Viewer" src="/controls"></iframe>'});
+  const retained=retainQuery?`<script>
+    const drawHome=window.home,drawForm=window.form;let originalSearch;
+    window.form=()=>{originalSearch=document.querySelector('input[aria-label="What can I help you find?"]')||originalSearch;drawForm();};
+    window.home=()=>{drawHome();if(originalSearch)document.querySelector('input[aria-label="What can I help you find?"]').replaceWith(originalSearch);};
+  </script>`:'';
+  return route.fulfill({contentType:'text/html',body:u.origin===origin?app+retained:u.pathname==='/controls'?controls:u.pathname==='/heading'?'<p>Date Range: 10/01/2026 - 10/02/2026</p>':'<iframe id="Viewer" src="/controls"></iframe>'});
  };
  await ctx.route('**/*',routeHandler);
  if(parallel){const create=browser.newContext.bind(browser);browser.newContext=async options=>{const c=await create(options);await c.route('**/*',routeHandler);return c;};}
@@ -59,7 +64,7 @@ test('a live report export overlaps a patient read with independently verified s
 });
 test('four jobs run together: two verified CSV downloads and two independent patient reads',async t=>{
  let unblock,n=0;const gate=new Promise(r=>unblock=r);
- const f=await fixture(t,{parallel:true,holdControls:async()=>{n++;await gate;}}),store=new Store(':memory:'),workers=new BrowserWorkers(f.r),q=new Queue(store,f.r,f.r.dir,null,{workers});
+ const f=await fixture(t,{parallel:true,retainQuery:true,holdControls:async()=>{n++;await gate;}}),store=new Store(':memory:'),workers=new BrowserWorkers(f.r),q=new Queue(store,f.r,f.r.dir,null,{workers});
  t.after(async()=>{unblock();q.closing=true;try{await waitForFixture(()=>!q.busy,'queue did not drain');}finally{await workers.close();store.close();}});
  q.documents=(v,id,update,r)=>documents(r,v,id,f.r.dir,update,store);q.paused=true;
  const reports=[q.submit(filters),q.submit({...filters,programs:[programs[0]]})],reads=['123','456'].map(query=>q.submit(validateDocuments({action:'lookup',query})));
@@ -70,12 +75,13 @@ test('four jobs run together: two verified CSV downloads and two independent pat
 });
 
 test('two complete CSV exports reuse one signed-in page and finish at Home without login routing',async t=>{
- const f=await fixture(t),unrelated=await f.ctx.newPage();await unrelated.goto('https://unrelated.example/');
+ const f=await fixture(t,{retainQuery:true}),unrelated=await f.ctx.newPage();await unrelated.goto('https://unrelated.example/');
  for(let n=0;n<2;n++){
   const timing={},result=await f.r.run(filters,`synthetic-${n}`,(message,metrics)=>Object.assign(timing,metrics));assert.equal(result.records,1);assert.equal(result.cleanup_warning,undefined);
   assert.deepEqual(Object.keys(timing).sort(),['report_cleanup_ms','report_connect_ms','report_download_ms','report_export_options_ms','report_filters_ms','report_render_ms','report_validate_ms']);assert.ok(Object.values(timing).every(v=>Number.isSafeInteger(v)&&v>=0));
   assert.equal(await readFile(path.join(f.r.dir,result.name),'utf8'),csv);assert.equal(f.r.page,f.p);assert.equal(f.p.isClosed(),false);
-  assert.equal((await f.r.status()).session_surface.at_home,true);assert.equal((await f.r.status()).state,'ready');assert.deepEqual(f.ctx.pages(),[f.p,unrelated]);
+  assert.equal(await f.p.getByRole('textbox',{name:'What can I help you find?',exact:true}).inputValue(),spec.form);
+  assert.equal((await f.r.status()).session_surface.at_home,true);assert.equal((await f.r.status()).state,'ready');assert.equal(f.ctx.pages().length,2);assert.ok(f.ctx.pages().includes(f.p)&&f.ctx.pages().includes(unrelated));
  }
  assert.deepEqual(f.counts(),{saves:1,closes:0});assert.equal(f.r.authStats.session_unchanged,1);assert.equal(f.r.authStats.report_page_reused,2);assert.equal(f.r.authStats.report_home_returns,2);
  assert.equal(f.r.authStats.task_pages,0);assert.equal(f.r.authStats.credential_fallback,0);assert.equal(f.r.authStats.browser_launches,0);

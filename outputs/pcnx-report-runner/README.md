@@ -14,6 +14,8 @@ Document lookups verify the new task tab before writing the first search. On a c
 
 Clean Home also requires clear editable text fields. A document lookup may close its own Home tab with its original query still in the same input. A changed or replaced input requires review. The Chromium check for closed author shadow roots uses the worker’s existing private browser connection. A closed root, an unavailable check, or a document beyond the scan budget requires review.
 
+If Home retains the catalog report title, the original search field may still count as clean after the export. The connector checks the same field and title that it populated. Further typing or a replacement field invalidates that proof, including when the new text happens to match the title.
+
 An ordinary MCP Connect request runs in the background. Use the control page’s Connect button for attended review. The Windows Connect script explicitly requests an interactive sign-in. Running the connector in a separate Windows desktop session would require provisioning that session for its vault identity and giving the operator access to its original windows. The synthetic benchmark uses a headless browser override for timing and records the mode that the service requested.
 
 If a restart or manual window closure loses an original worker page before verified teardown, the queue pauses and the control page identifies the outstanding review. Use **Open PCNX for review**, inspect the affected work and return all surviving original pages and the dedicated session to clean authenticated Home before acknowledgment. A completed result remains available. A checkpoint on an uncertain active attempt prevents automatic replay of that attempt, including a catalog read.

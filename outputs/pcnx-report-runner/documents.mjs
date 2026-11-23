@@ -58,7 +58,13 @@ export async function documents(r,v,id,dir,update,store){
  if((await r.status()).state!=='ready')throw new ReportError('SIGN_IN_REQUIRED','Complete normal PCNX verification.',409);
  await r.guardReportForm();
  mark('preflight_ms','Preparing a dedicated PCNX page');
- const task=await r.acquireTaskPage(),p=task.page,ownedInputs=[];let identity=null,chartSummary=null,preserveSurface=false;
+ const anchor=r.page,task=await r.acquireTaskPage(),p=task.page,ownedInputs=[];
+ let identity=null,chartSummary=null,preserveSurface=false,completedCapture;
+ const workerPreview=r.preserveTaskReview?{ownedInputs,owns:()=>r.page===p&&r.ctx===p.context()&&!p.isClosed()&&!anchor.isClosed()&&r.ctx.pages().length===2&&r.ctx.pages().includes(anchor)}:null;
+ const cleanupReview=()=>{
+   preserveSurface=true;
+   Object.assign(completedCapture,{review_required:true,cleanup_warning:'The document results were saved. The worker page requires review before it can be closed.'});
+ };
  const review=()=>{
    preserveSurface=true;
    throw Object.assign(new ReportError('WORKER_REVIEW_REQUIRED','The original document page contains an unverified field and was preserved for review.',409),{worker_review_required:true});
@@ -112,9 +118,11 @@ export async function documents(r,v,id,dir,update,store){
     return await saveChartBundle(store,dir,id,identity,children);
    }
    if(v.action==='documents'){
-    const data=await (await import('./document-batch.mjs')).captureDocumentBatch(store,dir,id,p,identity,parent,update),file=path.join(dir,`${id}.json`),b=JSON.stringify(data,null,2);
+    const data=await (await import('./document-batch.mjs')).captureDocumentBatch(store,dir,id,p,identity,parent,update,undefined,workerPreview),file=path.join(dir,`${id}.json`),b=JSON.stringify(data,null,2);
     await mkdir(dir,{recursive:true});await writeFile(file,b,{flag:'wx'});
-    return {snapshot_id:id,action:'documents',identity,identity_verified:true,batch_status:data.batch_status,records:data.items.length,coverage:data.coverage,generated_at:data.generated_at,source_file:file,sha256:createHash('sha256').update(b).digest('hex')};
+    completedCapture={snapshot_id:id,action:'documents',identity,identity_verified:true,batch_status:data.batch_status,records:data.items.length,coverage:data.coverage,generated_at:data.generated_at,source_file:file,sha256:createHash('sha256').update(b).digest('hex')};
+    if(workerPreview&&data.stop_error?.phase==='cleanup')cleanupReview();
+    return completedCapture;
    }
    if(v.action==='loc'){
     update('Reading patient ASAM records in the requested episode scope');
@@ -125,8 +133,16 @@ export async function documents(r,v,id,dir,update,store){
    if(['profile','document'].includes(v.action)){
     update(v.action==='profile'?'Reading labeled patient information and all visible episodes':'Reading the selected chart document preview');
     const data={action:v.action,identity,identity_verified:true,...(v.action==='profile'?{profile:await (await import('./patient-profile.mjs')).captureProfile(p,identity)}:{document:await (await import('./document-detail.mjs')).captureDetail(p,identity,parent.entry,update,{image_dir:dir,image_id:id}),index_snapshot_id:v.index_snapshot_id,document_id:v.document_id,parent_sha256:parent.source.sha256}),generated_at:new Date().toISOString(),changed_clinical_records:false};
-    await mkdir(dir,{recursive:true});const file=path.join(dir,`${id}.json`),b=JSON.stringify(data,null,2);await writeFile(file,b);
-    return {snapshot_id:id,source_file:file,sha256:createHash('sha256').update(b).digest('hex'),action:v.action,identity,identity_verified:true,generated_at:data.generated_at,records:v.action==='profile'?data.profile.episodes.length:data.document.rendered_images?.length??data.document.lines.length,coverage:(data.profile||data.document).coverage};
+    await mkdir(dir,{recursive:true});const file=path.join(dir,`${id}.json`),b=JSON.stringify(data,null,2);await writeFile(file,b,workerPreview&&v.action==='document'?{flag:'wx'}:undefined);
+    const result={snapshot_id:id,source_file:file,sha256:createHash('sha256').update(b).digest('hex'),action:v.action,identity,identity_verified:true,generated_at:data.generated_at,records:v.action==='profile'?data.profile.episodes.length:data.document.rendered_images?.length??data.document.lines.length,coverage:(data.profile||data.document).coverage};
+    if(workerPreview&&v.action==='document'){
+     completedCapture=result;
+     try{
+      const {closeVerifiedPreview}=await import('./document-batch.mjs');
+      await closeVerifiedPreview(p,identity,parent.entry,data.document,workerPreview);
+     }catch{cleanupReview();}
+    }
+    return result;
    }
    if(v.action==='discover'&&v.patid&&!v.form){update('Reading patient-specific ASAM chart summary');chartSummary=await (await import('./chart-summary.mjs')).captureChartSummary(p,identity);}
    const index=v.action==='index'?await (await import('./document-index.mjs')).captureIndex(p,identity,id,update):{};
@@ -159,5 +175,9 @@ export async function documents(r,v,id,dir,update,store){
   // A detached/redirected owned page must not hide the operation's original error.
   try{guard(p);await mkdir(dir,{recursive:true});await writeFile(path.join(dir,`${id}.failure.json`),JSON.stringify({url:p.url(),controls:await p.locator('body').ariaSnapshot(),error:String(e.message),...(e.document_diagnostics?{document_diagnostics:e.document_diagnostics}:{}),generated_at:new Date().toISOString()},null,2));}catch{}
   throw e;
- }finally{try{await task.release({ownedSubmitId,ownedForm:v.form,ownedInputs,preserveSurface});}finally{r.busy=false;await Promise.all(ownedInputs.map(field=>field.element.dispose().catch(()=>{})));}}
+ }finally{
+  try{await task.release({ownedSubmitId,ownedForm:v.form,ownedInputs,preserveSurface});}
+  catch(e){if(!workerPreview||!completedCapture||!e?.worker_review_required)throw e;cleanupReview();}
+  finally{r.busy=false;await Promise.all(ownedInputs.map(field=>field.element.dispose().catch(()=>{})));}
+ }
 }

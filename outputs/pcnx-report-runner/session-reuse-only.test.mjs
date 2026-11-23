@@ -7,7 +7,7 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {Runner,origin} from './report.mjs';
 import {createServer} from './server.mjs';
-import {Vault} from './vault.mjs';
+import {Vault,closeVaultWorkers} from './vault.mjs';
 import {chromium} from 'playwright';
 
 function fixture({authenticated=true,dialog=false,closeFails=false}={}) {
@@ -87,10 +87,11 @@ test('cold Chrome restores an encrypted checkpoint and waits for Home to finish 
   const vault=new Vault(join(stateDir,'private'));
   const cookie={name:'fixture',value:'only-this-test',domain:new URL(origin).hostname,path:'/',expires:-1,httpOnly:true,secure:true,sameSite:'Lax'};
   const checkpoint={version:2,storage_state:{cookies:[cookie],origins:[]},session_storage:{[origin]:[['fixture','restored']]}};
-  let launches=0,requests=0,reads=0;
+  let launches=0,requests=0,reads=0;const browsers=[];
   const runner=new Runner(downloads,{chromium:{launch:async options=>{
     launches++;
     const browser=await chromium.launch({...options,args:['--disable-background-networking']});
+    browsers.push(browser);
     const newContext=browser.newContext.bind(browser);
     browser.newContext=async settings=>{
       const ctx=await newContext({...settings,serviceWorkers:'block'});
@@ -120,5 +121,11 @@ test('cold Chrome restores an encrypted checkpoint and waits for Home to finish 
     assert.equal(state.session_surface.at_home,true);
     assert.equal(state.hold,null);
     assert.deepEqual([launches,requests,reads,state.auth_session.credential_fallback],[1,1,1,0]);
-  } finally {await app.close();}
+  } finally {
+    try{await app.close();}
+    finally{
+      if(app.server.listening){app.server.closeAllConnections();app.server.close();}
+      await Promise.all(browsers.map(b=>b.close()));closeVaultWorkers();
+    }
+  }
 });
