@@ -196,6 +196,78 @@ test('browser: split header lines pass only when combined; .first()-only text wo
   const notes = reportById('progress-note-status'), nv = { ...dv, report: notes.id, start_date: '2026-10-01', end_date: '2026-10-02' };
   await doc.setContent('<div><span>Date Range: ' + us + '</span> <span>through 12/31/2026</span></div>' + body);
   assert.equal((await readCatalogHeader(doc, notes, nv, { timeout: 2000 })).ok, false);
+  const range = 'Report Date Range: ' + us;
+  const inspect = async (html, ok) => {
+    await doc.setContent(html);
+    assert.equal((await readCatalogHeader(doc, notes, nv, { timeout: 2000 })).ok, ok);
+  };
+  const furniture = '<p>123 Example Ave, Fictional City, CA 90220</p><p>Printed by SYNTHETIC USER on 11/23/26</p>';
+  await inspect('<table><tr><td>' + furniture + '<p>' + range + '</p>' + body + '</td></tr></table>', true);
+  await inspect('<table><tr><td>' + furniture + '<p>' + range + '</p><p>through 12/31/2026</p>' + body + '</td></tr></table>', false);
+  await inspect('<p>' + range + '</p><p>Printed by SYNTHETIC USER on 11/23/2026 on 12/31/2026</p>' + body, false);
+  await inspect('<p>' + range + '</p><p>Printed by SYNTHETIC USER on November 23, 2026</p>' + body, true);
+  await inspect('<header><p>Prior period:</p><p>01/01/2025 - 02/01/2025</p><p>' + range + '</p></header>' + body, false);
+  const lines = count => Array.from({ length: count }, (_, i) => '<p>Filter ' + i + ': All</p>').join('');
+  await inspect('<header><p>' + range + '</p>' + lines(26) + '</header>' + body, true);
+  await inspect('<header><p>' + range + '</p>' + lines(26) + '<p>Prior period: 11/01/2026 - 11/30/2026</p></header>' + body, false);
+  await inspect('<header><p>' + range + '</p>' + lines(100) + '<p>through 12/31/2026</p></header>' + body, false);
+  const flat = range + '\nPatient Name Date of Service Signed Date\nFictional, Person (000123) 10/01/2026 10/02/2026';
+  assert.equal(headerChecks(flat, nv, notes).ok, true);
+  assert.equal(headerChecks(flat + '\nPrior Period\t12/31/2026', nv, notes).ok, false);
+});
+
+test('browser: repeated page headings confirm the request only when every scope agrees', async t => {
+  const notes = reportById('progress-note-status'), census = reportById('census');
+  const nv = { ...dv, report: notes.id, start_date: '2026-10-01', end_date: '2026-10-02' };
+  const cv = { ...nv, report: census.id, end_date: '2026-10-31' };
+  const nHead = 'Date Range: 10/01/2026 - 10/02/2026';
+  const cHead = 'Provider Site Admission Dates: 10/01/2026 - 10/31/2026';
+  const page = await browserPage(t, '');
+  const copies = (count, html) => Array.from({ length: count }, (_, i) => html(i)).join('');
+  const read = async (html, spec = notes, v = nv) => {
+    await page.setContent(html);
+    return readCatalogHeader(page, spec, v, { timeout: 3000 });
+  };
+  for (const count of [9, 30]) {
+    assert.equal((await read(copies(count, () => '<section><div>' + nHead + '</div>' + body + '</section>'))).ok, true);
+    assert.equal((await read(copies(count, i => '<header>' + cHead + '<br>Page ' + (i + 1) + ' of ' + count + '</header>' + body), census, cv)).ok, true);
+  }
+
+  // A late scope shares the same apparent heading but has a contradictory
+  // adjacent date. Batching still evaluates the enclosing DOM.
+  const extra = copies(30, i => '<section><span>' + nHead + '</span>' +
+    (i === 29 ? ' <span>through 12/31/2026</span>' : '') + '</section>' + body);
+  const last = await read(extra);
+  assert.equal(last.ok, false);
+  const diagnostic = reportFailure({ header: last.diagnostic }).header;
+  assert.deepEqual([diagnostic.matches, diagnostic.examined, diagnostic.scan_limited], [30, 30, false]);
+  assert.equal(diagnostic.elements[0].own.template, 'Date Range: 99/99/9999 - 99/99/9999');
+  assert.doesNotMatch(JSON.stringify(diagnostic), /12\/31\/2026/);
+
+  const plans = copies(30, i => '<header><p>Report Type: ' + (i === 29 ? 'Update' : 'Review') +
+    '</p><p>Begin Date: 10/01/2026</p><p>End Date: 10/31/2026</p></header>' + body);
+  const wrongBasis = await read(plans, plan, pv);
+  assert.equal(wrongBasis.ok, false);
+  assert.equal(wrongBasis.diagnostic.examined, 90);
+  assert.equal(wrongBasis.diagnostic.checks.basis, false);
+
+  const tablePage = heading => '<tr><th colspan="2">Progress Note Status Report</th></tr><tr><td colspan="2">' + heading +
+    '</td></tr><tr><th>Patient ID</th><th>Last Name</th></tr><tr><td>0045127</td><td>Fictional</td></tr>';
+  const partitioned = changed => '<table>' + copies(30, i => '<tbody>' +
+    tablePage(changed && i === 29 ? nHead.replace('10/02/2026', '10/09/2026') : nHead) + '</tbody>') + '</table>';
+  assert.equal((await read(partitioned(false))).ok, true);
+  const lateTable = await read(partitioned(true));
+  assert.equal(lateTable.ok, false);
+  assert.deepEqual([lateTable.diagnostic.examined, lateTable.diagnostic.checks.end_date], [30, false]);
+  assert.equal((await read('<table><tbody>' + tablePage(nHead) +
+    '<tr><td>Date Range: 10/01/2026 - 10/09/2026</td></tr></tbody></table>')).ok, false);
+  const ambiguous = await read('<table><tbody>' + tablePage(nHead).repeat(9) + '</tbody></table>');
+  assert.equal(ambiguous.ok, false);
+  assert.equal(ambiguous.diagnostic.scan_ambiguous, true);
+
+  const capped = await read(copies(513, () => '<p>' + nHead + '</p>'));
+  assert.equal(capped.ok, false);
+  assert.deepEqual([capped.diagnostic.matches, capped.diagnostic.examined, capped.diagnostic.scan_limited], [513, 0, true]);
 });
 
 test('browser: Document Status left at its default is recorded as form vocabulary, or withheld / not found', async t => {
@@ -319,9 +391,10 @@ async function runFixture(t, heading, {popupUrl=`${vo}/AvatarNX-ReportViewer/Vie
 }
 const bodyRows = '<table><tr><td>Zyxwvut, Qorbal (0045127)</td><td>03/14/1961</td></tr></table>';
 test('run: Documents in Draft exports on the live form shape, records the Document Status default, and a header mismatch carries the masked diagnostic', async t => {
-  const r = await runFixture(t, '<table>' + draftTitleRow + draftProviderRow + draftDateRows +
+  const tablePage = '<table>' + draftTitleRow + draftProviderRow + draftDateRows +
     '<tr><td colspan="2">Print Date: 11/23/2026</td></tr><tr><th scope="col">Patient ID</th><th scope="col">Form</th></tr>' +
-    '<tr><th scope="row">0045127</th><td>End Date: 11/09/2026</td></tr></table>');
+    '<tr><th scope="row">0045127</th><td>End Date: 11/09/2026</td></tr></table>';
+  const r = await runFixture(t, tablePage.repeat(12));
   const result = await r.run(dv, 'j-ok', () => {});
   assert.equal(result.records, 1);
   assert.deepEqual(result.form_defaults, { document_status: { state: 'read', kind: 'dropdown', label: 'All' } });
@@ -337,8 +410,8 @@ test('run: Documents in Draft exports on the live form shape, records the Docume
   assert.ok(h.elements.some(e => e.parent?.lines.includes('Enter Start Date: 99/99/9999')), json);
   assert.ok(h.elements.some(e => e.parent?.lines.includes('AA of 99/99/9999')), json);
 
-  const malformed = await runFixture(t, '<div><div>Enter Start Date: 01/01/2026</div><div>Enter End Date: 11/10/2026</div>' +
-    '<div>Printed: and 01/01/2025 - 02/01/2025</div>' + bodyRows + '</div>',
+  const malformed = await runFixture(t, tablePage.repeat(11) +
+    tablePage.replace('Print Date: 11/23/2026', 'Printed: and 01/01/2025 - 02/01/2025'),
     { onDownload: () => assert.fail('a contradictory viewer heading reached download') });
   await assert.rejects(malformed.run(dv, 'j-extra-interval', () => {}), { code: 'REPORT_MISMATCH' });
   assert.deepEqual(await readdir(malformed.dir), []);
