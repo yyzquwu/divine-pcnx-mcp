@@ -99,3 +99,11 @@ test('bulk selectors and exact filters reject invalid/coerced/mixed/unbounded re
 test('bulk coverage preserves request order and remains read-only',async t=>{
  const f=await fixture();t.after(()=>f.store.close());const n=f.store.db.prepare('SELECT total_changes() n').get().n,q=await documentCoverage(f.store,f.dir,{indexes:[{index_snapshot_id:f.id,expected_patid:'123'},{index_snapshot_id:randomUUID(),expected_patid:'456'}]});assert.equal(q.results[0].expected_patid,'123');assert.equal(q.results[1].expected_patid,'456');assert.equal(f.store.db.prepare('SELECT total_changes() n').get().n,n);assert.equal(q.live_refresh_performed,false);
 });
+
+test('bulk continuation carries the page size, filters and chart ID into every later page',async t=>{
+ const f=await fixture();t.after(()=>f.store.close());const ref={index_snapshot_id:f.id,expected_patid:'123'},scope={categories:['Clinical Documentation']};
+ const first=await documentCoverage(f.store,f.dir,{indexes:[ref],rows_per_index:3,...scope}),r=first.results[0];
+ assert.equal(r.rows.length,3);assert.equal(r.next_offset,3);assert.deepEqual(r.next_query.arguments,{...ref,...scope,limit:3,offset:3});
+ const second=await documentCoverage(f.store,f.dir,r.next_query.arguments);assert.equal(second.limit,3);assert.equal(second.offset,3);assert.deepEqual(second.rows.map(x=>x.document_id),[f.id+':4',f.id+':5',f.id+':6']);
+ const third=await documentCoverage(f.store,f.dir,second.next_query.arguments);assert.deepEqual(third.rows.map(x=>x.document_id),[f.id+':7',f.id+':8']);assert.equal(third.next_query,undefined);
+});

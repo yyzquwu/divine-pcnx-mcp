@@ -4,9 +4,11 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { inspectCsv } from './csv.mjs';
 import { reportById } from './catalog.mjs';
+import { rowColumns, requiredColumns, endDateReports } from './catalog-plans-drafts.mjs';
 import { ReportError, provider, headerMatches } from './report.mjs';
 import { histId, histPid, entries, quality } from './history.mjs';
 import {chartRequestId} from './document-preflight.mjs';
+import {derivedValue, fallbackSql} from './derived-columns.mjs';
 
 export const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
 export const key = f => JSON.stringify(Object.fromEntries(Object.keys(f).sort().map(k=>[k,k==='programs'?[...f[k]].sort():f[k]])));
@@ -61,6 +63,9 @@ export class Store {
         mark.run('canonical-request-keys-v1',now());
       }
       if(!applied.get('initial-archive-outbox-v1')) {this.db.exec('INSERT OR IGNORE INTO archive_outbox(snapshot_id) SELECT id FROM batches');mark.run('initial-archive-outbox-v1',now());}
+      // Hold metadata column for databases created before durable hold details. Checked by schema rather than
+      // a store_migrations marker so existing migration bookkeeping is unchanged.
+      if(!this.db.prepare("SELECT 1 FROM pragma_table_info('queue_review_hold') WHERE name='d'").get())this.db.exec('ALTER TABLE queue_review_hold ADD COLUMN d TEXT');
       this.db.exec('COMMIT');
     } catch(e){this.db.exec('ROLLBACK');this.db.close();throw e;}
     }
@@ -97,7 +102,10 @@ export class Store {
     return this.stmts.get(sql);
   }
   job(id) { const r = this.stmt('SELECT d FROM jobs WHERE id=?').get(id); return r ? JSON.parse(r.d) : null; }
-  queueReview(value) { if(value===true){this.reviewHold=true;this.stmt('INSERT OR IGNORE INTO queue_review_hold VALUES (1)').run();}else if(value===false){this.stmt('DELETE FROM queue_review_hold WHERE id=1').run();this.reviewHold=false;}return this.reviewHold||!!this.stmt('SELECT 1 FROM queue_review_hold WHERE id=1').get(); }
+  // The first hold keeps its original metadata; repeated holds do not move hold_since or the triggering job.
+  queueReview(value,meta) { if(value===true){this.reviewHold=true;const {changes}=this.stmt('INSERT OR IGNORE INTO queue_review_hold (id) VALUES (1)').run();if(changes&&meta)this.stmt('UPDATE queue_review_hold SET d=? WHERE id=1').run(JSON.stringify(meta));}else if(value===false){this.stmt('DELETE FROM queue_review_hold WHERE id=1').run();this.reviewHold=false;}return this.reviewHold||!!this.stmt('SELECT 1 FROM queue_review_hold WHERE id=1').get(); }
+  // Metadata for an active report-date hold: { hold_since, code, job_id, report }. Null when no hold is recorded.
+  queueHold() { try{const r=this.stmt('SELECT d FROM queue_review_hold WHERE id=1').get();return r?JSON.parse(r.d??'{}'):null;}catch{return null;} }
   jobs(v) { const ss=v===undefined?[]:states(v); return this.stmt(`SELECT d FROM jobs${v===undefined?'':` WHERE state IN (${ss.map(()=>'?').join(',')})`} ORDER BY rowid`).all(...ss).map(r=>JSON.parse(r.d)); }
   first(v) { const ss=states(v),r=this.stmt(`SELECT d FROM jobs WHERE state IN (${ss.map(()=>'?').join(',')}) ORDER BY rowid LIMIT 1`).get(...ss); return r ? JSON.parse(r.d) : undefined; }
   count(v) { const ss=states(v); return this.stmt(`SELECT COUNT(*) n FROM jobs WHERE state IN (${ss.map(()=>'?').join(',')})`).get(...ss).n; }
@@ -137,13 +145,13 @@ export class Store {
     if (h.length !== new Set(h).size || h.some(x => !x)) err('IMPORT_INVALID', 'Duplicate or blank report columns.', 502);
     if (meta.report !== j.filters.report || meta.provider !== provider || meta.start_date !== j.filters.start_date || meta.end_date !== j.filters.end_date || meta.records !== csv.records || j.result.records !== csv.records || !Number.isFinite(Date.parse(meta.generated_at)) || Date.parse(meta.generated_at) > Date.now()+60000) err('IMPORT_INVALID', 'Export metadata does not match the downloaded report.', 502);
     const fe = j.filters.report === 'financial-eligibility-change';
-    const id = h.findIndex(x => spec.history ? x === histId(spec.id) : fe ? x === 'Client' : /^(patid|patient id|member id|client id|patid-ep)$/i.test(x));
+    const id = h.findIndex(x => spec.history ? x === histId(spec.id) : spec.id_column ? x.toLowerCase() === spec.id_column.toLowerCase() : fe ? x === 'Client' : /^(patid|patient id|member id|client id|patid-ep)$/i.test(x));
     if (spec.history && (!headerMatches(csv.rows.slice(0,csv.header).flat().join(' '),j.filters) || meta.date_basis !== (spec.date_bases?.[j.filters.date_basis]||spec.date_basis) || JSON.stringify(meta.programs?.slice().sort())!==JSON.stringify(j.filters.programs.slice().sort()))) err('IMPORT_INVALID','History source dates, basis or site scope changed.',502);
-    const required = j.filters.report === 'census' ? ['Patient ID','Program','Patient Status','Site Admission Date','Date of Discharge'] : j.filters.report === 'authorization-status' ? ['Member ID','Program','Request Status','Begin Date','End Date'] : [];
+    const required = j.filters.report === 'census' ? ['Patient ID','Program','Patient Status','Site Admission Date','Date of Discharge'] : j.filters.report === 'authorization-status' ? ['Member ID','Program','Request Status','Begin Date','End Date'] : requiredColumns[j.filters.report] ?? [];
     if (csv.records && required.some(x => !h.includes(x))) err('IMPORT_INVALID', 'Required report columns changed. Previous data retained.', 502);
     const eligible = j.filters.report === 'county-aid-code';
-    const idPattern = fe ? /\(\d+\)$/ : eligible ? /^\d+-\d+$/ : /^\d+$/;
-    const pid = r => spec.history ? histPid(spec.id,r[id]) : fe ? norm(r[id]).match(/\((\d+)\)$/)[1] : norm(r[id]).split('-')[0];
+    const idPattern = fe || spec.id_in_parens ? /\(\d+\)$/ : eligible ? /^\d+-\d+$/ : /^\d+$/;
+    const pid = r => spec.history ? histPid(spec.id,r[id]) : fe || spec.id_in_parens ? norm(r[id]).match(/\((\d+)\)$/)[1] : norm(r[id]).split('-')[0];
     // A numeric identifier on a malformed-width record must never disappear silently.
     if (!spec.history && csv.header >= 0 && csv.rows.slice(csv.header + 1).some(r => idPattern.test(norm(r[id])) && r.length !== h.length)) err('IMPORT_INVALID', 'A client record has an unexpected column count.', 502);
     if (csv.empty && csv.records) err('IMPORT_INVALID', 'Report has contradictory empty-result and client rows.', 502);
@@ -156,7 +164,10 @@ export class Store {
     try {
       this.db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)').run(j.id, b.report, key(j.filters), b.generated_at, JSON.stringify(b));
       const ins = this.db.prepare('INSERT INTO rows VALUES (?,?,?,?,?,?,?,?)');
-      data.forEach((r,i) => ins.run(j.id, i, pid(csv.dataRows[i]), norm(r.Program), norm(r['Patient Status'] ?? r['Request Status'] ?? r['Eligibilty Info'] ?? r['Eligibility Info'] ?? r['Audit Value']), norm(r['Level of Care Admitted'] ?? r['Authorization Level Of Care']), iso(r['End Date']), JSON.stringify(r)));
+      // 0.18.45: reports with rowColumns derive status/loc/end_date from the first populated listed column (catalog-plans-drafts.mjs).
+      const dc = rowColumns[j.filters.report], first = (r, names) => names.find(n => norm(r[n])) ?? null;
+      if (dc) data.forEach((r,i) => { const s = first(r, dc.status), l = first(r, dc.loc), e = first(r, dc.end_date(j.filters)); ins.run(j.id, i, pid(csv.dataRows[i]), norm(r.Program), s ? norm(r[s]) : '', l ? norm(r[l]) : '', e ? iso(r[e]) : null, JSON.stringify(r)); });
+      else data.forEach((r,i) => ins.run(j.id, i, pid(csv.dataRows[i]), derivedValue(j.filters.report, 'site', r, norm(r.Program)), derivedValue(j.filters.report, 'status', r, norm(r['Patient Status'] ?? r['Request Status'] ?? r['Eligibilty Info'] ?? r['Eligibility Info'] ?? r['Audit Value'])), norm(r['Level of Care Admitted'] ?? r['Authorization Level Of Care']), iso(r['End Date']), JSON.stringify(r)));
       if (spec.history) {
         const put=this.db.prepare('INSERT INTO history_entries VALUES (?,?,?,?,?,?,?)');
         data.forEach((r,i)=>entries(spec.id,r,i).forEach(e=>put.run(j.id,i,e.slot,e.patid,e.site,e.status,JSON.stringify(e))));
@@ -169,11 +180,58 @@ export class Store {
     try { this.onCapture?.(b.id); } catch { /* The committed outbox resumes after restart. */ }
     return b;
   }
+  // 0.18.0: one archive capture per verified billing file, committed with the completed job (the archive_capture trigger queues
+  // each row). Metadata only: no check text, rows or file content. Row id: the job id, or <job id>-c<ordinal> per Check/EFT file.
+  // 0.18.14: the batches row for one verified billing file. check_count is the number of checks the job listed (per-check files).
+  billingRow(j, dir, f, { checkCount = null, dateBasis = null, generatedAt = null, listEvidence = null, listCoverage = null } = {}) {
+    const per = f.check_ordinal != null, filters = { report: j.filters.report, start_date: j.filters.start_date, end_date: j.filters.end_date, programs: ['ALL'] };
+    if (path.basename(f.name) !== f.name || !['csv', 'xlsx'].includes(f.format) || !/^[a-f0-9]{64}$/.test(f.sha256) || f.title_verified !== true || f.date_range_verified !== true || per && !Number.isSafeInteger(f.check_ordinal)) err('IMPORT_INVALID', 'Billing file metadata is not archivable.', 502);
+    // 0.18.15: a per-check row says the list it came from was complete and by which evidence (an incomplete list never exports).
+    return { id: per ? `${j.id}-c${f.check_ordinal}` : j.id, report: filters.report, sha256: f.sha256, source_file: path.resolve(dir, f.name), format: f.format, filters, programs: ['ALL'], generated_at: f.generated_at ?? generatedAt, date_basis: dateBasis, records: null, columns: [], title_verified: true, date_range_verified: true, check_ordinal: per ? f.check_ordinal : null, check_count: per ? checkCount : null,
+      // 0.18.22: an export run with accept_unknown_coverage records list_coverage 'unknown' and no list evidence, never 'complete'.
+      ...(per ? { list_coverage: listCoverage === 'unknown' ? 'unknown' : listEvidence ? 'complete' : 'incomplete', list_evidence: listCoverage === 'unknown' ? null : listEvidence } : {}) };
+  }
+  // 0.18.15: an existing row is reused only when its columns and its whole serialized metadata equal the proposed capture.
+  billingRowMatches(j, b) {
+    const r = this.stmt('SELECT report,k,at,d FROM batches WHERE id=?').get(b.id);
+    return !r ? null : r.report === b.report && r.k === key(j.filters) && r.at === b.generated_at && r.d === JSON.stringify(b);
+  }
+  // Inserts the rows not yet archived; returns the ids, and wakes the bridge for new rows.
+  insertBillingRows(j, bs, after = () => {}) {
+    const fresh = [];
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const ins = this.db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)');
+      for (const b of bs) {
+        const same = this.billingRowMatches(j, b);
+        if (same === false) err('IMPORT_INVALID', 'A different capture is already archived under this capture id.', 409);
+        if (same === null) { ins.run(b.id, b.report, key(j.filters), b.generated_at, JSON.stringify(b)); fresh.push(b.id); }
+      }
+      after();
+      this.db.exec('COMMIT');
+    } catch (e) { this.db.exec('ROLLBACK'); throw e; }
+    for (const id of fresh) try { this.onCapture?.(id); } catch { /* The committed outbox resumes after restart. */ }
+    return { ids: bs.map(b => b.id), inserted: fresh };
+  }
+  // 0.18.14: one Check/EFT file is captured as soon as it verifies, so a later check's failure keeps it.
+  captureBillingFile(j, dir, f, opts) { return this.insertBillingRows(j, [this.billingRow(j, dir, f, opts)]).ids[0]; }
+  captureBilling(j, dir) {
+    const r = j.result, files = r.files, per = files.some(f => f.check_ordinal != null);
+    const bs = files.map(f => this.billingRow(j, dir, f, { checkCount: r.checks?.listed ?? files.length, dateBasis: r.date_basis, generatedAt: r.generated_at, listEvidence: r.checks?.list_evidence ?? null, listCoverage: r.checks?.list_coverage === 'unknown' ? 'unknown' : null }));
+    if (!per && bs.length !== 1) err('IMPORT_INVALID', 'A single-file billing report returned several files.', 502);
+    try {
+      return this.insertBillingRows(j, bs, () => {
+        bs.forEach((b, i) => { files[i].snapshot_id = b.id; });
+        if (per) r.snapshot_ids = bs.map(b => b.id); else r.snapshot_id = bs[0].id;
+        this.save(j);
+      }).ids;
+    } catch (e) { for (const f of files) delete f.snapshot_id; delete r.snapshot_id; delete r.snapshot_ids; throw e; }
+  }
   query(report, v = {}) {
     const allowed = ['snapshot_id','patid','site','status','level_of_care','end_from','end_to','limit','offset'];
     if (!v || typeof v !== 'object' || Array.isArray(v) || Object.keys(v).some(k => !allowed.includes(k))) err('INVALID_QUERY', 'Use the supported named query filters.');
     for (const k of ['snapshot_id','patid','site','status','level_of_care','end_from','end_to']) if (v[k] !== undefined && (typeof v[k] !== 'string' || !v[k].trim() || v[k].length > 250)) err('INVALID_QUERY', `Invalid ${k}.`);
-    if (report !== 'authorization-status' && (v.end_from || v.end_to)) err('INVALID_QUERY', 'End-date filtering is only for authorizations.');
+    if (report !== 'authorization-status' && !endDateReports.includes(report) && (v.end_from || v.end_to)) err('INVALID_QUERY', 'End-date filtering is only for authorizations, plan deadlines and draft document dates.');
     for (const k of ['end_from','end_to']) if (v[k] && (!/^\d{4}-\d{2}-\d{2}$/.test(v[k]) || !Number.isFinite(Date.parse(v[k])) || new Date(v[k]).toISOString().slice(0,10) !== v[k])) err('INVALID_QUERY', 'Use valid YYYY-MM-DD end dates.');
     if (v.end_from && v.end_to && v.end_from > v.end_to) err('INVALID_QUERY', 'End-date range is reversed.');
     const limit = v.limit ?? 100, offset = v.offset ?? 0;
@@ -182,13 +240,14 @@ export class Store {
     const revision=this.dataStamp(),b = v.snapshot_id ? this.batch(v.snapshot_id) : this.latest(report);
     if (!b || b.report !== report) err('NO_SNAPSHOT', 'No matching validated snapshot. Refresh ALL sites or specify a snapshot_id.', 404);
     const w = ['batch=?'], args = [b.id];
-    for (const [k,c] of [['patid','patid'],['site','site'],['status','status'],['level_of_care','loc']]) if (v[k]) { w.push(`${c}=? COLLATE NOCASE`); args.push(v[k].trim()); }
+    const siteSql = fallbackSql(report,'site'), statusSql = fallbackSql(report,'status'); // L: derived-columns.mjs read-time fallback for captures stored with an empty column
+    for (const [k,c] of [['patid','patid'],['site',siteSql],['status',statusSql],['level_of_care','loc']]) if (v[k]) { w.push(`${c}=? COLLATE NOCASE`); args.push(v[k].trim()); }
     if (v.end_from) { w.push('end_date>=?'); args.push(v.end_from); }
     if (v.end_to) { w.push('end_date<=?'); args.push(v.end_to); }
     const where = w.join(' AND ');
     const summary=this.calculation(JSON.stringify(['query-summary-v1',b.id,b.sha256,where,args]),()=>({
       totals:this.stmt(`SELECT COUNT(*) records,COUNT(DISTINCT patid) unique_clients FROM rows WHERE ${where}`).get(...args),
-      groups:this.stmt(`SELECT site,status,COUNT(*) records,COUNT(DISTINCT patid) unique_clients FROM rows WHERE ${where} GROUP BY site,status ORDER BY site,status`).all(...args)
+      groups:this.stmt(`SELECT ${siteSql} site,${statusSql} status,COUNT(*) records,COUNT(DISTINCT patid) unique_clients FROM rows WHERE ${where} GROUP BY 1,2 ORDER BY 1,2`).all(...args)
     })),{totals,groups}=summary;
     const rows = this.db.prepare(`SELECT d FROM rows WHERE ${where} ORDER BY seq LIMIT ? OFFSET ?`).all(...args,limit,offset).map(r => JSON.parse(r.d));
     const snapshot=this.fresh(b);this.sourceUnchanged(revision);

@@ -1,10 +1,21 @@
-param([string]$Repo, [string]$ConfigPath, [switch]$SkipDependencies)
+param([string]$Repo, [string]$ConfigPath, [string]$ClaudeConfigPath, [string]$StateDir, [string]$DownloadsDir, [switch]$SkipDependencies)
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'outputs\pcnx-report-runner\PCNX-Common.ps1')
 $cur = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'manifest.json') -Raw | ConvertFrom-Json
 if (!$Repo) { $Repo = $cur.repository }
 if ($Repo -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') { throw 'Provide the private repository as -Repo OWNER/REPO.' }
-$gh = Get-Command gh.exe -ErrorAction SilentlyContinue
-if (!$gh) { throw 'Install GitHub CLI from https://cli.github.com, then run gh auth login once.' }
+# Keep the data where the registrations already put it. Checked before any download: a conflict refuses with nothing changed.
+$claudeCfg = if ($ClaudeConfigPath) { $ClaudeConfigPath } else { Join-Path $env:USERPROFILE '.claude.json' }
+$codexCfg = if ($ConfigPath) { $ConfigPath } elseif ($env:CODEX_HOME) { Join-Path $env:CODEX_HOME 'config.toml' } else { Join-Path $env:USERPROFILE '.codex\config.toml' }
+# Preflight before the download, the file copies and the Install call: an unsupported registration stops the update here.
+Assert-PCNXRegistrationsSupported -ClaudeConfigPath $claudeCfg -CodexConfigPath $codexCfg
+$loc = Get-PCNXCurrentLocations -ClaudeConfigPath $claudeCfg -CodexConfigPath $codexCfg -IgnoreState:([bool]$StateDir) -IgnoreDownloads:([bool]$DownloadsDir)
+if (!$StateDir) { $StateDir = $loc.StateDir }
+if (!$DownloadsDir) { $DownloadsDir = $loc.DownloadsDir }
+Write-Output "Data folders for the update: state $(if ($StateDir) { $StateDir } else { '(new default)' })$(if ($DownloadsDir) { ", downloads $DownloadsDir" })"
+# PCNX_GH names a GitHub CLI other than gh.exe on PATH (same override style as PCNX_NODE and PCNX_PYTHON).
+$ghSource = if ($env:PCNX_GH) { $env:PCNX_GH } else { (Get-Command gh.exe -ErrorAction SilentlyContinue).Source }
+if (!$ghSource) { throw 'Install GitHub CLI from https://cli.github.com, then run gh auth login once.' }
 $app = Join-Path $PSScriptRoot 'outputs\pcnx-report-runner'
 $busy = Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'node.exe' -and $_.CommandLine -and $_.CommandLine.Contains($app) -and $_.CommandLine -match '(mcp|server)\.mjs' }
 if ($busy) { throw 'Close Codex and stop this PCNX service while idle before updating.' }
@@ -19,7 +30,7 @@ if (Test-Path -LiteralPath $conn) {
 }
 $tmp = Join-Path $PSScriptRoot ('work\update-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
-& $gh.Source release download --repo $Repo --pattern 'pcnx-mcp-windows.zip' --pattern 'SHA256SUMS.txt' --dir $tmp
+& $ghSource release download --repo $Repo --pattern 'pcnx-mcp-windows.zip' --pattern 'SHA256SUMS.txt' --dir $tmp
 if ($LASTEXITCODE) { throw 'Release download failed. Verify gh auth status and private repository access.' }
 $zip = Join-Path $tmp 'pcnx-mcp-windows.zip'
 $expected = ((Get-Content -LiteralPath (Join-Path $tmp 'SHA256SUMS.txt')) | Where-Object { $_ -match '  pcnx-mcp-windows\.zip$' }) -replace '  .*$', ''
@@ -48,5 +59,5 @@ foreach ($rel in $paths) {
     New-Item -ItemType Directory -Force -Path (Split-Path $dst) | Out-Null
     Copy-Item -LiteralPath (Join-Path $pkg $rel) -Destination $dst -Force
 }
-& (Join-Path $PSScriptRoot 'Install-PCNX.ps1') -ConfigPath $ConfigPath -SkipDependencies:$SkipDependencies
+& (Join-Path $PSScriptRoot 'Install-PCNX.ps1') -ConfigPath $ConfigPath -ClaudeConfigPath $ClaudeConfigPath -StateDir $StateDir -DownloadsDir $DownloadsDir -SkipDependencies:$SkipDependencies
 Write-Output "Updated to PCNX MCP $($new.version). Previous software is saved at $backup."

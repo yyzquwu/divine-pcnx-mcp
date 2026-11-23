@@ -31,21 +31,21 @@ export function inspectCsv(data, spec) {
   const norm = s => s.replace(/\s+/g, ' ').trim().toLowerCase();
   const flat = norm(rows.flat().join(' '));
   const title = spec?.id === 'census' ? 'Census Report' : spec?.form;
-  if (title && spec?.id !== 'county-aid-code' && !flat.includes(norm(title))) throw new Error('Wrong report.');
+  if (title && spec?.id !== 'county-aid-code' && !(spec?.csv_titles ?? [title]).some(x => flat.includes(norm(x)))) throw new Error('Wrong report.');
   const batchStatus = flat.match(/batch status:\s*(open|closed|submitted)\b/)?.[1];
   if (spec?.status && !(spec.status === 'Closed' ? batchStatus === 'closed' : ['open','submitted'].includes(batchStatus))) throw new Error('Source batch status does not match the selected filter.');
   const totals = spec?.id?.startsWith('provider-services-') ? rows.filter(r => norm(r[0] || '') === 'totals:') : [];
   const zeroServices = totals.length === 1 && totals[0].some(c => /^services:\s*0$/.test(norm(c)));
   const empty = /no data found|no records found/i.test(flat) || zeroServices;
   const fe = spec?.id === 'financial-eligibility-change';
-  const idCol = c => fe ? norm(c) === 'client' : /^(patid|patient id|member id|client id|patid-ep)$/i.test(norm(c));
+  const idCol = c => spec?.id_column ? norm(c) === norm(spec.id_column) : fe ? norm(c) === 'client' : /^(patid|patient id|member id|client id|patid-ep)$/i.test(norm(c));
   const header = rows.findIndex(r => r.some(idCol));
   if (!empty && header < 0) throw new Error('Report identifier header missing.');
   if (!rows.length || (!empty && rows[header].length < 3)) throw new Error('Incomplete report.');
   const id = header < 0 ? -1 : rows[header].findIndex(idCol);
   if (zeroServices && (header < 0 || !['client id','date of service','date billed','cpt code','voided?'].every(c => rows[header].some(x => norm(x) === c)))) throw new Error('Zero-service report columns missing.');
   if (zeroServices && rows.slice(header + 1).some(r => r.length === rows[header].length && norm(r[id]))) throw new Error('Zero-service total contradicts client records.');
-  const dataRows = header < 0 ? [] : rows.slice(header + 1).filter(r => r.length === rows[header].length && (fe ? /\(\d+\)$/ : spec?.id === 'county-aid-code' ? /^\d+-\d+$/ : /^\d+$/).test((r[id] || '').trim()));
+  const dataRows = header < 0 ? [] : rows.slice(header + 1).filter(r => r.length === rows[header].length && (fe || spec?.id_in_parens ? /\(\d+\)$/ : spec?.id === 'county-aid-code' ? /^\d+-\d+$/ : /^\d+$/).test((r[id] || '').trim()));
   if (fe && !empty && !['client','audit value','date of change','episode number','guarantor','guarantor plan','plan level start date','plan level end date','coverage effective date','coverage expiration date'].every(c => rows[header].some(x => norm(x) === c))) throw new Error('Financial eligibility audit columns missing.');
   if (fe && !empty) {
     const action = rows[header].findIndex(x => norm(x) === 'audit value');

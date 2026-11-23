@@ -1,6 +1,8 @@
+import './test-routing-exemption.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,8 +14,9 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 const root = path.dirname(fileURLToPath(import.meta.url));
 const filters = { report: 'census', start_date: '2000-01-01', end_date: '2026-10-01', programs: ['ALL'], format: 'csv' };
 
-test('old export metadata stays available beyond 100 snapshots through HTTP and MCP', async () => {
-  const stateDir = await mkdtemp(path.resolve(root, '../../work/pcnx-runner/efficiency-'));
+test('old export metadata stays available beyond 100 snapshots through HTTP and MCP', async t => {
+  const stateDir = await mkdtemp(path.join(tmpdir(), 'pcnx-test-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
   const downloads = path.join(stateDir, 'downloads'); await mkdir(downloads);
   const app = await createServer({port:0,stateDir,downloads,runner:{status:async()=>({state:'ready'}),close:async()=>{}}});
   const c = new Client({name:'efficiency-check',version:'1'}), ids = [];
@@ -28,7 +31,7 @@ test('old export metadata stays available beyond 100 snapshots through HTTP and 
     const headers = {'X-PCNX-Token':app.token};
     const r = await fetch(`${app.base}/api/jobs/${ids[0]}/export`,{headers}), d = await r.json();
     assert.equal(r.status,200); assert.equal(d.source.id,ids[0]); assert.equal(d.file,path.join(downloads,ids[0]+'.csv')); assert.equal(d.source.sha256,'a'.repeat(64));
-    await c.connect(new StdioClientTransport({command:process.execPath,args:[path.join(root,'mcp.mjs')],env:{...process.env,PCNX_CONNECTION_FILE:path.join(stateDir,'private','connection.json')},stderr:'pipe'}));
+    await c.connect(new StdioClientTransport({command:process.execPath,args:[path.join(root,'mcp.mjs')],env:{...process.env,PCNX_TOOLSET:'legacy',PCNX_CONNECTION_FILE:path.join(stateDir,'private','connection.json')},stderr:'pipe'}));
     const out = await c.callTool({name:'pcnx_export',arguments:{id:ids[0]}});
     assert.equal(out.isError,undefined); assert.equal(out.structuredContent.file,d.file); assert.equal(out.structuredContent.source.id,ids[0]);
     app.queue.paused=true;

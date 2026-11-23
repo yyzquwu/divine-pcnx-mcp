@@ -1,3 +1,4 @@
+import './test-routing-exemption.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,readFile} from 'node:fs/promises';

@@ -1,6 +1,8 @@
+import './test-routing-exemption.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp} from 'node:fs/promises';
+import {mkdtemp,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {createServer} from './server.mjs';
 import {Runner,ReportError,origin} from './report.mjs';
@@ -11,9 +13,9 @@ import {sourceReadiness} from './source-readiness.mjs';
 import {sourceSet} from './source-set.mjs';
 const filters={report:'census',start_date:'2026-10-01',end_date:'2026-10-20',programs:['ALL'],format:'xlsx'};
 test('manual report review persists across restart without false MFA, unbounded status reads or premature Connect/resume',async t=>{
- const stateDir=await mkdtemp(path.resolve('../../work/pcnx-runner/review-hold-'));let runs=0,reads=0,connects=0,resolved=false,blockedStatus=false;
+ const stateDir=await mkdtemp(path.join(tmpdir(),'pcnx-test-'));let runs=0,reads=0,connects=0,resolved=false,blockedStatus=false;
  const runner={page:{isClosed:()=>false},status:async()=>{reads++;if(blockedStatus)return new Promise(()=>{});return {state:'ready'};},run:async()=>{runs++;if(runs===1)throw new ReportError('REPORT_DATE_REVIEW_REQUIRED','Review the owned report date warning.',409);return {synthetic:true};},connect:async()=>{connects++;return {state:'ready'};},reportReviewResolved:async()=>resolved,close:async()=>{}};
- let app=await createServer({port:0,stateDir,runner});t.after(()=>app.close());const req=async(url,body)=>{const r=await fetch(app.base+url,{headers:{'X-PCNX-Token':app.token,'Content-Type':'application/json'},...(body?{method:'POST',body:JSON.stringify(body)}:{})});return {status:r.status,data:await r.json()};};
+ let app=await createServer({port:0,stateDir,runner});t.after(()=>app.close());t.after(()=>rm(stateDir,{recursive:true,force:true}));const req=async(url,body)=>{const r=await fetch(app.base+url,{headers:{'X-PCNX-Token':app.token,'Content-Type':'application/json'},...(body?{method:'POST',body:JSON.stringify(body)}:{})});return {status:r.status,data:await r.json()};};
  const failed=await app.queue.wait(app.queue.submit(filters).id);assert.equal(failed.code,'REPORT_DATE_REVIEW_REQUIRED');assert.equal(failed.attempts,1);assert.equal(app.queue.pauseReason,'report_review');assert.equal(app.store.queueReview(),true);assert.throws(()=>app.queue.resume(),e=>e.code==='REPORT_DATE_REVIEW_REQUIRED');
  const queued=app.queue.submit({...filters,start_date:'2026-10-02'});assert.match(queued.message,/warning requires review/);assert.doesNotMatch(queued.message,/sign.in/i);await app.queue.pump();assert.equal(runs,1);
  // Source metadata retains saved evidence while exposing the review hold.
@@ -42,6 +44,6 @@ test('a failed durable hold write keeps the queue paused in memory and does not 
 });
 test('review resolution requires exact authenticated Home without dialogs/forms and bounds unavailable reads',async()=>{
  const r=new Runner('unused');let route=origin+'/#/form/report',modal=0,discard=false,auth=true,reads=0;const p={url:()=>route,isClosed:()=>false,locator:()=>({count:async()=>{reads++;return modal;}}),getByRole:()=>({isVisible:async()=>discard})};Object.assign(r,{page:p,isAuthenticated:async()=>auth});
- assert.equal(await r.reportReviewResolved(),false);assert.equal(reads,0);route=origin+'/#/home';assert.equal(await r.reportReviewResolved(),true);modal=1;assert.equal(await r.reportReviewResolved(),false);modal=0;discard=true;assert.equal(await r.reportReviewResolved(),false);discard=false;auth=false;assert.equal(await r.reportReviewResolved(),false);
- p.locator=()=>({count:()=>new Promise(()=>{})});const start=performance.now();assert.equal(await r.reportReviewResolved(),false);assert.ok(performance.now()-start<1500);
+ r.ctx={pages:()=>[p]};assert.equal(await r.reportReviewResolved(),false);assert.equal(reads,0);route=origin+'/#/home';assert.equal(await r.reportReviewResolved(),true);modal=1;assert.equal(await r.reportReviewResolved(),false);modal=0;discard=true;assert.equal(await r.reportReviewResolved(),false);discard=false;auth=false;assert.equal(await r.reportReviewResolved(),false);
+ p.locator=()=>({count:()=>new Promise(()=>{})});const start=performance.now();assert.equal(await r.reportReviewResolved({timeoutMs:500}),false);assert.ok(performance.now()-start<1500);
 });

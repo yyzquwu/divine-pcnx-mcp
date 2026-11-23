@@ -1,3 +1,4 @@
+import './test-routing-exemption.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,readFile} from 'node:fs/promises';
@@ -8,31 +9,60 @@ import {Runner,ReportError,origin,provider,programs} from './report.mjs';
 import {reportById} from './catalog.mjs';
 import {Store} from './store.mjs';
 import {Queue} from './queue.mjs';
+import {BrowserWorkers} from './browser-workers.mjs';
+import {documents,validateDocuments} from './documents.mjs';
 
 const spec=reportById('progress-note-status'),vo='https://lasapcnx.netsmartcloud.com';
 const filters={report:spec.id,start_date:'2026-10-01',end_date:'2026-10-02',programs:['ALL'],format:'csv'};
 const csv='"Progress Note Status Report"\r\n"Patient ID","Patient Name","Date of Service","Status"\r\n"00123","Fictional Person","10/01/2026","Final"\r\n';
 const auth='<div>AVPM | DIVI | Fictional provider</div><button>Logout</button>';
-const home=auth+`<input aria-label="What can I help you find?"><div role="row"><button>Undock ${spec.form}</button><span onclick="window.form()">${spec.form}</span></div>`;
+const home=auth+`<input aria-label="What can I help you find?" oninput="candidate.hidden=!['123','456'].includes(this.value);candidate.querySelector('td').textContent=this.value==='123'?'ALPHA EXAMPLE (000123)':'BETA EXAMPLE (000456)'"><table hidden id="candidate"><tr><td>ALPHA EXAMPLE (000123)</td></tr></table><div role="row"><button>Undock ${spec.form}</button><span onclick="window.form()">${spec.form}</span></div>`;
 const form=auth+`<button onclick="window.home()">Discard</button><button id="nxSubmitButton_${spec.form_id}" onclick="window.run()">Process</button><button>Select Provider(s) Clear</button><div role="option" class="ui-state-highlight">${provider}</div><div role="option" class="ui-state-highlight">${programs[0]}</div><input aria-label="PATID [Leave Blank to Select All] search"><input aria-label="Start Date date"><input aria-label="End Date date"><button>Select Program(s) [Leave Blank to Select All] Clear</button><button>Select Program(s) [Leave Blank to Select All] All</button>`;
 const dialog=`<div role="alertdialog" aria-label="Form Return"><p>${spec.form} has completed. Do you wish to return to form?</p><button onclick="window.form()">Yes</button></div>`;
 const main=`<script>window.home=()=>{location.hash='/home';document.body.innerHTML=${JSON.stringify(home)}};window.form=()=>{location.hash='/form/report';document.body.innerHTML=${JSON.stringify(form)}};window.run=()=>{document.body.innerHTML=${JSON.stringify(dialog)};window.open('${vo}/AvatarNX-ReportViewer/View.aspx?synthetic')};onload=home;</script>`;
 const controls='<button onclick="document.querySelector(\'#options\').hidden=false">Export</button><iframe id="report_iframe" src="/heading"></iframe><div id="options" hidden><select id="FormatOptions"><option>Separated Values (CSV)</option></select><input id="Delimiter"><input id="Separator"><label><input type="radio">Isolate Page/Report Sections</label><label><input type="radio">Isolate Group Sections</label><label><input type="checkbox">Preserve Date Formatting</label><label><input type="checkbox">Preserve Number Formatting</label><button onclick="location.href=\'/download\'">Ok</button></div>';
 
-async function fixture(t,{homeDelay=0}={}){
+async function fixture(t,{homeDelay=0,parallel=false,holdControls}={}){
  const browser=await chromium.launch({channel:'chrome',headless:true}),ctx=await browser.newContext({acceptDownloads:true});t.after(()=>browser.close());
- await ctx.route('**/*',route=>{
+ const routeHandler=async route=>{
   const u=new URL(route.request().url());
+  if(u.pathname==='/controls')await holdControls?.();
   if(u.pathname==='/download')return route.fulfill({contentType:'text/csv',headers:{'Content-Disposition':'attachment; filename="synthetic.csv"'},body:csv});
   const app=homeDelay?main.replace('location.hash=\'/home\';document.body.innerHTML=',`location.hash='/home';document.body.innerHTML='<p>Loading</p>';setTimeout(()=>document.body.innerHTML=`).replace('};window.form=',`,${homeDelay})};window.form=`):main;
   return route.fulfill({contentType:'text/html',body:u.origin===origin?app:u.pathname==='/controls'?controls:u.pathname==='/heading'?'<p>Date Range: 10/01/2026 - 10/02/2026</p>':'<iframe id="Viewer" src="/controls"></iframe>'});
- });
+ };
+ await ctx.route('**/*',routeHandler);
+ if(parallel){const create=browser.newContext.bind(browser);browser.newContext=async options=>{const c=await create(options);await c.route('**/*',routeHandler);return c;};}
  const p=await ctx.newPage();await p.goto(origin+'/#/home');await p.getByRole('button',{name:'Logout',exact:true}).waitFor();
  let saves=0,closes=0;
  const r=new Runner(await mkdtemp(path.join(os.tmpdir(),'pcnx-home-')));Object.assign(r,{ctx,page:p,browser,headless:true,auth:{saved:false,cfg:{reuse_session:true},vault:{save:async()=>{saves++;}}}});
+ if(parallel)r.pw={chromium:{launch:async()=>browser}};
  const close=r.close.bind(r);r.close=async()=>{closes++;await close();};
  return {r,p,ctx,counts:()=>({saves,closes})};
 }
+
+test('a live report export overlaps a patient read with independently verified saved results',async t=>{
+ let unblock,reached;const gate=new Promise(r=>unblock=r),atViewer=new Promise(r=>reached=r);
+ const f=await fixture(t,{parallel:true,holdControls:async()=>{reached();await gate;}}),store=new Store(':memory:'),workers=new BrowserWorkers(f.r,2),q=new Queue(store,f.r,f.r.dir,null,{workers});
+ t.after(async()=>{unblock();q.closing=true;while(q.busy)await new Promise(r=>setTimeout(r,10));await workers.close();store.close();});
+ q.documents=(v,id,update,r)=>documents(r,v,id,f.r.dir,update,store);
+ const report=q.submit(filters);await atViewer;
+ const lookup=q.submit(validateDocuments({action:'lookup',query:'123'}));
+ const read=await q.wait(lookup.id);assert.equal(read.state,'complete');assert.equal(read.result.candidates[0].patid,'123');assert.equal(store.job(report.id).state,'running');assert.equal(workers.active.size,1);
+ unblock();const exported=await q.wait(report.id);assert.equal(exported.state,'complete');assert.equal(exported.result.records,1);assert.equal(await readFile(path.join(f.r.dir,exported.result.name),'utf8'),csv);
+ assert.equal(q.paused,false);assert.deepEqual(f.r.browser.contexts(),[f.ctx]);assert.equal(f.r.page,f.p);assert.equal((await f.r.status()).session_surface.at_home,true);
+});
+test('four jobs run together: two verified CSV downloads and two independent patient reads',async t=>{
+ let unblock,reached,n=0;const gate=new Promise(r=>unblock=r),bothViewers=new Promise(r=>reached=r);
+ const f=await fixture(t,{parallel:true,holdControls:async()=>{if(++n===2)reached();await gate;}}),store=new Store(':memory:'),workers=new BrowserWorkers(f.r),q=new Queue(store,f.r,f.r.dir,null,{workers});
+ t.after(async()=>{unblock();q.closing=true;while(q.busy)await new Promise(r=>setTimeout(r,10));await workers.close();store.close();});
+ q.documents=(v,id,update,r)=>documents(r,v,id,f.r.dir,update,store);q.paused=true;
+ const reports=[q.submit(filters),q.submit({...filters,programs:[programs[0]]})],reads=['123','456'].map(query=>q.submit(validateDocuments({action:'lookup',query})));
+ q.paused=false;void q.pump();assert.equal(q.active.size,4);await bothViewers;
+ const read=await Promise.all(reads.map(j=>q.wait(j.id)));assert.deepEqual(read.map(j=>j.result.candidates[0].patid),['123','456']);assert.ok(reports.every(j=>store.job(j.id).state==='running'));
+ unblock();const downloaded=await Promise.all(reports.map(j=>q.wait(j.id)));assert.ok(downloaded.every(j=>j.state==='complete'&&j.result.records===1));assert.notEqual(downloaded[0].result.name,downloaded[1].result.name);
+ for(const j of downloaded)assert.equal(await readFile(path.join(f.r.dir,j.result.name),'utf8'),csv);assert.equal(q.paused,false);assert.deepEqual(f.r.browser.contexts(),[f.ctx]);
+});
 
 test('two complete CSV exports reuse one signed-in page and finish at Home without login routing',async t=>{
  const f=await fixture(t),unrelated=await f.ctx.newPage();await unrelated.goto('https://unrelated.example/');

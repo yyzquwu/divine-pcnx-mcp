@@ -1,22 +1,25 @@
-import test from 'node:test';
+import test,{after} from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer } from './server.mjs';
+import { BillingKernel } from './billing-kernel.mjs';
 import { provider, ReportError } from './report.mjs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
-const scratch = path.resolve(root,'../../work/pcnx-runner');
+const stateDirs = [];
+after(() => Promise.all(stateDirs.map(d => rm(d, { recursive: true, force: true }))));
 const filters = { report: 'census', start_date: '2000-01-01', end_date: '2026-09-24', programs: ['ALL'], format: 'csv' };
 const csv = '"Census Report"\r\n"Patient ID","Patient Name","Program","Patient Status","Site Admission Date","Date of Discharge"\r\n"00123","Fictional, A","Site A","Active","7/1/2024",""\r\n"00123","Fictional, A","Site B","Discharged","7/2/2024","9/1/2026"\r\n"00456","Fictional B","Site A","Active","9/2/2026",""\r\n';
-async function fixture() {
-  const stateDir = await mkdtemp(path.join(scratch,'pipeline-'));
+async function fixture(options={}) {
+  const stateDir = await mkdtemp(path.join(tmpdir(),'pcnx-test-'));stateDirs.push(stateDir);
   const downloads = path.join(stateDir,'downloads'); await mkdir(downloads);
-  let calls = 0, fail = false, signed = true, delay = 0;
-  const runner = { status: async () => ({ state: signed ? 'ready' : 'sign_in_required' }), open: async () => { signed = true; return { state: 'ready' }; }, close: async () => {},
+  let calls = 0, fail = false, signed = true, delay = 0, surface = { safe: true, reason: 'home' };
+  const runner = { status: async () => ({ state: signed ? 'ready' : 'sign_in_required' }), open: async () => { signed = true; return { state: 'ready' }; }, close: async () => {}, shutdownSurface: async () => surface,
     run: async (f,id) => {
       calls++; if (delay) await new Promise(r => setTimeout(r,delay));
       if (fail) throw new ReportError('DOWNLOAD_FAILED','Fictional failed download.',502);
@@ -25,10 +28,10 @@ async function fixture() {
       await writeFile(path.join(downloads,`${name}.json`),JSON.stringify({ ...f,...result,provider,generated_at: new Date().toISOString() }));
       return result;
     } };
-  const app = await createServer({ port: 0,stateDir,downloads,runner });
+  const app = await createServer({ port: 0,stateDir,downloads,runner,...options });
   const headers = { 'X-PCNX-Token': app.token,'Content-Type':'application/json' };
   const post = async (url,v) => { const r = await fetch(app.base+url,{ method:'POST',headers,body:JSON.stringify(v) }); return { status:r.status,data:await r.json() }; };
-  return { app,post,stateDir,downloads,runner,calls:()=>calls,fail:v=>{fail=v;},signed:v=>{signed=v;},delay:v=>{delay=v;} };
+  return { app,post,stateDir,downloads,runner,calls:()=>calls,fail:v=>{fail=v;},signed:v=>{signed=v;},delay:v=>{delay=v;},surface:v=>{surface=v;} };
 }
 test('refresh -> validate -> query -> cached refresh -> restart retains source and exact rows',async () => {
   const f = await fixture();
@@ -136,7 +139,7 @@ test('wrong metadata, malformed records and unrecognized filters fail closed',as
 });
 test('MCP SDK handshake and tool calls cover refresh, status, query, export and validation',async () => {
   const f=await fixture(); const client=new Client({name:'fictional-e2e',version:'1.0'});
-  const transport=new StdioClientTransport({command:process.execPath,args:[path.join(root,'mcp.mjs')],env:{...process.env,PCNX_CONNECTION_FILE:path.join(f.stateDir,'private','connection.json')},stderr:'pipe'});
+  const transport=new StdioClientTransport({command:process.execPath,args:[path.join(root,'mcp.mjs')],env:{...process.env,PCNX_TOOLSET:'legacy',PCNX_CONNECTION_FILE:path.join(f.stateDir,'private','connection.json')},stderr:'pipe'});
   try {
     await client.connect(transport); const list=await client.listTools(); assert.equal(list.tools.length,39); assert.ok(list.tools.find(t=>t.name==='pcnx_eligibility')); assert.ok(list.tools.find(t=>t.name==='pcnx_inquire_month')); assert.ok(list.tools.find(t=>t.name==='pcnx_financial_eligibility')); assert.ok(list.tools.find(t=>t.name==='pcnx_refresh').inputSchema.properties.report.enum.includes('financial-eligibility-change')); for(const name of ['pcnx_patients','pcnx_patient_documents','pcnx_document','pcnx_document_batch','pcnx_patient_profile','pcnx_patient_chart','pcnx_document_detail','pcnx_patient_data','pcnx_patient_overview','pcnx_patient_snapshots','pcnx_patient_loc','pcnx_patient_ids','pcnx_document_coverage'])assert.ok(list.tools.find(t=>t.name===name));
     const call=async(name,args={})=>{const r=await client.callTool({name,arguments:args});assert.ok(!r.isError,JSON.stringify(r));return r.structuredContent;};
@@ -161,9 +164,67 @@ test('accepting service stop immediately blocks new jobs and sign-in before the 
   const f=await fixture();
   try{
     const closed=new Promise(r=>f.app.server.once('close',r));
-    assert.equal((await f.post('/api/service/stop',{})).status,200);assert.equal(f.app.queue.closing,true);
+    f.surface({safe:true,reason:'home'});assert.equal((await f.post('/api/service/stop',{})).status,200);assert.equal(f.app.queue.closing,true);
     const rr=await Promise.all([f.post('/api/data/refresh',filters),f.post('/api/session/open',{})]);
     for(const r of rr){assert.equal(r.status,503);assert.equal(r.data.code,'STOPPING');}
     assert.equal(f.calls(),0);await closed;
-  }finally{if(f.app.server.listening)await f.app.close();}
+  }finally{await f.app.close();}
+});
+
+test('HTTP close precedes lease release; every close caller awaits the same complete shutdown',async t=>{
+  const kernel=new BillingKernel(),lease=kernel.lease.bind(kernel);
+  let release,entered,finished=false;
+  const blocked=new Promise(r=>{release=r;}),releasing=new Promise(r=>{entered=r;});
+  kernel.lease=async(...args)=>{const owner=await lease(...args);return {...owner,release:async()=>{entered();await blocked;await owner.release();finished=true;}};};
+  const f=await fixture({ownershipKernel:kernel});
+  try{
+    const closed=new Promise(r=>f.app.server.once('close',r));
+    assert.equal((await f.post('/api/service/stop',{})).status,200);
+    await closed;await releasing;
+    assert.equal(finished,false,'HTTP close does not release connector-instance.lock');
+    const a=f.app.close(),b=f.app.close();assert.equal(a,b);
+    release();await a;assert.equal(finished,true);
+    t.diagnostic('Lease guardian released only after shared app.close completed.');
+  }finally{release();await f.app.close();}
+});
+
+test('service stop refuses with 409 unless idle and the browser surface is verified safe; only force_after_review proceeds',async()=>{
+  const f=await fixture();
+  try{
+    // Each unverified surface refuses with the runner's own reason. The queue stays open and nothing closes.
+    for(const reason of ['form_open','dialog_open','not_at_home','surface_unknown']){
+      f.surface({safe:false,reason});
+      const refused=await f.post('/api/service/stop',{});
+      assert.equal(refused.status,409);assert.equal(refused.data.busy,true);assert.equal(refused.data.code,'BUSY');assert.equal(refused.data.reason,reason);
+      assert.equal(f.app.queue.closing,false);
+    }
+    // A surface that cannot be verified, or that throws while being read, is refused, never treated as idle.
+    f.surface(null);assert.equal((await f.post('/api/service/stop',{})).data.reason,'surface_unverifiable');
+    // Only boolean true forces. A body-less stop is an ordinary stop: refused the same way, with no JSON body needed.
+    f.surface({safe:false,reason:'form_open'});
+    assert.equal((await f.post('/api/service/stop',{force_after_review:'true'})).status,409);
+    const bare=await fetch(f.app.base+'/api/service/stop',{method:'POST',headers:{'X-PCNX-Token':f.app.token}});
+    assert.equal(bare.status,409);assert.equal((await bare.json()).reason,'form_open');
+    assert.equal(f.app.queue.closing,false);
+
+    // A running export refuses even a forced stop, because nobody can review the window mid-export.
+    f.surface({safe:true,reason:'home'});f.delay(300);
+    const job=await f.post('/api/data/refresh',{...filters,max_age_minutes:0});
+    for(let i=0;i<200&&f.app.store.count(['running'])===0;i++)await new Promise(r=>setTimeout(r,5));
+    const busy=await f.post('/api/service/stop',{force_after_review:true});
+    assert.equal(busy.status,409);assert.equal(busy.data.reason,'work_or_hold_active');assert.equal(f.app.queue.closing,false);
+    assert.equal((await f.app.queue.wait(job.data.id)).state,'complete');f.delay(0);
+
+    // A hold refuses an ordinary stop even with a verified Home surface.
+    f.app.queue.startHold('sign_in',{code:'SIGN_IN_REQUIRED'});f.surface({safe:true,reason:'home'});
+    const held=await f.post('/api/service/stop',{});
+    assert.equal(held.status,409);assert.equal(held.data.reason,'work_or_hold_active');assert.equal(f.app.queue.closing,false);
+
+    // The escape hatch stops past a hold and an unverified surface, names itself in the response, and then closes.
+    f.surface({safe:false,reason:'form_open'});
+    const closed=new Promise(r=>f.app.server.once('close',r));
+    const forced=await f.post('/api/service/stop',{force_after_review:true});
+    assert.equal(forced.status,200);assert.deepEqual(forced.data,{state:'stopping',forced_after_review:true});assert.equal(f.app.queue.closing,true);
+    await closed;
+  }finally{await f.app.close();}
 });

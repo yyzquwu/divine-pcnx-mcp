@@ -4,7 +4,7 @@ const fail=message=>{throw new ReportError('INVALID_REQUEST',message);};
 export function dataOptions(v={}){
   if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).some(k=>!['wait_ms','limit','offset'].includes(k)))fail('Use wait_ms, limit and offset.');
   const o={wait_ms:v.wait_ms===undefined?0:v.wait_ms,limit:v.limit===undefined?100:v.limit,offset:v.offset===undefined?0:v.offset};
-  for(const [k,min,max]of [['wait_ms',0,8000],['limit',1,500],['offset',0,Number.MAX_SAFE_INTEGER]])
+  for(const [k,min,max]of [['wait_ms',0,50000],['limit',1,500],['offset',0,Number.MAX_SAFE_INTEGER]])
     if(!Number.isSafeInteger(o[k])||o[k]<min||o[k]>max)fail(`${k} must be an integer from ${min} to ${max}.`);
   return o;
 }

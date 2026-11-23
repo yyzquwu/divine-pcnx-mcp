@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,mkdir,writeFile} from 'node:fs/promises';
+import {mkdtemp,mkdir,writeFile,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {medCols,dxCols,entries} from './history.mjs';
@@ -10,7 +11,7 @@ import {provider,validate,headerMatches} from './report.mjs';
 import {createServer} from './server.mjs';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
-const root=path.dirname(fileURLToPath(import.meta.url)), dir=path.resolve(root,'../../work/pcnx-runner');
+const root=path.dirname(fileURLToPath(import.meta.url));
 const f=report=>({report,start_date:'2000-01-01',end_date:'2026-09-30',programs:['ALL'],format:'csv',...(report==='diagnosis-history'?{date_basis:'diagnosis-date'}:{})});
 const csv=(report,rr,omit=false)=>[[reportById(report).form,'Date: Diagnosis Date, Date Range: 01/01/2000 to 09/30/2026'],report==='medication-history'?medCols:dxCols,...rr.map(r=>report==='diagnosis-history'&&omit?r.filter((_,i)=>i!==12):r)].map(r=>r.map(s=>'"'+String(s??'').replaceAll('"','""')+'"').join(',')).join('\r\n');
 const dx=dxCols.map(k=>({'Provider':provider,'Client Name (PATID)':'Fictional, A (00123)','Record ID':'987','Diagnosis Date':'6/1/2026','ICD-10 Code':'F11.20','Diagnosis Description':'Fictional description','Status':'Active','Diagnosing Practitioner':'Fictional Doctor','Submitted By':'Fictional Clerk','Diagnosis Entry Date':'7/3/2026','Dx Form Submission Date':'7/4/2026'})[k]||'');
@@ -39,8 +40,8 @@ test('diagnosis date basis is mandatory and source aliases cannot accept the oth
  assert.equal(headerMatches('Submission Date, 01/01/2000 to 09/30/2026',{...f('diagnosis-history'),date_basis:'diagnosis-entry'}),true);
  assert.equal(headerMatches('Diagnosis Date, 01/01/2000 to 09/30/2026',{...f('diagnosis-history'),date_basis:'diagnosis-entry'}),false);
 });
-test('history API/MCP refresh, narrow queries, empty source, atomic failure and restart preserve source rows and hashes',async()=>{
- const stateDir=await mkdtemp(path.join(dir,'history-test-')),downloads=path.join(stateDir,'downloads');await mkdir(downloads);
+test('history API/MCP refresh, narrow queries, empty source, atomic failure and restart preserve source rows and hashes',async t=>{
+ const stateDir=await mkdtemp(path.join(tmpdir(),'pcnx-test-')),downloads=path.join(stateDir,'downloads');t.after(()=>rm(stateDir,{recursive:true,force:true}));await mkdir(downloads);
  let calls=0,active=0,peak=0,bad=false,empty=false;
  const runner={status:async()=>({state:'ready'}),close:async()=>{},run:async(v,id)=>{
   calls++;peak=Math.max(peak,++active);await new Promise(r=>setTimeout(r,15));active--;
@@ -50,7 +51,7 @@ test('history API/MCP refresh, narrow queries, empty source, atomic failure and 
  }};
  let app=await createServer({port:0,stateDir,downloads,runner});const client=new Client({name:'history-test',version:'1'});
  try{
-  await client.connect(new StdioClientTransport({command:process.execPath,args:[path.join(root,'mcp.mjs')],env:{...process.env,PCNX_CONNECTION_FILE:path.join(stateDir,'private','connection.json')},stderr:'pipe'}));
+  await client.connect(new StdioClientTransport({command:process.execPath,args:[path.join(root,'mcp.mjs')],env:{...process.env,PCNX_TOOLSET:'legacy',PCNX_CONNECTION_FILE:path.join(stateDir,'private','connection.json')},stderr:'pipe'}));
   const call=async(name,args={})=>{const r=await client.callTool({name,arguments:args});assert.ok(!r.isError,JSON.stringify(r));return r.structuredContent;};
   const a=await call('pcnx_refresh',{...f('medication-history'),format:undefined,max_age_minutes:0}),b=await call('pcnx_refresh',{...f('diagnosis-history'),format:undefined,max_age_minutes:0});
   assert.equal((await app.queue.wait(a.id)).state,'complete');assert.equal((await app.queue.wait(b.id)).state,'complete');assert.equal(peak,1);
@@ -65,8 +66,8 @@ test('history API/MCP refresh, narrow queries, empty source, atomic failure and 
  }finally{await client.close();await app.close();}
 });
 
-test('long history timeouts fail once while existing census retains its bounded retry',async()=>{
- const stateDir=await mkdtemp(path.join(dir,'history-timeout-'));let n=0;
+test('long history timeouts fail once while existing census retains its bounded retry',async t=>{
+ const stateDir=await mkdtemp(path.join(tmpdir(),'pcnx-test-'));t.after(()=>rm(stateDir,{recursive:true,force:true}));let n=0;
  const runner={status:async()=>({state:'ready'}),close:async()=>{},run:async()=>{n++;const e=new Error('Fictional timeout');e.code='PCNX_TIMEOUT';throw e;}};
  const app=await createServer({port:0,stateDir,runner});
  try{

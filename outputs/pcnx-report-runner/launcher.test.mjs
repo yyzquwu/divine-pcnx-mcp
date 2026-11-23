@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
 import {mkdtemp,writeFile,readFile,access,rm,mkdir,copyFile} from 'node:fs/promises';
 import {createServer} from 'node:http';
+import {spawn} from 'node:child_process';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -28,15 +29,27 @@ test('launcher timeout kills only its helper and ignores late success or error',
  assert.equal(killed,1);
 });
 
-test('real Windows Start.ps1 reuses the installed package version without starting PCNX',{skip:process.platform!=='win32'},async t=>{
- const base=path.resolve(tmpdir()),dir=await mkdtemp(path.join(base,'pcnx-version-test-')),app=path.join(dir,'outputs','pcnx-report-runner'),state=path.join(dir,'work','pcnx-runner'),version='90.1.2';let reads=0;
- const server=createServer((req,res)=>{assert.equal(req.url,'/api/health');assert.equal(req.headers['x-pcnx-token'],'synthetic');reads++;res.setHeader('Content-Type','application/json');res.end(JSON.stringify({version}));});
- t.after(async()=>{server.closeAllConnections();await new Promise(r=>server.close(r));assert.equal(path.dirname(path.resolve(dir)),base);assert(path.basename(dir).startsWith('pcnx-version-test-'));await rm(dir,{recursive:true,force:true,maxRetries:5,retryDelay:100});});
- await new Promise(r=>server.listen(0,'127.0.0.1',r));await mkdir(app,{recursive:true});await mkdir(path.join(state,'private'),{recursive:true});
- await copyFile(new URL('./Start.ps1',import.meta.url),path.join(app,'Start.ps1'));await writeFile(path.join(app,'package.json'),JSON.stringify({version}));
- await writeFile(path.join(state,'private','connection.json'),JSON.stringify({base:`http://127.0.0.1:${server.address().port}`,token:'synthetic'}));
- await runLauncher('powershell.exe',['-NoProfile','-NonInteractive','-File',path.join(app,'Start.ps1'),'-NoOpen'],{timeout:15000});
- assert.equal(reads,1);assert.equal(await access(path.join(state,'server.log')).then(()=>true,()=>false),false);
+test('default launcher budget covers handover plus readiness but still bounds a stuck helper',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ let killed=0;const child=new EventEmitter();child.kill=()=>killed++;
+ const started=runLauncher('synthetic',[],{spawn:()=>child});t.mock.timers.tick(80000);assert.equal(killed,0);
+ child.emit('exit',0);await started;
+ const stuck=runLauncher('synthetic',[],{spawn:()=>child});const refused=assert.rejects(stuck,e=>e.code==='SERVICE_UNAVAILABLE');
+ t.mock.timers.tick(90000);await refused;assert.equal(killed,1);
+});
+
+test('real Windows Start.ps1 reuses the exact serving build without launching or shutting down a service',{skip:process.platform!=='win32'},async t=>{
+ const base=path.resolve(tmpdir()),dir=await mkdtemp(path.join(base,'pcnx-version-test-')),app=path.join(dir,'outputs','pcnx-report-runner'),state=path.join(dir,'work','pcnx-runner'),version='90.1.2',connection=path.join(state,'private','connection.json'),requests=path.join(dir,'requests');
+ let child,conn;
+ t.after(async()=>{if(conn&&child.exitCode===null){await fetch(conn.base+'/fixture-stop',{method:'POST'});await new Promise(r=>child.exitCode===null?child.once('exit',r):r());}assert.equal(path.dirname(path.resolve(dir)),base);assert(path.basename(dir).startsWith('pcnx-version-test-'));await rm(dir,{recursive:true,force:true,maxRetries:5,retryDelay:100});});
+ await mkdir(app,{recursive:true});await mkdir(path.join(state,'private'),{recursive:true});
+ await copyFile(new URL('./Start.ps1',import.meta.url),path.join(app,'Start.ps1'));await copyFile(new URL('./PCNX-Common.ps1',import.meta.url),path.join(app,'PCNX-Common.ps1'));await writeFile(path.join(app,'package.json'),JSON.stringify({version}));
+ await writeFile(path.join(app,'server.mjs'),`import http from 'node:http';import fs from 'node:fs';const s=http.createServer((q,r)=>{if(q.url==='/fixture-stop'){r.end('{}');s.close(()=>process.exit(0));s.closeIdleConnections();return;}fs.appendFileSync(${JSON.stringify(requests)},q.url+'\\n');if(q.url!=='/api/health'||q.headers['x-pcnx-token']!=='synthetic'){r.writeHead(400);r.end('{}');return;}r.setHeader('Content-Type','application/json');r.end(JSON.stringify({version:${JSON.stringify(version)}}));});s.listen(0,'127.0.0.1',()=>fs.writeFileSync(${JSON.stringify(connection)},JSON.stringify({base:'http://127.0.0.1:'+s.address().port,token:'synthetic',pid:process.pid})));`);
+ child=spawn(process.execPath,[path.join(app,'server.mjs')],{windowsHide:true,stdio:'ignore'});
+ for(let i=0;i<200&&!conn;i++){conn=await readFile(connection,'utf8').then(JSON.parse).catch(()=>null);if(!conn)await delay(50);}
+ assert.equal(conn?.pid,child.pid);
+ await runLauncher('powershell.exe',['-NoProfile','-NonInteractive','-File',path.join(app,'Start.ps1'),'-NoOpen'],{timeout:30000});
+ assert.equal(await readFile(requests,'utf8'),'/api/health\n');assert.equal(child.exitCode,null);assert.equal(await access(path.join(state,'server.log')).then(()=>true,()=>false),false);
 });
 
 test('Windows launcher returns while its background child is still alive',{skip:process.platform!=='win32'},async t=>{

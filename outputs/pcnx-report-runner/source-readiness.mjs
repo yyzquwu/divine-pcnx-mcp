@@ -3,6 +3,7 @@ import { reportById } from './catalog.mjs';
 import { key } from './store.mjs';
 import { patientReports } from './patient-data.mjs';
 import {exportWindows} from './export-policy.mjs';
+import {policyFor,policyAllows} from './freshness.mjs';
 
 const obj = v => v && typeof v === 'object' && !Array.isArray(v);
 const fail = message => { throw new ReportError('INVALID_QUERY', message); };
@@ -35,10 +36,12 @@ export function sourceReadiness(store, v) {
     const age = b ? (now-Date.parse(b.generated_at))/60000 : null;
     const invalid_time = b && (!Number.isFinite(age) || age < -1);
     const failed = last?.state==='failed' && (!b || last.id!==b.id && (!Number.isFinite(Date.parse(last.created_at||last.finished_at)) || Date.parse(last.created_at||last.finished_at)>=Date.parse(b.generated_at)));
-    const stale = !!b && (max===0 || invalid_time || age>max || failed);
+    // 0.18.45: an older source still within this report's freshness policy is reusable unless max_age_minutes is 0.
+    const policy=policyFor(f.report),by_policy=!!b&&max>0&&age>max&&policyAllows(policy,Date.parse(b.generated_at),now);
+    const stale = !!b && (max===0 || invalid_time || age>max&&!by_policy || failed);
     if (!b) reasons.push(unvalidated_snapshot_id?'history_quality_unavailable':'no_exact_snapshot');
     if (b && invalid_time) reasons.push('invalid_source_time');
-    if (b && age>max) reasons.push('source_older_than_max_age');
+    if (b && age>max) reasons.push(by_policy?'source_within_report_freshness_policy':'source_older_than_max_age');
     if (max===0) reasons.push('fresh_export_required');
     if (failed) reasons.push('last_exact_refresh_failed');
     let state = failed?'failed':!b?(unvalidated_snapshot_id?'unvalidated':'missing'):stale?'stale':b.records===0?'empty':'ready';
@@ -56,7 +59,8 @@ export function sourceReadiness(store, v) {
       coverage_start:b.coverage_start, coverage_end:b.coverage_end, date_basis:b.date_basis, programs:b.programs,
       sha256:b.sha256, source_file:b.source_file, records:b.records, unique_clients:b.unique_clients, empty:b.empty,
       age_minutes:Number.isFinite(age)?Math.round(Math.max(0,age)*1000)/1000:null, stale, selection:'latest_validated_exact_parameters',
-      date_scope:b.date_scope, quality:b.quality, warnings:b.warnings||[], interpretation:b.interpretation
+      date_scope:b.date_scope, quality:b.quality, warnings:b.warnings||[], interpretation:b.interpretation,
+      ...(policy?{freshness_policy:{minutes:policy.minutes,same_day:policy.same_day},allowed_by:stale?null:by_policy?'report_policy':'requested_max_age'}:{})
     } : null;
     const {format,...refresh} = f;
     return {request:structuredClone(v.requests[i]),filters:f,state,ready,recommended_action,reasons,source,pending_job:job(pending),last_attempt:job(last),

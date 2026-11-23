@@ -1,9 +1,9 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
-import { fileURLToPath } from 'node:url';
 import { validate, selectedMatches, verifyFile, headerMatches, programs, ReportError } from './report.mjs';
 import { createServer } from './server.mjs';
 import { Vault } from './vault.mjs';
@@ -12,14 +12,16 @@ import { parseCsv, inspectCsv, dateScope } from './csv.mjs';
 import { reports, reportById } from './catalog.mjs';
 
 const good = { report: 'progress-note-status', start_date: '2026-09-01', end_date: '2026-09-21', programs: ['ALL'], format: 'xlsx' };
-const scratch = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../work/pcnx-runner');
+const tempDirs = [];
+after(() => Promise.all(tempDirs.map(d => rm(d, { recursive: true, force: true }))));
+const tempDir = async prefix => { const d = await mkdtemp(path.join(tmpdir(), 'pcnx-test-' + prefix)); tempDirs.push(d); return d; };
 test('stored credentials are only sent to the exact Microsoft HTTPS login origin', () => {
   assert.equal(credentialOrigin('https://login.microsoftonline.com/tenant/oauth2/authorize'), true);
   for (const url of ['http://login.microsoftonline.com', 'https://login.microsoftonline.com.example.com', 'https://example.com/?next=https://login.microsoftonline.com', 'not-a-url'])
     assert.equal(credentialOrigin(url), false);
 });
 test('Windows vault encrypts and restores data without writing plaintext', { skip: process.platform !== 'win32' }, async () => {
-  const dir = await mkdtemp(path.join(scratch, 'vault-test-'));
+  const dir = await tempDir('vault-');
   const v = new Vault(path.join(dir, 'private'));
   const data = { username: 'fictional-test@example.com', password: 'synthetic-only-no-real-credential' };
   await v.save('test', data);
@@ -78,7 +80,7 @@ test('census scope check retains and counts older admissions returned by PCNX', 
   assert.equal(csv.dataRows[0][0], '00123');
 });
 test('a login/error page cannot be treated as an Excel download', async () => {
-  const dir = await mkdtemp(path.join(scratch, 'invalid-download-'));
+  const dir = await tempDir('invalid-download-');
   const file = path.join(dir, 'error.xlsx');
   await writeFile(file, `<html>${'Login required. '.repeat(30)}</html>`);
   await assert.rejects(verifyFile(file), e => e.code === 'INVALID_DOWNLOAD');
@@ -89,7 +91,7 @@ test('local API enforces token/origin checks, validates requests and serializes 
   let release;
   const runner = { status: async () => ({ state: 'ready' }), open: async () => ({ state: 'ready' }), close: async () => {},
     run: async () => { await new Promise(r => { release = r; }); throw new ReportError('DOWNLOAD_FAILED', 'Download blocked.', 502); } };
-  const app = await createServer({ port: 0, runner, stateDir: await mkdtemp(path.join(scratch, 'api-test-')) });
+  const app = await createServer({ port: 0, runner, stateDir: await tempDir('api-test-') });
   const headers = { 'X-PCNX-Token': app.token, 'Content-Type': 'application/json' };
   const post = body => fetch(`${app.base}/api/reports/export`, { method: 'POST', headers, body: JSON.stringify(body) });
   try {
@@ -117,7 +119,7 @@ test('local API enforces token/origin checks, validates requests and serializes 
 });
 test('unsigned requests wait durably for sign-in without running an export', async () => {
   let called = false;
-  const app = await createServer({ port: 0, stateDir: await mkdtemp(path.join(scratch, 'login-test-')),
+  const app = await createServer({ port: 0, stateDir: await tempDir('login-test-'),
     runner: { status: async () => ({ state: 'sign_in_required' }), close: async () => {}, run: async () => { called = true; } } });
   try {
     const r = await fetch(`${app.base}/api/reports/export`, { method: 'POST', headers: { 'X-PCNX-Token': app.token, 'Content-Type': 'application/json' }, body: JSON.stringify(good) });
@@ -129,7 +131,7 @@ test('unsigned requests wait durably for sign-in without running an export', asy
 });
 test('saved-login mode lets a report job establish its own connection', async () => {
   let called = false;
-  const app = await createServer({ port: 0, stateDir: await mkdtemp(path.join(scratch, 'auto-login-test-')),
+  const app = await createServer({ port: 0, stateDir: await tempDir('auto-login-test-'),
     runner: { status: async () => ({ state: 'closed' }), canAutoSignIn: async () => true, close: async () => {},
       run: async () => { called = true; throw new ReportError('SIGN_IN_REQUIRED', 'MFA required.', 409); } } });
   try {
@@ -143,7 +145,7 @@ test('saved-login mode lets a report job establish its own connection', async ()
 });
 
 test('direct downloads return JSON errors, never an Excel attachment, when verification is required', async () => {
-  const app = await createServer({ port: 0, stateDir: await mkdtemp(path.join(scratch, 'direct-test-')),
+  const app = await createServer({ port: 0, stateDir: await tempDir('direct-test-'),
     runner: { status: async () => ({ state: 'closed' }), canAutoSignIn: async () => true, close: async () => {},
       run: async () => { throw new ReportError('SIGN_IN_REQUIRED', 'Run Connect-PCNX.ps1.', 409); } } });
   try {
@@ -164,7 +166,7 @@ test('eligibility export is agency-wide and preserves patient-episode identifier
   assert.equal(parsed.records,3);assert.equal(parsed.dataRows[0][0],'00123-1');
   assert.throws(()=>inspectCsv(Buffer.from(csv.replace('Eligibility Period','Unknown')),spec));
   const {Store}=await import('./store.mjs');const {provider}=await import('./report.mjs');
-  const dir=await mkdtemp(path.join(scratch,'eligibility-')),file=path.join(dir,'source.csv');
+  const dir=await tempDir('eligibility-'),file=path.join(dir,'source.csv');
   const store=new Store(path.join(dir,'test.sqlite'));
   try {
     const result={name:'source.csv',records:3,format:'csv'};
@@ -187,7 +189,7 @@ test('financial audit preserves prior values and actions, extracts exact IDs, an
   assert.throws(()=>inspectCsv(Buffer.from(csv.replace('Fictional, A (00123)','Fictional, A (?)')),spec));
   assert.throws(()=>inspectCsv(Buffer.from(csv+'\r\n"Fictional, C (00789)","Add"'),spec));
   const {Store}=await import('./store.mjs'),{provider}=await import('./report.mjs');
-  const dir=await mkdtemp(path.join(scratch,'financial-history-')),file=path.join(dir,'source.csv'),db=path.join(dir,'test.sqlite');let store=new Store(db);
+  const dir=await tempDir('financial-history-'),file=path.join(dir,'source.csv'),db=path.join(dir,'test.sqlite');let store=new Store(db);
   try {
     await writeFile(file,csv);await writeFile(file+'.json',JSON.stringify({...f,records:4,provider,generated_at:new Date().toISOString(),programs:['ALL']}));
     await store.ingest({id:'synthetic-financial-history',filters:f,result:{name:'source.csv',records:4,format:'csv'}},dir);
@@ -204,7 +206,7 @@ test('Provider Services explicit zero total is accepted, but missing or contradi
   assert.equal(inspectCsv(Buffer.from(csv),spec).empty_marker,'Services: 0');
   assert.equal(inspectCsv(Buffer.from(csv),spec).source_batch_status,'open');assert.throws(()=>inspectCsv(Buffer.from(csv.replace('Batch Status: Open','Batch Status: Closed')),spec));
   assert.throws(()=>inspectCsv(Buffer.from(csv.replace(',,,,"No"','"00123",,,,"No"')),spec));
-  const {Store}=await import('./store.mjs'),{provider}=await import('./report.mjs');const dir=await mkdtemp(path.join(scratch,'zero-services-')),file=path.join(dir,'source.csv'),store=new Store(path.join(dir,'test.sqlite'));
+  const {Store}=await import('./store.mjs'),{provider}=await import('./report.mjs');const dir=await tempDir('zero-services-'),file=path.join(dir,'source.csv'),store=new Store(path.join(dir,'test.sqlite'));
   try{
     await writeFile(file,csv);await writeFile(file+'.json',JSON.stringify({...f,records:0,provider,generated_at:new Date().toISOString(),programs:['ALL']}));
     const job={id:'synthetic-zero-services',filters:f,result:{name:'source.csv',records:0,format:'csv'}};await store.ingest(job,dir);assert.equal(store.query(f.report).records,0);

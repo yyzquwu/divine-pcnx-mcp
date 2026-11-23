@@ -1,6 +1,7 @@
-import test from 'node:test';
+import test,{after} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,mkdir,writeFile} from 'node:fs/promises';
+import {mkdtemp,mkdir,writeFile,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
 import {request} from 'node:http';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -11,12 +12,13 @@ import {provider,ReportError} from './report.mjs';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
 
-const root=path.dirname(fileURLToPath(import.meta.url)),scratch=path.resolve(root,'../../work/pcnx-runner');
+const root=path.dirname(fileURLToPath(import.meta.url));
 const filters={report:'census',start_date:'2000-01-01',end_date:'2026-09-24',programs:['ALL']};
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const stateDirs=[];
+after(()=>Promise.all(stateDirs.map(d=>rm(d,{recursive:true,force:true}))));
 async function fixture(){
-  await mkdir(scratch,{recursive:true});
-  const stateDir=await mkdtemp(path.join(scratch,'live-')),downloads=path.join(stateDir,'downloads');await mkdir(downloads);
+  const stateDir=await mkdtemp(path.join(tmpdir(),'pcnx-test-')),downloads=path.join(stateDir,'downloads');stateDirs.push(stateDir);await mkdir(downloads);
   const ctl={calls:0,delay:0,fail:false,signed:true};
   const runner={status:async()=>({state:ctl.signed?'ready':'sign_in_required'}),close:async()=>{},run:async(f,id)=>{
     const n=++ctl.calls;if(ctl.delay)await sleep(ctl.delay);
@@ -72,10 +74,10 @@ test('failed/sign-in jobs never fall back to earlier data and client errors reta
 
 test('live API rejects malformed requests and paging before starting any export',async()=>{
   const f=await fixture();try{
-    for(const body of [null,[],true,{...filters,format:'xlsx'},{...filters,max_age_minutes:60},{...filters,wait_ms:8001},{...filters,wait_ms:null},{...filters,limit:0},{...filters,offset:1.2}])assert.equal((await f.call('/api/data/live',body)).status,400);
+    for(const body of [null,[],true,{...filters,format:'xlsx'},{...filters,max_age_minutes:60},{...filters,wait_ms:50001},{...filters,wait_ms:null},{...filters,limit:0},{...filters,offset:1.2}])assert.equal((await f.call('/api/data/live',body)).status,400);
     assert.equal(f.ctl.calls,0);
     const {data:j}=await f.call('/api/data/live',{...filters,wait_ms:8000});
-    for(const qs of ['limit=0','offset=-1','offset=NaN','wait_ms=8001','limit=1&limit=2','extra=1','__proto__=1','constructor=1','offset=9007199254740992'])assert.equal((await f.call(j.data_url+'?'+qs)).status,400,qs);
+    for(const qs of ['limit=0','offset=-1','offset=NaN','wait_ms=50001','limit=1&limit=2','extra=1','__proto__=1','constructor=1','offset=9007199254740992'])assert.equal((await f.call(j.data_url+'?'+qs)).status,400,qs);
     assert.equal((await f.call(j.status_url+'?offset=0')).status,400);assert.equal(f.ctl.calls,1);
     const saved=f.app.store.job(j.id);f.app.store.save({...saved,result:{...saved.result,snapshot_id:'missing'}});
     assert.equal((await f.call(j.data_url)).data.code,'SOURCE_READ_FAILED');
@@ -124,7 +126,7 @@ test('queue completion waiting avoids periodic SQLite reads and releases all lis
 });
 
 test('MCP exposes cached defaults, live report rows and bounded job paging; errors retain job IDs',async()=>{
-  const f=await fixture(),c=new Client({name:'live-api-test',version:'1'}),transport=new StdioClientTransport({command:process.execPath,args:[path.join(root,'mcp.mjs')],env:{...process.env,PCNX_CONNECTION_FILE:path.join(f.stateDir,'private','connection.json')},stderr:'pipe'});
+  const f=await fixture(),c=new Client({name:'live-api-test',version:'1'}),transport=new StdioClientTransport({command:process.execPath,args:[path.join(root,'mcp.mjs')],env:{...process.env,PCNX_TOOLSET:'legacy',PCNX_CONNECTION_FILE:path.join(f.stateDir,'private','connection.json')},stderr:'pipe'});
   try{
     await c.connect(transport);const {tools}=await c.listTools();assert.equal(tools.length,39);assert.equal(tools.find(t=>t.name==='pcnx_refresh').inputSchema.properties.max_age_minutes.default,60);
     const call=async(name,args)=>{const r=await c.callTool({name,arguments:args});assert.ok(!r.isError,JSON.stringify(r));return r.structuredContent;};

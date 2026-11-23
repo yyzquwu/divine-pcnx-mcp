@@ -2,13 +2,16 @@ import {spawn} from 'node:child_process';
 import {readFile} from 'node:fs/promises';
 import {createInterface} from 'node:readline';
 import path from 'node:path';
+import {isFullyQualified} from './paths.mjs';
+import {ARCHIVE_DEFERRED_REPORTS,deferUnsupported,releaseSupported} from './archive-scope.mjs';
 
 // An outbox entry commits with the validated capture. A receipt only follows a
 // PostgreSQL acknowledgement; a lost acknowledgement is safe to replay.
 export class ArchiveBridge {
-  constructor(store,cfg,{launch=spawn,retryMs=1000,timeoutMs=1200000}={}) {
-    Object.assign(this,{store,cfg,launch,retryMs,timeoutMs,ready:false,closed:false,error:null});
+  constructor(store,cfg,{launch=spawn,retryMs=1000,timeoutMs=1200000,deferred=ARCHIVE_DEFERRED_REPORTS}={}) {
+    Object.assign(this,{store,cfg,launch,retryMs,timeoutMs,deferred,ready:false,closed:false,error:null});
     store.db.exec("UPDATE archive_outbox SET state='retry',next_at=0 WHERE state='running'");
+    releaseSupported(store,deferred); // 0.18.45: archive-scope.mjs; a report removed from the deferred list publishes after restart.
     store.onCapture=()=>this.wake();
     this.wake();
   }
@@ -23,6 +26,7 @@ export class ArchiveBridge {
   wake() {
     if(this.closed||this.current)return;
     clearTimeout(this.timer);
+    deferUnsupported(this.store,this.deferred); // 0.18.45: never send a capture internal-db would hold as an unknown report.
     const r=this.store.stmt("SELECT snapshot_id,next_at FROM archive_outbox WHERE state IN ('pending','retry') ORDER BY next_at,rowid LIMIT 1").get();
     if(!r)return;
     if(r.next_at>Date.now()) {this.timer=setTimeout(()=>this.wake(),r.next_at-Date.now());this.timer.unref();return;}
@@ -83,7 +87,7 @@ export async function openArchive(store,dir) {
   let cfg;
   try {cfg=JSON.parse(await readFile(path.join(dir,'archive.json'),'utf8'));}
   catch(e){if(e.code==='ENOENT')return null;return {status:()=>({enabled:false,error:'invalid_archive_config'}),receipt:()=>null,close:async()=>{}};}
-  if(!cfg||!['python','worker','root','release'].every(k=>typeof cfg[k]==='string'&&path.isAbsolute(cfg[k])))
+  if(!cfg||!['python','worker','root','release'].every(k=>isFullyQualified(cfg[k])))
     return {status:()=>({enabled:false,error:'invalid_archive_config'}),receipt:()=>null,close:async()=>{}};
   return new ArchiveBridge(store,{...cfg,store:path.join(dir,'reports.sqlite')});
 }

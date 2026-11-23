@@ -1,0 +1,258 @@
+// Workstream J (Nov 12 2026): catalog header verification and diagnostics, Document Status default, title override, discovery
+// vocabulary. All names, identifiers and dates below are invented.
+import './test-routing-exemption.mjs';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { chromium } from 'playwright';
+import { maskTemplate, validTemplate, dateShapes, headingAlternatives, headerChecks, headerDiagnostic, headerShape, readCatalogHeader, readControlDefaults, vocabularyLabel, HEADER_WORDS } from './report-header.mjs';
+import { configureTitleOverrides, titleOverrides, withTitleOverride, validReportTitle as localTitleRule } from './report-title-overrides.mjs';
+import { validReportTitle, titleForms, titleAliases, readVocabulary, readSelectVocabulary, vocabularyResult } from './discovery.mjs';
+import { EXPECTED, expectedFor } from './discovery-expected.mjs';
+import { reportFailure } from './report-diagnostics.mjs';
+import { reportById, reports, publicReports } from './catalog.mjs';
+import { validate, headerMatches } from './report.mjs';
+import { dateFields } from './report-dates.mjs';
+import { inspectCsv } from './csv.mjs';
+import { todayPacific } from './catalog-plans-drafts.mjs';
+
+const plan = reportById('problem-list-reminder'), drafts = reportById('documents-in-draft');
+const pv = { report: 'problem-list-reminder', start_date: '2026-10-01', end_date: '2026-10-31', programs: ['ALL'], format: 'csv', date_basis: 'next-review' };
+const dv = { report: 'documents-in-draft', start_date: '2026-01-01', end_date: '2026-11-10', programs: ['ALL'], format: 'csv' };
+// Invented hostile strings: names, IDs, DOBs, names that are also month or vocabulary-looking words, non-ASCII, control characters.
+const HOSTILE = ['Zyxwvut, Qorbal (0045127) DOB 03/14/1961', 'May Junebright 1/2/1950 PATID 99887766', 'Ñuñez-Ørsted, José 1961-03-14',
+  'Aprilia Augustine (000123) Oct 3, 1958', 'Review Rangeworth\u0000‮ 12345', 'DATE of birth: 7/4/1976 Client: Pembrook, Ilsa'];
+const SECRETS = ['Zyxwvut', 'Qorbal', '0045127', '1961', 'Junebright', '99887766', 'José', 'Ørsted', 'Aprilia', 'Augustine', '000123', '1958', 'Rangeworth', '12345', '1976', 'Pembrook', 'Ilsa', 'May', 'June', 'Oct'];
+
+test('masking: hostile invented names, IDs and DOBs never survive; vocabulary words and shapes do', () => {
+  for (const s of HOSTILE) {
+    const m = maskTemplate(s);
+    for (const x of SECRETS) assert.equal(m.includes(x), false, `${x} leaked from ${JSON.stringify(s)} -> ${m}`);
+    assert.equal(validTemplate(m), true, m);
+    assert.doesNotMatch(m, /[0-8]/);
+    assert.ok(m.length <= 120);
+  }
+  assert.equal(maskTemplate('Report Type: Review  Begin Date: 10/01/2026 End Date: 10/31/2026'), 'Report Type: Review Begin Date: 99/99/9999 End Date: 99/99/9999');
+  assert.equal(maskTemplate('Date Range: October 1, 2026 through Oct 31, 2026'), 'Date Range: {Month} 9, 9999 through {Month} 99, 9999');
+  assert.equal(maskTemplate('Patient: Smith, John (12345)'), 'AAAAAAA: AAAAA, AAAA (99999)');
+  assert.equal(maskTemplate('x'.repeat(500)).length, 0); // one token longer than the bound is dropped, never cut into a partial
+  assert.ok(maskTemplate('Ab '.repeat(200)).length <= 120);
+  // The sanitizer refuses anything that is not a masked template.
+  for (const raw of [...HOSTILE, 'Report Type: Review Smith', 'Mon', 'AAAa', 'Date 1', '{Month}x']) assert.equal(validTemplate(raw), false, raw);
+  // Every allowlisted word is fixed vocabulary; none is a month name.
+  assert.equal(HEADER_WORDS.some(w => /^(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)$/i.test(w)), false);
+});
+
+test('date shapes and heading alternatives', () => {
+  assert.deepEqual(dateShapes('Begin 10/01/2026, run 2026-11-12, Oct 1, 2026 and 1-Oct-2026'), ['99/99/9999', '9999-99-99', 'AAA 9, 9999', '9-AAA-9999']);
+  assert.deepEqual(dateShapes(HOSTILE.join(' ')).every(s => /^[A9 ,.\/-]+$/.test(s)), true);
+  assert.equal(dateShapes('1/1/2026 '.repeat(50)).length, 8);
+  assert.deepEqual(headingAlternatives(plan.heading).length, 5);
+  assert.deepEqual(headingAlternatives('a|(b|c)|[|]d|e\\|f'), ['a', '(b|c)', '[|]d', 'e\\|f']);
+});
+
+test('header checks: exact dates (standalone M/D/YYYY), labelled basis, both basis wordings refused; documents need start and end', () => {
+  const ok = 'Problem List Reminder Report\nReport Type: Review\nBegin Date: 10/1/2026\nEnd Date: 10/31/2026';
+  assert.deepEqual(headerChecks(ok, pv, plan), { ok: true, start_date: true, end_date: true, basis: true });
+  assert.equal(headerChecks(ok.replace('Review', 'Update'), pv, plan).basis, false);
+  assert.equal(headerChecks(ok.replace('Review', 'Update'), { ...pv, date_basis: 'next-update' }, plan).ok, true);
+  // The unlabelled word is not enough (a column header such as "Next Review Date" must not confirm the basis).
+  assert.equal(headerChecks('Begin Date: 10/1/2026 End Date: 10/31/2026 Next Review Date Next Update Date', pv, plan).basis, false);
+  assert.equal(headerChecks(ok + '\nReport Type: Update', pv, plan).ok, false);
+  assert.equal(headerChecks(ok.replace('10/1/2026', '110/1/2026'), pv, plan).start_date, false);
+  assert.equal(headerChecks(ok.replace('10/31/2026', '10/31/20261'), pv, plan).end_date, false);
+  assert.equal(headerChecks(ok.replace('10/1/2026', 'Oct 1, 2026'), pv, plan).ok, false); // other formats are not accepted
+  assert.equal(headerChecks(ok.replace('10/1/2026', '2026-10-01'), pv, plan).ok, false);
+  assert.equal(headerChecks('Start Date: 1/1/2026', dv, drafts).ok, false);
+  assert.deepEqual(headerChecks('Enter Start Date: 01/01/2026 Enter End Date: 11/10/2026', dv, drafts), { ok: true, start_date: true, end_date: true, basis: null });
+  // headerMatches for every other report is unchanged.
+  assert.equal(headerMatches('Date Range: 1/1/2026 - 1/31/2026', { report: 'progress-note-status', start_date: '2026-01-01', end_date: '2026-01-31' }), true);
+  assert.equal(headerMatches('Date Range: 1/1/2026', { report: 'progress-note-status', start_date: '2026-01-01', end_date: '2026-01-31' }), false);
+});
+
+test('diagnostic: built from hostile header texts it carries only templates, shapes, counts and flags, and survives reportFailure twice', () => {
+  const matches = HOSTILE.map((s, i) => ({ own: `Report Type: ${s}`, parent: `Report Type: ${s}\nBegin Date: 10/01/2026\n${HOSTILE[(i + 1) % HOSTILE.length]}` }));
+  const raw = headerDiagnostic({ spec: plan, count: 9, matches: [...matches, ...matches], empty: true, checks: { start_date: true, end_date: false, basis: null } });
+  const once = reportFailure({ primary_stage: 'verify_report_header', primary_code: 'REPORT_MISMATCH', header: raw });
+  const twice = reportFailure({ ...once, attempt: 1 });
+  assert.deepEqual(twice.header, once.header);
+  const h = once.header, json = JSON.stringify(once);
+  for (const x of SECRETS) assert.equal(json.includes(x), false, `${x} leaked`);
+  assert.deepEqual([h.matches, h.read, h.no_data_marker, h.parent_read, h.elements.length], [9, 8, true, true, 8]);
+  assert.deepEqual(h.checks, { start_date: true, end_date: false, basis: null });
+  assert.deepEqual(h.elements[0].alternatives, [2]);
+  assert.ok(h.elements[0].own.template.startsWith('Report Type: '));
+  assert.ok(h.elements[0].parent.lines.includes('Begin Date: 99/99/9999'));
+  assert.ok(h.elements.every(e => e.parent.lines.length <= 12 && e.parent.lines.every(l => validTemplate(l))));
+  // A forged raw diagnostic cannot smuggle text through the sanitizer.
+  const forged = reportFailure({ header: { matches: 1e9, elements: [{ alternatives: [0, 'x', 99], own: { template: 'Zyxwvut Qorbal', length: -1, date_shapes: ['03/14/1961', '99/99/9999'] }, parent: { lines: ['Smith', 'AAAA'], date_shapes: [] } }], checks: { start_date: 'yes' }, extra: 'Zyxwvut' } }).header;
+  assert.deepEqual(forged, { matches: 1000, read: 0, no_data_marker: false, parent_read: false, checks: { start_date: null, end_date: null, basis: null }, elements: [{ alternatives: [0], own: { length: 0, template: '?', date_shapes: ['99/99/9999'] }, parent: { length: 0, lines: ['?', 'AAAA'], date_shapes: [] } }] });
+});
+
+async function browserPage(t, html) {
+  const browser = await chromium.launch({ channel: 'chrome', headless: true }); t.after(() => browser.close());
+  const page = await (await browser.newContext()).newPage(); await page.setContent(html); return page;
+}
+// Invented report viewer layouts: the basis and the dates in different header lines, then a body with invented rows.
+const body = '<table><tr><td>PATID</td><td>Last Name</td><td>Next Review Date</td></tr><tr><td>0045127</td><td>Zyxwvut</td><td>10/15/2026</td></tr></table>';
+const split = '<div id="h"><div><span>Report Type:</span> <span>Review</span> <span>Program(s):</span></div></div><div id="d"><div><span>Begin Date:</span> <span>10/01/2026</span> <span>End Date:</span> <span>10/31/2026</span></div></div>' + body;
+
+test('browser: split header lines pass only when combined; .first()-only text would not; failure diagnostic is masked', async t => {
+  const page = await browserPage(t, split);
+  const first = await page.getByText(new RegExp(plan.heading, 'i')).first().locator('..').innerText();
+  assert.equal(headerMatches(first, pv), false); // what 0.18.46 read
+  const h = await readCatalogHeader(page, plan, pv, { timeout: 2000 });
+  assert.equal(h.ok, true, h.text); assert.equal(h.diagnostic, null); assert.equal(h.empty, false);
+  const bad = await readCatalogHeader(page, plan, { ...pv, end_date: '2026-11-30' }, { timeout: 2000 });
+  assert.equal(bad.ok, false);
+  const d = reportFailure({ header: bad.diagnostic }).header, json = JSON.stringify(d);
+  assert.deepEqual(d.checks, { start_date: true, end_date: false, basis: true });
+  assert.ok(d.matches >= 3 && d.elements.length === d.read);
+  for (const x of ['Zyxwvut', '0045127', 'Review Date']) assert.equal(json.includes(x), false);
+  assert.ok(d.elements.some(e => e.parent.lines.some(l => l.includes('Begin Date: 99/99/9999'))), json);
+  const empty = await browserPage(t, '<div><span>Report Type:</span> Update</div><p>No Data Found for Selected Parameters</p>');
+  const e = await readCatalogHeader(empty, plan, pv, { timeout: 2000 });
+  assert.equal(e.ok, false); assert.equal(reportFailure({ header: e.diagnostic }).header.no_data_marker, true);
+  // Documents in Draft: start and end dates under the live form's labels.
+  const doc = await browserPage(t, '<div><div>Enter Start Date: 01/01/2026</div><div>Enter End Date: 11/10/2026</div></div>' + body);
+  assert.equal((await readCatalogHeader(doc, drafts, dv, { timeout: 2000 })).ok, true);
+  assert.equal((await readCatalogHeader(doc, drafts, { ...dv, start_date: '2026-01-02' }, { timeout: 2000 })).ok, false);
+});
+
+test('browser: Document Status left at its default is recorded as form vocabulary, or withheld / not found', async t => {
+  const dd = label => `<label id="ds">Document Status</label><div class="p-dropdown"><input role="combobox" aria-labelledby="ds"><span class="p-dropdown-label">${label}</span></div>`;
+  assert.deepEqual(await readControlDefaults(await browserPage(t, dd('All')), drafts), { document_status: { state: 'read', kind: 'dropdown', label: 'All' } });
+  assert.deepEqual(await readControlDefaults(await browserPage(t, dd('')), drafts), { document_status: { state: 'read', kind: 'dropdown', label: '' } });
+  assert.deepEqual(await readControlDefaults(await browserPage(t, dd('Zyxwvut, Qorbal (0045127)')), drafts), { document_status: { state: 'withheld', kind: 'dropdown' } });
+  assert.deepEqual(await readControlDefaults(await browserPage(t, '<p>nothing</p>'), drafts), { document_status: { state: 'not_found', count: 0 } });
+  const native = '<label for="s">Document Status</label><select id="s"><option>All</option><option selected>Draft</option></select>';
+  assert.deepEqual(await readControlDefaults(await browserPage(t, native), drafts), { document_status: { state: 'read', kind: 'select', label: 'Draft' } });
+  assert.equal(vocabularyLabel('Routed for Approval'), 'Routed for Approval'); assert.equal(vocabularyLabel('Draft 2'), null);
+});
+
+test('discovery vocabulary: Document Status option labels, bounded and filtered; native select variant', async t => {
+  assert.equal(EXPECTED['documents-in-draft'].find(g => g.name === 'Document Status').policy, 'vocabulary');
+  for (const p of ['document status', 'enter start date', 'enter end date', 'select provider(s)', 'select program(s)']) assert.ok(expectedFor('documents-in-draft').phrases.includes(p), p);
+  const opts = ['All', 'Draft', 'Draft Ready to Submit', 'Routed for Approval', 'Routed and Rejected', 'Zyxwvut, Qorbal', 'Item 0045127', ...Array.from({ length: 30 }, (_, i) => 'Extra ' + 'x'.repeat(i + 1))];
+  const page = await browserPage(t, `<div class="p-dropdown-panel"><ul>${opts.map(o => `<li role="option" class="p-dropdown-item">${o}</li>`).join('')}</ul></div>`);
+  const got = vocabularyResult(await page.locator('.p-dropdown-panel:visible').locator('[role="option"],.p-dropdown-item').evaluateAll(readVocabulary, { scan: 200 }));
+  assert.deepEqual(got.labels.slice(0, 5), ['All', 'Draft', 'Draft Ready to Submit', 'Routed for Approval', 'Routed and Rejected']);
+  assert.equal(got.labels.length, 20); assert.equal(got.redacted, 2); assert.equal(got.total, opts.length);
+  assert.equal(JSON.stringify(got).includes('Zyxwvut'), false); assert.equal(JSON.stringify(got).includes('0045127'), false);
+  assert.deepEqual(vocabularyResult({ labels: ['Draft', 'Smith, Ann', '12/1/2026', 'x'.repeat(70)], redacted: -5, total: 'x' }), { labels: ['Draft'], redacted: 0, total: 0 });
+  const sel = await browserPage(t, '<main><label for="a">Document Status</label><select id="a"><option>All</option><option>Draft</option><option>Pat 0045127</option></select><select aria-label="Other"><option>Zyxwvut</option></select></main>');
+  assert.deepEqual(vocabularyResult(await sel.locator('main select').evaluateAll(readSelectVocabulary, { names: ['document status'], scan: 200 })), { labels: ['All', 'Draft'], redacted: 1, total: 3 });
+});
+
+test('catalog: documents-in-draft follows the live form; problem-list-reminder keeps its form; other reports unchanged', () => {
+  assert.deepEqual([drafts.form, drafts.form_id, drafts.start, drafts.end, drafts.provider, drafts.program], ['Documents in Draft and for Co Signature', 'USER_Report114', 'Enter Start Date date', 'Enter End Date date', 'Select Provider(s)', 'Select Program(s)']);
+  assert.ok(drafts.csv_titles.includes('Documents in Draft and for Co Signature'));
+  assert.equal(titleForms['documents-in-draft'], drafts.form); assert.equal(titleAliases['Documents Requiring Co_Signature'], 'documents-in-draft');
+  assert.deepEqual(dateFields(drafts, dv).map(f => f[1]), ['Enter Start Date date', 'Enter End Date date']);
+  assert.equal(validate(dv).end_date, '2026-11-10');
+  assert.throws(() => validate({ ...dv, end_date: new Date(Date.parse(todayPacific()) + 2 * 86400000).toISOString().slice(0, 10) }), e => e.code === 'INVALID_DATE');
+  assert.equal('end_date_meaning' in publicReports().find(r => r.id === 'documents-in-draft'), false);
+  assert.deepEqual(plan.csv_titles, [plan.form]);
+  for (const r of reports.filter(r => !['problem-list-reminder', 'documents-in-draft'].includes(r.id))) for (const k of ['header_combine', 'basis_header', 'end_max_today', 'default_controls', 'csv_titles']) assert.equal(r[k], undefined, `${r.id}.${k}`);
+});
+
+test('title override: strict validation, default unchanged, search title only; the CSV title proof is independent of it', () => {
+  try {
+    assert.equal(withTitleOverride(drafts), drafts);
+    const ok = configureTitleOverrides({ report_title_overrides: { 'documents-in-draft': 'Documents in Draft and for Co Signature Report' } });
+    assert.deepEqual(ok, { titles: { 'documents-in-draft': 'Documents in Draft and for Co Signature Report' }, errors: [], source: 'config' });
+    const s = withTitleOverride(reportById('documents-in-draft'));
+    assert.equal(s.form, 'Documents in Draft and for Co Signature Report'); assert.equal(s.form_override, true); assert.equal(s.form_id, 'USER_Report114');
+    assert.equal(withTitleOverride(reportById('census')).form, reportById('census').form);
+    const csv = t => Buffer.from(`"${t}"\r\n"Enter Start Date: 1/1/2026"\r\n"Patient Name (ID)","Form","Program","Form Status"\r\n"Fictional,Ana (00123)","Progress Note","DIVI 1200 Walnut Ave","Draft"\r\n`);
+    assert.equal(inspectCsv(csv('Documents in Draft and for Co Signature'), s).records, 1);
+    // A wrong report opened through a wrong override is still refused by its own CSV title.
+    configureTitleOverrides({ report_title_overrides: { 'documents-in-draft': 'Progress Note Status Report' } });
+    assert.throws(() => inspectCsv(csv('Progress Note Status Report'), withTitleOverride(reportById('documents-in-draft'))), /Wrong report/);
+    // Problem List keeps its catalog CSV title under an override too.
+    configureTitleOverrides({ report_title_overrides: { 'problem-list-reminder': 'Census Report' } });
+    assert.throws(() => inspectCsv(Buffer.from('"Census Report"\r\n"PATID"\r\n"1"\r\n'), withTitleOverride(reportById('problem-list-reminder'))), /Wrong report/);
+    for (const bad of [{ report_title_overrides: 'x' }, { report_title_overrides: [] }, { report_title_overrides: { census: 'Census Report' } }, { report_title_overrides: { 'documents-in-draft': 'Bad;Title' } }, { report_title_overrides: { 'documents-in-draft': ' Lead' } }, { report_title_overrides: { 'documents-in-draft': 'x'.repeat(81) } }, { report_title_overrides: { 'documents-in-draft': 5 } }]) {
+      const r = configureTitleOverrides(bad);
+      assert.deepEqual(r.titles, {}); assert.equal(r.errors.length, 1, JSON.stringify(bad)); assert.equal(withTitleOverride(drafts), drafts);
+    }
+    for (const t of ['Documents in Draft and for Co Signature', 'Documents Requiring Co_Signature', 'Bad;Title', 'ab', ' x y', 'A  B', '12345', 'Check/EFT Number Report', 'x'.repeat(81)]) assert.equal(localTitleRule(t), validReportTitle(t), t);
+  } finally { configureTitleOverrides({}); }
+  assert.deepEqual(titleOverrides(), { titles: {}, errors: [], source: 'default' });
+});
+
+// End to end through Runner.run with an invented PCNX surface (no network): Documents in Draft on its live form shape.
+import { mkdtemp } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { Runner, origin, provider, programs } from './report.mjs';
+const vo = 'https://lasapcnx.netsmartcloud.com';
+async function runFixture(t, heading, { popupUrl = `${vo}/AvatarNX-ReportViewer/View.aspx?synthetic`, onPage } = {}) {
+  const s = drafts, auth = '<div>AVPM | DIVI | Fictional provider</div><button>Logout</button>';
+  const home = auth + `<input aria-label="What can I help you find?"><div role="row"><button>Undock ${s.form}</button><span onclick="window.form()">${s.form}</span></div>`;
+  const form = auth + `<button onclick="window.home()">Discard</button><button id="nxSubmitButton_${s.form_id}" onclick="window.run()">Process</button><button>${s.provider} Clear</button><div role="option" class="ui-state-highlight">${provider}</div><div role="option" class="ui-state-highlight">${programs[0]}</div><input aria-label="${s.start}"><input aria-label="${s.end}"><button>${s.program} Clear</button><button>${s.program} All</button><label id="ds">Document Status</label><div class="p-dropdown"><input role="combobox" aria-labelledby="ds"><span class="p-dropdown-label">All</span></div>`;
+  const dialog = `<div role="alertdialog" aria-label="Form Return"><p>${s.form} has completed. Do you wish to return to form?</p><button onclick="window.form()">Yes</button></div>`;
+  const main = `<script>window.home=()=>{location.hash='/home';document.body.innerHTML=${JSON.stringify(home)}};window.form=()=>{location.hash='/form/report';document.body.innerHTML=${JSON.stringify(form)}};window.run=()=>{document.body.innerHTML=${JSON.stringify(dialog)};window.open('${popupUrl}')};onload=home;</script>`;
+  const controls = '<button onclick="document.querySelector(\'#options\').hidden=false">Export</button><iframe id="report_iframe" src="/heading"></iframe><div id="options" hidden><select id="FormatOptions"><option>Separated Values (CSV)</option></select><input id="Delimiter"><input id="Separator"><label><input type="radio">Isolate Page/Report Sections</label><label><input type="radio">Isolate Group Sections</label><label><input type="checkbox">Preserve Date Formatting</label><label><input type="checkbox">Preserve Number Formatting</label><button onclick="location.href=\'/download\'">Ok</button></div>';
+  const csv = `"${s.form}"\r\n"Enter Start Date: 1/1/2026","Enter End Date: 11/10/2026"\r\n"Patient Name (ID)","Episode","Form","Program","Form Status","Note Date"\r\n"Fictional,Ana (00123)","1","Progress Note","DIVI 1200 Walnut Ave","Draft","10/2/2026"\r\n`;
+  const browser = await chromium.launch({ channel: 'chrome', headless: true }), ctx = await browser.newContext({ acceptDownloads: true }); t.after(() => browser.close());
+  await ctx.route('**/*', route => { const u = new URL(route.request().url());
+    if (u.pathname === '/download') return route.fulfill({ contentType: 'text/csv', headers: { 'Content-Disposition': 'attachment; filename="synthetic.csv"' }, body: csv });
+    return route.fulfill({ contentType: 'text/html', body: u.origin === origin ? main : u.pathname === '/controls' ? controls : u.pathname === '/heading' ? heading : '<iframe id="Viewer" src="/controls"></iframe>' }); });
+  const p = await ctx.newPage(); if (onPage) ctx.on('page', onPage); await p.goto(origin + '/#/home'); await p.getByRole('button', { name: 'Logout', exact: true }).waitFor();
+  const r = new Runner(await mkdtemp(path.join(os.tmpdir(), 'pcnx-j-'))); Object.assign(r, { ctx, page: p, browser, headless: true, auth: { saved: false, cfg: { reuse_session: true }, vault: { save: async () => {} } } });
+  return r;
+}
+const bodyRows = '<table><tr><td>Zyxwvut, Qorbal (0045127)</td><td>03/14/1961</td></tr></table>';
+test('run: Documents in Draft exports on the live form shape, records the Document Status default, and a header mismatch carries the masked diagnostic', async t => {
+  const r = await runFixture(t, '<div><div>Enter Start Date: 01/01/2026</div><div>Enter End Date: 11/10/2026</div></div>' + bodyRows);
+  const result = await r.run(dv, 'j-ok', () => {});
+  assert.equal(result.records, 1);
+  assert.deepEqual(result.form_defaults, { document_status: { state: 'read', kind: 'dropdown', label: 'All' } });
+  assert.ok(result.warnings.some(w => /form defaults/.test(w)));
+  assert.equal('observed_form_id' in result, false);
+  const bad = await runFixture(t, '<div><div>Enter Start Date: 01/01/2026</div><div>As of 11/12/2026</div></div>' + bodyRows);
+  const e = await bad.run(dv, 'j-bad', () => {}).catch(x => x);
+  assert.equal(e.code, 'REPORT_MISMATCH');
+  assert.equal(e.report_failure.primary_stage, 'verify_report_header');
+  const h = reportFailure({ ...e.report_failure, attempt: 1 }).header, json = JSON.stringify(h);
+  assert.deepEqual(h.checks, { start_date: true, end_date: false, basis: null });
+  for (const x of ['Zyxwvut', '0045127', '1961']) assert.equal(json.includes(x), false);
+  assert.ok(h.elements.some(e => e.parent?.lines.includes('Enter Start Date: 99/99/9999')), json);
+  assert.ok(h.elements.some(e => e.parent?.lines.includes('AA of 99/99/9999')), json);
+});
+// F: "+" is allowed in titles (typed with fill() and matched as exact text only, never in a selector or regex); brackets are not.
+test('title rule: + accepted for discovery and the override, brackets and other punctuation still refused', () => {
+  for (const t of ['MSO Provider Config Report 2023+', 'FY2023+ Contract Performance Report']) { assert.equal(validReportTitle(t), true, t); assert.equal(localTitleRule(t), true, t); }
+  for (const t of ['[MSO] Report', 'Report {x}', 'A+B;C', 'Report *', 'Report#1']) { assert.equal(validReportTitle(t), false, t); assert.equal(localTitleRule(t), false, t); }
+  try { assert.deepEqual(configureTitleOverrides({ report_title_overrides: { 'documents-in-draft': 'Documents 2023+' } }).titles, { 'documents-in-draft': 'Documents 2023+' }); } finally { configureTitleOverrides({}); }
+});
+
+// G: the blank report window (guide p.4). Unit shape, then the real run() path with a popup that never leaves about:blank.
+import { errors } from 'playwright';
+import { viewerWaitState, viewerShape, runStarted, reportRunsActive } from './report-viewer-wait.mjs';
+test('viewer wait: url classes, bounded numbers, other running catalog exports', () => {
+  const end = runStarted(), other = runStarted();
+  const fake = url => ({ isClosed: () => false, url: () => url });
+  assert.deepEqual(viewerWaitState(fake('about:blank'), 1000, 181000), { url_class: 'blank', blank: true, wait_ms: 180000, other_report_runs: 1 });
+  assert.equal(viewerWaitState(fake(`${vo}/AvatarNX-ReportViewer/View.aspx?x=1`), 0).url_class, 'report_viewer');
+  assert.equal(viewerWaitState(fake('https://elsewhere.example/?patient=Zyxwvut'), 0).url_class, 'other');
+  assert.equal(viewerWaitState({ isClosed: () => true, url: () => 'about:blank' }, 0).url_class, 'closed');
+  assert.equal(viewerWaitState({ isClosed: () => { throw new Error('x'); } }, 0).url_class, 'unknown');
+  assert.equal(viewerWaitState(undefined, null).url_class, 'none');
+  end(); end(); other(); assert.equal(reportRunsActive(), 0);
+  assert.deepEqual(reportFailure({ viewer: { url_class: 'https://x/?Zyxwvut', wait_ms: 1e12, other_report_runs: 99, extra: 'Zyxwvut' } }).viewer, { url_class: 'unknown', blank: false, wait_ms: 3600000, other_report_runs: 64 });
+  assert.deepEqual(viewerShape(reportFailure({ viewer: viewerWaitState(fake('about:blank'), 0, 5) }).viewer), { url_class: 'blank', blank: true, wait_ms: 5, other_report_runs: 0 });
+});
+test('run: a popup that stays on about:blank fails PCNX_TIMEOUT at wait_report_viewer with report_failure.viewer, and is closed', async t => {
+  let popup;
+  const r = await runFixture(t, '<p>unused</p>', { popupUrl: 'about:blank', onPage: pg => { popup = pg; pg.waitForURL = async () => { await new Promise(res => setTimeout(res, 50)); throw new errors.TimeoutError('synthetic viewer timeout'); }; } });
+  const e = await r.run(dv, 'j-blank', () => {}).catch(x => x);
+  assert.equal(e.code, 'PCNX_TIMEOUT');
+  const f = reportFailure({ ...e.report_failure, attempt: 1 });
+  assert.equal(f.primary_stage, 'wait_report_viewer');
+  assert.equal(f.viewer.url_class, 'blank'); assert.equal(f.viewer.blank, true); assert.ok(f.viewer.wait_ms >= 40, String(f.viewer.wait_ms)); assert.equal(f.viewer.other_report_runs, 0);
+  assert.equal(popup.isClosed(), true);
+  assert.equal(f.cleanup_code, undefined); // the owned form went through the existing Home-return rules (task.release) cleanly
+  assert.equal(r.page.url(), `${origin}/#/home`);
+  assert.equal(reportRunsActive(), 0);
+});

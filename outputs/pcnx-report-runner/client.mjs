@@ -2,14 +2,29 @@ import { readFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { envPath } from './paths.mjs';
+import { callerSlug } from './caller.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
-const file = process.env.PCNX_CONNECTION_FILE || path.resolve(root,'../../work/pcnx-runner/private/connection.json');
+// Read on each call, not at import: a relative or root-relative env value fails the call with INVALID_CONFIG and never reads a cwd-relative file.
+export function connectionFile(env = process.env) {
+  if (env.PCNX_CONNECTION_FILE) return envPath('PCNX_CONNECTION_FILE', env);
+  return path.resolve(envPath('PCNX_STATE_DIR', env) || path.resolve(root,'../../work/pcnx-runner'),'private/connection.json');
+}
 const error = (code,message,status) => Object.assign(new Error(message),{code,...(status ? {status} : {})});
 const same = (a,b) => a?.base === b?.base && a?.token === b?.token;
+// Budget for POST /api/workflows. server.mjs answers a resume still running after WORKFLOW_RESUME_ANSWER_MS, well inside it.
+export const WORKFLOW_CLIENT_TIMEOUT_MS = 65000;
 const savedReads=new Set(['/api/patient/authorization-review','/api/data/changes','/api/data/readiness','/api/patient/cohort','/api/patient/activity','/api/jobs/read','/api/patient/documents/read','/api/patient/data','/api/patient/overview','/api/patient/ids','/api/patient/snapshots','/api/patient/document-coverage','/api/data/census','/api/data/authorizations','/api/data/eligibility','/api/data/financial-eligibility','/api/data/medications','/api/data/diagnoses']);
+for(const p of ['/api/data/plan-reviews','/api/data/draft-documents'])savedReads.add(p); // 0.18.45
+// Preflight and snapshot-metadata reads are POSTs that change nothing, so transport failures may be retried.
 savedReads.add('/api/data/source-set');
-export function runLauncher(command,args,{spawn:start=spawn,timeout=30000}={}) {
+savedReads.add('/api/data/readiness');
+savedReads.add('/api/patient/snapshots');
+savedReads.add('/api/usage');
+savedReads.add('/api/data/changes-since');savedReads.add('/api/data/worklist');savedReads.add('/api/patient/match');
+savedReads.add('/api/data/authorization-scope'); // L
+export function runLauncher(command,args,{spawn:start=spawn,timeout=90000}={}) {
   return new Promise((resolve,reject)=>{
     let child,timer,settled=false;
     const finish=e=>{if(settled)return;settled=true;clearTimeout(timer);e?reject(e):resolve();};
@@ -28,7 +43,7 @@ const launch = async () => {
 };
 
 // Injected dependencies keep transport/recovery tests isolated from the installed service.
-export function createClient({read = () => readFile(file,'utf8'), start = launch, fetch:send = globalThis.fetch, timeout = 10000, sessionTimeout = 240000} = {}) {
+export function createClient({read = () => readFile(connectionFile(),'utf8'), start = launch, fetch:send = globalThis.fetch, timeout = 10000, sessionTimeout = 240000} = {}) {
   let cached, loading, starting, recovering;
   const connection = async () => {
     const c = JSON.parse(await read()), port = /^http:\/\/127\.0\.0\.1:(\d{1,5})$/.exec(c?.base)?.[1];
@@ -39,7 +54,8 @@ export function createClient({read = () => readFile(file,'utf8'), start = launch
     try { await start(); return cached = await connection(); }
     catch { throw error('SERVICE_UNAVAILABLE','PCNX service could not start. Run Start PCNX Reports on this computer.'); }
   })().finally(() => { starting = undefined; });
-  const get = () => cached ? Promise.resolve(cached) : loading ||= connection().catch(restart).then(c => cached = c).finally(() => { loading = undefined; });
+  // A refused env path is a configuration error: do not start the service to paper over it.
+  const get = () => cached ? Promise.resolve(cached) : loading ||= connection().catch(e => e?.code === 'INVALID_CONFIG' ? Promise.reject(e) : restart()).then(c => cached = c).finally(() => { loading = undefined; });
   const recover = (c,refused = false) => {
     if (cached && !same(c,cached)) return Promise.resolve(cached);
     return recovering ||= (async () => {
@@ -52,17 +68,20 @@ export function createClient({read = () => readFile(file,'utf8'), start = launch
   const transportError = (signal,post) => error(signal.aborted ? 'REQUEST_TIMEOUT' : 'TRANSPORT_ERROR',
     `Local PCNX request ${signal.aborted ? 'timed out' : 'failed'}.${post ? ' A submitted job may still have been accepted; check job status before resubmitting.' : ' Retry the request or run Start PCNX Reports.'}`);
 
-  return async (url,body) => {
+  // callTimeout overrides the default for one call; wait_ms requests pass wait_ms + allowance.
+  // requestedBy (0.18.45) is sent as X-PCNX-Requested-By, a usage label only.
+  return async (url,body,{timeout:callTimeout,requestedBy}={}) => {
+    const caller = callerSlug(requestedBy);
     let payload;
     try { payload = body === undefined ? undefined : JSON.stringify(body); }
     catch { throw error('INVALID_REQUEST','Local PCNX request could not be serialized.'); }
     const post = body !== undefined,unsafe=post&&!savedReads.has(url);
     let c = await get();
     for (let attempt = 0; attempt < 2; attempt++) {
-      const signal = AbortSignal.timeout(url === '/api/session/open' ? sessionTimeout : url === '/api/workflows' ? Math.max(timeout,65000) : timeout);
+      const signal = AbortSignal.timeout(callTimeout ?? (url === '/api/session/open' ? sessionTimeout : url === '/api/workflows' ? Math.max(timeout,WORKFLOW_CLIENT_TIMEOUT_MS) : timeout));
       let r;
       try {
-        r = await send(c.base + url,{method:post ? 'POST' : 'GET',headers:{'X-PCNX-Token':c.token,...(post ? {'Content-Type':'application/json'} : {})},body:payload,signal,redirect:'error'});
+        r = await send(c.base + url,{method:post ? 'POST' : 'GET',headers:{'X-PCNX-Token':c.token,...(post ? {'Content-Type':'application/json'} : {}),...(caller ? {'X-PCNX-Requested-By':caller} : {})},body:payload,signal,redirect:'error'});
       } catch (e) {
         // A refusal occurs before delivery. Other POST failures may follow acceptance.
         const refused = e?.cause?.code === 'ECONNREFUSED';
@@ -89,6 +108,8 @@ export function createClient({read = () => readFile(file,'utf8'), start = launch
         const message = typeof d?.message === 'string' ? d.message.split(c.token).join('[redacted]').split(c.base).join('[local service]').slice(0,500) : `Local PCNX request failed (HTTP ${r.status}).`;
         const code = typeof d?.code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(d.code) && !d.code.includes(c.token) ? d.code : 'HTTP_ERROR';
         const e=error(code,message,r.status);
+        // Only a whole number of seconds in the documented range is carried; anything else is dropped.
+        if(Number.isSafeInteger(d?.retry_after_seconds)&&d.retry_after_seconds>=1&&d.retry_after_seconds<=3600)e.retry_after_seconds=d.retry_after_seconds;
         if(typeof d?.id==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(d.id))e.job_id=d.id;
         throw e;
       }

@@ -1,3 +1,4 @@
+import './test-routing-exemption.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {chromium} from 'playwright';
@@ -85,7 +86,7 @@ test('submission monitor handles a delayed exact DOM warning and stops observing
 test('review-required submission pauses without retry or cleanup clicks and persists only safe provenance',async t=>{
  const s=new Store(':memory:'),values=new Map(),state={runs:0,release:null},r=new Runner('unused'),controls={click:async()=>{},isVisible:async()=>true,waitFor:async()=>{},count:async()=>0};t.after(()=>s.close());
  const dropdown={getByRole:()=>controls,locator:()=>({innerText:async()=>spec.date_bases[request.date_basis]})};
- const p={url:()=>origin+'/#/form/'+privateText,isClosed:()=>false,locator:selector=>({...controls,filter:()=>dropdown,count:async()=>selector.startsWith('[role')?1:0,evaluateAll:async()=>false}),getByRole:(role,{name}={})=>role==='textbox'?{fill:async v=>values.set(name,v),pressSequentially:async v=>values.set(name,v),press:async()=>{},count:async()=>1,isVisible:async()=>true,inputValue:async()=>values.get(name)}:role==='option'?{...controls,evaluateAll:async()=>[{name:provider,selected:true},{name:programs[0],selected:true}]}:controls};
+ const p={waitForTimeout:async()=>{},url:()=>origin+'/#/form/'+privateText,isClosed:()=>false,locator:selector=>({...controls,filter:()=>dropdown,count:async()=>selector.startsWith('[role')?1:0,evaluateAll:async()=>false}),getByRole:(role,{name}={})=>role==='textbox'?{click:async()=>{},fill:async v=>values.set(name,v),pressSequentially:async v=>values.set(name,v),press:async()=>{},count:async()=>1,isVisible:async()=>true,inputValue:async()=>values.get(name)}:role==='option'?{...controls,evaluateAll:async()=>[{name:provider,selected:true},{name:programs[0],selected:true}]}:controls};
  Object.assign(r,{ctx:{},page:p,status:async()=>({state:'ready'}),guardReportForm:async()=>{},acquireReportPage:async()=>({page:p,ownedPopupCount:()=>0,release:async opts=>{state.release=opts;}})});const run=r.run.bind(r);r.run=(...a)=>{state.runs++;return run(...a);};
  const q=new Queue(s,r,'unused');t.after(()=>{q.closing=true;});const j=await q.wait(q.submit({...request,start_date:'2099-01-01',end_date:'2099-01-31'}).id);assert.equal(j.state,'failed');assert.equal(j.code,'REPORT_DATE_REVIEW_REQUIRED');assert.equal(q.paused,true);assert.equal(state.runs,1);assert.deepEqual(state.release,{preserveSurface:true});assert.equal(j.report_failure.primary_stage,'report_date_confirmation');assert.equal(j.report_failure.interrupted_stage,'report_filters');assert.equal(j.report_failure.confirmation_reason,'unknown_dialog');assert.equal(j.report_failure.primary_code,'REPORT_DATE_REVIEW_REQUIRED');assert.deepEqual(jobsRead(s,{ids:[j.id]}).jobs[0].report_failure,j.report_failure);assert.ok(!JSON.stringify(j).includes(privateText));
 });
@@ -289,3 +290,4 @@ test('disappearance of an observed unknown cannot bypass changed retained date, 
   await assert.rejects(waitReportPopup(new Promise(resolve=>setTimeout(()=>resolve({viewer:true}),250)),f.make()),e=>e.code==='REPORT_DATE_REVIEW_REQUIRED');assert.deepEqual(await f.page.evaluate(()=>[window.yes||0,window.no||0,window.ack||0]),[0,0,0]);
  }
 });
+

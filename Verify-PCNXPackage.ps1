@@ -2,7 +2,7 @@
 param([Parameter(Mandatory)][string]$PackagePath, [string]$ChecksumPath, [string]$SourceRoot)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression
-$helpers = @('.gitignore','README.md','OPTIMIZATION.md','Install-PCNX.ps1','Install PCNX.cmd','Start PCNX.cmd','Update-PCNX.ps1','Update PCNX.cmd','requirements.txt','Build-PCNX.ps1','Verify-PCNXPackage.ps1','Test-PCNXInstall.ps1')
+$helpers = @('.gitignore','README.md','OPTIMIZATION.md','Install-PCNX.ps1','Install PCNX.cmd','Start PCNX.cmd','Update-PCNX.ps1','Update PCNX.cmd','requirements.txt','Build-PCNX.ps1','Verify-PCNXPackage.ps1','Test-PCNXInstall.ps1','Rollback-PCNX.ps1','Prune-PCNXReleases.ps1')
 if (!$ChecksumPath) { $ChecksumPath = Join-Path (Split-Path $PackagePath) 'SHA256SUMS.txt' }
 $expected = @((Get-Content -LiteralPath $ChecksumPath) | Where-Object { $_ -match '^[a-fA-F0-9]{64}  pcnx-mcp-windows\.zip$' })
 if ($expected.Count -ne 1 -or (Get-FileHash -LiteralPath $PackagePath -Algorithm SHA256).Hash -ne $expected[0].Substring(0,64)) { throw 'Release checksum failed.' }
@@ -12,7 +12,7 @@ try {
     foreach ($entry in $zip.Entries) {
         $rel = $entry.FullName
         if ($rel.Contains('\') -or $rel.StartsWith('/') -or $rel -match '(^|/)\.{1,2}(/|$)|:|(^|/)(work|downloads|node_modules|private|sessions?)/|\.(sqlite(?:-wal|-shm)?|db|dpapi|csv|pdf|png|xlsx|log|zip)$|(^|/)(connection|credentials?|session|login|archive-worker|workflow-bridge)\.json$') { throw 'Unexpected release file path.' }
-        $allowed = $rel -in @($helpers + 'manifest.json') -or $rel -match '^outputs/pcnx-report-runner/[^/]+\.(mjs|js|ps1|cmd|css|html|py)$' -or $rel -in @('outputs/pcnx-report-runner/README.md','outputs/pcnx-report-runner/package.json','outputs/pcnx-report-runner/package-lock.json','outputs/pcnx-report-runner/config.json','outputs/pcnx-report-runner/requirements-pdf.txt')
+        $allowed = $rel -in @($helpers + 'manifest.json') -or $rel -match '^outputs/pcnx-report-runner/[^/]+\.(mjs|js|ps1|cmd|css|html|py)$' -or $rel -in @('outputs/pcnx-report-runner/README.md','outputs/pcnx-report-runner/THREAT-MODEL-0154.md','outputs/pcnx-report-runner/package.json','outputs/pcnx-report-runner/package-lock.json','outputs/pcnx-report-runner/config.json','outputs/pcnx-report-runner/requirements-pdf.txt')
         if (!$allowed -or !$files.TryAdd($rel,$entry)) { throw 'Unexpected or duplicate release file.' }
     }
     function Read-Entry($entry) { $reader = [IO.StreamReader]::new($entry.Open(),[Text.Encoding]::UTF8); try { $reader.ReadToEnd() } finally { $reader.Dispose() } }

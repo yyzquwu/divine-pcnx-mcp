@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { rm } from 'node:fs/promises';
 import { chromium } from 'playwright';
 import { uiFixture } from './ui-fixture.mjs';
 
-test('browser refresh stores and downloads a census, exposes source date, and works on mobile',async()=>{
-  const app=await uiFixture();const browser=await chromium.launch({channel:'chrome',headless:true});
+test('browser refresh stores and downloads a census, exposes source date, and works on mobile',async t=>{
+  const app=await uiFixture();t.after(()=>rm(app.stateDir,{recursive:true,force:true}));const browser=await chromium.launch({channel:'chrome',headless:true});
   try{
     const page=await browser.newPage({viewport:{width:1365,height:1100}}),errors=[];
     page.on('pageerror',e=>errors.push(e.message));

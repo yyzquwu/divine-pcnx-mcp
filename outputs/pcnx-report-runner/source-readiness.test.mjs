@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { Store, key } from './store.mjs';
 import { validate, programs } from './report.mjs';
 import { sourceReadiness } from './source-readiness.mjs';
+import { configureFreshness } from './freshness.mjs';
 
 const req = {report:'census',start_date:'2026-01-01',end_date:'2026-10-01'};
 const f = (r=req) => validate({...r,programs:r.programs||['ALL'],format:'csv'});
@@ -58,7 +59,10 @@ test('pending takes priority over fresh or absent sources and exposes the resuma
 test('missing, validated empty, stale and max_age=0 remain distinct',()=>fixture(s=>{
   assert.equal(read(s).requests[0].state,'missing');batch(s,'empty',req,2,{records:0,unique_clients:0,empty:true});
   let a=read(s).requests[0];assert.equal(a.state,'empty');assert.equal(a.ready,true);assert.equal(a.source.empty,true);
-  a=read(s,req,1).requests[0];assert.equal(a.state,'stale');assert.equal(a.recommended_action,'refresh');
+  // 0.18.45: a 2-minute census source is within its freshness policy; policy 0 restores the plain max_age rule.
+  a=read(s,req,1).requests[0];assert.equal(a.state,'empty');assert.ok(a.reasons.includes('source_within_report_freshness_policy'));assert.equal(a.source.allowed_by,'report_policy');
+  configureFreshness({freshness_policy:{reports:{census:0}}});
+  try{a=read(s,req,1).requests[0];assert.equal(a.state,'stale');assert.equal(a.recommended_action,'refresh');}finally{configureFreshness({});}
   a=read(s,req,0).requests[0];assert.equal(a.ready,false);assert.ok(a.reasons.includes('fresh_export_required'));assert.deepEqual(a.refresh_request,{...req,programs:['ALL'],max_age_minutes:0});
 }));
 

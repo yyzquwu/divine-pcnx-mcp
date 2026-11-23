@@ -5,7 +5,7 @@ import {randomUUID,createHash} from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import {chromium} from 'playwright';
-import {captureEmbeddedPdf,verifyEmbeddedPdf,verifySavedPdf} from './document-pdf.mjs';
+import {captureEmbeddedPdf,verifyEmbeddedPdf,verifySavedPdf,pdfPython} from './document-pdf.mjs';
 import {captureDetail} from './document-detail.mjs';
 import {closeVerifiedPreview} from './document-batch.mjs';
 import {readDocuments} from './document-store.mjs';
@@ -64,4 +64,33 @@ test('embedded signed-plan PDF capture, MCP saved reading, and cleanup preserve 
    const d=await captureDetail(p,identity,entry,()=>{},{timeout:2000,settleMs:20,initialMs:20,pollMs:10,image_dir:dir,image_id:randomUUID()});assert.equal(d.lines.length,0);assert.equal(d.coverage.text_available,false);assert.equal(d.coverage.all_pdf_pages_have_text,false);assert.equal(d.preview_pdf.pages,1);assert.deepEqual(await readFile(d.preview_pdf.source_file),bytes);
   }finally{await p.close();}
  });
+});
+
+test('pdfPython: a relative or drive-relative PCNX_PYTHON is ignored with a warning and the next candidate is used', t => {
+  const saved = process.env.PCNX_PYTHON;
+  t.after(() => { if (saved === undefined) delete process.env.PCNX_PYTHON; else process.env.PCNX_PYTHON = saved; });
+  const warn = t.mock.method(console, 'warn', () => {});
+  delete process.env.PCNX_PYTHON;
+  const fallback = pdfPython();
+  for (const v of ['rel\\python.exe', 'C:python.exe', '\\python.exe', './python']) {
+    process.env.PCNX_PYTHON = v;
+    warn.mock.resetCalls();
+    assert.equal(pdfPython(), fallback, JSON.stringify(v));
+    assert.equal(warn.mock.callCount(), 1, JSON.stringify(v));
+    assert.match(warn.mock.calls[0].arguments[0], /PCNX_PYTHON/);
+  }
+});
+
+test('pdfPython: a fully qualified PCNX_PYTHON is used as given, and unset or empty keeps the default without a warning', t => {
+  const saved = process.env.PCNX_PYTHON;
+  t.after(() => { if (saved === undefined) delete process.env.PCNX_PYTHON; else process.env.PCNX_PYTHON = saved; });
+  const warn = t.mock.method(console, 'warn', () => {});
+  const abs = process.platform === 'win32' ? 'C:\\py\\python.exe' : '/py/python';
+  process.env.PCNX_PYTHON = abs;
+  assert.equal(pdfPython(), abs);
+  delete process.env.PCNX_PYTHON;
+  const fallback = pdfPython();
+  process.env.PCNX_PYTHON = '';
+  assert.equal(pdfPython(), fallback);
+  assert.equal(warn.mock.callCount(), 0);
 });

@@ -7,6 +7,7 @@ import {canon,nameKey} from './documents.mjs';
 import {snapshotBulk} from './snapshot-bulk.mjs';
 import {checkSnapshotAge} from './document-preflight.mjs';
 import {checkSnapshotCompact,compactSnapshots} from './snapshot-compact.mjs';
+import {validateSageRequest,sageIdentityMatch,sageDob,sageCriteria} from './sage-client-search.mjs';
 const evidence=async file=>{try{return await readFile(file);}catch{throw new ReportError('SOURCE_UNAVAILABLE','Saved source evidence could not be read.',404);}};
 const obj=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
 const uuid=v=>typeof v==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(v);
@@ -34,7 +35,7 @@ export async function documentFile(dir,id,source){
 
 export async function readDocuments(store,dir,v){
  if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).some(k=>!['snapshot_id','limit','offset','expected_action','category','document_type','status'].includes(k))||!/^[-a-f0-9]{36}$/.test(v.snapshot_id||''))throw new ReportError('INVALID_QUERY','Supply a document snapshot ID and supported paging/filter options.');
- if(v.expected_action!==undefined&&!['lookup','index','printout','profile','document','documents','loc','chart'].includes(v.expected_action))throw new ReportError('INVALID_QUERY','Unsupported document snapshot type.');
+ if(v.expected_action!==undefined&&!['lookup','sage_lookup','index','printout','profile','document','documents','loc','chart'].includes(v.expected_action))throw new ReportError('INVALID_QUERY','Unsupported document snapshot type.');
  for(const k of ['category','document_type','status'])if(v[k]!==undefined&&(typeof v[k]!=='string'||!v[k].trim()||v[k].length>250))throw new ReportError('INVALID_QUERY',`Invalid ${k} filter.`);
  const limit=v.limit??50,offset=v.offset??0;
  if(!Number.isInteger(limit)||limit<1||limit>100||!Number.isSafeInteger(offset)||offset<0)throw new ReportError('INVALID_QUERY','Limit must be 1–100 and offset nonnegative.');
@@ -54,8 +55,13 @@ export async function readDocuments(store,dir,v){
  const action=d.action??(j.filters.action==='discover'?'discover':j.filters.action==='lookup'&&legacyCandidates&&d.identity_verified===false?'lookup':null),needsSelection=action==='lookup'&&d.state==='needs_selection'&&d.identity_verified===false&&d.identity==null&&Array.isArray(d.candidates);
  if(action!==j.filters.action&&!needsSelection||j.result.action!==undefined&&j.result.action!==action||v.expected_action&&action!==v.expected_action&&!(needsSelection&&j.filters.action===v.expected_action))throw new ReportError('SNAPSHOT_TYPE_MISMATCH','This saved snapshot belongs to a different patient tool.',409);
  for(const [field,actions] of [['entries',['index']],['pages',['printout']],['profile',['profile']],['document',['document']],['chart_summary',['loc','discover']],['components',['chart']],['items',['documents']]])if(d[field]!==undefined&&!actions.includes(action))invalid();
- if(!['lookup','discover'].includes(action)&&!obj(d.identity))throw new ReportError('IDENTITY_MISMATCH','Saved patient identity is missing or invalid.',409);
- if(!['lookup','discover'].includes(action)&&d.identity_verified!==undefined&&d.identity_verified!==true)throw new ReportError('IDENTITY_MISMATCH','Saved patient identity was not verified.',409);
+ if(action==='sage_lookup'){
+  const request=validateSageRequest(d.request),expected=validateSageRequest(Object.fromEntries(['action','last_name','first_name','dob'].filter(k=>j.filters[k]!==undefined).map(k=>[k,j.filters[k]])));
+  if(d.criteria!==undefined&&JSON.stringify(d.criteria)!==JSON.stringify(sageCriteria(request)))invalid();
+  if(JSON.stringify(request)!==JSON.stringify(expected)||d.method!=='Admission (Outpatient) > Client Search'||d.read_only_surface_verified!==true||d.changed_clinical_records!==false||d.identity!=null||d.identity_verified!==false||!Array.isArray(d.candidates)||d.candidates.some(c=>typeof c.name!=='string'||!c.name.trim()||typeof c.source_patid!=='string'||!/^\d{1,12}$/.test(c.source_patid)||!/[1-9]/.test(c.source_patid)||c.patid!==canon(c.source_patid)||c.dob!==sageDob(c.source_dob))||JSON.stringify(d.identity_match)!==JSON.stringify(sageIdentityMatch(request,d.candidates,d.coverage?.visible_results_exhausted===true)))invalid();
+ }
+ if(!['lookup','sage_lookup','discover'].includes(action)&&!obj(d.identity))throw new ReportError('IDENTITY_MISMATCH','Saved patient identity is missing or invalid.',409);
+ if(!['lookup','sage_lookup','discover'].includes(action)&&d.identity_verified!==undefined&&d.identity_verified!==true)throw new ReportError('IDENTITY_MISMATCH','Saved patient identity was not verified.',409);
  sameIdentity(d.identity,d.identity);
  sameIdentity(j.result.identity,d.identity);
  if(!needsSelection&&j.filters.patid)sameIdentity({patid:j.filters.patid,...(j.filters.expected_name?{name:j.filters.expected_name}:{})},d.identity);
@@ -83,7 +89,7 @@ export async function readDocuments(store,dir,v){
   if(!obj(d.counts)||Object.entries(counts).some(([k,n])=>d.counts[k]!==n)||d.records!==undefined&&d.records!==ids.length||d.stop_error!=null&&!obj(d.stop_error)||d.batch_status!==(counts.captured<ids.length||d.stop_error!=null?'partial':'complete'))invalid();
   for(const k of ['index_snapshot_id','parent_sha256','batch_status'])if(j.result[k]!==undefined&&j.result[k]!==d[k])invalid();
  }
- let rows=({lookup:d.candidates,index:d.entries,printout:d.pages,profile:d.profile?.episodes,document:d.document?.lines,documents:d.items,loc:d.chart_summary?.assessments,discover:d.chart_summary?.assessments,chart:d.components})[action];
+ let rows=({lookup:d.candidates,sage_lookup:d.candidates,index:d.entries,printout:d.pages,profile:d.profile?.episodes,document:d.document?.lines,documents:d.items,loc:d.chart_summary?.assessments,discover:d.chart_summary?.assessments,chart:d.components})[action];
  if(action==='document'&&d.document.rendered_images)rows=d.document.rendered_images;
  if(d.chart_summary?.assessment_state!==undefined){const s=d.chart_summary;if(!['available','visible_empty','unavailable'].includes(s.assessment_state)||!Array.isArray(s.assessments)||(s.assessment_state==='available')!==!!s.assessments.length||s.records!==undefined&&s.records!==(s.assessment_state==='unavailable'?null:s.assessments.length))invalid();}
  const filters=Object.fromEntries(['category','document_type','status'].filter(k=>v[k]!==undefined).map(k=>[k,v[k].trim()]));

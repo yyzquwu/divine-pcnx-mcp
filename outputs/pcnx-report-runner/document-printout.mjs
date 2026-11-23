@@ -4,11 +4,11 @@ import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
 import path from 'node:path';
-import os from 'node:os';
 import {guard,canon,nameKey} from './documents.mjs';
-import {ReportError,provider,dateText,openExportDialog} from './report.mjs';
+import {ReportError,provider,dateText,openExportDialog,DIALOG_SELECTOR} from './report.mjs';
 export {openExportDialog} from './report.mjs';
 import {watchDownload} from './download.mjs';
+import {pdfPython} from './document-pdf.mjs';
 import {setInquiryDates} from './inquiry.mjs';
 
 const viewerOrigin='https://lasapcnx.netsmartcloud.com';
@@ -80,7 +80,7 @@ export async function printout(r,v,id,dir,identity,update){
   if(new URL(dl.url()).origin!==viewerOrigin)throw new ReportError('UNVERIFIED_ORIGIN','Download did not come from the approved report viewer.',403);
   await mkdir(dir,{recursive:true});const file=path.join(dir,`${id}.pdf`);await dl.saveAs(file);const b=await readFile(file);
   if(b.length<100||b.length>20*1024*1024||b.subarray(0,5).toString()!=='%PDF-')throw new ReportError('INVALID_DOWNLOAD','Printout was not a supported PDF.',502);
-  const python=process.env.PCNX_PYTHON||path.join(os.homedir(),'.cache','codex-runtimes','codex-primary-runtime','dependencies','python','python.exe');
+  const python=pdfPython();
   const {stdout}=await promisify(execFile)(python,[fileURLToPath(new URL('./pdf_text.py',import.meta.url)),file],{windowsHide:true,timeout:30000,maxBuffer:24*1024*1024});
   const pages=JSON.parse(stdout.split('\n').find(s=>s.startsWith('PCNX_PDF_JSON='))?.slice(14)||'null');if(!Array.isArray(pages))throw new ReportError('PDF_TEXT_UNAVAILABLE','PDF text extraction failed; original retained.',502);
   const verification=verifyPrintout(pages,v,identity);
@@ -89,5 +89,5 @@ export async function printout(r,v,id,dir,identity,update){
   await writeFile(path.join(dir,`${id}.printout-review.json`),JSON.stringify(data,null,2));
   if(!verification.identity_ok||!verification.dates_ok)throw new ReportError('DOCUMENT_IDENTITY_REVIEW','PDF identity/date labels require review; the original is retained privately and has not been accepted as a verified document.',422);
   return data;
- }finally{download?.dispose();if(viewer)await viewer.close().catch(()=>{});}
+ }finally{download?.dispose();if(viewer&&!viewer.isClosed()&&(!r.preserveTaskReview||!await viewer.locator(DIALOG_SELECTOR).count()))await viewer.close().catch(()=>{});}
 }

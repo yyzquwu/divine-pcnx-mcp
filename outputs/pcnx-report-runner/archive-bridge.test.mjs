@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {spawn} from 'node:child_process';
 import {Store,key} from './store.mjs';
-import {ArchiveBridge} from './archive-bridge.mjs';
+import {ArchiveBridge,openArchive} from './archive-bridge.mjs';
 import {fetchRequest} from './cached-fetch.mjs';
 import {Queue} from './queue.mjs';
 
@@ -77,4 +77,15 @@ test('reuse respects exact scope failures, pending work and explicit freshness',
     assert.ok(!fetchRequest(s,{...a,max_age_minutes:0}).saved);
     for(const v of [-1,null,1441,'60'])assert.throws(()=>fetchRequest(s,{...a,max_age_minutes:v}));
   }finally{s.close();}
+});
+test('archive config must name every path fully: root- or drive-relative paths disable the archive, and a full config enables it',async t=>{
+  const dir=await mkdtemp(path.join(tmpdir(),'pcnx-archive-paths-')),s=new Store(path.join(dir,'reports.sqlite'));
+  t.after(async()=>{s.close();await rm(dir,{recursive:true,force:true});});
+  const full={python:path.join(dir,'python.exe'),worker:path.join(dir,'worker.mjs'),root:path.join(dir,'root'),release:path.join(dir,'release')};
+  for(const key of Object.keys(full))for(const bad of ['\\pcnx\\'+key,'C:'+key]){
+    await writeFile(path.join(dir,'archive.json'),JSON.stringify({...full,[key]:bad}));
+    assert.deepEqual((await openArchive(s,dir)).status(),{enabled:false,error:'invalid_archive_config'},`${key}=${bad}`);
+  }
+  await writeFile(path.join(dir,'archive.json'),JSON.stringify(full));
+  const b=await openArchive(s,dir);assert.equal(b.status().enabled,true);await b.close();
 });

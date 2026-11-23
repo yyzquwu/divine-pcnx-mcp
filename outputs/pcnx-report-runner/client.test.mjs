@@ -2,9 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import {setTimeout as delay} from 'node:timers/promises';
-import {createClient} from './client.mjs';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {createClient,connectionFile} from './client.mjs';
 
 const conn = {base:'http://127.0.0.1:4127',token:'fictional-test-token'};
+const ABSOLUTE = process.platform === 'win32' ? 'C:\\pcnx\\x' : '/pcnx/x';
+// Relative, drive-relative and root-relative values: refused on every platform.
+const REFUSED = ['rel\\x', 'rel/x', './x', 'C:rel', 'C:', '\\rel', '\\\\server'];
 const json = (res,code,data) => {res.writeHead(code,{'Content-Type':'application/json'});res.end(JSON.stringify(data));};
 async function service(t,handle) {
   const s = http.createServer(handle);
@@ -156,4 +161,30 @@ test('startup diagnostics are sanitized and the connection stays loopback-only',
 test('fetch redirects are disabled so credentials stay on the local service',async()=>{
   const api=createClient({read:async()=>JSON.stringify(conn),start:()=>assert.fail('unexpected startup'),fetch:async(_,init)=>{assert.equal(init.redirect,'error');return Response.json({ok:true});}});
   await api('/api/status');
+});
+
+test('connectionFile: unset or empty env keeps the state-dir default; qualified env paths are used as given', () => {
+  const root = path.dirname(fileURLToPath(new URL('./client.mjs', import.meta.url)));
+  const fallback = path.resolve(root, '../../work/pcnx-runner', 'private/connection.json');
+  assert.equal(connectionFile({}), fallback);
+  assert.equal(connectionFile({ PCNX_STATE_DIR: '' }), fallback);
+  assert.equal(connectionFile({ PCNX_STATE_DIR: ABSOLUTE }), path.resolve(ABSOLUTE, 'private/connection.json'));
+  assert.equal(connectionFile({ PCNX_CONNECTION_FILE: ABSOLUTE }), ABSOLUTE);
+});
+
+test('connectionFile: relative, drive-relative or root-relative PCNX_STATE_DIR / PCNX_CONNECTION_FILE throw INVALID_CONFIG', () => {
+  for (const v of REFUSED) {
+    assert.throws(() => connectionFile({ PCNX_STATE_DIR: v }), e => e.code === 'INVALID_CONFIG' && /PCNX_STATE_DIR/.test(e.message), JSON.stringify(v));
+    assert.throws(() => connectionFile({ PCNX_CONNECTION_FILE: v }), e => e.code === 'INVALID_CONFIG' && /PCNX_CONNECTION_FILE/.test(e.message), JSON.stringify(v));
+  }
+});
+
+test('createClient with a refused PCNX_STATE_DIR fails the call with INVALID_CONFIG and does not start the service', async t => {
+  const saved = process.env.PCNX_STATE_DIR;
+  t.after(() => { if (saved === undefined) delete process.env.PCNX_STATE_DIR; else process.env.PCNX_STATE_DIR = saved; });
+  process.env.PCNX_STATE_DIR = 'rel\\state';
+  let started = 0;
+  const api = createClient({ start: async () => { started++; }, fetch: () => assert.fail('no request should be sent') });
+  await assert.rejects(api('/api/status'), e => e.code === 'INVALID_CONFIG' && /PCNX_STATE_DIR/.test(e.message));
+  assert.equal(started, 0);
 });

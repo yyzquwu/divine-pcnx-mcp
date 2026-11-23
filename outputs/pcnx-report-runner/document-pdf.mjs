@@ -1,4 +1,5 @@
 import {mkdir,readFile,writeFile,stat,realpath} from 'node:fs/promises';
+import {existsSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
@@ -7,6 +8,7 @@ import path from 'node:path';
 import os from 'node:os';
 import {ReportError} from './report.mjs';
 import {isWebnow,captureWebnow} from './document-webnow.mjs';
+import {envPath} from './paths.mjs';
 
 const hash=b=>createHash('sha256').update(b).digest('hex'),max=20*1024*1024;
 const fail=(code,message)=>{throw new ReportError(code,message,422);};
@@ -52,6 +54,16 @@ async function bind(content){
  return {kind,bytes,check,dispose:()=>h.dispose()};
 }
 
+// PCNX_PYTHON first, then the stable DivineTools PyMuPDF venv, DivineTools python, and the Codex bundled interpreter last.
+// A relative PCNX_PYTHON is ignored with a warning: it is an executable lookup, so the next candidate is still safe to use.
+export function pdfPython(){
+  let py;
+  try{py=envPath('PCNX_PYTHON');}catch(e){console.warn(`${e.message} Ignoring it and trying the next Python candidate.`);}
+  if(py)return py;
+  const rt=process.env.DIVINE_RUNTIME||path.join(os.homedir(),'DivineTools','runtime');
+  const found=[path.join(rt,'pcnx-venv','Scripts','python.exe'),path.join(rt,'python','python.exe')].find(p=>existsSync(p));
+  return found||path.join(os.homedir(),'.cache','codex-runtimes','codex-primary-runtime','dependencies','python','python.exe');
+}
 export async function captureEmbeddedPdf({content,verify,dir,id}){
  if(!dir||!uuid.test(id||''))fail('DOCUMENT_PREVIEW_UNSUPPORTED','A private evidence path and exact snapshot ID are required.');
  await verify();if(await isWebnow(content))return captureWebnow(content,verify,dir,id);const binding=await bind(content);
@@ -59,7 +71,7 @@ export async function captureEmbeddedPdf({content,verify,dir,id}){
   const b=await binding.bytes(),sha=hash(b);await verify();
   if(hash(await binding.bytes())!==sha)fail('DOCUMENT_SOURCE_CHANGED','Embedded PDF bytes changed during capture.');
   await mkdir(dir,{recursive:true});const file=path.resolve(dir,`${id}.preview.pdf`);await writeFile(file,b,{flag:'wx'});
-  const py=process.env.PCNX_PYTHON||path.join(os.homedir(),'.cache','codex-runtimes','codex-primary-runtime','dependencies','python','python.exe');
+  const py=pdfPython();
   let pages;
   try{const {stdout}=await promisify(execFile)(py,[fileURLToPath(new URL('./pdf_text.py',import.meta.url)),file],{windowsHide:true,timeout:30000,maxBuffer:24*1024*1024});pages=JSON.parse(stdout.split('\n').find(s=>s.startsWith('PCNX_PDF_JSON='))?.slice(14)||'null');}
   catch{fail('DOCUMENT_PDF_TEXT_UNAVAILABLE','The private preview PDF was retained, but its page structure could not be verified.');}

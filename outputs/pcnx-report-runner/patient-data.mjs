@@ -1,5 +1,6 @@
 import { ReportError } from './report.mjs';
 import { isoDate } from './history.mjs';
+import { patientNameFields } from './catalog-plans-drafts.mjs';
 
 import { patientDefinitions as defs, patientDomains, patientReports, identityPolicy as identity, selectionNote as selection, patientSource as resolvePatientSource } from './source-context.mjs';
 export { patientDomains, patientReports };
@@ -10,6 +11,7 @@ const validId = v => typeof v==='string' && /^\d{1,64}$/.test(v);
 const jsonPath = k => '$.'+JSON.stringify(k);
 const parsers = new WeakSet();
 const nameFields = {'census':['Patient Name'],'authorization-status':['First Name','Last Name'],'county-aid-code':['Name'],'financial-eligibility-change':['Client'],'provider-services-closed':['Client Name'],'provider-services-submitted':['Client Name'],'discharge-reason':['Client Name'],'medication-history':['Patient Name'],'diagnosis-history':['Client Name (PATID)'],'progress-note-status':['Patient Name']};
+Object.assign(nameFields, patientNameFields); // 0.18.45
 export const savedDate = v => typeof v==='string' && /^\d{4}-\d{2}-\d{2}$/.test(v) && Number.isFinite(Date.parse(v)) && new Date(v).toISOString().slice(0,10)===v ? v : isoDate(v);
 const blank = (base,state,code,message,snapshot=null) => ({...base,state,snapshot,error:{code,message},records:null,unique_clients:null,source_rows:null,patient_source_rows:null,rows:null,source_row_numbers:null,next_offset:null});
 

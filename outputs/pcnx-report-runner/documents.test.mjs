@@ -73,7 +73,7 @@ test('MCP document jobs serialize, page saved evidence, retain exact hashes on r
  app.queue.documents=async(v,id)=>{peak=Math.max(peak,++active);await new Promise(r=>setTimeout(r,15));active--;const d={action:v.action,identity:{patid:'123',verified_in_chart_header:true},generated_at:new Date().toISOString(),coverage:{longitudinal_completeness:false},entries:[{document_id:id+':1',document_type:'Fictional note',status:'Draft'},{document_id:id+':2',document_type:'Fictional note',status:'Final'}]},b=JSON.stringify(d),source_file=path.join(dir,id+'.json');await writeFile(source_file,b);return {source_file,sha256:createHash('sha256').update(b).digest('hex')};};
  const c=new Client({name:'documents-test',version:'1'});
  try{
-  await c.connect(new StdioClientTransport({command:process.execPath,args:[path.join(root,'mcp.mjs')],env:{...process.env,PCNX_CONNECTION_FILE:path.join(stateDir,'private','connection.json')},stderr:'pipe'}));
+  await c.connect(new StdioClientTransport({command:process.execPath,args:[path.join(root,'mcp.mjs')],env:{...process.env,PCNX_TOOLSET:'legacy',PCNX_CONNECTION_FILE:path.join(stateDir,'private','connection.json')},stderr:'pipe'}));
   const call=async(name,args)=>{const r=await c.callTool({name,arguments:args});assert.ok(!r.isError,JSON.stringify(r));return r.structuredContent;};
   const a=await call('pcnx_patient_documents',{name:'Alpha Example'}),b=await call('pcnx_document',{patid:'123',kind:'progress-note',start_date:'2026-07-08',end_date:'2026-07-08'});
   assert.equal((await app.queue.wait(a.id)).state,'complete');assert.equal((await app.queue.wait(b.id)).state,'complete');assert.equal(peak,1);

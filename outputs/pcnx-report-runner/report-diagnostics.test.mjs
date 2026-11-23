@@ -1,3 +1,4 @@
+import './test-routing-exemption.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {reportSurface,reportFailure} from './report-diagnostics.mjs';
@@ -29,10 +30,10 @@ test('diagnostic whitelist rejects arbitrary values and independently sanitizes 
 function reportFixture(t,{hang=false}={}){
  const values=new Map(),state={released:false,runs:0},s=new Store(':memory:'),logs=[];t.mock.method(console,'error',v=>logs.push(v));
  const control={isVisible:async()=>true,waitFor:async()=>{},click:async()=>{},count:async()=>0};
- const p={url:()=>state.released?'https://login.microsoftonline.com/'+privateText:origin+'/#/form/'+privateText,isClosed:()=>false,
+ const p={waitForTimeout:async()=>{},url:()=>state.released?'https://login.microsoftonline.com/'+privateText:origin+'/#/form/'+privateText,isClosed:()=>false,
   locator:selector=>hang&&selector.includes(':visible')?{...control,isVisible:()=>new Promise(()=>{}),count:()=>new Promise(()=>{})}:{...control,count:async()=>selector.startsWith('[role')?1:0},
   getByRole:(role,{name}={})=>{
-   if(role==='textbox')return {fill:async v=>values.set(name,v),pressSequentially:async v=>values.set(name,v),press:async()=>{},count:async()=>1,isVisible:async()=>true,inputValue:async()=>values.get(name)};
+   if(role==='textbox')return {click:async()=>{},fill:async v=>values.set(name,v),pressSequentially:async v=>values.set(name,v),press:async()=>{},count:async()=>1,isVisible:async()=>true,inputValue:async()=>values.get(name)};
    if(role==='option')return {...control,evaluateAll:async()=>[{name:provider,selected:true},{name:programs[0],selected:true}]};
    if(['Logout','Login with Enterprise Credentials','Form Return'].includes(name))return {isVisible:hang?()=>new Promise(()=>{}):async()=>name==='Logout'&&!state.released};
    return control;
@@ -57,3 +58,25 @@ test('resuming a job replaces prior attempt diagnostics instead of attributing t
  const s=new Store(':memory:');let signed=false;const runner={status:async()=>({state:'ready'}),run:async()=>{if(!signed)throw Object.assign(new ReportError('SIGN_IN_REQUIRED','Synthetic sign-in',409),{report_failure:{primary_code:'PCNX_TIMEOUT',primary_stage:'wait_report_popup',cleanup_code:'SIGN_IN_REQUIRED',surface:{origin_class:'pcnx'},token:privateText}});return {synthetic:true};}},q=new Queue(s,runner,'unused');t.after(()=>{q.closing=true;s.close();});
  const id=q.submit({...filters,format:'xlsx'}).id,paused=await q.wait(id);assert.equal(paused.report_failure.attempt,1);signed=true;q.resume();const done=await q.wait(id);assert.equal(done.state,'complete');assert.equal(done.attempts,2);assert.equal(done.report_failure,undefined);assert.ok(!JSON.stringify(paused.report_failure).includes(privateText));
 });
+
+test('a filter mismatch before Process is retried within the attempt budget; one after the Process click is not',async t=>{
+ const mismatch={field:'end_date',expected:'11/19/2026',observed:'10/20/2026'};
+ for(const [stage,fails,state,attempts] of [['report_filters',1,'complete',2],['report_filters',2,'failed',2],['process_click',1,'failed',1],['wait_report_popup',1,'failed',1]]){
+  const s=new Store(':memory:');let runs=0;
+  const runner={status:async()=>({state:'ready'}),run:async()=>{if(++runs<=fails)throw Object.assign(new ReportError('FILTER_MISMATCH','Synthetic filter mismatch.',502),{report_failure:{primary_code:'FILTER_MISMATCH',primary_stage:stage,mismatch}});return {synthetic:true};}};
+  const q=new Queue(s,runner,'unused');t.after(()=>{q.closing=true;s.close();});
+  const j=await q.wait(q.submit({...filters,format:'xlsx'}).id);
+  assert.equal(j.state,state,stage);assert.equal(j.attempts,attempts,stage);assert.equal(runs,attempts,stage);
+  if(state==='failed'){assert.equal(j.code,'FILTER_MISMATCH');assert.equal(j.report_failure.primary_stage,stage);assert.deepEqual(j.report_failure.mismatch,mismatch);assert.deepEqual(jobsRead(s,{ids:[j.id]}).jobs[0].report_failure.mismatch,mismatch);}
+  else assert.equal(j.report_failure,undefined);
+ }
+});
+
+test('filter mismatch diagnostics keep only the two report date fields and MM/DD/YYYY values',()=>{
+ const mismatch={field:'end_date',expected:'11/19/2026',observed:'10/20/2026'};
+ assert.deepEqual(reportFailure({primary_code:'FILTER_MISMATCH',primary_stage:'report_filters',mismatch}).mismatch,mismatch);
+ assert.equal(reportFailure({mismatch:{field:'patient',expected:'11/19/2026',observed:'10/20/2026'}}).mismatch,undefined);
+ assert.equal(reportFailure({mismatch:privateText}).mismatch,undefined);
+ assert.deepEqual(reportFailure({mismatch:{field:'start_date',expected:'11/19/2026',observed:privateText}}).mismatch,{field:'start_date',expected:'11/19/2026',observed:null});
+});
+

@@ -10,7 +10,8 @@ param(
 $ErrorActionPreference = 'Stop'
 if ($OutputPath -and (Test-Path -LiteralPath $OutputPath)) { throw 'OutputPath already exists. Choose a new filename.' }
 $null = & (Join-Path $PSScriptRoot 'Start.ps1') -NoOpen
-$connFile = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\work\pcnx-runner\private\connection.json'))
+. (Join-Path $PSScriptRoot 'PCNX-Common.ps1')
+$connFile = [IO.Path]::GetFullPath((Join-Path (Get-PCNXStateDir -AppDir $PSScriptRoot) 'private\connection.json'))
 $conn = Get-Content -LiteralPath $connFile -Raw | ConvertFrom-Json
 $hdr = @{'X-PCNX-Token'=$conn.token}
 $filters = @{report=$Report;start_date=$StartDate;end_date=$EndDate;programs=@($Programs);format=$Format}

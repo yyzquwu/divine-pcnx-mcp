@@ -10,7 +10,7 @@ const make=t=>{const s=new Store(':memory:');t.after(()=>s.close());return s;};
 const census=(id='00123',extra={})=>({'Patient ID':id,Program:'Site A','Patient Status':'Active','Site Admission Date':'6/1/2026','Date of Discharge':'',...extra});
 const med=(id='00123',extra={})=>({...Object.fromEntries(medCols.map(k=>[k,''])),'Patient ID':id,Program:'Site A',...extra});
 const dx=(id='00123',extra={})=>({...Object.fromEntries(dxCols.map(k=>[k,''])),'Client Name (PATID)':`Synthetic (${id})`,'Record ID':'10','ICD-10 Code':'F00','Diagnosis Date':'6/1/2026','Diagnosing Practitioner':null,...extra});
-const pid=r=>r['Patient ID']??r['Member ID']??r['Client ID']??r.PATID??r['Patid-Ep']?.split('-')[0]??(r.Client??r['Client Name (PATID)'])?.match(/\((\d+)\)$/)?.[1];
+const pid=r=>r['Patient ID']??r['Member ID']??r['Client ID']??r.PATID??r['Patid-Ep']?.split('-')[0]??(r.Client??r['Client Name (PATID)']??r['Patient Name (ID)'])?.match(/\((\d+)\)$/)?.[1];
 function add(s,id,report,rr=[],extra={}) {
   const f={report,start_date:'2026-09-01',end_date:'2026-09-30',programs:['ALL'],format:'csv',...extra.filters};
   const b={id,report,generated_at:new Date().toISOString(),coverage_start:f.start_date,coverage_end:f.end_date,date_basis:'saved source parameters',programs:f.programs,columns:Object.keys(rr[0]||{}),records:rr.length,unique_clients:new Set(rr.map(pid)).size,sha256:'a'.repeat(64),source_file:'synthetic.csv',empty:!rr.length,warnings:[],...extra,filters:f};
@@ -50,7 +50,10 @@ test('all ten cohort domains equal patientData against the same pinned source an
     ['discharges','discharge-reason',[{PATID:'00123',Program:'Site A','Date of Discharge':'9/1/2026','Form Status':'Final','Reason for Discharge':'Source reason'}]],
     ['medications','medication-history',mm,{quality:quality('medication-history',mm)}],
     ['diagnoses','diagnosis-history',dd,{quality:quality('diagnosis-history',dd),omitted_fields:['Diagnosing Practitioner']}],
-    ['progress-notes','progress-note-status',[{PATID:'00123',Program:'Site A','Date of Service':'9/1/2026','Form Status':'Final','Note Type':'Source type'}]]
+    ['progress-notes','progress-note-status',[{PATID:'00123',Program:'Site A','Date of Service':'9/1/2026','Form Status':'Final','Note Type':'Source type'}]],
+    // 0.18.45 domains.
+    ['plan-reviews','problem-list-reminder',[{Program:'Site A',PATID:'00123','Date Created':'8/1/2026','Problem List Type':'New Plan','Next Review Date':'11/20/2026','Next Update Date':'2/1/2027'},{Program:'Site A',PATID:'123','Problem List Type':'Update'}]],
+    ['draft-documents','documents-in-draft',[{'Patient Name (ID)':'Synthetic (00123)',Form:'Progress Note',Program:'Site A','Form Status':'Draft','Note Date':'10/2/2026'}]]
   ];
   for(const [d,r,rr,extra] of cases)add(s,d,r,rr,extra);
   const q=patientCohort(s,{patids:['00123','123','999'],domains:patientDomains,rows_per_domain:1});
@@ -143,10 +146,12 @@ test('cohort validates exact IDs, selected domains, snapshot maps and bounded pr
   const s=make(t),ids=Array.from({length:50},(_,i)=>String(i)),base={patids:['00123']};
   const invalid=[null,[],{}, {...base,sql:'SELECT 1'},{patids:[]},{patids:[123]},{patids:[' 123']},{patids:['123 ']},{patids:['1e3']},{patids:['1'.repeat(65)]},{patids:["123' OR 1=1"]},{patids:['123','123']},{patids:[...ids,'50']},
     {...base,domains:[]},{...base,domains:['bad']},{...base,domains:['admissions','admissions']},{...base,snapshot_ids:[]},{...base,snapshot_ids:{coverage:'x'}},{...base,snapshot_ids:{admissions:''}},{...base,snapshot_ids:{admissions:' '.repeat(2)}},{...base,snapshot_ids:{admissions:1}},{...base,snapshot_ids:{admissions:'x'.repeat(251)}},
-    ...[-1,1.5,11,'2',Number.MAX_SAFE_INTEGER+1].map(rows_per_domain=>({...base,rows_per_domain})),{patids:ids,domains:patientDomains,rows_per_domain:3}];
+    ...[-1,1.5,11,'2',Number.MAX_SAFE_INTEGER+1].map(rows_per_domain=>({...base,rows_per_domain})),{patids:ids,domains:patientDomains.slice(0,10),rows_per_domain:3}];
   const spy=t.mock.method(s,'latest',()=>{throw new Error('Validation must precede reads');});
   for(const v of invalid)assert.throws(()=>patientCohort(s,v),e=>e.code==='INVALID_QUERY',JSON.stringify(v));assert.equal(spy.mock.callCount(),0);spy.mock.restore();
-  assert.equal(patientCohort(s,{patids:ids,domains:patientDomains,rows_per_domain:2}).patient_count,50);
+  // 0.18.45: 12 domains; the 1,000-preview-row bound applies to the 10 a single tool call may name.
+  assert.equal(patientCohort(s,{patids:ids,domains:patientDomains.slice(0,10),rows_per_domain:2}).patient_count,50);
+  assert.throws(()=>patientCohort(s,{patids:ids,domains:patientDomains,rows_per_domain:2}),e=>e.code==='INVALID_QUERY');
   assert.equal(patientCohort(s,{patids:['1'.repeat(64),'0','00'],domains:['admissions'],rows_per_domain:10}).patient_count,3);
 });
 

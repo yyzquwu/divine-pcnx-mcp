@@ -7,9 +7,13 @@ $clean = Join-Path $test 'clean'
 New-Item -ItemType Directory -Force -Path $clean | Out-Null
 Expand-Archive -LiteralPath $PackagePath -DestinationPath $clean
 $config = Join-Path $test 'codex-config.toml'
+$claudeConfig = Join-Path $test 'claude.json'
 $unrelated = "[mcp_servers.unrelated]`ncommand = `"unrelated-sentinel`"`n`n[unrelated_settings]`nmarker = `"keep-exactly`"`n"
 [IO.File]::WriteAllText($config,$unrelated)
-& (Join-Path $clean 'Install-PCNX.ps1') -ConfigPath $config
+# Never let the verifier write the real ~/.claude.json: point Claude registration at a fixture.
+& (Join-Path $clean 'Install-PCNX.ps1') -ConfigPath $config -ClaudeConfigPath $claudeConfig
+$claudeRegistered = (Get-Content -LiteralPath $claudeConfig -Raw | ConvertFrom-Json).mcpServers.'divine-pcnx'
+if ($claudeRegistered.type -ne 'stdio' -or $claudeRegistered.env.PCNX_TOOLSET -ne 'compact') { throw 'Claude Code registration fixture was not written.' }
 $registered = [IO.File]::ReadAllText($config)
 if (!$registered.StartsWith($unrelated.TrimEnd()) -or ([regex]::Matches($registered,'(?m)^\[mcp_servers\.divine-pcnx\]')).Count -ne 1) { throw 'Clean install damaged unrelated Codex configuration.' }
 $app = Join-Path $clean 'outputs\pcnx-report-runner'
@@ -83,7 +87,7 @@ try{
 [IO.File]::WriteAllText($probe,$probeCode)
 & $node $probe $app $manifest.version $ExpectedTools
 if ($LASTEXITCODE) { throw 'Installed MCP handshake/read-only worker verification failed.' }
-$pdfPy = Join-Path $clean 'work\python\Scripts\python.exe'
+$pdfPy = Join-Path $clean 'python\Scripts\python.exe'
 $pdfCode = @'
 import sys,json,subprocess,pymupdf as f
 d=f.open()

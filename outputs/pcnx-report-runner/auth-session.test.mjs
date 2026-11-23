@@ -1,7 +1,12 @@
+import './test-routing-exemption.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {chromium} from 'playwright';
-import {Runner,origin} from './report.mjs';
+import {mkdtemp,mkdir,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import path from 'node:path';
+import {createServer} from './server.mjs';
+import {Runner,ReportError,origin} from './report.mjs';
 import {autoSignIn,bootstrapTaskSession} from './auth.mjs';
 import {captureSession,installSessionStorage,sessionState,sessionStorage} from './session.mjs';
 
@@ -35,7 +40,7 @@ test('checkpoint rejects incomplete authenticated-origin reads instead of publis
 });
 
 test('ready sessions ignore launch-mode preference and visible pending MFA survives background access',async()=>{
-  let launches=0,front=0;const r=new Runner('unused',{chromium:{launch:async()=>{launches++;}}}),page={isClosed:()=>false,url:()=>origin+'/#/home',bringToFront:async()=>{front++;},getByRole:()=>({isVisible:async()=>true}),locator:()=>({innerText:async()=> 'AVPM | DIVI |'})};
+  let launches=0,front=0;const r=new Runner('unused',{chromium:{launch:async()=>{launches++;}}}),page={isClosed:()=>false,url:()=>origin+'/#/home',bringToFront:async()=>{front++;},getByRole:()=>({isVisible:async()=>true}),locator:()=>({count:async()=>0,innerText:async()=> 'AVPM | DIVI |'})};
   Object.assign(r,{page,ctx:{},headless:false,auth:{saved:false,cfg:{reuse_session:false,headless:true}}});
   assert.equal((await r.open({interactive:false})).state,'ready');assert.equal(r.headless,false);
   r.headless=true;assert.equal((await r.open()).state,'ready');assert.equal(front,1);assert.equal(launches,0);
@@ -46,6 +51,79 @@ test('ready sessions ignore launch-mode preference and visible pending MFA survi
 test('canConnect permits saved-session-only restoration without a saved password',async()=>{
   const r=new Runner('unused',null,{localVault:async()=>({cfg:{reuse_session:true,auto_sign_in:false},vault:{exists:async name=>name==='session'}})});
   assert.equal(await r.canConnect(),true);assert.equal(await r.canAutoSignIn(),false);
+});
+
+// Synthetic Netsmart sign-in page driven through the real Runner and autoSignIn; the saved-login read is where a failure is injected.
+function stuckRunner(load){
+  const pg={home:false},el={isVisible:async()=>true,isEnabled:async()=>true,fill:async()=>{},click:async()=>{}};
+  const page={on(){},off(){},opener:async()=>null,isClosed:()=>false,url:()=>pg.home?origin+'/#/home':'https://auth.netsmartcloud.com/login?code=SECRET-CODE',getByRole:()=>el,getByText:()=>({last:()=>el}),
+    locator:()=>({isVisible:async()=>false,count:async()=>0,innerText:async()=>pg.home?'AVPM | DIVI | Synthetic':'Sign in'})};
+  const r=new Runner('unused');Object.assign(r,{ctx:{pages:()=>[page]},page,headless:true,auth:{saved:true,cfg:{headless:true,reuse_session:false},vault:{load:async name=>load(name,pg)}}});
+  return r;
+}
+const leaky=()=>Object.assign(new Error('failed https://login.microsoftonline.com/common?code=SECRET-CODE for synthetic.user@example.test with synthetic-password'),{code:'EBUSY'});
+
+test('an unexpected failure inside automatic sign-in becomes a sign-in hold trigger with a plain message and one sanitized log line',async t=>{
+  const logged=t.mock.method(console,'error',()=>{});let loads=0;
+  const r=stuckRunner(async()=>{loads++;throw leaky();});
+  await assert.rejects(r.open({interactive:false}),e=>e instanceof ReportError&&e.code==='SIGN_IN_REQUIRED'&&e.status===409&&!/https?:|SECRET|synthetic|EBUSY/i.test(e.message));
+  assert.equal(loads,1,'no retry inside one attempt');
+  assert.match(r.authMessage,/stopped unexpectedly; it will retry automatically/);assert.doesNotMatch(r.authMessage,/Signing in/);assert.equal((await r.status()).message,r.authMessage);
+  const lines=logged.mock.calls.map(c=>c.arguments);assert.equal(lines.length,1);assert.equal(lines[0].length,1);
+  assert.deepEqual(JSON.parse(lines[0][0]),{event:'auto_sign_in_failed',step:'credential_load',code:'EBUSY',origin:'netsmart'});
+  assert.doesNotMatch(lines[0][0],/https?:|SECRET|synthetic|password|example\.test/i);
+  assert.equal((await r.status()).state,'sign_in_required');
+  // A later automatic attempt starts clean and can succeed on the same page.
+  r.auth.vault.load=async()=>{r.page.url=()=>origin+'/#/home';return {username:'synthetic.user@example.test',password:'synthetic-password'};};
+  r.page.locator=()=>({isVisible:async()=>false,count:async()=>0,innerText:async()=>'AVPM | DIVI | Synthetic'});
+  assert.equal((await r.open({interactive:false})).state,'ready');assert.equal(r.authMessage,'');assert.equal(logged.mock.calls.length,1);
+});
+
+test('log classification never records the error text and falls back for non-Error throws',async t=>{
+  const logged=t.mock.method(console,'error',()=>{});
+  const r=stuckRunner(async()=>{throw 'https://login.microsoftonline.com/?code=SECRET-CODE';});
+  await assert.rejects(r.open({interactive:false}),e=>e.code==='SIGN_IN_REQUIRED');
+  assert.deepEqual(JSON.parse(logged.mock.calls[0].arguments[0]),{event:'auto_sign_in_failed',step:'credential_load',code:'Error',origin:'netsmart'});
+  assert.doesNotMatch(logged.mock.calls[0].arguments[0],/https?:|SECRET/);
+  const named=stuckRunner(async()=>{throw Object.assign(new Error('x'),{name:'Bad Name\n://"'});});
+  await assert.rejects(named.open({interactive:false}),e=>e.code==='SIGN_IN_REQUIRED');
+  assert.equal(JSON.parse(logged.mock.calls[1].arguments[0]).code,'BadName');
+});
+
+test('a page that closes during a successful sign-in click still counts as success',async t=>{
+  const logged=t.mock.method(console,'error',()=>{});
+  const r=stuckRunner(async(name,pg)=>{pg.home=true;throw Error('Target page, context or browser has been closed');});
+  assert.equal((await r.open({interactive:false})).state,'ready');assert.equal(r.authMessage,'');assert.equal(logged.mock.calls.length,0);
+});
+
+test('an expired Microsoft rejection or MFA prompt is unchanged: no exception, no automatic retry message',async t=>{
+  const logged=t.mock.method(console,'error',()=>{});
+  const ms={on(){},off(){},opener:async()=>null,isClosed:()=>false,url:()=>'https://login.microsoftonline.com/x?s=SECRET-CODE',getByRole:()=>({isVisible:async()=>false}),locator:()=>({isVisible:async()=>false,count:async()=>0,innerText:async()=>'Your account or password is incorrect.'})};
+  const r=new Runner('unused');Object.assign(r,{ctx:{pages:()=>[ms]},page:ms,headless:true,auth:{saved:true,cfg:{headless:true,reuse_session:false},vault:{load:async()=>({username:'u',password:'p'})}}});
+  assert.equal((await r.open({interactive:false})).state,'sign_in_required');assert.match(r.authMessage,/rejected the saved login/);assert.equal(logged.mock.calls.length,0);
+});
+
+// 0.18.43: this was "manual attempt plus two automatic attempts". The first failure now latches, so recovery never routes again.
+test('non-interactive connect with an unexpected sign-in failure starts the hold, counts one failure, and automatic recovery retries only after the backoff',async t=>{
+  const logged=t.mock.method(console,'error',()=>{});let loads=0;
+  const r=stuckRunner(async(name,pg)=>{if(++loads<3)throw leaky();pg.home=true;return {username:'synthetic.user@example.test',password:'synthetic-password'};});
+  const stateDir=await mkdtemp(path.join(tmpdir(),'pcnx-signin-')),downloads=path.join(stateDir,'downloads');await mkdir(downloads);
+  const app=await createServer({port:0,stateDir,downloads,runner:r,alertWebhook:'',autoRecoverDelays:[400,400,400],autoRecoverPollMs:10});
+  try{
+    const h={'X-PCNX-Token':app.token},status=()=>fetch(app.base+'/api/status',{headers:h}).then(x=>x.json());
+    const res=await fetch(app.base+'/api/session/open',{method:'POST',headers:{...h,'Content-Type':'application/json'},body:JSON.stringify({interactive:false})}),body=await res.json();
+    assert.equal(res.status,409);assert.equal(body.code,'SIGN_IN_REQUIRED');assert.doesNotMatch(body.message,/Chrome is installed|https?:|SECRET|synthetic/i);
+    let s=await status();assert.equal(s.hold.reason,'sign_in');assert.equal(s.hold.code,'SIGN_IN_REQUIRED');assert.equal(app.queue.paused,true);
+    // Recovery is scheduled by the asynchronous poll, not by the session-open response.
+    const scheduled=Date.now()+300;while(!s.hold.auto_recovery.next_at&&Date.now()<scheduled){await new Promise(resolve=>setTimeout(resolve,10));s=await status();}
+    assert.equal(s.hold.auto_recovery.attempts,0);assert.ok(s.hold.auto_recovery.next_at,'automatic recovery is scheduled');
+    assert.doesNotMatch(s.message,/Signing in/);assert.match(s.message,/retries by itself/);assert.equal(s.auto_reconnect.stopped,false);assert.equal(s.auto_reconnect.last_failure_code,'exception');assert.ok(s.auto_reconnect.next_allowed_at);
+    // 0.18.45 (H): not stopped; the next automatic attempt waits for the guard's first backoff step (5 minutes).
+    await new Promise(x=>setTimeout(x,1200));s=await status();
+    assert.equal(s.hold.auto_recovery.stopped,null);assert.equal(s.hold.auto_recovery.attempts,0);assert.equal(app.queue.paused,true);assert.equal(loads,1,'nothing retried inside the backoff');
+    const lines=logged.mock.calls.map(c=>c.arguments[0]).filter(l=>typeof l==='string'&&l.includes('auto_sign_in_failed'));
+    assert.equal(lines.length,1);for(const l of lines){assert.deepEqual(Object.keys(JSON.parse(l)),['event','step','code','origin']);assert.doesNotMatch(l,/https?:|SECRET|synthetic|password/i);}
+  }finally{await app.close();await rm(stateDir,{recursive:true,force:true});}
 });
 
 test('isolated browser session restoration and task recovery',async t=>{

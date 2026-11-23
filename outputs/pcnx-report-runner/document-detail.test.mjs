@@ -1,9 +1,9 @@
-import test from 'node:test';
+import test,{after} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,writeFile,truncate,unlink} from 'node:fs/promises';
+import {mkdtemp,writeFile,truncate,unlink,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
 import {createHash,randomUUID} from 'node:crypto';
 import path from 'node:path';
-import {fileURLToPath} from 'node:url';
 import {chromium} from 'playwright';
 import {resolveDocument,captureDetail} from './document-detail.mjs';
 
@@ -13,8 +13,11 @@ const identity={patid:'123',name:'ALPHA EXAMPLE',episode_scope:'All Episodes',ve
 const entry={document_id:'fixture:1',category,document_type:cells[0],metadata_fingerprint:hash(JSON.stringify([category,cells])),source:{cells}};
 const options={timeout:400,settleMs:20,initialMs:20,pollMs:10,maxPages:5};
 
+const tempDirs=[];
+after(()=>Promise.all(tempDirs.map(d=>rm(d,{recursive:true,force:true}))));
+
 async function saved() {
-  const dir=await mkdtemp(path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../../work/pcnx-runner/detail-test-')),id=randomUUID(),source_file=path.join(dir,id+'.json');
+  const dir=await mkdtemp(path.join(tmpdir(),'pcnx-test-')),id=randomUUID(),source_file=path.join(dir,id+'.json');tempDirs.push(dir);
   const data={action:'index',identity,identity_verified:true,generated_at:'2026-10-10T00:00:00Z',entries:[{...entry,document_id:id+':1'}]};
   const job={id,state:'complete',filters:{report:'patient-documents',action:'index'},result:{source_file}};
   const save=async()=>{const b=JSON.stringify(data);await writeFile(source_file,b);job.result.sha256=hash(b);};await save();

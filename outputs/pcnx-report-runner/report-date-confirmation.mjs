@@ -1,8 +1,12 @@
 // A report request can acknowledge this one observed warning, never a generic
 // confirmation. All source text stays in the browser; callers see fixed states.
 export const futureAuthorizationEnd=(v,today=new Intl.DateTimeFormat('en-CA',{timeZone:'America/Los_Angeles',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date()))=>v.report==='authorization-status'&&v.date_basis==='authorization-end'&&v.end_date>today;
+// 0.18.45: a report the catalog marks future_dates (problem-list-reminder) may acknowledge the same exact prompt once per requested
+// future-dated field it types; every other report keeps the single authorization-end acknowledgement or none.
+export const futureDateFields=(spec,v,today=pacificToday())=>spec?.future_dates&&v.report===spec.id?[[spec.start,v.start_date],[spec.end,v.end_date]].filter(([name,d])=>name&&d>today).length:0;
+const pacificToday=()=>new Intl.DateTimeFormat('en-CA',{timeZone:'America/Los_Angeles',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
 export function reportDateConfirmation({runner,page,spec,request,origin,dateText,provider,review,today}){
- const context=runner.ctx,eligible=spec.id===request.report&&futureAuthorizationEnd(request,today);let accepted=false,unknownSince=null;
+ const context=runner.ctx,authorizationEnd=spec.id===request.report&&futureAuthorizationEnd(request,today),futureFields=authorizationEnd?0:futureDateFields(spec,request,today??pacificToday()),eligible=authorizationEnd||futureFields>0,allowed=authorizationEnd?1:futureFields;let accepted=0,unknownSince=null;
  const hold=(reason='verification_failed')=>{throw review(reason);};
  let nativeSeen=false,rejectNative;const interrupted=new Promise((_,reject)=>{rejectNative=reject;});interrupted.catch(()=>{});
  const native=()=>{nativeSeen=true;rejectNative(review('native_prompt'));};
@@ -36,7 +40,7 @@ export function reportDateConfirmation({runner,page,spec,request,origin,dateText
    if(!named&&!titles.length)return false;for(const n of titles)n.remove();
    return copy.textContent.replace(/\s+/g,' ').trim()===`${form} has completed. Do you wish to return to form?`?'completion':false;
   },{submission,form:spec.form}):'absent';
-  if(!eligible)hold();if(known==='warning'&&accepted)hold('repeated_warning');
+  if(!eligible)hold();if(known==='warning'&&accepted>=allowed)hold('repeated_warning');
   if(!known){
    // Submission can expose a partially rendered completion before its viewer
    // response. Observe without acting only within the existing popup deadline.
@@ -49,16 +53,16 @@ export function reportDateConfirmation({runner,page,spec,request,origin,dateText
   const selector='input:not([type="button"]):not([type="submit"]),textarea,[role="textbox"]';
   const controls=await page.evaluateHandle(selector=>{const es=[...document.querySelectorAll(selector)];return es.length>512?null:es.map(e=>[e,...['id','type','role','aria-label','aria-labelledby','title'].map(a=>e.getAttribute(a)),[...(e.labels||[])].map(l=>l.textContent).join('\n'),(e.getAttribute('aria-labelledby')||'').split(/\s+/).map(id=>document.getElementById(id)?.textContent||'').join('\n')]);},selector);
   try{
-  for(const [name,value] of [[spec.start,request.start_date],[spec.end,request.end_date]]){const field=page.getByRole('textbox',{name,exact:true,includeHidden:true});if(await field.count()!==1||await field.inputValue({timeout:500})!==dateText(value))hold();}
+  for(const [name,value] of [[spec.start,request.start_date],[spec.end,request.end_date]].filter(([name])=>name)){const field=page.getByRole('textbox',{name,exact:true,includeHidden:true});if(await field.count()!==1||await field.inputValue({timeout:500})!==dateText(value))hold();}
   const patient=spec.patient?page.getByRole('textbox',{name:spec.patient,exact:true,includeHidden:true}):null;
   if(patient&&(await patient.count()!==1||!await patient.isVisible()||await patient.inputValue()!==''))hold();
   const patientField=patient?await patient.elementHandle({timeout:500}):null;
-  const basis=page.locator('.p-dropdown').filter({has:page.getByRole('combobox',{name:'Date Selector',exact:true,includeHidden:true})});
+  const basis=page.locator('.p-dropdown').filter({has:page.getByRole('combobox',{name:spec.basis_label??'Date Selector',exact:true,includeHidden:true})});
   if((await basis.locator('.p-dropdown-label').innerText({timeout:500})).trim()!==spec.date_bases[request.date_basis])hold();
   const start=await page.getByRole('textbox',{name:spec.start,exact:true,includeHidden:true}).elementHandle({timeout:500}),end=await page.getByRole('textbox',{name:spec.end,exact:true,includeHidden:true}).elementHandle({timeout:500}),basisLabel=await basis.locator('.p-dropdown-label').elementHandle({timeout:500});
   if(!active())return false;
   if(runner.ctx!==context||runner.page!==page||page.isClosed())hold('ownership_changed');
-  if(known==='warning')accepted=true; // One acknowledgement across date blur and Process submission.
+  if(known==='warning')accepted++; // One acknowledgement per allowed future field across date blur and Process submission.
   try{
    // Verify and activate in one browser turn: an awaited locator must never
    // rematch a different Okay/Cancel confirmation after the prior checks.
@@ -114,11 +118,34 @@ export function reportDateConfirmation({runner,page,spec,request,origin,dateText
  return {eligible,check,interrupted,pending:()=>unknownSince!==null,reviewPending:()=>review('unknown_dialog'),perform:async action=>{if(nativeSeen)hold('native_prompt');return eligible?Promise.race([Promise.resolve().then(action),interrupted]):action();},dispose:()=>{if(eligible)page.off?.('dialog',native);}};
 }
 
-export async function waitReportPopup(popup,confirmation,{deadline=Date.now()+180000}={}){
- if(!confirmation.eligible)return popup;
+// 0.18.45: read-only recognition of exactly the observed future-date warning (either of the two shapes accepted above:
+// a single OK/Cancel dialog reading "Future date entered.", or PCNX's "?" decorator with its nested alertdialog and
+// fixed button ids). Used only by harmless-close.mjs to identify the warning on a job's own form; it never clicks,
+// reads values out of the page or accepts anything.
+export async function futureDateWarningShape(page){
+ try{
+  const dialogs=page.locator('[role="dialog"]:visible,[role="alertdialog"]:visible');
+  if(!await dialogs.count())return false;
+  return await dialogs.evaluateAll(es=>{
+   const roots=es.filter(e=>!es.some(parent=>parent!==e&&parent.contains(e)));if(roots.length!==1)return false;
+   const e=roots[0],visible=n=>!!n.getClientRects().length&&getComputedStyle(n).visibility!=='hidden';
+   const bs=[...e.querySelectorAll('button,input[type="button"],input[type="submit"],[role="button"]')].filter(visible);
+   if(bs.length!==2||e.querySelector('input:not([type="button"]):not([type="submit"]),textarea,select,[contenteditable]:not([contenteditable="false"])')||e.querySelector('a[href],[role="link"],[role="checkbox"],[role="radio"],[role="switch"],[role="combobox"],[role="listbox"],[role="slider"]'))return false;
+   const labels=bs.map(b=>(b.innerText||b.value||'').trim().toLowerCase());
+   const copy=e.cloneNode(true);for(const b of copy.querySelectorAll('button,input[type="button"],input[type="submit"],[role="button"]'))b.remove();
+   if(labels.filter(s=>/^(ok|okay)$/.test(s)).length===1&&labels.filter(s=>s==='cancel').length===1&&/^future date entered[.!]?$/.test(copy.textContent.replace(/\s+/g,' ').trim().toLowerCase()))return true;
+   const inner=es.length===2?es.find(n=>n!==e):null,text=[],walk=document.createTreeWalker(copy,NodeFilter.SHOW_TEXT);
+   while(walk.nextNode()){const s=walk.currentNode.textContent.replace(/\s+/g,' ').trim();if(s)text.push(s);}
+   return e.getAttribute('role')==='dialog'&&inner?.getAttribute('role')==='alertdialog'&&text.length===2&&text[0]==='?'&&text[1]==='Future date entered.'&&bs.every(b=>inner.contains(b))&&bs.some(b=>b.id==='nx-ok-cancel-dialog-ok-button'&&(b.innerText||b.value||'').trim()==='OK')&&bs.some(b=>b.id==='nx-ok-cancel-dialog-cancel-button'&&(b.innerText||b.value||'').trim()==='Cancel');
+  });
+ }catch{return false;}
+}
+
+export async function waitReportPopup(popup,confirmation,{deadline=Date.now()+180000,validation}={}){
+ if(!confirmation.eligible&&!validation)return popup;
  let active=true,probing;
  const sleep=()=>new Promise(r=>setTimeout(r,100));
- const probe=()=>probing??=Promise.resolve().then(()=>confirmation.check(()=>active,true,deadline)).finally(()=>{probing=null;});
+ const probe=()=>probing??=Promise.resolve().then(async()=>{if(validation)await validation(()=>active);if(active&&confirmation.eligible)await confirmation.check(()=>active,true,deadline);}).finally(()=>{probing=null;});
  const result=popup.then(async viewer=>{
   // Once an unknown dialog was observed, an early viewer cannot bypass it.
   // Only a current exact completion/warning or its disappearance ends settling.

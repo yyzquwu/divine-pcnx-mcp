@@ -2,6 +2,7 @@ import {mkdir,writeFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import path from 'node:path';
 import {ReportError,origin} from './report.mjs';
+import {validateSageRequest as validateSage} from './sage-client-search.mjs';
 
 export function guard(p){if(new URL(p.url()).origin!==origin)throw new ReportError('UNVERIFIED_ORIGIN','Document access stopped: the browser is not on the approved PCNX origin.',403);}
 export const canon=s=>s.replace(/^0+(?=\d)/,'');
@@ -18,6 +19,7 @@ export function resolvePatient(candidates,v){
  return hits.length===1&&(!v.expected_name||(v.patid?searchNameMatches(hits[0].name,v.expected_name):nameKey(hits[0].name)===nameKey(v.expected_name)))?hits[0]:null;
 }
 export function validateDocuments(v){
+ if(v?.action==='sage_lookup')return {report:'patient-documents',...(validateSage(v)),programs:['ALL'],format:'json'};
  if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).some(k=>!['action','query','patid','form','start_date','end_date','expected_name','index_snapshot_id','document_id','document_ids','episode','loc_episode'].includes(k))||!['discover','lookup','index','printout','profile','document','documents','loc','chart'].includes(v.action))throw new ReportError('INVALID_REQUEST','Use a supported document action.');
  const allowed={discover:['action','form','patid','expected_name'],lookup:['action','query'],index:['action','patid','query','expected_name'],profile:['action','patid','query','expected_name'],loc:['action','patid','query','expected_name','episode'],chart:['action','patid','query','expected_name','loc_episode'],document:['action','index_snapshot_id','document_id'],documents:['action','index_snapshot_id','document_ids'],printout:['action','patid','form','start_date','end_date','expected_name']};if(Object.keys(v).some(k=>!allowed[v.action].includes(k)))throw new ReportError('INVALID_REQUEST','Unsupported fields for this document action.');
  if(v.form!==undefined&&!['Progress Note Printout','Patient Medications Printout'].includes(v.form))throw new ReportError('INVALID_REQUEST','Unsupported printout.');
@@ -37,8 +39,9 @@ export function validateDocuments(v){
  return {report:'patient-documents',...v,programs:['ALL'],format:'json'};
 }
 export async function documents(r,v,id,dir,update,store){
+ if(v.action==='sage_lookup')return (await import('./sage-client-search.mjs')).sageClientLookup(r,v,id,dir,update);
  let clock=Date.now();const mark=(key,message)=>{const now=Date.now();update(message,{[key]:Math.max(0,now-clock)});clock=now;};
- let parent;
+ let parent,ownedSubmitId;
  if(v.action==='document'){
   parent=await (await import('./document-detail.mjs')).resolveDocument(store,dir,v.index_snapshot_id,v.document_id);
   v={...v,patid:parent.identity.patid,expected_name:parent.identity.name};
@@ -79,7 +82,7 @@ export async function documents(r,v,id,dir,update,store){
     const episode_scope=(await ep.locator('option:checked').innerText()).trim();if(episode_scope!=='All Episodes')throw new ReportError('SCOPE_MISMATCH','All Episodes was not retained.',409);
     identity={...hit,name:header.replace(/\s*\(\d+\).*$/,''),search_name:hit.name,header,episode_scope,verified_in_chart_header:true,...(v.expected_name?{expected_name:v.expected_name,expected_name_verified:true}:{})};
     mark('chart_selection_ms','Opening read-only chart controls');
-    if(['index','profile','document','documents','loc','chart'].includes(v.action)){const at=Date.now();guard(p);await p.getByRole('tab',{name:'All Doc/Chart',exact:true}).click();const timing=await (await import('./chart-ready.mjs')).waitChartReady(p,identity);update('Reading chart evidence',{...timing,chart_navigation_ms:Math.max(0,Date.now()-at)});}
+    if(['index','profile','document','documents','loc','chart'].includes(v.action)){const at=Date.now();guard(p);await (await import('./chart-navigation.mjs')).openDocumentChart(p,identity);const timing=await (await import('./chart-ready.mjs')).waitChartReady(p,identity);update('Reading chart evidence',{...timing,chart_navigation_ms:Math.max(0,Date.now()-at)});}
    }
    if(v.action==='chart'){
     const {captureChartBundle,saveChartBundle}=await import('./chart-bundle.mjs');
@@ -113,6 +116,7 @@ export async function documents(r,v,id,dir,update,store){
    await p.getByRole('textbox',{name:'What can I help you find?',exact:true}).fill(v.form);
    const row=p.getByRole('row').filter({has:p.getByRole('button',{name:`Undock ${v.form}`,exact:true})});
    guard(p);await row.getByText(v.form,{exact:true}).click();await p.getByRole('button',{name:'Process',exact:true}).waitFor({state:'visible',timeout:25000});
+   const submits=await p.locator('[id^="nxSubmitButton_"]:visible').evaluateAll(es=>es.map(e=>e.id));if(submits.length===1)ownedSubmitId=submits[0];
    if(v.patid&&await p.getByRole('textbox',{name:'Select Client',exact:true}).isVisible()){
     const field=p.getByRole('textbox',{name:'Select Client',exact:true});guard(p);await field.fill(v.patid);
     const hit=p.getByRole('row').filter({hasText:new RegExp(`\\(0*${canon(v.patid)}\\)`)});await hit.first().waitFor({state:'visible'});
@@ -132,5 +136,5 @@ export async function documents(r,v,id,dir,update,store){
   // A detached/redirected owned page must not hide the operation's original error.
   try{guard(p);await mkdir(dir,{recursive:true});await writeFile(path.join(dir,`${id}.failure.json`),JSON.stringify({url:p.url(),controls:await p.locator('body').ariaSnapshot(),error:String(e.message),...(e.document_diagnostics?{document_diagnostics:e.document_diagnostics}:{}),generated_at:new Date().toISOString()},null,2));}catch{}
   throw e;
- }finally{try{await task.release();}finally{r.busy=false;}}
+ }finally{try{await task.release({ownedSubmitId,ownedForm:v.form});}finally{r.busy=false;}}
 }

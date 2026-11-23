@@ -1,6 +1,6 @@
 # Divine PCNX MCP — Windows download
 
-Latest packaged application: **0.14.7**, with all 39 MCP tools.
+Source candidate: **0.17.15**, based on the installed 0.17.14 release, fixes false Home-verification timeouts and distinguishes browser-review holds from genuine report-date warnings. Home proof remains bounded and verifies authentication, dialogs/forms, page/context ownership and retained-page inventories. Existing intake, billing, privacy and date-entry safeguards are preserved. Release validation and activation receipts identify the exact installed package.
 
 ## Other machine
 
@@ -8,9 +8,15 @@ Latest packaged application: **0.14.7**, with all 39 MCP tools.
 2. Install Google Chrome. Node.js and Python can use Codex's bundled runtimes when present; otherwise install Node 24 LTS and Python 3.12 or later from their official sites.
 3. Double-click **Install PCNX.cmd**. It installs pinned Node dependencies and a separate PDF Python environment, backs up the Codex configuration, and registers `divine-pcnx`. It preserves other MCP entries. Setup downloads npm from the official registry if npm is missing.
 4. Reopen Codex. Open **Start PCNX.cmd**, click **Connect PCNX**, and finish the normal PCNX/Microsoft/SAGE sign-in on this machine. Connect again to resume waiting jobs.
-5. Ask Codex to check `pcnx_status`; confirm version 0.14.7, then request a fresh report to verify your second-machine session.
+5. Ask Codex to check `pcnx_status`; confirm the version you installed, then request a fresh report to verify your second-machine session.
 
 Installation affects this Windows user. `Install-PCNX.ps1 -NoRegister` prepares dependencies and generates `mcp-config.toml` without changing the Codex configuration. Do not run setup from a temporary Downloads folder that you plan to remove.
+
+The Codex `divine-pcnx` entry must keep the layout setup writes: a `[mcp_servers.divine-pcnx]` table with `command` and `args`, and `env` either inline or in a following `[mcp_servers.divine-pcnx.env]` table. Install, Update, Rollback and Prune check both registrations before they change anything. If the entry is in any other form (quoted or inline-table headers, dotted keys, a comment that mentions `divine-pcnx` outside the entry, or a duplicate), they stop with a message and change nothing. Edit that entry by hand to the layout above, or remove it, and run again.
+
+## Removing old releases
+
+`Prune-PCNXReleases.ps1` is a dry run until you add `-Apply`. Prune only removes self-contained, code-only, unregistered releases; releases that link to shared data are always kept. It always keeps the newest three releases (`-Keep` changes that number), the release it runs from, and any release a Claude Code or Codex registration uses. A release is also kept when it contains a junction or symlink, a `work` or `private` folder, a `downloads` folder with files, or a database, WAL, DPAPI, CSV or XLSX file. If a registration cannot be read with certainty, the run is refused before any further release is removed.
 
 ## Updates
 
