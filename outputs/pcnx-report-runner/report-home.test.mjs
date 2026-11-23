@@ -87,13 +87,15 @@ test('two complete CSV exports reuse one signed-in page and finish at Home witho
  assert.equal(f.r.authStats.task_pages,0);assert.equal(f.r.authStats.credential_fallback,0);assert.equal(f.r.authStats.browser_launches,0);
 });
 
-test('viewer timeout retries in the same session after restoring the completed-report dialog',async t=>{
+test('viewer timeout after Process preserves the original popup and requires review without replay',async t=>{
  const f=await fixture(t),store=new Store(':memory:'),q=new Queue(store,f.r,f.r.dir);t.after(()=>{q.closing=true;store.close();});
  const run=f.r.run.bind(f.r);let attempts=0;
  f.r.run=(v,id,update)=>run(v,id,message=>{update(message);if(message==='Waiting for report export controls'&&++attempts===1)throw Object.assign(new Error('Synthetic viewer timeout'),{name:'TimeoutError'});});
- const done=await q.wait(q.submit(filters).id);assert.equal(done.state,'complete');assert.equal(done.attempts,2);assert.equal(attempts,2);
- assert.equal(f.r.page,f.p);assert.deepEqual(f.ctx.pages(),[f.p]);assert.equal((await f.r.status()).session_surface.at_home,true);
- assert.equal(f.counts().closes,0);assert.equal(f.r.authStats.report_home_returns,2);assert.equal(f.r.authStats.task_pages,0);
+ const done=await q.wait(q.submit(filters).id);assert.equal(done.state,'failed');assert.equal(done.code,'WORKER_REVIEW_REQUIRED');
+ assert.equal(done.attempts,1);assert.equal(attempts,1);assert.equal(q.paused,true);assert.deepEqual(store.snapshots(),[]);
+ const [anchor,viewer]=f.ctx.pages();assert.equal(f.r.page,anchor);assert.equal(anchor,f.p);assert.equal(await viewer.opener(),anchor);
+ assert.equal(await anchor.getByRole('alertdialog',{name:'Form Return',exact:true}).isVisible(),true);
+ assert.equal(f.counts().closes,0);assert.equal(f.r.authStats.report_home_returns,0);assert.equal(f.r.authStats.task_pages,0);
 });
 
 test('existing report or clinical forms are preserved before acquiring the report page',async t=>{

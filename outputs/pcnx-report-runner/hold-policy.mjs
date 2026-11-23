@@ -24,7 +24,7 @@ export function workerReviewJournal(queue){
   let restored;
   try{restored=enabled?store.workerHolds():[];}catch{throw workerJournalError();}
   if(restored.length)store.interruptWorkerJobs(restored,{legacy:true});
-  let fault=false;
+  let fault=false,lostNotified=false;
   const pause=()=>{queue.paused=true;queue.pauseReason='report_review';queue.holdAutoRelease=false;};
   const fail=()=>{
     if(!fault)alertHold(queue.alerts,{event:'pcnx_hold_started',kind:'worker_journal',code:'WORKER_HOLD_JOURNAL_UNAVAILABLE',since:new Date().toISOString()});
@@ -50,7 +50,11 @@ export function workerReviewJournal(queue){
         if(known.size)fail();
       }catch{fail();}
     }
-    if(lost.length)pause();
+    if(lost.length){
+      pause();
+      if(!lostNotified)alertHold(queue.alerts,{event:'pcnx_hold_started',kind:'worker_review',code:'WORKER_REVIEW_ACK_REQUIRED',since:lost[0].hold_since,count:lost.length});
+      lostNotified=true;
+    }else if(!fault)lostNotified=false;
     return {lost,fault};
   };
   if(enabled&&workers){

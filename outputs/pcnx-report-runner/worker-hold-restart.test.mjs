@@ -1,7 +1,7 @@
 import {shadowFreeContext} from './synthetic-shadow.fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,mkdir,rm} from 'node:fs/promises';
+import {mkdtemp,mkdir,readFile,rm} from 'node:fs/promises';
 import {randomUUID} from 'node:crypto';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
@@ -13,6 +13,19 @@ import {Store} from './store.mjs';
 
 const filters={report:'census',programs:['ALL'],start_date:'2026-11-01',end_date:'2026-11-22',format:'xlsx'};
 const at=()=>new Date().toISOString();
+test('a lost worker starts one value-free alert across repeated status checks',async t=>{
+  const dir=await mkdtemp(path.join(tmpdir(),'pcnx-lost-alert-')),file=path.join(dir,'alerts.jsonl'),store=new Store(':memory:');
+  t.after(async()=>{store.close();await rm(dir,{recursive:true,force:true});});
+  const since=at();
+  store.beginWorkerHold(randomUUID(),'synthetic-private-job',since,'held');
+  const queue=new Queue(store,{},dir,null,{alerts:{file}});
+  assert.equal(queue.workerReview.inspect().lost.length,1);
+  assert.throws(()=>queue.workerReview.requireAvailable(),{code:'WORKER_REVIEW_ACK_REQUIRED'});
+  const lines=(await readFile(file,'utf8')).trim().split('\n').map(line=>JSON.parse(line));
+  assert.equal(lines.length,1);
+  const {at:timestamp,...alert}=lines[0];assert.ok(Date.parse(timestamp));
+  assert.deepEqual(alert,{event:'pcnx_hold_started',kind:'worker_review',code:'WORKER_REVIEW_ACK_REQUIRED',since,report:null,count:1});
+});
 const job=(id,state,extra={})=>({id,state,filters,created_at:at(),attempts:1,...extra});
 async function fixture(t){
   const dir=await mkdtemp(path.join(tmpdir(),'pcnx-worker-restart-')),privateDir=path.join(dir,'private');
@@ -71,6 +84,20 @@ test('restart distinguishes active checkpoints from verified teardown, queued wo
   }finally{store.close();}
 });
 
+test('Connect keeps a retained serial task closed to new work until attended recovery succeeds',async t=>{
+  const f=await fixture(t);
+  let recoveries=0,opens=0;
+  const runner={taskReviewOrigin:{serial:true},page:{isClosed:()=>true},status:async()=>({state:'review_required'}),
+    open:async()=>{opens++;},reportReviewResolved:async()=>false,close:async()=>{},
+    recoverSerialTaskHome:async current=>{recoveries++;assert.equal(current(),true);return false;}};
+  const api=await f.launch(runner,{browserWorkers:1});
+  api.app.queue.startHold('report_review',{code:'WORKER_REVIEW_REQUIRED'});
+  const post=async attended=>api.request('/api/session/open',{attended},{attended});
+  assert.equal((await post(false)).data.code,'WORKER_REVIEW_REQUIRED');
+  assert.equal(recoveries,0);
+  assert.equal((await post(true)).data.code,'WORKER_REVIEW_REQUIRED');
+  assert.equal(recoveries,1);assert.equal(opens,0);assert.equal(api.app.store.queueReview(),true);
+});
 function mainRunner({ready=true}={}){
   let proofValid=ready;
   const state={ready,connects:0,opens:0,loseProof:false,presented:0,closes:0};

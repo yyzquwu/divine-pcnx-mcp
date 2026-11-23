@@ -1,5 +1,28 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {chromium} from 'playwright';
+import {watchDiscoveryExit} from './discovery.mjs';
+
+test('discovery pins Discard and blocks edits up to its final click',async t=>{
+  const browser=await chromium.launch({channel:'chrome',headless:true,args:['--disable-background-networking','--host-resolver-rules=MAP * ~NOTFOUND']});
+  t.after(()=>browser.close());
+  const p=await browser.newPage();
+  for(const change of ['unchanged','replaced','before','after-arm']){
+    await p.setContent('<input aria-label="Draft"><button id="process">Process</button><button id="discard" onclick="document.body.dataset.clicked=1">Discard</button>');
+    const discard=p.locator('#discard'),submit=await p.locator('#process').elementHandle(),button=await discard.elementHandle();
+    const proof=await button.evaluateHandle(watchDiscoveryExit,submit);
+    try{
+      if(change==='replaced')await button.evaluate(e=>e.replaceWith(e.cloneNode(true)));
+      if(change==='before')await p.getByLabel('Draft').fill('Existing synthetic edit');
+      const armed=await discard.evaluate((e,s)=>s.arm(e),proof);
+      assert.equal(armed,change==='unchanged'||change==='after-arm');
+      if(change==='after-arm')await p.getByLabel('Draft').fill('Late synthetic edit');
+      if(armed)await button.click();
+      assert.equal(await proof.evaluate(s=>s.sent()),change==='unchanged');
+      assert.equal(await p.locator('body').getAttribute('data-clicked'),change==='unchanged'?'1':null);
+    }finally{await proof.evaluate(s=>s.dispose());await proof.dispose();await button.dispose();await submit.dispose();}
+  }
+});
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
@@ -57,7 +80,15 @@ function fixture({matches = 1, exact = 1, submitCount = 1, dropdowns = [], field
       if (role === 'row') return row;
       if (role === 'main') return { ariaSnapshot: async () => { touched.raw++; return rawOutline ?? PLANTED; } };
       if (role === 'option') return { count: async () => optionEls().length, allTextContents: async () => { touched.raw++; return current; }, evaluateAll: async (fn, max) => fn(optionEls(), max) };
-      if (role === 'button' && o.name === 'Discard') return { count: async () => +opened, click: async () => { clicks.push('discard'); discards++; closedOnce = true; discardedAt = Date.now(); if (neverClose) { routeHome = true; return; } if (slowClose) { routeHome = true; setTimeout(() => { opened = false; }, slowClose); } else opened = false; } };
+      if (role === 'button' && o.name === 'Discard') return {
+        count: async () => +opened,
+        evaluate: async (_fn,proof) => opened && generation===proof.generation,
+        async elementHandle(){
+          const source=this,gen=generation;
+          return {click:()=>source.click(),evaluateHandle:async()=>({generation:gen,evaluate:async fn=>fn({sent:()=>closedOnce,dispose(){}}),dispose:async()=>{}})};
+        },
+        click: async () => { clicks.push('discard'); discards++; closedOnce = true; discardedAt = Date.now(); if (neverClose) { routeHome = true; return; } if (slowClose) { routeHome = true; setTimeout(() => { opened = false; }, slowClose); } else opened = false; }
+      };
       return {};
     },
     locator: s => {

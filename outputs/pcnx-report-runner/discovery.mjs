@@ -79,6 +79,41 @@ export async function bindForm(process, rd = p => p) {
   return Object.assign(async () => { try { return !!await rd(handle.evaluate(el => el.isConnected)) && !!await rd(process.evaluate((el, h) => el === h, handle)); } catch { return false; } }, { handle });
 }
 
+// Discovery may observe controls and labels but never inspect their entered values.
+// Pin the exit button and editable elements, and refuse edits through the final click.
+export function watchDiscoveryExit(button,submit){
+  const doc=button.ownerDocument,win=doc.defaultView,href=win.location.href;
+  const selector='input:not([type="hidden"]),textarea,select,[contenteditable]:not([contenteditable="false"])';
+  const fields=()=>[...doc.querySelectorAll(selector)];
+  const original=fields();
+  let edited=false,armed=false,sent=false;
+  const edit=()=>{edited=true;};
+  const changes=records=>records.some(record=>button.contains(record.target)||submit.contains(record.target)||record.target.isContentEditable||record.target.parentElement?.isContentEditable||record.type==='attributes'&&original.includes(record.target));
+  const observer=new MutationObserver(records=>{if(changes(records))edit();});
+  observer.observe(doc,{subtree:true,attributes:true,attributeFilter:['value','checked','selected','contenteditable','aria-label','aria-labelledby'],childList:true,characterData:true});
+  const same=()=>{
+    if(changes(observer.takeRecords()))edited=true;
+    if(edited||win.location.href!==href||!button.isConnected||!submit.isConnected||button.matches(':disabled,[aria-disabled="true"]'))return false;
+    const blockers=doc.querySelectorAll('dialog[open],[role="dialog"],[role="alertdialog"],[aria-modal="true"],.p-dialog,.p-dialog-mask,.modal.show,iframe,frame,object,embed');
+    if([...blockers].some(el=>el.matches('dialog[open]')||el.checkVisibility({visibilityProperty:true})&&el.getClientRects().length))return false;
+    const current=fields();
+    return original.length<=4096&&current.length===original.length&&current.every((el,i)=>el===original[i]);
+  };
+  const click=event=>{
+    if(!armed||!event.composedPath().includes(button))return;
+    armed=false;
+    if(same()){sent=true;return;}
+    event.preventDefault();event.stopImmediatePropagation();
+  };
+  for(const event of ['beforeinput','input','change'])win.addEventListener(event,edit,true);
+  win.addEventListener('click',click,true);
+  return {
+    arm(current){armed=button===current&&same();return armed;},
+    sent:()=>sent,
+    dispose(){observer.disconnect();for(const event of ['beforeinput','input','change'])win.removeEventListener(event,edit,true);win.removeEventListener('click',click,true);}
+  };
+}
+
 // ---- Exact-phrase extraction --------------------------------------------------------------------------------------
 // The functions below run inside the page (Playwright serializes their source), so each is self-contained and receives its
 // phrases through `max`. The page is asked only which expected phrases it contains and answers with INDEXES; page text itself
@@ -496,16 +531,21 @@ export async function discover(r, name, title, { settleMs = 15000, pollMs = 250,
   await home(r);
   r.busy = true;
   const p = r.page, context = r.ctx;
+  let exitProof,processHandle,exitButton;
   try {
     const discard = p.getByRole('button',{name:'Discard',exact:true});
     const { process, submit_id, anySubmit } = await openForm(p, form, { strict: target.strict, form_id: target.form_id });
     const sameForm = await bindForm(process);
+    processHandle=sameForm.handle;
     const own=async()=>{
       if(r.page!==p||r.ctx!==context||p.isClosed()||new URL(p.url()).origin!==origin||await process.count()!==1||await anySubmit.count()!==1)throw new ReportError('UNEXPECTED_OPEN_FORM','The opened discovery form could not be verified. Nothing was discarded.',409);
       if(await p.locator(DIALOGS).count())throw reviewHold('A PCNX dialog is open over the discovery form. The page was preserved for review; nothing was clicked or discarded.');
       if(!await sameForm())throw reviewHold('The discovery form is no longer the one this run opened. The page was preserved for review; nothing was clicked or discarded.');
     };
     await own();
+    if(await discard.count()!==1)throw reviewHold('The discovery form has no unique Discard control. It was preserved.');
+    exitButton=await discard.elementHandle({timeout:8000});
+    exitProof=await exitButton.evaluateHandle(watchDiscoveryExit,processHandle);
     // From here the form is verified as the one this run opened. A failure while reading still closes it through the same discard path.
     let fields = [], omitted = {}, readFailure, labelDiagnostic = null;
     const choices = {}, truncated = {}, withheld = [], unreadable = [], counts = {}, notListed = {}, proximityBound = [];
@@ -570,9 +610,12 @@ export async function discover(r, name, title, { settleMs = 15000, pollMs = 250,
       }
     } catch (e) { readFailure = e; }
     await own();
-    if(await discard.count()!==1)throw new ReportError('UNEXPECTED_OPEN_FORM','The discovery form close control is ambiguous. Nothing was discarded.',409);
+    if(await discard.count()!==1||!await discard.evaluate((button,proof)=>proof.arm(button),exitProof))throw reviewHold('The discovery form or its controls changed. The original form was preserved.');
     // This is the only click after the form was verified as the one this run opened: Discard, on that form, nothing else.
-    await discard.click();
+    try{
+      await exitButton.click({timeout:8000});
+      if(!await exitProof.evaluate(proof=>proof.sent()))throw Error('unconfirmed');
+    }catch{throw reviewHold('Discovery could not verify its original Discard click. Review the dedicated window.');}
     // PCNX closes the form asynchronously (the route can already read /home while the form is still on screen), so Home is
     // verified by polling for a bounded time. Nothing is clicked while waiting. If the page never reaches the same authenticated,
     // clean Home (or is a different page), it is preserved for a person and nothing further is clicked or saved.
@@ -586,5 +629,9 @@ export async function discover(r, name, title, { settleMs = 15000, pollMs = 250,
     const found = exp.groups.filter((_, i) => [...seen].some(k => exp.groupOf[k] === i)).map(x => x.name);
     const hintTexts = [...found, ...fields.map(f => f.label), ...Object.entries(choices).flatMap(([k, v]) => [k, ...v])];
     return {report:name,...(name === 'title' ? {title:form} : {}),form,provider,submit_id,fields,labels:found,expected_labels:exp.groups.length ? {found,missing:exp.groups.map(x => x.name).filter(n => !found.includes(n))} : null,omitted,choices,export_formats:exportFormatHints(hintTexts),...(Object.keys(truncated).length ? {choices_truncated:truncated} : {}),...(Object.keys(notListed).length ? {choices_redacted:notListed} : {}),...(Object.keys(counts).length ? {choices_count:counts} : {}),...(withheld.length ? {choices_withheld:withheld} : {}),...(unreadable.length ? {choices_unreadable:unreadable} : {}),...(proximityBound.length ? {dropdowns_bound:proximityBound} : {}),...(labelDiagnostic ?? {}),generated_at:new Date().toISOString(),exported:false};
-  } finally { r.busy=false; }
+  } finally {
+    if(exitProof){await exitProof.evaluate(proof=>proof.dispose()).catch(()=>{});await exitProof.dispose().catch(()=>{});}
+    await exitButton?.dispose?.().catch(()=>{});await processHandle?.dispose?.().catch(()=>{});
+    r.busy=false;
+  }
 }

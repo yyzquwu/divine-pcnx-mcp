@@ -52,7 +52,8 @@ test('embedded signed-plan PDF capture, MCP saved reading, and cleanup preserve 
   }
  });
  await t.test('arbitrary remote frames, HTML data, srcdoc, and malformed PDFs are never downloaded',async()=>{
-  const p=await b.newPage();await p.setContent('<div id="content"><iframe></iframe></div>');const content=p.locator('#content'),dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-embedded-invalid-'));await p.route('**/*',r=>r.abort());await p.evaluate(()=>{window.captureRequests=0;window.fetch=()=>{window.captureRequests++;throw Error('Unexpected fetch');};});
+  // Exercise byte and URL rejection without invoking the browser's malformed PDF renderer.
+  const p=await b.newPage();await p.setContent('<div id="content"><iframe sandbox></iframe></div>');const content=p.locator('#content'),dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-embedded-invalid-'));await p.route('**/*',r=>r.abort());await p.evaluate(()=>{window.captureRequests=0;window.fetch=()=>{window.captureRequests++;throw Error('Unexpected fetch');};});
   for(const src of ['https://untrusted.invalid/file.pdf','data:text/html;base64,PGgxPnByaXZhdGU8L2gxPg==','data:application/pdf;base64,AAAA']){
    await p.locator('iframe').evaluate((e,src)=>e.src=src,src);await assert.rejects(captureEmbeddedPdf({content,verify:async()=>{},dir,id:randomUUID()}));
   }

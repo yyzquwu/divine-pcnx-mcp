@@ -1,15 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {chromium} from 'playwright';
-import {mkdtemp,readFile,rm} from 'node:fs/promises';
+import {mkdtemp,readFile,access,rm} from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import {origin,provider} from './report.mjs';
 import {openPrintoutViewer,printout} from './document-printout.mjs';
-import {viewerOrigin} from './report-viewer-proof.mjs';
+import {originalViewerPages,viewerOrigin} from './report-viewer-proof.mjs';
+import {BrowserWorkers} from './browser-workers.mjs';
+import {workerReviewJournal} from './hold-policy.mjs';
+import {Store} from './store.mjs';
+
+const launch=()=>chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true,
+ args:['--proxy-server=http://127.0.0.1:9','--host-resolver-rules=MAP * ~NOTFOUND']});
 
 test('printout waits only for its issuing page popup and leaves unrelated user work open',async t=>{
- const browser=await chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true}),ctx=await browser.newContext(),task=await ctx.newPage(),user=await ctx.newPage();t.after(()=>browser.close());
+ const browser=await launch(),ctx=await browser.newContext(),task=await ctx.newPage(),user=await ctx.newPage();t.after(async()=>{await ctx.close();await browser.close();});
  await ctx.route('**/*',route=>route.fulfill({contentType:'text/html',body:'<button onclick="window.processClicked=true">Process</button><input id="draft" value="UNSAVED_SYNTHETIC">'}));
  await task.goto(origin+'/#/home',{waitUntil:'domcontentloaded',timeout:10000});await user.goto(origin+'/#/home',{waitUntil:'domcontentloaded',timeout:10000});
  const waiting=openPrintoutViewer(task,{timeout:20000});waiting.catch(()=>{});await task.waitForFunction(()=>window.processClicked===true);
@@ -18,30 +24,44 @@ test('printout waits only for its issuing page popup and leaves unrelated user w
  assert.equal(await viewer.opener(),task);assert.notEqual(viewer,unrelated);assert.match(viewer.url(),/\/owned-printout$/);await viewer.close();assert.equal(unrelated.isClosed(),false);assert.equal(await unrelated.locator('#draft').inputValue(),'UNSAVED_SYNTHETIC');assert.equal(await user.locator('#draft').inputValue(),'UNSAVED_SYNTHETIC');assert.equal(task.isClosed(),false);assert.equal(user.isClosed(),false);
 });
 
-test('printout cleanup requires current proof and keeps received files when a late prompt appears',async t=>{
- const browser=await chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true});t.after(()=>browser.close());
+test('printout requires verified receipt before saving and retains verified files on later review',async t=>{
+ const browser=await launch();t.after(()=>browser.close());
  const dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-printout-viewer-'));t.after(()=>rm(dir,{recursive:true,force:true}));
  const ctx=await browser.newContext(),doc=await ctx.newPage();
  const v={form:'Progress Note Printout',start_date:'2026-07-08',end_date:'2026-07-09'},identity={patid:'123',name:'ALPHA EXAMPLE'};
  await doc.setContent(`<p>PROGRESS NOTE PRINTOUT</p><p>Parameters Selected: Patient: EXAMPLE,ALPHA (123), Date Range: 7/8/2026 - 7/9/2026</p><p>Provider: ${provider}</p><p>Patient Name (PATID): EXAMPLE,ALPHA (123)</p><p>Date of Service: 07/08/2026</p>`);
- const pdf=await doc.pdf();await ctx.close();
- for(const kind of ['supported','sign-in','verification without Export','late verification','worker late verification'])await t.test(kind,async()=>{
+ const pdf=await doc.pdf();
+ await doc.evaluate(()=>{for(const p of document.querySelectorAll('p'))p.textContent=p.textContent.replaceAll('(123)','(456)');});
+ const wrongPdf=await doc.pdf();await ctx.close();
+ for(const kind of ['supported','sign-in','verification without Export','warning before receipt','lost popup','foreign attachment','warning after receipt','wrong identity after receipt'])await t.test(kind,async()=>{
   const ctx=await browser.newContext({acceptDownloads:true});
   try{
-   const task=await ctx.newPage(),popupPath='/AvatarNX-ReportViewer/View.aspx?synthetic=1',signIn='https://login.example.invalid/synthetic',late=kind.includes('late');
+   const task=await ctx.newPage(),popupPath='/AvatarNX-ReportViewer/View.aspx?synthetic=1',signIn='https://login.example.invalid/synthetic';
+   const lostPopup=kind==='lost popup',late=kind.endsWith('after receipt'),correct=kind!=='wrong identity after receipt';
    const popUrl=kind==='sign-in'?signIn:viewerOrigin+popupPath;
    const form=`<input aria-label="PATID search" value="EXAMPLE,ALPHA (123)"><button>Select Provider(s) Clear</button><div role="option" class="ui-state-highlight">${provider}</div><input aria-label="Start Date date"><input aria-label="End Date date"><button onclick="window.opens=(window.opens||0)+1;window.open('${popUrl}')">Process</button>`;
+   const downloadUrl=(kind==='foreign attachment'?'https://other.example.invalid':'')+'/download';
    const controls=kind==='verification without Export'?'<h1>Verification required</h1><input aria-label="Enter your code">':
-    `<button onclick="opts.hidden=false">Export</button><div id="opts" hidden><select id="FormatOptions"><option>Adobe Acrobat (PDF)</option></select><button onclick="location.href='/download';${late?'warning.hidden=false':''}">Ok</button></div><div hidden id="warning" role="alertdialog">Verification required</div>`;
-   await ctx.route('**/*',route=>{
+    `<button onclick="opts.hidden=false">Export</button><div id="opts" hidden><select id="FormatOptions"><option>Adobe Acrobat (PDF)</option></select><button onclick="location.href='${downloadUrl}';${kind==='warning before receipt'?'warning.hidden=false':''}">Ok</button></div><div hidden id="warning" role="alertdialog">Verification required</div>`;
+   await ctx.route('**/*',async route=>{
     const url=new URL(route.request().url());
-    if(url.pathname==='/download')return route.fulfill({contentType:'application/pdf',headers:{'Content-Disposition':'attachment; filename="synthetic.pdf"'},body:pdf});
+    if(lostPopup&&url.pathname==='/download')return viewer.close();
+    if(url.pathname==='/download')return route.fulfill({contentType:'application/pdf',headers:{'Content-Disposition':'attachment; filename="synthetic.pdf"'},body:correct?pdf:wrongPdf});
     return route.fulfill({contentType:'text/html',body:url.origin===origin?form:url.href===signIn?'<h1>Sign in</h1><input type="password">':url.pathname==='/controls'?controls:'<iframe id="Viewer" src="/controls"></iframe>'});
    });
    await task.goto(`${origin}/#/printout`);
+   const anchor=lostPopup?await ctx.newPage():null;
+   if(anchor){
+    await anchor.goto(`${origin}/#/home`);
+    await anchor.setContent('<p>AVPM | DIVI | Synthetic</p><button>Logout</button><input aria-label="What can I help you find?">');
+   }
    let viewer;
    task.on('popup',p=>{
     viewer=p;
+    if(late)p.on('download',dl=>{
+     const save=dl.saveAs.bind(dl);
+     dl.saveAs=async file=>{await p.frameLocator('#Viewer').locator('#warning').evaluate(e=>{e.hidden=false;});await save(file);};
+    });
     if(kind==='verification without Export'){
      const selector=p.waitForSelector.bind(p);
      p.waitForSelector=async(...args)=>{
@@ -52,17 +72,40 @@ test('printout cleanup requires current proof and keeps received files when a la
      };
     }
    });
-   const runner={page:task,ctx,preserveTaskReview:kind.startsWith('worker')},remembered=[];
-   const run=printout(runner,v,kind.replaceAll(' ','-'),dir,identity,()=>{},async (field,value)=>{
+   const runner={page:task,ctx,preserveTaskReview:true},remembered=[],id=kind.replaceAll(' ','-');
+   let store,workers,journal;
+   if(anchor){
+    store=new Store(':memory:');workers=new BrowserWorkers({},1);journal=workerReviewJournal({store,workers});
+    workers.workerReviewBegin(id);
+    runner.taskReviewOrigin={ctx,page:anchor,taskPage:task,pages:[anchor,task]};
+    workers.active.set(id,{runner,original:{ctx,page:anchor}});
+   }
+   const run=printout(runner,v,id,dir,identity,()=>{},async (field,value)=>{
     assert.equal(await field.inputValue(),value);remembered.push(await field.getAttribute('aria-label'));
    });
    const supported=kind==='supported';
    if(supported)assert.equal((await run).document_identity_verified,true);
-   else await assert.rejects(run,e=>e.code==='WORKER_REVIEW_REQUIRED'&&e.preserve_viewer===true&&e.worker_review_required===true);
+   else await assert.rejects(run,e=>e.code==='WORKER_REVIEW_REQUIRED'&&e.preserve_viewer===true&&e.worker_review_required===true&&
+     (late?/retained privately/.test(e.message):/before a download can be accepted/.test(e.message))&&
+     (late&&correct?e.verifiedPrintout?.document_identity_verified===true&&e.verifiedPrintout.document_dates_verified===true:e.verifiedPrintout===undefined));
    assert.deepEqual(remembered,['PATID search','Start Date date','End Date date']);
    assert.equal(await task.evaluate(()=>window.opens),1);
-   assert.equal(viewer.isClosed(),supported);
-   if(late){const id=kind.replaceAll(' ','-');assert.deepEqual(await readFile(path.join(dir,`${id}.pdf`)),pdf);assert.equal(JSON.parse(await readFile(path.join(dir,`${id}.printout-review.json`))).document_identity_verified,true);}
+   assert.equal(viewer.isClosed(),supported||lostPopup);
+   assert.deepEqual([...originalViewerPages(runner,ctx)],supported?[]:[viewer]);
+   if(lostPopup){
+    assert.equal(await workers.release(id,{preserve:true}),false);
+    assert.deepEqual(workers.heldSurface(id),{loss:1,gone:false,reviewable:true,pages:[task,anchor]});
+    assert.equal(store.workerHolds()[0].phase,'held');
+    assert.throws(()=>journal.requireAvailable(),{code:'WORKER_REVIEW_ACK_REQUIRED'});
+    store.close();
+   }
+   if(late){
+    assert.deepEqual(await readFile(path.join(dir,`${id}.pdf`)),correct?pdf:wrongPdf);
+    assert.equal(JSON.parse(await readFile(path.join(dir,`${id}.printout-review.json`))).document_identity_verified,correct);
+   }else if(!supported){
+    await assert.rejects(access(path.join(dir,`${id}.pdf`)),{code:'ENOENT'});
+    await assert.rejects(access(path.join(dir,`${id}.printout-review.json`)),{code:'ENOENT'});
+   }
   }finally{await ctx.close();}
  });
 });

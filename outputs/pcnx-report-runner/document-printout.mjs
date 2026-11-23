@@ -7,7 +7,6 @@ import path from 'node:path';
 import {guard,canon,nameKey} from './documents.mjs';
 import {ReportError,provider,dateText,openExportDialog,HOME_BLOCKERS} from './report.mjs';
 export {openExportDialog} from './report.mjs';
-import {watchDownload} from './download.mjs';
 import {pdfPython} from './document-pdf.mjs';
 import {setInquiryDates} from './inquiry.mjs';
 import {viewerOrigin,viewerUrl,watchReportViewer} from './report-viewer-proof.mjs';
@@ -74,18 +73,20 @@ export async function printout(r,v,id,dir,identity,update,rememberInput){
  if(await start.inputValue()!==dateText(v.start_date)||await end.inputValue()!==dateText(v.end_date))throw new ReportError('FILTER_MISMATCH','Printout dates changed before generation.',409);
  update('Generating the patient-specific source printout');
  const viewerGuard=watchReportViewer(r,p,'patient-documents',HOME_BLOCKERS);
- const review=()=>Object.assign(new ReportError('WORKER_REVIEW_REQUIRED','The printout viewer requires review in its original window. Any received source file is retained privately.',409),{worker_review_required:true,preserve_viewer:true});
+ let received=false,verifiedPrintout;
+ const review=()=>Object.assign(new ReportError('WORKER_REVIEW_REQUIRED',received
+  ?'The verified printout download is retained privately. Its original viewer requires review before cleanup.'
+  :'The printout viewer requires review in its original window before a download can be accepted.',409),{worker_review_required:true,preserve_viewer:true});
  const requireViewer=async()=>{if(!await viewerGuard.clear())throw review();};
- let download;
  try{
   const viewer=await viewerGuard.wait(openPrintoutViewer(p));
   await viewerGuard.wait(viewer.waitForURL(viewerUrl,{timeout:120000,waitUntil:'domcontentloaded'}));
   const frame=await viewerGuard.waitForControls(viewer,180000);if(!frame)throw review();
-  await openExportDialog(frame,requireViewer);await requireViewer();await frame.locator('#FormatOptions').selectOption({label:'Adobe Acrobat (PDF)'});
-  await requireViewer();
-  download=watchDownload(r.ctx,120000,viewer);await frame.getByRole('button',{name:'Ok',exact:true}).click();const dl=await download.promise;
-  if(new URL(dl.url()).origin!==viewerOrigin)throw new ReportError('UNVERIFIED_ORIGIN','Download did not come from the approved report viewer.',403);
-  await mkdir(dir,{recursive:true});const file=path.join(dir,`${id}.pdf`);await dl.saveAs(file);const b=await readFile(file);
+  await openExportDialog(frame,requireViewer);
+  if(!await viewerGuard.selectFormat('Adobe Acrobat (PDF)'))throw review();
+  const dl=await viewerGuard.receive(120000,()=>frame.getByRole('button',{name:'Ok',exact:true}).click());
+  if(!dl)throw review();
+  await mkdir(dir,{recursive:true});const file=path.join(dir,`${id}.pdf`);await dl.saveAs(file);received=true;const b=await readFile(file);
   if(b.length<100||b.length>20*1024*1024||b.subarray(0,5).toString()!=='%PDF-')throw new ReportError('INVALID_DOWNLOAD','Printout was not a supported PDF.',502);
   const python=pdfPython();
   const {stdout}=await promisify(execFile)(python,[fileURLToPath(new URL('./pdf_text.py',import.meta.url)),file],{windowsHide:true,timeout:30000,maxBuffer:24*1024*1024});
@@ -95,6 +96,13 @@ export async function printout(r,v,id,dir,identity,update,rememberInput){
   data.documents=describePrintout(pages,v.form,data.pdf.sha256);
   await writeFile(path.join(dir,`${id}.printout-review.json`),JSON.stringify(data,null,2));
   if(!verification.identity_ok||!verification.dates_ok)throw new ReportError('DOCUMENT_IDENTITY_REVIEW','PDF identity/date labels require review; the original is retained privately and has not been accepted as a verified document.',422);
+  verifiedPrintout=data;
   return data;
- }finally{download?.dispose();if(!await viewerGuard.finish())throw review();}
+ }finally{
+  if(!await viewerGuard.finish()){
+   const error=review();
+   if(verifiedPrintout)Object.defineProperty(error,'verifiedPrintout',{value:verifiedPrintout});
+   throw error;
+  }
+ }
 }

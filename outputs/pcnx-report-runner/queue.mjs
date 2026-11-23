@@ -243,6 +243,7 @@ export class Queue {
           if(j.filters.report==='patient-documents'){
             j.result=await this.documents(j.filters,j.id,(message,metrics)=>{j.message=message;j.performance={...j.performance,...jobTiming(metrics),attempt:j.attempts};this.store.save(j);},runner);
             checkInterrupt();
+            if(!worker&&j.result?.review_required)this.startHold('report_review',{code:'WORKER_REVIEW_REQUIRED',job:j});
             Object.assign(j,{state:'complete',message:'Read-only document request completed.',finished_at:new Date().toISOString()});this.store.save(j);break;
           }
           if (j.filters.report === 'historical-eligibility') {

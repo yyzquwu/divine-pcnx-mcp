@@ -7,6 +7,7 @@ import {autoClose} from './harmless-close.mjs';
 import {settleOpeningOverlay} from './auth.mjs';
 import {lockedHome} from './idle-session.mjs';
 import {reportCode,reportSurface} from './report-diagnostics.mjs';
+import {originalViewerPages} from './report-viewer-proof.mjs';
 // 0.18.45: a main-session surface found while preparing a wave is not this job's doing (hold-policy.mjs mainSurface).
 const MAIN_SURFACE=new Set(['UNEXPECTED_OPEN_FORM','WORKER_REVIEW_REQUIRED','REPORT_DATE_REVIEW_REQUIRED']);
 
@@ -73,6 +74,7 @@ export class BrowserWorkers {
       const browser=ctx.browser?.(),disconnected=browser?.isConnected?.()===false;
       if(!pages?.length&&disconnected)return {...state,loss:Math.max(1,state.loss),gone:this.held.get(key)===r};
       if(!pages)return state;
+      for(const p of originalViewerPages(r,ctx))if(!pages.includes(p))pages.push(p);
       const live=disconnected?[]:ctx.pages().filter(p=>!p.isClosed());
       if(hold.noInitialPage&&!pages.length){
         const owned=this.held.get(key)===r&&r.ctx===ctx&&!r.page,absent=disconnected||browser?.contexts?.().includes(ctx)===false;
@@ -292,7 +294,7 @@ export class BrowserWorkers {
   retainActive(id,slot,reason,{finished=false}={}){
     const {runner:r,original:{ctx,page}}=slot,task=r.taskReviewOrigin;
     const existing=this.retained.get(slot.heldKey);
-    const pages=new Set([page,...(existing?.pages??[]),...(task?.ctx===ctx?task.pages:[])]);
+    const pages=new Set([page,...(existing?.pages??[]),...(task?.ctx===ctx?task.pages:[]),...originalViewerPages(r,ctx)]);
     try{for(const p of ctx.pages())pages.add(p);}catch{/* Keep the pages already recorded. */}
     // A finished document can leave the runner pointing at its now-retained task page.
     if(finished&&task?.taskPage&&task.ctx===ctx&&r.ctx===ctx&&r.page===task.taskPage&&!page.isClosed())r.page=page;
@@ -300,13 +302,14 @@ export class BrowserWorkers {
     else slot.heldKey=this.keep(id,r,reason,{ctx,page,pages:[...pages]});
   }
   activeHome({runner:r,original}){
-    return !!original&&!r.taskReviewOrigin&&workerAtHome(r,original.ctx,original.page);
+    return !!original&&!r.taskReviewOrigin&&!originalViewerPages(r,original.ctx).size&&workerAtHome(r,original.ctx,original.page);
   }
   closeActive(slot){
     const {runner:r,original:{ctx,page}}=slot;
     return slot.closePromise??=(async()=>{
       await r.close({context:ctx});
-      if(!page.isClosed()||ctx.pages().length||!(r.ctx===null&&r.page===null||r.ctx===ctx&&r.page===page))throw Error('Worker ownership changed during teardown.');
+      if(!page.isClosed()||ctx.pages().length||originalViewerPages(r,ctx).size||
+        !(r.ctx===null&&r.page===null||r.ctx===ctx&&r.page===page))throw Error('Worker ownership changed during teardown.');
     })();
   }
   async release(id,{preserve=false,interrupted=false}={}){
@@ -348,6 +351,7 @@ export class BrowserWorkers {
       try{
         const res=await autoClose(r,{job,error,owner:this.owner,beforeClose});
         if(res.closed){
+          if([...originalViewerPages(r,hold?.ctx)].some(p=>!hold?.pages?.includes(p)))return {closed:false,reason:'changed'};
           this.forget(key,res.verified===true);this.autoClosed++;
           this.autoCloseLast={at:new Date().toISOString(),rule:res.rule,code:error?.code??null,report:job?.filters?.report??null,home_verified:!!res.verified};
         }
@@ -381,7 +385,8 @@ export class BrowserWorkers {
     hold.closing=true;
     try{
       await r.close({context:ctx});
-      if(!pages.every(p=>p.isClosed())||ctx.pages().length||!pages.length&&ctx.browser?.()?.contexts?.().includes(ctx))return false;
+      if(!pages.every(p=>p.isClosed())||ctx.pages().length||!pages.length&&ctx.browser?.()?.contexts?.().includes(ctx)||
+        [...originalViewerPages(r,ctx)].some(p=>!hold.pages.includes(p)))return false;
       if(loss){
         // Acknowledgment owns this teardown. Keep its durable row until all
         // surviving contexts have closed and main Home still proves clean.
@@ -467,7 +472,7 @@ export class BrowserWorkers {
           if(!original||slot.closePromise)continue;
           try{
             const {ctx,page}=original;
-            if(page.isClosed()||ctx.browser?.()?.isConnected?.()===false||!ctx.pages().includes(page))this.retainActive(id,slot,'original_lost');
+            if(ctx.browser?.()?.isConnected?.()===false||[page,...originalViewerPages(slot.runner,ctx)].some(p=>p.isClosed()||!ctx.pages().includes(p)))this.retainActive(id,slot,'original_lost');
           }catch{/* Release still owns an unreadable active slot. */}
         }
         throw new ReportError('WORKER_REVIEW_REQUIRED','A worker surface could not be verified before shutdown. Review its original window.',409);

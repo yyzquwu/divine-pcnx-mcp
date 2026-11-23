@@ -660,6 +660,9 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
               if(present)await workers.showReview();
               if(present||queue.workerHoldGlobal||!workers.outsLocal())throw new ReportError('WORKER_REVIEW_REQUIRED',workerReviewMessage,409);
             }
+            const mayReviewSerialTask=()=>authority?.active===true&&!queue.closing&&lease?.valid?.()===true&&recoverHold()===authority.hold&&reviewPaused()&&store.queueHold()?.code==='WORKER_REVIEW_REQUIRED'&&!workers?.held.size;
+            if(runner.taskReviewOrigin?.serial&&(!mayReviewSerialTask()||v.billing_recovery==='catalog_only_after_review'||!await runner.recoverSerialTaskHome?.(mayReviewSerialTask)))
+              throw new ReportError('WORKER_REVIEW_REQUIRED','Review the original document task and return the dedicated session to authenticated Home, then use attended Connect.',409);
             if(authority&&v.billing_recovery!=='catalog_only_after_review'&&runner instanceof Runner&&runner.taskAuthInvalid?.context===runner.ctx&&runner.taskAuthInvalid?.anchor===runner.page&&reviewPaused()&&store.queueHold()?.code==='WORKER_REVIEW_REQUIRED'&&!workers?.held.size){
               const hold=JSON.stringify(store.queueHold()),bound=authority.bound;
               authority.bound=()=>bound()&&reviewPaused()&&JSON.stringify(store.queueHold())===hold&&!workers?.held.size;

@@ -19,6 +19,15 @@ test('a verified serial catalog result survives its main viewer review hold',asy
  assert.equal(q.pauseReason,'report_review');assert.equal(q.store.queueReview(),true);assert.equal(runs,1);
 });
 
+test('verified serial document evidence remains complete under durable main review',async t=>{
+ let runs=0;
+ const q=fixture(t,{status:async()=>({state:'ready'})});
+ q.documents=async()=>{runs++;return {snapshot_id:'verified-synthetic',review_required:true};};
+ const job=q.submit(filters),saved=await q.wait(job.id,{timeoutMs:3000});
+ assert.equal(saved.state,'complete');assert.equal(saved.result.snapshot_id,'verified-synthetic');
+ assert.equal(q.pauseReason,'report_review');assert.equal(q.store.queueReview(),true);assert.equal(runs,1);
+});
+
 test('saved-session restoration can run without saved-password auto sign-in',async t=>{
  let called=0,legacy=0;const q=fixture(t,{status:async()=>({state:'closed'}),canConnect:async()=>true,canAutoSignIn:async()=>{legacy++;return false;}});
  q.documents=async()=>{called++;return {synthetic:true};};const j=q.submit(filters),done=await q.wait(j.id);

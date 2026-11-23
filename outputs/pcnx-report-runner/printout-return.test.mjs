@@ -2,8 +2,11 @@ import './test-routing-exemption.mjs';
 import test from 'node:test';import assert from 'node:assert/strict';import {chromium} from 'playwright';
 import {Runner,origin,DIALOG_SELECTOR} from './report.mjs';import {returnOwnedPrintout} from './printout-return.mjs';
 const form='Progress Note Printout',submitId='nxSubmitButton_123',home='<div>AVPM | DIVI | Synthetic</div><button>Logout</button>',prompt=(f=form)=>`<div role="alertdialog" aria-label="Form Return"><p>${f} has completed. Do you wish to return to form?</p><button onclick="window.countYes();document.querySelector('#return-root').remove()">Yes</button><button onclick="window.countNo()">No</button></div>`,wrap=body=>`<div role="dialog" aria-labelledby="return-title"><h2 id="return-title">Form Return</h2>${body}</div>`;
+let fixtureBrowser;
+test.after(async()=>{if(fixtureBrowser)await (await fixtureBrowser).close();});
 async function fixture(t,body,{extra='',id=submitId}={}){
-  const browser=await chromium.launch({channel:'chrome',headless:true}),ctx=await browser.newContext();t.after(()=>browser.close());let yes=0,no=0;await ctx.exposeFunction('countYes',()=>{yes++;});await ctx.exposeFunction('countNo',()=>{no++;});
+  fixtureBrowser??=chromium.launch({channel:'chrome',headless:true,args:['--disable-background-networking','--host-resolver-rules=MAP * ~NOTFOUND']});
+  const browser=await fixtureBrowser,ctx=await browser.newContext();t.after(()=>ctx.close());let yes=0,no=0;await ctx.exposeFunction('countYes',()=>{yes++;});await ctx.exposeFunction('countNo',()=>{no++;});
   await ctx.route('**/*',r=>r.fulfill({contentType:'text/html',body:home}));const anchor=await ctx.newPage();await anchor.goto(origin+'/#/home');
   const r=new Runner('unused',null,{bootstrapTaskSession:async()=>({ready:true,popups:[],diagnostics:{reason:'authenticated'}})});Object.assign(r,{browser,ctx,page:anchor,headless:true,preserveTaskReview:true,auth:{saved:false,cfg:{reuse_session:false}}});
   const task=await r.acquireTaskPage(),page=task.page;await page.goto(origin+'/#/form/printout');await page.setContent(`${home}<button>Discard</button><button id="${id}">Process</button><div id="return-root">${body}</div>${extra}`);

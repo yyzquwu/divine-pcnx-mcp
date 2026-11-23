@@ -1,23 +1,30 @@
 import './test-routing-exemption.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,readFile} from 'node:fs/promises';
-import {randomUUID} from 'node:crypto';
+import {mkdtemp,readFile,rm} from 'node:fs/promises';
+import {createHash,randomUUID} from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
 import {chromium} from 'playwright';
-import {Runner,origin} from './report.mjs';
+import {Runner,origin,HOME_URL,DOCUMENT_CHART_URL} from './report.mjs';
 import {documents,validateDocuments} from './documents.mjs';
 
+let browser;
+test.before(async()=>{browser=await chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true});});
+test.after(()=>browser?.close());
 async function fixture(t){
- const browser=await chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true}),ctx=await browser.newContext(),anchor=await ctx.newPage(),dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-doc-life-'));
- t.after(()=>browser.close());
- const html='<div>AVPM | DIVI | Fictional provider</div><button id="logout">Logout</button><input aria-label="What can I help you find?" oninput="candidate.hidden=!this.value;if(this.value&&window.changeSearch)this.value=\'changed\'"><table id="candidate" hidden><tr><td>ALPHA EXAMPLE (000123)</td></tr></table>';
+ const ctx=await browser.newContext(),anchor=await ctx.newPage(),dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-doc-life-'));
+ t.after(async()=>{await ctx.close();await rm(dir,{recursive:true,force:true});});
+ const html=`<div>AVPM | DIVI | Fictional provider</div><button id="logout">Logout</button><input aria-label="What can I help you find?" oninput="search(this)">
+ <table id="candidate" hidden><tr><td>ALPHA EXAMPLE (000123)</td></tr></table><table id="forms" hidden><tr><td><button>Undock Progress Note Printout</button></td><td onclick="openForm()">Progress Note Printout</td></tr></table>
+ <script>function search(el){const form=el.value==='Progress Note Printout';forms.hidden=!form;candidate.hidden=!el.value||form;if(el.value&&window.changeSearch)el.value='changed';}
+ function openForm(){location.hash='/form/printout';forms.hidden=true;document.body.insertAdjacentHTML('beforeend',
+ '<form><button type="button" id="nxSubmitButton_FIXTURE_PROCESS">Process</button><button type="button" onclick="localStorage.discards=1">Discard</button><input id="clinic-default" type="checkbox" checked><input id="radio-default" type="radio" name="radio" checked><input id="radio-other" type="radio" name="radio"><select id="site"><option value="1" selected>First</option><option value="2">Second</option></select></form>');}</script>`;
  await ctx.route('**/*',route=>route.fulfill({contentType:'text/html',body:html}));await anchor.goto(origin+'/#/home');await anchor.evaluate(()=>sessionStorage.setItem('fixture_auth','synthetic-session'));
  const r=new Runner(dir);Object.assign(r,{browser,ctx,page:anchor,headless:true,auth:{cfg:{reuse_session:true,headless:true},vault:{save:async(kind,value)=>{saves.push({kind,value});if(cacheFault)throw Error('cache unavailable');}}},canAutoSignIn:async()=>false});
  let opens=0,releases=0,cacheFault=false;const saves=[],tasks=[],markers=[],acquire=r.acquireTaskPage.bind(r);
  r.open=async()=>{opens++;return {state:'ready'};};r.close=async()=>{throw Error('Document workflow must not close its authenticated browser.');};
- r.acquireTaskPage=async()=>{const task=await acquire();tasks.push(task.page);markers.push(await task.page.evaluate(()=>sessionStorage.getItem('fixture_auth')));return {page:task.page,release:async()=>{releases++;await task.release();}};};
+ r.acquireTaskPage=async options=>{const task=await acquire(options);tasks.push(task.page);markers.push(await task.page.evaluate(()=>sessionStorage.getItem('fixture_auth')));return {...task,release:async opts=>{releases++;await task.release(opts);}};};
  const run=(v={action:'lookup',query:'123'})=>documents(r,validateDocuments(v),randomUUID(),dir,()=>{});
  return {browser,ctx,anchor,r,dir,saves,tasks,markers,run,counts:()=>({opens,releases}),failCache:()=>{cacheFault=true;}};
 }
@@ -28,14 +35,14 @@ test('lookup and needs-selection returns checkpoint authentication without rewri
  assert.deepEqual(f.counts(),{opens:2,releases:2});assert.equal(f.tasks.length,2);assert.notEqual(f.tasks[0],f.tasks[1]);assert.ok(f.tasks.every(p=>p.isClosed()));assert.deepEqual(f.ctx.pages(),[f.anchor]);assert.equal(f.r.page,f.anchor);assert.equal(f.r.ctx,f.ctx);assert.equal(f.r.browser,f.browser);assert.equal(f.browser.isConnected(),true);assert.equal(f.r.busy,false);assert.equal(await f.anchor.locator('input').inputValue(),'');assert.equal(await f.anchor.evaluate(()=>sessionStorage.getItem('fixture_auth')),'synthetic-session');assert.deepEqual(f.markers,['synthetic-session','synthetic-session']);assert.equal(f.saves.filter(s=>s.kind==='session').length,1);assert.equal(f.r.authStats.session_unchanged,1);assert.deepEqual(f.saves.at(-1).value,f.r.auth.session);
 });
 
-test('failed owned reads release only their own page and still checkpoint valid authentication',async t=>{
- const f=await fixture(t),acquire=f.r.acquireTaskPage;f.r.acquireTaskPage=async()=>{const task=await acquire();await task.page.evaluate(()=>window.changeSearch=true);return task;};
- await assert.rejects(f.run(),e=>e.code==='SEARCH_CHANGED');assert.deepEqual(f.counts(),{opens:1,releases:1});assert.equal(f.tasks[0].isClosed(),true);assert.equal(f.anchor.isClosed(),false);assert.equal(f.r.page,f.anchor);assert.equal(f.r.busy,false);assert.equal(f.saves.filter(s=>s.kind==='session').length,1);
+test('an altered search stays open for review and cannot checkpoint authentication',async t=>{
+ const f=await fixture(t),acquire=f.r.acquireTaskPage;f.r.acquireTaskPage=async options=>{const task=await acquire(options);await task.page.evaluate(()=>window.changeSearch=true);return task;};
+ await assert.rejects(f.run(),{code:'WORKER_REVIEW_REQUIRED',worker_review_required:true});assert.deepEqual(f.counts(),{opens:1,releases:1});assert.equal(f.tasks[0].isClosed(),false);assert.equal(f.anchor.isClosed(),false);assert.equal(f.r.page,f.tasks[0]);assert.equal(f.r.busy,false);assert.equal(f.saves.length,0);assert.equal(await f.r.page.locator('input').inputValue(),'changed');
 });
 
 test('verified token rotation seeds the next task while a later anchor refresh takes precedence',async t=>{
  const f=await fixture(t),acquire=f.r.acquireTaskPage;let first=true;
- f.r.acquireTaskPage=async()=>{const task=await acquire();if(first){first=false;await task.page.evaluate(()=>sessionStorage.setItem('fixture_auth','verified-rotation'));}return task;};
+ f.r.acquireTaskPage=async options=>{const task=await acquire(options);if(first){first=false;await task.page.evaluate(()=>sessionStorage.setItem('fixture_auth','verified-rotation'));}return task;};
  await f.run();await f.run();assert.deepEqual(f.markers,['synthetic-session','verified-rotation']);assert.equal(await f.anchor.evaluate(()=>sessionStorage.getItem('fixture_auth')),'synthetic-session');
  await f.anchor.evaluate(()=>sessionStorage.setItem('fixture_auth','newer-anchor-token'));await f.run();assert.equal(f.markers.at(-1),'newer-anchor-token');assert.ok(f.tasks.every(p=>p.isClosed()));assert.equal(f.r.page,f.anchor);assert.equal(f.saves.filter(s=>s.kind==='session').length,2);assert.equal(f.r.authStats.session_unchanged,1);assert.deepEqual(f.saves.at(-1).value.session_storage[origin],[['fixture_auth','newer-anchor-token']]);
 });
@@ -51,15 +58,88 @@ test('a recognized stale report cannot block a fresh document page or change its
  await assert.rejects(f.run(),e=>e.code==='UNEXPECTED_OPEN_FORM');assert.deepEqual(f.counts(),{opens:1,releases:1});assert.equal(await f.anchor.locator('#draft').inputValue(),'PRESERVED_REPORT_FILTER');
 });
 
-test('a sign-in redirect on the owned page cannot overwrite the previously saved session',async t=>{
+test('a sign-in redirect stays open and cannot overwrite the previously saved session',async t=>{
  const f=await fixture(t);await f.run();const before=f.saves.length,acquire=f.r.acquireTaskPage;
- f.r.acquireTaskPage=async()=>{const task=await acquire();await task.page.evaluate(()=>sessionStorage.setItem('fixture_auth','unverified-rotation'));await task.page.goto('https://login.microsoftonline.com/fictional');return task;};
- await assert.rejects(f.run(),e=>e.code==='UNVERIFIED_ORIGIN');assert.equal(f.saves.length,before);assert.equal(f.r.page,f.anchor);assert.deepEqual(f.ctx.pages(),[f.anchor]);assert.equal(f.browser.isConnected(),true);assert.equal(f.r.busy,false);
- f.r.acquireTaskPage=acquire;assert.equal((await f.r.status()).state,'sign_in_required');await assert.rejects(f.run(),e=>e.code==='SIGN_IN_REQUIRED');assert.equal(f.saves.length,before);assert.equal((await Runner.prototype.open.call(f.r,{interactive:true})).state,'ready');await f.run();assert.equal(f.markers.at(-1),'synthetic-session');
+ f.r.acquireTaskPage=async options=>{const task=await acquire(options);await task.page.evaluate(()=>sessionStorage.setItem('fixture_auth','unverified-rotation'));await task.page.goto('https://login.microsoftonline.com/fictional');return task;};
+ await assert.rejects(f.run(),{code:'WORKER_REVIEW_REQUIRED',worker_review_required:true});assert.equal(f.saves.length,before);assert.equal(f.r.page,f.tasks[1]);assert.deepEqual(f.ctx.pages(),[f.anchor,f.tasks[1]]);assert.equal(f.browser.isConnected(),true);assert.equal(f.r.busy,false);
+ assert.equal(await f.r.recoverSerialTaskHome(()=>true),false);
+ await f.tasks[1].close();assert.equal(await f.r.recoverSerialTaskHome(()=>true),true);assert.equal(f.r.page,f.anchor);
+ f.r.acquireTaskPage=acquire;await f.run();assert.equal(f.markers.at(-1),'synthetic-session');
 });
 
 test('pre-existing forms and failed sign-in preflight never acquire, save, discard or close user work',async t=>{
  const f=await fixture(t);await f.anchor.goto(origin+'/#/form/unowned');await f.anchor.locator('body').evaluate(e=>e.insertAdjacentHTML('beforeend','<button>Discard</button><input id="draft" value="UNSAVED_SYNTHETIC">'));
  await assert.rejects(f.run(),e=>e.code==='UNEXPECTED_OPEN_FORM');assert.deepEqual(f.counts(),{opens:0,releases:0});assert.equal(await f.anchor.locator('#draft').inputValue(),'UNSAVED_SYNTHETIC');assert.equal(f.saves.length,0);assert.equal(f.tasks.length,0);assert.equal(f.anchor.isClosed(),false);
  await f.anchor.goto(origin+'/#/home');await f.anchor.reload();f.r.status=async()=>({state:'sign_in_required'});await assert.rejects(f.run(),e=>e.code==='SIGN_IN_REQUIRED');assert.deepEqual(f.counts(),{opens:1,releases:0});assert.equal(f.tasks.length,0);assert.equal(f.saves.length,0);assert.equal(f.r.page,f.anchor);assert.equal(f.browser.isConnected(),true);
+});
+
+test('document discovery releases a proven form without Discard and retains changed surfaces with the saved result',async t=>{
+ for(const mode of ['normal','checkbox','radio','select','verification','replacement submit','replacement discard','popup','same-origin redirect'])await t.test(mode,async t=>{
+  const f=await fixture(t),acquire=f.r.acquireTaskPage;
+  f.r.acquireTaskPage=async options=>{
+   const task=await acquire(options);
+   return {...task,release:async opts=>{
+    const popup=mode==='popup'?task.page.waitForEvent('popup',{timeout:5000}):null;
+    await task.page.evaluate(mode=>{
+     if(mode==='checkbox')document.querySelector('#clinic-default').checked=false;
+     if(mode==='radio')document.querySelector('#radio-other').checked=true;
+     if(mode==='select')document.querySelector('#site').value='2';
+     if(mode==='verification')document.body.insertAdjacentHTML('beforeend','<div role="alertdialog"><input autocomplete="one-time-code"></div>');
+     if(mode==='replacement submit'||mode==='replacement discard'){
+      const control=document.querySelector(mode==='replacement submit'?'#nxSubmitButton_FIXTURE_PROCESS':'form button:nth-child(2)');control.replaceWith(control.cloneNode(true));
+     }
+     if(mode==='popup')window.open('/unknown-popup');
+     if(mode==='same-origin redirect')location.hash='/unexpected';
+    },mode);
+    if(popup)await popup;
+    await task.release(opts);
+   }};
+  };
+  const result=await f.run({action:'discover',form:'Progress Note Printout'}),bytes=await readFile(result.source_file);
+  assert.equal(result.sha256,createHash('sha256').update(bytes).digest('hex'));
+  assert.equal(await f.anchor.evaluate(()=>localStorage.discards||null),null);
+  assert.equal(f.tasks[0].isClosed(),mode==='normal');
+  assert.equal(result.review_required,mode==='normal'?undefined:true);
+  assert.equal(f.saves.length,mode==='normal'?1:0);
+  assert.equal(f.anchor.isClosed(),false);
+  if(mode==='popup')assert.equal(f.ctx.pages().length,3);
+ });
+});
+
+test('serial chart release accepts owned All Episodes and retains late edits at Home or on the chart',async t=>{
+ for(const mode of ['normal','home edit','chart edit','redirect home replacement','closed authority'])await t.test(mode,async t=>{
+  const f=await fixture(t),task=await f.r.acquireTaskPage({documentTask:true}),p=task.page;
+  await p.evaluate(({mode,href})=>{
+   if(mode!=='home edit')location.hash=new URL(href).hash;
+   document.body.insertAdjacentHTML('beforeend','<select aria-label="Header Episode"><option value="first" selected>First Episode</option><option value="all">All Episodes</option></select>');
+   if(mode.endsWith('edit'))document.body.insertAdjacentHTML('beforeend','<textarea>Synthetic unsaved work</textarea>');
+  },{mode,href:DOCUMENT_CHART_URL});
+  const element=await p.getByRole('combobox',{name:'Header Episode'}).elementHandle(),value=await element.selectOption({label:'All Episodes'});
+  if(mode==='redirect home replacement')await p.reload();
+  if(mode==='closed authority')await p.locator('body').evaluate(e=>e.insertAdjacentHTML('beforeend','<textarea>Synthetic unsaved work</textarea>'));
+  const release=()=>task.release({ownedInputs:[{element,value}]});
+  if(mode==='normal')await release();else await assert.rejects(release,{code:'WORKER_REVIEW_REQUIRED'});
+  assert.equal(p.isClosed(),mode==='normal');
+  if(mode==='normal')return;
+  if(mode.endsWith('edit'))assert.equal(await p.locator('textarea').inputValue(),'Synthetic unsaved work');
+  assert.equal(await f.r.recoverSerialTaskHome(()=>true),false);
+  await p.goto(HOME_URL);await p.reload();
+  if(mode==='closed authority'){
+   let checks=0;assert.equal(await f.r.recoverSerialTaskHome(()=>++checks<4),false);assert.equal(p.isClosed(),false);
+  }
+  assert.equal(await f.r.recoverSerialTaskHome(()=>true),true);
+  assert.equal(p.isClosed(),true);assert.deepEqual(f.ctx.pages(),[f.anchor]);assert.equal(f.r.page,f.anchor);
+ });
+});
+
+test('serial release preserves a native verification prompt until attended review',async t=>{
+ const f=await fixture(t),task=await f.r.acquireTaskPage({documentTask:true}),p=task.page;
+ const waiting=p.waitForEvent('dialog',{timeout:3000});let answered=false;
+ const response=p.evaluate(()=>confirm('Synthetic verification')).then(()=>{answered=true;});response.catch(()=>{});
+ const dialog=await waiting;
+ try{
+  await assert.rejects(task.release(),{code:'WORKER_REVIEW_REQUIRED'});
+  assert.equal(p.isClosed(),false);assert.equal(answered,false);assert.equal(f.saves.length,0);
+ }finally{await dialog.dismiss();await response;}
+ assert.equal(await f.r.recoverSerialTaskHome(()=>true),true);assert.equal(p.isClosed(),true);assert.equal(f.r.page,f.anchor);
 });

@@ -1,7 +1,7 @@
 // Workstream J (Nov 12 2026): catalog header verification and diagnostics, Document Status default, title override, discovery
 // vocabulary. All names, identifiers and dates below are invented.
 import './test-routing-exemption.mjs';
-import test from 'node:test';
+import test,{after} from 'node:test';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import { maskTemplate, validTemplate, dateShapes, headingAlternatives, headerChecks, headerDiagnostic, headerShape, readCatalogHeader, readControlDefaults, vocabularyLabel, HEADER_WORDS } from './report-header.mjs';
@@ -181,25 +181,44 @@ test('title override: strict validation, default unchanged, search title only; t
 });
 
 // End to end through Runner.run with an invented PCNX surface (no network): Documents in Draft on its live form shape.
-import { mkdtemp, readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { Runner, origin, provider, programs } from './report.mjs';
+import {fileBytes} from './billing-fixture.mjs';
+import {Queue} from './queue.mjs';
+import {Store} from './store.mjs';
+import {BrowserWorkers} from './browser-workers.mjs';
+import {originalViewerPages} from './report-viewer-proof.mjs';
 const vo = 'https://lasapcnx.netsmartcloud.com';
-async function runFixture(t, heading, { popupUrl = `${vo}/AvatarNX-ReportViewer/View.aspx?synthetic`, onPage, lateWarning = false } = {}) {
+let syntheticBrowser;
+after(async()=>{if(syntheticBrowser)await (await syntheticBrowser).close();});
+async function runFixture(t, heading, {popupUrl=`${vo}/AvatarNX-ReportViewer/View.aspx?synthetic`, onPage, xlsx=false,
+  extraSelector='', onDownload, okScript, replaceWidth=false}={}) {
   const s = drafts, auth = '<div>AVPM | DIVI | Fictional provider</div><button>Logout</button>';
   const home = auth + `<input aria-label="What can I help you find?"><div role="row"><button>Undock ${s.form}</button><span onclick="window.form()">${s.form}</span></div>`;
   const form = auth + `<button onclick="window.home()">Discard</button><button id="nxSubmitButton_${s.form_id}" onclick="window.run()">Process</button><button>${s.provider} Clear</button><div role="option" class="ui-state-highlight">${provider}</div><div role="option" class="ui-state-highlight">${programs[0]}</div><input aria-label="${s.start}"><input aria-label="${s.end}"><button>${s.program} Clear</button><button>${s.program} All</button><label id="ds">Document Status</label><div class="p-dropdown"><input role="combobox" aria-labelledby="ds"><span class="p-dropdown-label">All</span></div>`;
   const dialog = `<div role="alertdialog" aria-label="Form Return"><p>${s.form} has completed. Do you wish to return to form?</p><button onclick="window.form()">Yes</button></div>`;
-  const main = `<script>window.home=()=>{location.hash='/home';document.body.innerHTML=${JSON.stringify(home)}};window.form=()=>{location.hash='/form/report';document.body.innerHTML=${JSON.stringify(form)}};window.run=()=>{document.body.innerHTML=${JSON.stringify(dialog)};window.open('${popupUrl}')};onload=home;</script>`;
-  const controls = `<button onclick="document.querySelector('#options').hidden=false">Export</button><iframe id="report_iframe" src="/heading"></iframe><div id="options" hidden><select id="FormatOptions"><option>Separated Values (CSV)</option></select><input id="Delimiter"><input id="Separator"><label><input type="radio">Isolate Page/Report Sections</label><label><input type="radio">Isolate Group Sections</label><label><input type="checkbox">Preserve Date Formatting</label><label><input type="checkbox">Preserve Number Formatting</label><button onclick="location.href='/download';${lateWarning?'document.querySelector(\'#warning\').hidden=false':''}">Ok</button></div><div id="warning" role="alertdialog" hidden>Verification required</div>`;
+  const main = `<script>window.home=()=>{location.hash='/home';document.body.innerHTML=${JSON.stringify(home)}};window.form=()=>{location.hash='/form/report';document.body.innerHTML=${JSON.stringify(form)}};window.run=()=>{window.processes=(window.processes||0)+1;document.body.innerHTML=${JSON.stringify(dialog)};window.open('${popupUrl}')};onload=home;</script>`;
+  const settings=xlsx
+    ? `<select id="Widths" ${replaceWidth?'onchange="this.replaceWith(this.cloneNode(true))"':''}><option>Details</option><option>Page Header</option></select><label><input type="checkbox">Export object formatting</label><label><input type="checkbox">Maintain relative object position</label><label><input type="checkbox">Maintain column alignment</label>`
+    : '<input id="Delimiter"><input id="Separator"><label><input type="radio">Isolate Page/Report Sections</label><label><input type="radio">Isolate Group Sections</label><label><input type="checkbox">Preserve Date Formatting</label><label><input type="checkbox">Preserve Number Formatting</label>';
+  const action=okScript??(xlsx?"location.href='/download?width='+encodeURIComponent(Widths.value)":"location.href='/download'");
+  const controls = `<button onclick="document.querySelector('#options').hidden=false">Export</button><iframe id="report_iframe" src="/heading"></iframe><div id="options" hidden><select id="FormatOptions"><option>${xlsx?'Microsoft Excel Record (XLSX)':'Separated Values (CSV)'}</option></select>${settings}${extraSelector}<button onclick="${action}">Ok</button></div><div id="warning" role="alertdialog" hidden>Verification required</div>`;
   const csv = `"${s.form}"\r\n"Enter Start Date: 1/1/2026","Enter End Date: 11/10/2026"\r\n"Patient Name (ID)","Episode","Form","Program","Form Status","Note Date"\r\n"Fictional,Ana (00123)","1","Progress Note","DIVI 1200 Walnut Ave","Draft","10/2/2026"\r\n`;
-  const browser = await chromium.launch({ channel: 'chrome', headless: true }), ctx = await browser.newContext({ acceptDownloads: true }); t.after(() => browser.close());
-  await ctx.route('**/*', route => { const u = new URL(route.request().url());
-    if (u.pathname === '/download') return route.fulfill({ contentType: 'text/csv', headers: { 'Content-Disposition': 'attachment; filename="synthetic.csv"' }, body: csv });
+  const browser=await (syntheticBrowser??=chromium.launch({channel:'chrome',headless:true,args:['--proxy-server=http://127.0.0.1:9','--host-resolver-rules=MAP * ~NOTFOUND']}));
+  const ctx=await browser.newContext({acceptDownloads:true}),dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-j-'));
+  t.after(async()=>{await ctx.close();await rm(dir,{recursive:true,force:true});});
+  await ctx.route('**/*', async route => { const u = new URL(route.request().url());
+    if(u.pathname==='/download'){
+      const body=xlsx?fileBytes('xlsx',s.form):csv;
+      const send=()=>route.fulfill({contentType:xlsx?'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet':'text/csv',headers:{'Content-Disposition':`attachment; filename="synthetic.${xlsx?'xlsx':'csv'}"`},body});
+      if(onDownload)return onDownload(u,send);
+      return send();
+    }
     return route.fulfill({ contentType: 'text/html', body: u.origin === origin ? main : u.pathname === '/controls' ? controls : u.pathname === '/heading' ? heading : '<iframe id="Viewer" src="/controls"></iframe>' }); });
   const p = await ctx.newPage(); if (onPage) ctx.on('page', onPage); await p.goto(origin + '/#/home'); await p.getByRole('button', { name: 'Logout', exact: true }).waitFor();
-  const r = new Runner(await mkdtemp(path.join(os.tmpdir(), 'pcnx-j-'))); Object.assign(r, { ctx, page: p, browser, headless: true, auth: { saved: false, cfg: { reuse_session: true }, vault: { save: async () => {} } } });
+  const r = new Runner(dir); Object.assign(r, { ctx, page: p, browser, headless: true, auth: { saved: false, cfg: { reuse_session: false } } });
   return r;
 }
 const bodyRows = '<table><tr><td>Zyxwvut, Qorbal (0045127)</td><td>03/14/1961</td></tr></table>';
@@ -257,12 +276,108 @@ test('run: a Process popup that stays on about:blank keeps its timeout diagnosti
   assert.equal(r.page.url(), `${origin}/#/form/report`);
   assert.equal(reportRunsActive(), 0);
 });
-test('run: a warning appearing after Download retains the verified file and original viewer',async t=>{
+test('run: a warning after verified receipt retains the catalog file and original viewer',async t=>{
   let viewer;
-  const r=await runFixture(t,'<div>Enter Start Date: 01/01/2026</div><div>Enter End Date: 11/10/2026</div>'+bodyRows,{lateWarning:true,onPage:p=>{viewer=p;}});
+  const r=await runFixture(t,'<div>Enter Start Date: 01/01/2026</div><div>Enter End Date: 11/10/2026</div>'+bodyRows,{onPage:p=>{
+    viewer=p;
+    p.on('download',dl=>{
+      const save=dl.saveAs.bind(dl);
+      dl.saveAs=async file=>{await p.frameLocator('#Viewer').locator('#warning').evaluate(e=>{e.hidden=false;});await save(file);};
+    });
+  }});
   const result=await r.run(dv,'j-late-warning',()=>{});
   assert.equal(result.records,1);assert.equal(result.review_required,true);assert.match(result.cleanup_warning,/verified report was saved/);
   assert.equal(viewer.isClosed(),false);assert.equal(await viewer.frameLocator('#Viewer').getByRole('alertdialog').isVisible(),true);
   assert.equal(r.page.url(),`${origin}/#/form/report`);
   assert.match(await readFile(path.join(r.dir,result.name),'utf8'),/Fictional,Ana/);
+});
+
+const exportedHeading='<div>Enter Start Date: 01/01/2026</div><div>Enter End Date: 11/10/2026</div>'+bodyRows;
+test('run: isolated XLSX selects the exact Page Header width and rejects unexpected or replaced controls',async t=>{
+  for(const mode of ['supported','extra selector','replaced width']){
+    await t.test(mode,async t=>{
+      let requests=0,viewer;
+      const r=await runFixture(t,exportedHeading,{xlsx:true,replaceWidth:mode==='replaced width',
+        extraSelector:mode==='extra selector'?'<select id="Foreign"><option>Page Header</option></select>':'',
+        onPage:p=>{viewer=p;},
+        onDownload:async (url,send)=>{requests++;assert.equal(url.searchParams.get('width'),'Page Header');await send();}
+      });
+      r.preserveTaskReview=true;
+      const run=r.run({...dv,format:'xlsx'},'xlsx-fixture',()=>{});
+      if(mode==='supported'){
+        const result=await run;
+        assert.equal(result.format,'xlsx');
+        assert.deepEqual(await readFile(path.join(r.dir,result.name)),fileBytes('xlsx',drafts.form));
+        assert.equal(requests,1);assert.equal(viewer.isClosed(),true);
+        assert.equal(originalViewerPages(r,r.ctx).size,0);
+      }else{
+        await assert.rejects(run,{code:'WORKER_REVIEW_REQUIRED'});
+        assert.deepEqual(await readdir(r.dir),[]);assert.equal(requests,0);assert.equal(viewer.isClosed(),false);
+      }
+      assert.equal(await r.page.evaluate(()=>window.processes),1);
+    });
+  }
+});
+
+test('run: attachment arrival requires the unchanged original viewer and its issuing frame',async t=>{
+  for(const [mode,okScript] of [
+    ['pre-receipt warning',"location.href='/download';warning.hidden=false"],
+    ['other viewer frame',"frames[0].location.href='/download'"],
+    ['transient export popup',"window.open('/download')"]
+  ])await t.test(mode,async t=>{
+    let requests=0;
+    const r=await runFixture(t,exportedHeading,{okScript,onDownload:async (_,send)=>{requests++;await send();}});
+    await assert.rejects(r.run(dv,'unproved',()=>{}),{code:'WORKER_REVIEW_REQUIRED'});
+    assert.deepEqual(await readdir(r.dir),[]);assert.equal(requests,1);
+    assert.equal(await r.page.evaluate(()=>window.processes),1);
+  });
+});
+
+test('queue: loss before catalog receipt publishes no bytes and requires lost-worker acknowledgment',async t=>{
+  for(const [isolate,late] of [[true,false],[false,false],[true,true]])await t.test(`isolation ${isolate}, late page ${late}`,async t=>{
+    let viewer,latePage,requests=0,checkpoint;
+    let openCancellation;
+    const cancelled=new Promise(resolve=>{openCancellation=resolve;});
+    const r=await runFixture(t,exportedHeading,{onPage:p=>{viewer??=p;},
+      onDownload:async ()=>{
+        requests++;
+        try{
+          await viewer.close();
+          if(late){
+            const popup=r.ctx.waitForEvent('page');
+            await r.page.evaluate(()=>window.open('about:blank'));
+            latePage=await popup;await latePage.close();
+          }
+          await r.page.evaluate(()=>window.home());
+          await assert.rejects(workers.cancel(()=>assert.fail('unsafe cancel')), {code:'WORKER_REVIEW_REQUIRED'});
+        }finally{openCancellation();}
+      }
+    });
+    const {ctx,page}=r,store=new Store(':memory:'),workers=new BrowserWorkers(r,2);
+    t.after(()=>store.close());
+    Object.assign(r,{preserveTaskReview:true,close:async()=>{await ctx.close();r.ctx=null;r.page=null;}});
+    const run=r.run.bind(r);
+    r.run=async (...args)=>{try{return await run(...args);}finally{if(requests)await cancelled;}};
+    workers.acquire=async id=>{
+      workers.workerReviewBegin(id);
+      checkpoint=store.workerHolds()[0];
+      workers.active.set(id,{runner:r,original:{ctx,page}});
+      return r;
+    };
+    const q=new Queue(store,r,r.dir,undefined,{workers});
+    q.policy.isolate_worker_holds=isolate;
+    const j=await q.wait(q.submit(dv).id,{timeoutMs:15000});
+    assert.equal(j.state,'failed');assert.equal(j.code,'WORKER_REVIEW_REQUIRED');assert.equal(j.attempts,1);assert.equal(requests,1);
+    assert.equal(j.result,undefined);assert.deepEqual(store.snapshots(),[]);assert.deepEqual(await readdir(r.dir),[]);
+    assert.deepEqual(store.workerHolds().map(x=>[x.id,x.phase]),[[checkpoint.id,'held']]);
+    assert.equal(workers.retained.get(j.id).pages.includes(viewer),true);
+    if(late)assert.equal(workers.retained.get(j.id).pages.includes(latePage),true);
+    const loss=late?2:1;
+    assert.deepEqual(workers.heldSurface(j.id),{loss,gone:false,reviewable:true,pages:[page]});
+    assert.equal(await workers.reviewResolved(),false);assert.equal(workers.outs.size,0);
+    const {lost}=q.workerReview.inspect();assert.equal(lost[0].loss,loss);
+    assert.throws(()=>q.workerReview.requireAvailable(),{code:'WORKER_REVIEW_ACK_REQUIRED'});
+    assert.equal(await workers.resolveLost(q.workerReview.liveLost(lost),()=>true),true);
+    q.workerReview.acknowledge(lost);assert.deepEqual(store.workerHolds(),[]);
+  });
 });

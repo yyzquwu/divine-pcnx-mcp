@@ -2,7 +2,7 @@ import './test-routing-exemption.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
-import {mkdtemp,writeFile,readFile,rm} from 'node:fs/promises';
+import {mkdtemp,readdir,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {discover} from './discovery.mjs';
@@ -49,16 +49,13 @@ test('post-validation cleanup failures retain accepted results with sanitized wa
  const out=await finishExport({page:{getByRole:()=>({isVisible:async()=>false})},saveSession:async()=>{throw Error('cache unavailable');}},{close:async()=>{}},{name:'verified.xlsx'});assert.equal(out.cleanup_warning,undefined);
 });
 
-test('a verified export completes once when its viewer cleanup fails',async t=>{
+test('an unobserved Process popup cannot produce a result and Census criteria stay pinned before Process',async t=>{
  const dir=await mkdtemp(path.join(tmpdir(),'pcnx-test-'));t.after(()=>rm(dir,{recursive:true,force:true}));
  const r=new Runner(dir),p=new EventEmitter(),ctx=new EventEmitter(),values=new Map(),choices=new Map(),anchor={url:()=>origin+'/#/home'};
  const criteria=reportById('census').reporting_criteria;
  let runs=0,closes=0,releases=0,processes=0,dropCriteria=false,openChoice;
  const simple={count:async()=>0,click:async()=>{},waitFor:async()=>{},check:async()=>{},uncheck:async()=>{},selectOption:async()=>{},fill:async()=>{},isVisible:async()=>true,filter(){return this;},getByRole(){return this;},locator(){return this;},innerText:async()=> 'Census Report'};
- const heading={first(){return this;},waitFor:async()=>{},innerText:async()=> 'Provider Site Admission Dates: 10/01/2026 - 10/02/2026'};
- const dl={failure:async()=>null,saveAs:async file=>writeFile(file,Buffer.from('PK'+ '[Content_Types].xml xl/workbook.xml '.padEnd(200,'x')))};
- const frame={frameLocator:()=>({getByText:s=>typeof s==='string'?{count:async()=>0}:heading}),locator:()=>simple,getByRole:(role,{name}={})=>name==='Ok'?{click:async()=>viewer.emit('download',dl)}:role==='combobox'?{nth:()=>simple}:simple};
- const viewer=Object.assign(new EventEmitter(),{waitForURL:async()=>{},frameLocator:()=>frame,close:async()=>{assert.equal(r.page,p);assert.equal(r.busy,true);throw Error('viewer already disconnected');}});
+ const viewer=Object.assign(new EventEmitter(),{waitForURL:async()=>{},close:async()=>assert.fail('An unobserved popup cannot be closed')});
  const dropdowns={filter:({has})=>({
   getByRole:()=>({click:async()=>{openChoice=has.name;}}),
   locator:()=>({innerText:async()=>choices.get(has.name)??'Select'})
@@ -79,18 +76,18 @@ test('a verified export completes once when its viewer cleanup fails',async t=>{
  const jobs=new Map(),store={jobs:states=>[...jobs.values()].filter(j=>states.includes(j.state)),count:states=>[...jobs.values()].filter(j=>states.includes(j.state)).length,first:states=>[...jobs.values()].find(j=>states.includes(j.state)),job:id=>jobs.get(id),pending:()=>null,save:j=>(jobs.set(j.id,j),j)};
  const q=new Queue(store,r,dir),j=q.submit({report:'census',start_date:'2026-10-01',end_date:'2026-10-02',programs:['ALL'],format:'xlsx'});
  try{
-  const completed=await q.wait(j.id);assert.equal(completed.state,'complete');assert.equal(completed.attempts,1);assert.equal(runs,1);assert.equal(closes,0);assert.equal(releases,1);assert.equal(r.page,anchor);assert.equal(r.busy,false);assert.match(completed.result.cleanup_warning,/verified report was saved/i);
-  const meta=JSON.parse(await readFile(path.join(dir,completed.result.name+'.json'),'utf8'));assert.equal(meta.report,'census');assert.equal(meta.records,undefined);assert((await readFile(path.join(dir,completed.result.name))).length>100);
+  const stopped=await q.wait(j.id);assert.equal(stopped.state,'failed');assert.equal(stopped.code,'WORKER_REVIEW_REQUIRED');
+  assert.equal(stopped.attempts,1);assert.equal(runs,1);assert.equal(closes,0);assert.equal(releases,1);assert.equal(r.page,anchor);assert.equal(r.busy,false);
+  assert.equal(stopped.result,undefined);assert.deepEqual(await readdir(dir),[]);
   assert.ok(criteria);
   assert.equal(choices.get('Report Output'),'Census Report');
   assert.equal(choices.get('Report Criteria'),criteria);
-  assert.equal(completed.result.reporting_criteria,criteria);
-  assert.equal(meta.reporting_criteria,criteria);
   assert.equal(processes,1);
   dropCriteria=true;
   await assert.rejects(run(j.filters,'unretained',()=>{}),e=>e.code==='FILTER_MISMATCH'&&e.message.includes('Report Criteria'));
   assert.equal(processes,1);
   const get=p.getByRole;p.getByRole=(role,options={})=>options.name==='Select Provider(s) Clear'?{click:async()=>{throw new ReportError('FILTER_MISMATCH','Synthetic provider failure',502);}}:get(role,options);
+  q.resume({reviewed:true});
   const failed=await q.wait(q.submit(j.filters).id);assert.equal(failed.state,'failed');assert.equal(failed.code,'FILTER_MISMATCH');assert.equal(failed.attempts,2);assert.equal(releases,4);assert.equal(closes,0);assert.equal(r.page,anchor);assert.equal(r.busy,false);assert.equal(viewer.listenerCount('download'),0);assert.equal(viewer.listenerCount('popup'),0);
  }finally{q.closing=true;}
 });
