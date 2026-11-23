@@ -251,6 +251,28 @@ test('bare numbers need chart or heading evidence, and report annotations preser
   assert.equal(check(body,patient+suffix,body),true,suffix);
  }
 });
+test('numbered record fields and wrapped prose are distinct from structured chart headings',()=>{
+ const first=[v.form.toUpperCase(),params,'Provider: '+provider,'Patient Name (PATID): '+patient,
+  'Date of Service: 07/08/2026'].join('\n');
+ const check=(...lines)=>verifyPrintout([{text:first},{text:lines.join('\n')}],v,identity).identity_ok;
+ const body='Narrative continues.';
+ for(const field of ['Los Angeles, California 90044','License Number 190512','Site Code 1942','Report ID 4471',
+  'Note ID: 123456','Appointment ID: 5567','Group ID: 12','Treatment Plan ID: 9','User ID: 123',
+  'Counselor Jane Example (12345)','Jane Example, SUDCC (12345)','ASAM Dimension (3)',
+  'Client: reported an income of 1500.','Re: discussed referral options with another provider']){
+  assert.equal(check(field,body),true,field);
+ }
+ for(const field of ['Page 2 of 3 BRAVO EXAMPLE (000999)','Name: BRAVO EXAMPLE {000999}',
+  '(000999) BRAVO EXAMPLE','000999 - BRAVO EXAMPLE','BRAVO EXAMPLE (PATID: 000999)',
+  'BRAVO EXAMPLE (#000999)','BRAVO EXAMPLE (000999-1)','BRAVO EXAMPLE 2ND (000999)',
+  'BRAVO EXAMPLE (000999) Admission Date: 01/02/2026','BRAVO EXAMPLE (000999) Printed: 07/09/2026 9:15 AM',
+  'BRAVO EXAMPLE (000999) Counselor: Jane Example','BRAVO EXAMPLE Chart # 000999']){
+  assert.equal(check(body,field,body),false,field);
+ }
+ assert.equal(check(body,'(000123) ALPHA EXAMPLE',body),true);
+ assert.equal(check(body,'Client: ALPHA EXAMPLE 000123',body),true);
+ assert.equal(check(body,'Seeking Safety (12)',body),false);
+});
 test('printed parameter ranges include contiguous intervals and stop at independent details',()=>{
  const check=(...rows)=>verifyPrintout([{text:[v.form.toUpperCase(),params,...rows,'Provider: '+provider,
   'Patient Name (PATID): '+patient,'Date of Service: 07/08/2026'].join('\n')}],v,identity).dates_ok;

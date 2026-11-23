@@ -72,10 +72,13 @@ export function legacyPrintoutDates(pages,field){
 }
 const matchingPatient=(text,identity)=>sameChartPatient(patientLabelIdentity(text),identity);
 const identityContinuation=/^\s*(?:[([]\s*(?:\d|PATID\b|MRN\b|ID\b)|ID\s*[:=#]|(?:DOB|Age|Phone|Telephone):)/i;
-const headingName=String.raw`(?:[/|]\s*)?([\p{L}][\p{L}\p{M}.,'’ -]{0,100}?)`;
-const nativeTuple=new RegExp(String.raw`^${headingName}\s*(?:\(\s*(\d+)\s*\)|\[\s*(\d+)\s*\])(.*)$`,'u');
-const labelledTuple=new RegExp(String.raw`^${headingName}\s+(?:PATID|MRN|(?:(?:Chart|Patient|Client)\s+)?ID)(?:\s*(?:#\s*[:=]?|[:=])\s*|\s+)(?:\(\s*(\d+)\s*\)|\[\s*(\d+)\s*\]|(\d+)\b)(.*)$`,'iu');
-const bareTuple=new RegExp(String.raw`^${headingName}(?:\s*([#/])\s*|\s+(?:[-–—]\s+)?)(\d+)\b(.*)$`,'u');
+const headingName=String.raw`(?:[/|]\s*)?([\p{L}][\p{L}\p{M}.,'’ -]{0,100}?(?:[ ,]+\d{1,2}(?:st|nd|rd|th))?)`;
+const bracketNumber=String.raw`(?:(?:PATID|ID)\s*[:=#]?\s*|#\s*)?(\d+(?:-\d+)?)`;
+const bracketId=String.raw`(?:\(\s*${bracketNumber}\s*\)|\[\s*${bracketNumber}\s*\]|\{\s*${bracketNumber}\s*\})`;
+const nativeTuple=new RegExp(String.raw`^${headingName}\s*${bracketId}(.*)$`,'iu');
+const labelledTuple=new RegExp(String.raw`^${headingName}\s+(?:PATID|MRN|Chart(?:\s+ID)?|(?:(?:Patient|Client)\s+)?ID)(?:\s*(?:#\s*[:=]?|[:=])\s*|\s+)(?:${bracketId}|(\d+)\b)(.*)$`,'iu');
+const bareTuple=new RegExp(String.raw`^${headingName}(?:\s*([#/:])\s*|\s+(?:[-–—]\s+)?)(\d+)\b(.*)$`,'iu');
+const numberFirstTuple=new RegExp(String.raw`^(?:${bracketId}|(0\d{3,}))\s+(?:[-–—]\s+)?${headingName}$`,'iu');
 const wrappedHeadingId=/^(?:[([]\s*)?\d+\s*[)\]]/;
 const shortNameLabel=/^(?:Patient|Client)\s*[:=]$/i;
 const displayName=/^\p{Lu}[\p{L}\p{M}.'’-]*(?:[ ,]+\p{Lu}[\p{L}\p{M}.'’-]*)*$/u;
@@ -84,15 +87,17 @@ const pageChrome=/^(?:PROGRESS NOTE PRINTOUT|PATIENT MEDICATIONS PRINTOUT)(?:\s+
 const pageNumberToken=String.raw`Page\s+\d+(?:\s*(?:of|\/)\s*\d+)?`;
 const pageNumber=new RegExp(`^${pageNumberToken}$`,'i');
 const printedAt=new RegExp(String.raw`^Printed:\s*${date}(?:\s+${time})?$`,'iu');
-const countLabel=/^(?:Problem|Group Session|Episode|Goal|Objective|Intervention|Phase|Naltrexone|Total (?:Minutes|Hours)|(?:Urine|Blood|Saliva|Hair) (?:Drug|Toxicology) Screen)$/i;
+const countLabel=/^(?:(?:Treatment Plan )?Problem|(?:Group|Individual) Session|Episode|Goal|Objective|Intervention|Phase|Naltrexone|(?:Total )?(?:Units|Minutes|Hours)|(?:Urine|Blood|Saliva|Hair) (?:Drug|Toxicology) Screen|Drug Test|Urinalysis|(?:ASAM )?Dimension|Stage of Change|Level of Care|Group Counseling|Case Management|Crisis Intervention)$/i;
 const countedNarrative=/^(?:Client|Patient) (?:Attended|Completed|Discussed|Reported|Participated in) \p{L}/iu;
-const staffCredential=/(?:[ ,]+(?:LMFT|LCSW|LPCC|LPC|RN|LVN|LPN|PsyD|Ph\.?D\.?|M\.D\.|CADC(?:-[IV]+)?|RADT))+$/;
-const staffTitle=/^Dr\.\s+/i;
-const headingAnnotation=new RegExp(String.raw`^(?:${pageNumberToken}|\(Episode\s+\d+\)|Episode\s+\d+|[-–—]\s*(?:(?:Progress|Group|Individual) Note|Medication Review)(?:\s+Printout)?|Outpatient|(?:Group|Individual) Session|continued|cont\.?|(?:Female|Male)\s+\d{1,3}|Admit(?:ted| Date)?\s*[:=]\s*${date})(?=$|[\s.,;|])`,'i');
-const postalNumber=/\s+(?:AL|AK|AZ|AR|CA|CO|CT|DE|DC|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY)\s+\d{5}(?:\s*[.,])?$/;
+const staffCredential=/(?:[ ,]+(?:LMFT|LCSW|LPCC|LPC|RN|LVN|LPN|PsyD|Ph\.?D\.?|M\.?D\.?|NP|CADC(?:-[IV]+|-CAS)?|RADT(?:-[IV]+)?|SUDCC|AMFT|ACSW|LAADC|MSW))+$/;
+const staffTitle=/^(?:Dr\.|Counselor|Signed by)\s+/i;
+const headingAnnotation=new RegExp(String.raw`^(?:${pageNumberToken}|\(Episode\s+\d+\)|Episode(?:\s*:\s*|\s+)\d+|(?:[-–—]\s*)?(?:(?:Progress|Group|Individual) Note|Medication Review)(?:\s+Printout)?|Outpatient|(?:Group|Individual) Session|continued|cont\.?|(?:Female|Male)(?:\s+\d{1,3})?|\d{1,3}\s+yrs\.?|(?:Admit(?:ted| Date)?|Admission Date|Printed)\s*[:=]\s*${date}(?:\s+${time})?|\*)(?=$|[\s.,;|])`,'i');
+const headingLead=new RegExp(String.raw`^(?:(?:Name|Re|Chart|Patient)\s*[:=]\s*|${pageNumberToken}\s+)`,'i');
+const headingField=/^(?:Counselor|Medi-Cal|Unit|Level of Care)\s*[:=]/i;
+const postalNumber=/(?:\s+(?:AL|AK|AZ|AR|CA|CO|CT|DE|DC|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY)|,\s+California)\s+\d{5}(?:\s*[.,])?$/;
 const nonChartIdRole=/^(?:Referral|CalOMS)$/i;
-const numberedField=/^(?:(?:[\p{L} -]+ )?Dose|Blood Pressure|CPT(?: Code)?|Sober Date|Date of Last Use|Session Length|Time (?:In|Out)|(?:Group )?Room|(?:Bed|Unit) Number|Highway|(?:[\p{L} -]+ )?(?:Fax|Extension)|Total Score|Probation Officer(?: [\p{L} -]+)?)$/iu;
-const narrativeName=/\b(?:has been|have been|was|were|diagnosed|attended|discussed|reported|reviewed|developed)\b|\b(?:since|during|from|at|in|on|until)$/iu;
+const numberedField=/^(?:(?:[\p{L} -]+ )?Dose|Blood Pressure|CPT(?: Code)?|Sober Date|Date of Last Use|Session Length|Time (?:In|Out)|(?:Group )?Room|(?:Bed|Unit|Case|Authorization|License|Session) Number|(?:Postal|Zip|Site) Code|Highway|(?:[\p{L} -]+ )?(?:Fax|Extension)|Tel|Medi-Cal CIN|Total Score|Form Version|Probation Officer(?: [\p{L} -]+)?)$/iu;
+const narrativeName=/\b(?:has been|have been|was|were|diagnosed|attended|discussed|reported|reviewed|developed|said|spoke|stated)\b|\b(?:since|during|from|at|in|on|of|until)$/iu;
 const monthName=/\b(?:January|February|March|April|May|June|July|August|September|October|November|December)$/i;
 const nameParticle=/ (?:(?:d[aeiou]|del|della|la|le|van|von|der|den) )+/g;
 const pageField=new RegExp(String.raw`^(?:Parameters Selected|Provider(?: Name)?|Program(?: Completing Form)?|DOB|Date of Birth|${clinicalField})\b${fieldSeparator}`,'iu');
@@ -105,23 +110,28 @@ const demographicValue=String.raw`(?:(?:DOB|Date of Birth)${demographicSeparator
 const patientDemographic=new RegExp(String.raw`^\(?(?:(?:DOB|Date of Birth|Age|Phone|Telephone|Sex|Gender)\s*[:=]|${demographicValue}(?=$|[\s,;|)]))`,'i');
 const demographicPrefix=new RegExp(String.raw`^\(?${demographicValue}\)?[\s,;|]+`,'i');
 const standaloneDate=new RegExp(String.raw`^\(?${date}\)?$`);
-const otherHeaderId=/^(?:Encounter|Episode|Payer Member|Insurance|Program|Staff|Provider|Site|Facility|Document) ID(?:\s*[:=#]|\s+(?=\d))/i;
+const otherHeaderId=/^(?:Encounter|Episode|Payer Member|Insurance|Program|Staff|Provider|Site|Facility|Document|Note|Form|Report|Appointment|Group|Session|Authorization|Claim|Record|Treatment Plan|User) ID(?:\s*[:=#]|\s+(?=\d))/i;
 const pageSection=/^Clinical Documentation(?:\s+[-–]\s+continued)?$/i;
 const pageFurniture=line=>line===provider||pageChrome.test(line)||pageNumber.test(line)||pageSection.test(line)||printedAt.test(line);
 const formField=line=>!rescheduledDos.test(line)&&(pageField.test(line)||noteField.test(line)||patientDemographic.test(line)||otherHeaderId.test(line)||patientIdFields(line,true)[0]?.index===0);
 const pageLines=page=>[...page.matchAll(/[^\r\n]+/g)].map(m=>({at:m.index,line:m[0].trim().replace(/[^\S\r\n]+/g,' ')})).filter(l=>l.line);
 function chartTuple(line){
- let candidate=line;
- while(demographicPrefix.test(candidate))candidate=candidate.replace(demographicPrefix,'');
+ let candidate=line,demographicLead=false;
+ while(demographicPrefix.test(candidate)||headingLead.test(candidate)){
+  if(demographicPrefix.test(candidate)){demographicLead=true;candidate=candidate.replace(demographicPrefix,'');}
+  else candidate=candidate.replace(headingLead,'');
+ }
  const labelled=candidate.match(labelledTuple),native=labelled?null:candidate.match(nativeTuple);
- const bare=labelled||native?null:candidate.match(bareTuple),tuple=labelled??native??bare;
+ const bare=labelled||native?null:candidate.match(bareTuple),first=labelled||native||bare?null:candidate.match(numberFirstTuple);
+ const tuple=labelled??native??bare??first;
  if(!tuple)return null;
- const name=tuple[1],id=bare?bare[3]:tuple.slice(2,-1).find(Boolean),rest=tuple.at(-1);
+ const name=first?first.at(-1):tuple[1],id=first?first.slice(1,-1).find(Boolean):bare?bare[3]:tuple.slice(2,-1).find(Boolean),rest=first?'':tuple.at(-1);
+ if(first&&id.length<3)return null;
  let tail=rest.replace(/^[\s.,;|]+/,'');
  const annotated=headingAnnotation.test(tail);
  while(headingAnnotation.test(tail))tail=tail.replace(headingAnnotation,'').replace(/^[\s.,;|]+/,'');
- if(tail&&!formField(tail)&&!standaloneDate.test(tail)&&!wrappedHeadingId.test(tail))return null;
- const subjectField=candidate!==line||patientDemographic.test(tail)||standaloneDate.test(tail)||patientIdFields(tail,true)[0]?.index===0;
+ if(tail&&!formField(tail)&&!headingField.test(tail)&&!standaloneDate.test(tail)&&!wrappedHeadingId.test(tail))return null;
+ const subjectField=demographicLead||patientDemographic.test(tail)||standaloneDate.test(tail)||patientIdFields(tail,true)[0]?.index===0;
  return {heading:`${name} (${id})${tail?' '+tail:''}`,name,id,bare:!!bare,marker:!!bare?.[2],labelled:!!labelled,subjectField,context:annotated||subjectField||!!tail};
 }
 function patientHeading(line,headingPosition=false){
@@ -130,7 +140,7 @@ function patientHeading(line,headingPosition=false){
  if(!tuple)return null;
  const {heading,name,id,bare,marker,labelled,subjectField,context}=tuple;
  if(labelled&&(qualifiedIdentityRole(name)||nonChartIdRole.test(name)))return null;
- const person=name.replace(nameParticle,' ');
+ const person=name.replace(nameParticle,' ').replace(/[ ,]+\d{1,2}(?:st|nd|rd|th)$/i,'');
  const staff=person.replace(staffTitle,'').replace(staffCredential,''),words=person.split(/[ ,]+/);
  if(!labelled&&!subjectField&&staff!==person&&staff.includes(' ')&&displayName.test(staff))return null;
  // Recognised clinical counts can look like a single-name patient heading.
@@ -186,9 +196,10 @@ function printedPatients(page){
    patient+='\n'+line;next++;
   }
   // Bare Client/Patient labels also introduce quoted speech in note bodies.
+  const heading=patientHeading(first,true);
   if(shortNameLabel.test(m[0])&&patient&&!displayName.test(first.split(/[([]/,1)[0].trim())&&
-   !chartTuple(first)&&!patientIdFields(patient).length)return [];
-  return [{at:m.index,patient,nameOnly:!m[0].includes('(')}];
+   !heading&&!patientIdFields(patient).length)return [];
+  return [{at:m.index,patient:heading?heading+patient.slice(first.length):patient,nameOnly:!m[0].includes('(')}];
  });
 }
 const parameterRange=new RegExp(String.raw`Parameters Selected:\s*Patient:\s*([^\r\n]+?(?:\r?\n[ \t]*[([][^\r\n]+?)?),\s*Date Range:\s*(${date})\s*[-\p{Pd}−]\s*(${date})(?![\d/])([^\r\n]*)`,'giu');
