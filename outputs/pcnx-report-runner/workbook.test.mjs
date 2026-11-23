@@ -334,6 +334,34 @@ const workbookRows = (rows, merges=[]) => {
     [sheetPath]: workbookParts[sheetPath].replace(/<sheetData>.*<\/sheetData>/s, `<sheetData>${rowXml}</sheetData>${mergeXml}`) });
 };
 
+test('County and Aid Code binds the returned patient selector independently of its detail IDs', async () => {
+  const report='county-aid-code', start_date='2026-01-01', end_date='2026-07-31';
+  const provider='Provider: DIVINE HEALTHCARE SERVICES, INC.', range='From: 1/1/2026 to 7/31/2026';
+  const envelope='Parameters Selected: ', columns=['Patid-Ep','271 Posted Date','Eligibility Period','Eligibilty Info'];
+  const details=[['00123-1','1/2/2026','01/01/2026 - 01/31/2026','Active Coverage'],
+    ['00123-2','1/3/2026','01/01/2026 - 01/31/2026','PATID: 00123']];
+  for (const [format, encode] of [['csv',csvRows],['xlsx',workbookRows]]) {
+    const verify=(...metadata)=>inspectCatalogResult(encode([...metadata,columns,...details]),
+      {report,start_date,end_date,programs:['ALL'],format});
+    const line=value=>[envelope+`PATID: ${value}, ${provider}, ${range}`];
+    for (const value of ['N/A','all','All Patients','All Clients','Blank','']) {
+      const result=await verify(line(value));
+      if(result.csv) assert.equal(result.csv.records,2,format);
+    }
+    await verify([envelope+provider+', '+range]);
+    await verify([envelope+`PATID , ${provider}, ${range}`]);
+    await verify([envelope,provider,range],['Client ID:','','All Clients']);
+    for (const value of ['00123','Synthetic Name','0','N/A; 00123','All Patients (00123)']) {
+      await assert.rejects(verify(line(value)),{code:'REPORT_MISMATCH'},format);
+    }
+    await assert.rejects(verify([envelope+`PATID: N/A, Patient ID: 00123, ${provider}, ${range}`]),{code:'REPORT_MISMATCH'},format);
+    await assert.rejects(verify([envelope+`PATID 00123, ${provider}, ${range}`]),{code:'REPORT_MISMATCH'},format);
+    await assert.rejects(verify([envelope,provider,range],['Client ID:','','00123']),{code:'REPORT_MISMATCH'},format);
+    await assert.rejects(verify([envelope,provider,range],['Client ID:'],['00123']),{code:'REPORT_MISMATCH'},format);
+    await assert.rejects(verify([envelope,provider,range],['PATID: N/A','00123']),{code:'REPORT_MISMATCH'},format);
+  }
+});
+
 test('catalog title and date annotations preserve only explicit boundaries', async () => {
   for (const [format, encode] of [['csv',csvRows],['xlsx',workbookRows]]) {
     const report='progress-note-status', title='Progress Note Status Report';

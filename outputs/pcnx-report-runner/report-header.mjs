@@ -210,6 +210,9 @@ const equal = (a, b) => typeof b === 'string' && a.localeCompare(b, 'en', { sens
 const columnLabels = spec => new Set([...(requiredColumns[spec.id] || []), ...(typeof spec.date_field === 'string' ?
   [spec.date_field] : Object.values(spec.date_field || {}))].map(key));
 const providerLabels = ['Provider', 'Providers', 'Provider(s)', 'Select Provider', 'Select Provider(s)'];
+const countyPatientLabels = ['PATID', 'Patient ID', 'Client ID', 'Select Client ID'];
+const patientLabelsFor = spec => spec.id === 'county-aid-code' ? countyPatientLabels : [];
+const allPatients = /^(?:n\/a|all(?: patients| clients)?|blank)?$/i;
 const programLabels = ['Program', 'Programs', 'Program(s)', 'Select Program(s)', 'Select Program'];
 const programNames = new Set(programLabels.map(key));
 const allPrograms = /^all(?: programs)?$/i;
@@ -223,11 +226,12 @@ const basisLabels = spec => spec.id === 'diagnosis-history' ? [basisLabel(spec),
 const literal = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
 const envelopeLabel = String.raw`(?:parameters?\s+selected|date)\s*:`;
 const envelope = new RegExp('^' + envelopeLabel, 'i');
+const countyPatientDelimiter = new RegExp(String.raw`(^${envelopeLabel}\s*|[,;]\s*)(${countyPatientLabels.map(literal).join('|')})(?=[\s,;=]|$)(?!\s*:)\s*=?\s*`, 'gi');
 const dateLabels = spec => dateLabel + (spec.id === 'county-aid-code' ? '|from' : '');
 const unpunctuatedBasis = spec => spec.basis_header ? String.raw`(${literal(basisLabel(spec))})\s+(?=[^:\s])` : '';
 
 function parameterLabels(spec) {
-  return [...providerLabels, ...(spec.program ? programLabels : []), ...(spec.status ? ['Batch Status'] : []),
+  return [...providerLabels, ...patientLabelsFor(spec), ...(spec.program ? programLabels : []), ...(spec.status ? ['Batch Status'] : []),
     ...(spec.date_bases ? basisLabels(spec) : []), ...choicesFor(spec).map(([name]) => name),
     ...Object.values(spec.default_controls ?? {})];
 }
@@ -321,9 +325,10 @@ function catalogDateValue(value, spec) {
 
 const trimValue = value => value.trim().replace(/[,;]\s*$/, '');
 
-function* printedFields(rows, bare, inline, plainBasis, dateName) {
+function* printedFields(rows, bare, inline, plainBasis, dateName, patientNames) {
   const read = (row = []) => row.flatMap((cell, column) => lines(cell).map(line => {
-    const text = normalize(plainBasis ? line.replace(plainBasis, '$1: ') : line);
+    let text = normalize(plainBasis ? line.replace(plainBasis, '$1: ') : line);
+    if (patientNames.size && envelope.test(text)) text = text.replace(countyPatientDelimiter, '$1$2: ');
     if (bare.test(text)) return { column, text, fields: [{ label: key(text), value: '' }] };
     const found = [...text.matchAll(inline)];
     const fields = found.length && (!found[0].index || envelope.test(text.slice(0, found[0].index)))
@@ -346,7 +351,8 @@ function* printedFields(rows, bare, inline, plainBasis, dateName) {
         let valueColumn = value ? column : null;
         for (const cell of last ? values(row.slice(i + 1)) : []) {
           if (stops(cell) || date && !value && catalogDateSuffix.test(cell.text)) break;
-          if (value && cell.column !== valueColumn && !(date && (range && !rangeDates(value)[1] || catalogDateContinuation(cell.text)))) break;
+          if (value && cell.column !== valueColumn && !patientNames.has(label) &&
+              !(date && (range && !rangeDates(value)[1] || catalogDateContinuation(cell.text)))) break;
           value = value ? value + separator + cell.text : cell.text;
           valueColumn ??= cell.column;
         }
@@ -396,12 +402,17 @@ function censusProgramScope(expectedPrograms = [], observedPrograms = []) {
 export function inspectCatalogParameters(source, spec, v, { provider, programs, defaults }) {
   const workbook = v.format === 'xlsx';
   const rules = new Map(), required = new Set();
-  const add = (names, expect) => {
+  const add = (names, expect, mandatory = true) => {
     const labels = names.map(key);
-    required.add(labels[0]);
+    if (mandatory) required.add(labels[0]);
     for (const label of labels) rules.set(label, { name: labels[0], expect });
   };
   add(providerLabels, value => equal(providerName(value), providerName(provider)));
+  const patientLabels = patientLabelsFor(spec);
+  const patientNames = new Set(patientLabels.map(key));
+  // Some editions omit the selector. Every explicit selector must agree,
+  // regardless of how many patients appear in the detail rows.
+  if (patientLabels.length) add(patientLabels, value => allPatients.test(value), false);
   const blank = isBlankProgramRequest(v.report, v.programs) || spec.all_blank && v.programs?.[0] === 'ALL';
   const expectedPrograms = v.programs?.[0] === 'ALL' ? programs : v.programs;
   const resolveProgram = spec.id === 'census' && censusProgramScope(expectedPrograms, programs);
@@ -472,7 +483,7 @@ export function inspectCatalogParameters(source, spec, v, { provider, programs, 
         return group && resolveProgram(group) ? [] : row;
       }) : rows;
       if (!metadataIntervalsMatch(metadata, spec, v)) return { matches: false };
-      for (const { label, value } of printedFields(metadata, bare, inline, plainBasis, dateName)) {
+      for (const { label, value } of printedFields(metadata, bare, inline, plainBasis, dateName, patientNames)) {
         if (workbook && value.includes(workbookFormulaValue)) return { matches: false };
         if (dateName.test(label)) {
           if (!value && isRange(label)) { rangeHeading = true; continue; }

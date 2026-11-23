@@ -832,10 +832,10 @@ test('County and Aid Code captures the packaged From header and verifies each sa
   const header=`Parameters Selected: PATID: N/A, Provider: ${provider}, From: 1/1/2026 to 7/31/2026`;
   const source=`"${header}"\r\n"Patid-Ep","271 Posted Date","Eligibility Period","Eligibilty Info"\r\n`+
     '"00123-1","1/2/2026","01/01/2026 - 01/31/2026","Active Coverage"\r\n'+
-    '"00123-2","1/3/2026","01/01/2026 - 01/31/2026","Active Coverage"\r\n'+
-    '"00456-1","1/4/2026","01/01/2026 - 01/31/2026","Inactive"\r\n';
+    '"00123-2","1/3/2026","01/01/2026 - 01/31/2026","Active Coverage"\r\n';
   const cases=[
-    ['matching output',source,null],
+    ['all-patient output with two episodes of one patient',source,null],
+    ['printed single-patient selector',source.replace('PATID: N/A','PATID: 00123'),'REPORT_MISMATCH'],
     ['different provider',source.replace(provider,'Fictional Other Provider'),'REPORT_MISMATCH'],
     ['previous-year From interval',source.replace('From: 1/1/2026 to 7/31/2026','From: 1/1/2025 to 7/31/2025'),'REPORT_MISMATCH'],
     ['additional From interval',source.replace(header,header+' and 1/1/2025 to 7/31/2025'),'REPORT_MISMATCH'],
@@ -860,11 +860,13 @@ test('County and Aid Code captures the packaged From header and verifies each sa
       assert.equal(saved.report_failure.primary_stage,'validate_report');
       assert.equal(store.batch(saved.id),null);
       assert.deepEqual(store.db.prepare('SELECT count(*) n FROM archive_outbox').get().n,0);
+      await assert.rejects(stat(fileFor({dir:r.dir},saved)),{code:'ENOENT'});
+      await assert.rejects(stat(fileFor({dir:r.dir},saved)+'.json'),{code:'ENOENT'});
       return;
     }
     captured=saved;
-    assert.equal(saved.result.records,3);
-    assert.equal(store.batch(saved.id).unique_clients,2);
+    assert.equal(saved.result.records,2);
+    assert.equal(store.batch(saved.id).unique_clients,1);
     assert.deepEqual(store.query(spec.id,{patid:'00123'}).rows.map(row=>row['Patid-Ep']),['00123-1','00123-2']);
     assert.equal(await readFile(fileFor(f,saved),'utf8'),body);
   });
@@ -877,8 +879,14 @@ test('County and Aid Code captures the packaged From header and verifies each sa
       const legacy=job(randomUUID(),filters), pending=job(randomUUID(),filters), data=Buffer.from(body);
       await writeFile(fileFor(f,legacy),data);
       seed.save({...legacy,state:'complete',result:{name:path.basename(fileFor(f,legacy)),bytes:data.length,format:'csv'},finished_at:at()});
-      await publish(f,pending,data,{records:3});
+      const pendingFile=await publish(f,pending,data,{records:2});
       seed.save(pending);
+      if(label==='printed single-patient selector'){
+        const {catalog_capture}=JSON.parse(await readFile(pendingFile+'.json','utf8'));
+        await assert.rejects(seed.ingest({...pending,result:catalog_capture.result},f.dir),{code:'REPORT_MISMATCH'});
+        assert.equal(seed.batch(pending.id),null);
+        t.diagnostic('Direct ingestion rejected the conflicting selector with REPORT_MISMATCH.');
+      }
       rejected.push({label,legacy,pending,data,code});
     }
   } finally { seed.close(); }
@@ -906,7 +914,15 @@ test('County and Aid Code captures the packaged From header and verifies each sa
       assert.equal((await refusal.json()).code,code,label);
       assert.equal(app.store.job(pending.id).code,code,label);
       assert.equal(app.store.batch(pending.id),null);
+      const recoveryStatus=(await get(pending.id)).status;
+      assert.equal(recoveryStatus,409,label);
       assert.deepEqual(await readFile(fileFor(f,pending)),data);
+      if(label==='printed single-patient selector') {
+        assert.deepEqual(await readFile(fileFor(f,legacy)),data);
+        t.diagnostic(JSON.stringify({phase,allPatientHttp:response.status,exact:true,
+          records:app.store.batch(captured.id).records,uniquePatients:app.store.batch(captured.id).unique_clients,
+          conflictingLegacyHttp:refusal.status,conflictingRecoveryHttp:recoveryStatus,code}));
+      }
     }
     assert.deepEqual(fake.state.runs,[]);
     await app.close();
