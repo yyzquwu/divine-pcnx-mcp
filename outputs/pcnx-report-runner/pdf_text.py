@@ -52,7 +52,8 @@ space = rb'[\x00\t\n\f\r ]'
 number = rb'[+-]?(?:\d{1,8}(?:\.\d{0,8})?|\.\d{1,8})'
 operand = re.compile(number)
 dash_pair = number+space+rb'+'+number
-token = re.compile(space+rb'+|%[^\r\n]*|\['+space+rb'*(?:'+literal+rb'|'+dash_pair+rb')?'+space+rb'*\]|'+literal+rb'|/\w+|[+\-.0-9]+|[A-Za-z][A-Za-z*]*')
+dash_pattern = dash_pair+rb'(?:'+space+rb'+'+dash_pair+rb')?'
+token = re.compile(space+rb'+|%[^\r\n]*|\['+space+rb'*(?:'+literal+rb'|'+dash_pattern+rb')?'+space+rb'*\]|'+literal+rb'|/\w+|[+\-.0-9]+|[A-Za-z][A-Za-z*]*')
 
 
 def contains(a, b):
@@ -426,6 +427,7 @@ def decorations(raw, bounds, fonts):
  if len(raw) > 1024 * 1024 or max(map(abs,bounds)) > 8192: return False
  args, stack, path, rows, marks = [], [], [], [], []
  dashed, dashed_marks = False, set()
+ pale_text, shaded_fill = False, False
  width, stroke, fill, size, leading, tx, ty = 1, 0, 0, 0, 0, 0, 0
  font, shifts = None, 0
  bt, pos, end = False, None, 0
@@ -455,7 +457,8 @@ def decorations(raw, bounds, fonts):
   elif op == b'TL' and bt and n == 1 and nums and 0 <= a[0] <= 72: leading = a[0]
   elif op == b'Tm' and bt and n == 6 and nums and a[:4] == [1,0,0,1]: pos = a[4:]
   elif op == b'T*' and bt and not n and pos is not None: pos[1] -= leading
-  elif op in (b'Tj', b'TJ') and bt and pos is not None and size and n == 1 and isinstance(a[0], bytes) and fill <= .35:
+  elif op in (b'Tj', b'TJ') and bt and pos is not None and size and n == 1 and isinstance(a[0], bytes) and fill <= .4:
+   pale_text |= fill > .35
    value = a[0][1:-1].strip() if op == b'TJ' and a[0].startswith(b'[') else a[0] if op == b'Tj' else b''
    if not re.fullmatch(literal, value): return False
    try: s = bytes.fromhex(value[1:-1].decode()) if value.startswith(b'<') else re.sub(escape, literal_byte, value[1:-1])
@@ -488,12 +491,19 @@ def decorations(raw, bounds, fonts):
   elif op in (b'G', b'g', b'RG', b'rg') and not bt and nums and n == (1 if len(op) == 1 else 3) and 0 <= min(a) <= max(a) <= 1:
    if op.isupper(): stroke = min(a)
    elif min(a) == max(a): fill = a[0]
+   # Blue may be higher while red and green remain dark. This bound is
+   # conservative even on the light gray backgrounds admitted below.
+   elif a[0] <= .25 and a[1] <= .25 and a[2] <= .5: fill = .35
    else: return False
   # Line width is graphics state at stroke time, including after m/l/re.
   elif op == b'w' and not bt and n == 1 and nums and 0 < a[0] <= 2: width = a[0]
   elif op == b'd' and not bt and not path and n == 2 and isinstance(a[0],bytes) and a[0].startswith(b'[') and a[1] == 0:
    pattern = a[0][1:-1].strip(b'\x00\t\n\f\r ')
-   if pattern and (not re.fullmatch(dash_pair,pattern) or not all(2 <= float(v) <= 12 for v in re.split(space+rb'+',pattern))): return False
+   if pattern:
+    if not re.fullmatch(dash_pattern,pattern): return False
+    runs = [float(v) for v in re.split(space+rb'+',pattern)]
+    if not (1 <= runs[0] <= 12 and 2 <= runs[1] <= 12): return False
+    if len(runs) == 4 and not (runs[0] >= 2 and runs[2:] == [1,runs[1]]): return False
    dashed = bool(pattern)
   elif op in (b'J', b'j') and not bt and not path and a in ([0],[1]): pass
   elif op == b'n' and not bt and not n and not path: pass
@@ -519,13 +529,14 @@ def decorations(raw, bounds, fonts):
    vertical = line and x == right
    if (top-y < 24 if vertical else right-x < 36) or not contains(bounds, rect) or (stroke >= .85 if op == b'S' else fill < .85): return False
    kind = 'vertical' if vertical else 'line' if line else 'border' if op == b'S' else 'fill'
+   shaded_fill |= kind == 'fill' and fill < 1
    if dashed and op == b'S':
     if kind != 'line' or dashed_marks: return False
     dashed_marks.add(i)  # The full stroke envelope covers every repeated dash.
    marks.append((i,kind,rect,width/2))
    path = []
   else: return False
- if end != len(raw) or args or stack or bt or path or not rows or not marks: return False
+ if end != len(raw) or args or stack or bt or path or not rows or not marks or (pale_text and shaded_fill): return False
 
  grid = grid_lines(marks,rows)
  if grid is None or grid & dashed_marks: return False

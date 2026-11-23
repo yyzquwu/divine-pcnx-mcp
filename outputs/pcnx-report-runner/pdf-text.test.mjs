@@ -217,8 +217,16 @@ for y,pattern in ((712,[3,2]),(706,[3,2]),(712,[3,2,4,2]),(60,[3,2])):
  c.setFillGray(.33); c.setFont('Helvetica-BoldOblique',10); c.drawString(54,720,'SYNTHETIC REPORT')
  c.setFont('Times-Bold',10); c.drawString(54,702,'Date of Service: 07/08/2026')
  c.setDash(pattern); c.setLineWidth(.5); c.line(54,y,550,y); c.showPage()
+for color,pattern,shade in [((.4,.4,.4),[1,2],False),((0,0,.5),[4,2,1,2],False),
+                            ((.4,.4,.4),[1,2],True),((.6,.6,.6),[1,2],False),
+                            ((0,0,.5),[1,1],False)]:
+ if shade:
+  c.setFillGray(.86); c.rect(0,0,*c._pagesize,stroke=0,fill=1)
+ c.setFillColorRGB(*color); c.setFont('Helvetica',10); c.drawString(54,720,'SYNTHETIC REPORT')
+ c.setDash(pattern); c.setLineWidth(.5); c.line(54,712,550,712); c.showPage()
 c.save()`,file],opts);
- const expected=['text','uninspectable','uninspectable','text','uninspectable','uninspectable','uninspectable'];
+ const expected=['text','uninspectable','uninspectable','text','uninspectable','uninspectable','uninspectable',
+  'text','text','uninspectable','uninspectable','uninspectable'];
  const primary=JSON.parse((await run(pdfPython(),[script,file,'--inspect'],opts)).stdout.trim().slice('PCNX_PDF_JSON='.length));
  assert.deepEqual(primary.map(p=>p.coverage),expected);
  assert.deepEqual((await read(file,'--inspect')).map(p=>p.coverage),expected);
