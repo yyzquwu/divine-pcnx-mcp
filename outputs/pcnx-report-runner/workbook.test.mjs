@@ -310,11 +310,13 @@ test('catalog scope checks vertical native dates and report titles and refuses f
 
 test('catalog workbook validates each table and every contiguous part of a date field', async () => {
   const filters = { report: 'documents-in-draft', start_date: '2026-01-01', end_date: '2026-11-10', programs: ['ALL'], format: 'xlsx' };
-  for (const mode of ['serialMidnight', 'splitRange', 'serialEndOfDay', 'printedEndOfDay']) {
+  for (const mode of ['serialMidnight', 'splitRange', 'serialEndOfDay', 'serialEndOfDayExcelPrecision',
+    'serialEndOfDayExcelExponent', 'printedEndOfDay']) {
     await inspectCatalogResult(catalogFormulaWorkbook(mode), filters);
   }
   for (const mode of ['serialNoon', 'isoNoon', 'printedNoon', 'serialSubsecond',
-    'serialEndBeforeClose', 'extendedRange', 'inlineExtendedRange', 'combinedExtendedRange', 'formulaExtendedRange', 'foreignTable']) {
+    'serialEndBeforeClose', 'serialEndOfDayNearbyDecimal', 'extendedRange', 'inlineExtendedRange',
+    'combinedExtendedRange', 'formulaExtendedRange', 'foreignTable']) {
     await assert.rejects(inspectCatalogResult(catalogFormulaWorkbook(mode), filters), { code: 'REPORT_MISMATCH' }, mode);
   }
 });
@@ -409,6 +411,32 @@ test('Census accepts only a proved worksheet merge for record-like rows without 
   }
 });
 
+test('explicit staff and page labels preserve the bound progress-note detail table', async () => {
+  const heading=['Progress Note Status Report'], columns=['Patient ID','Patient Name','Date of Service','Status'];
+  const first=['123','Fictional First','10/1/2026','Final'], second=['456','Fictional Second','10/2/2026','Draft'];
+  for (const [format, encode] of [['csv',csvRows],['xlsx',workbookRows]]) {
+    const filters={report:'progress-note-status',start_date:'2026-10-01',end_date:'2026-10-02',programs:['ALL'],format};
+    const validate=body=>inspectCatalogResult(encode([heading,columns,first,...body,second]),filters);
+    for (const body of [
+      [['Counselor','Jane Example']],
+      [['Divine Healthcare Services','Page 1 of 2']],
+      [['DIVINE HEALTHCARE SERVICES, INC.','Page 1 of 2']],
+      [['Confidential','Page 1 of 2'],columns]
+    ]) {
+      const result=await validate(body);
+      if (result.csv) assert.equal(result.csv.records,2);
+    }
+    for (const body of [
+      [['Counselor','Confidential Patient Report']],
+      [['Fictional Site','Outpatient']],
+      [['Confidential Patient Report']],
+      [['Fictional Other Agency','Page 1 of 2']],
+      [['Confidential','Page 3 of 2']],
+      [['Confidential','Page 1 of 2'],['Referral\nNumber','Referral Reason','Disposition','Closed On']]
+    ]) await assert.rejects(validate(body),{code:'REPORT_MISMATCH'},format);
+  }
+});
+
 test('Census layout needs a bound table and physical neighbors before body labels can be treated as detail', async () => {
   const filters = {report:'census',start_date:'2026-10-01',end_date:'2026-10-31',programs:['ALL']};
   const provider = 'DIVINE HEALTHCARE SERVICES, INC.';
@@ -440,6 +468,11 @@ test('Census layout needs a bound table and physical neighbors before body label
     const named = metadata.map(row => row[0]==='Program(s):' ? ['Program(s): Synthetic Site A'] : row);
     const reordered = ['Program','Date of Discharge','Patient ID','Site Admission Date','Patient Status'];
     const other = ['Synthetic Site B','','789','10/4/2026','Active'];
+    const paddedGroups = [['  program:  synthetic site a  ','','','',''],['  program:  ','Synthetic Site A']];
+    for (const heading of paddedGroups) {
+      await verify([...metadata,columns,heading,a,['Program: Synthetic Site B'],b],['ALL'],false);
+      await assert.rejects(verify([...metadata,columns,heading,a,b],['ALL'],false),{code:'REPORT_MISMATCH'},format);
+    }
     await verify([...named,columns,group,['Level of Care: ASAM 1.0'],a], [a[1]], false);
     await verify([...metadata.slice(0,3),...summary,columns,group,a,['Program: Synthetic Site B'],b], ['ALL'], false);
     await verify([...metadata,columns,[a[1]],a,[b[1]],b]);
@@ -449,6 +482,7 @@ test('Census layout needs a bound table and physical neighbors before body label
       ['following a continuation',[...named,columns,group,a,continuation,b]],
       ['reordered columns',[...named,columns,a,reordered,[a[1],'','124','10/3/2026','Active'],other]],
       ['blank Program',[...named,columns,a,[b[0],'',...b.slice(2)]]],
+      ['after a page footer',[...named,columns,a,['Confidential','Page 1 of 2'],['789',...a.slice(1)],b]],
       ['second summary row',[...named,columns,a,['Program','Clients'],[a[1],'1'],[b[1],'1']]]
     ]) await assert.rejects(verify(rows,[a[1]],false),{code:'REPORT_MISMATCH'},format+' '+reason);
     await assert.rejects(verify([...metadata,columns,group,a,b],['ALL'],false),{code:'REPORT_MISMATCH'},format);

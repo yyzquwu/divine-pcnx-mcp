@@ -533,11 +533,25 @@ function formatCalendarDate(date) {
     ? `${date.getUTCMonth() + 1}/${date.getUTCDate()}/${String(year).padStart(4, '0')}` : undefined;
 }
 
-function wholeSerial(value) {
-  if (/^[+-]?\d+$/.test(value)) return true;
+function serialDecimal(value) {
   const [mantissa, exponent = '0'] = value.trim().replace(/^[+-]/, '').toLowerCase().split('e');
   const [integer, fraction = ''] = mantissa.split('.');
-  return !/[1-9]/.test((integer + fraction).slice(Math.max(0, integer.length + Number(exponent))));
+  const digits = (integer + fraction).replace(/^0+/, '');
+  const significant = digits.replace(/0+$/, '');
+  return { significant, scale: Number(exponent) - fraction.length + digits.length - significant.length };
+}
+
+function wholeSerial(value) {
+  if (/^[+-]?\d+$/.test(value)) return true;
+  const { significant, scale } = serialDecimal(value);
+  return !significant || scale >= 0;
+}
+
+function excelRoundedEnd(value, serial, wholeSecond) {
+  const rounded = wholeSecond.toPrecision(15);
+  if (serial !== Number(rounded)) return false;
+  const observed = serialDecimal(value), expected = serialDecimal(rounded);
+  return observed.significant === expected.significant && observed.scale === expected.scale;
 }
 
 function dateCell(value, type, style, evidence) {
@@ -557,9 +571,11 @@ function dateCell(value, type, style, evidence) {
       if (!date) return value;
       if (serial === day) return wholeSerial(value) ? date : date + 'T?';
       const seconds = Math.round((serial - day) * daySeconds);
-      // A whole second rarely has an exact binary day fraction. Accept only
-      // its nearest representable serial, never round a timestamp to midnight.
-      if (seconds < 1 || seconds >= daySeconds || serial !== day + seconds / daySeconds) return date + 'T?';
+      // Excel may serialize day-end at 15 significant digits. Match that exact
+      // decimal encoding or the normal binary serial for the whole second.
+      const wholeSecond = day + seconds / daySeconds;
+      if (seconds < 1 || seconds >= daySeconds || serial !== wholeSecond &&
+        !(seconds === daySeconds - 1 && excelRoundedEnd(value, serial, wholeSecond))) return date + 'T?';
       return date + ' ' + new Date(seconds * 1000).toISOString().slice(11, 19);
     }
   }
@@ -619,16 +635,19 @@ function sheetProof(part, refs, rows, evidence) {
         const followsDate = dateContext === rowNumber && (row.dateFollow || row.formula);
         const tableBoundary = evidence.columnCaption && row.fields === row.captions && (row.fields > 1 || row.title);
         const firstRecord = row.identifier && !previousRow?.row.identifier;
+        const summary = evidence.census && row.fields === 2 && row.censusProgramColumn && row.censusCountColumn;
         if (tableBoundary) {
-          boundIdColumn = row.headerIdColumn;
-          unbound = !boundIdColumn;
+          unbound = !row.headerIdColumn;
+          identity = undefined;
+          // Keep projecting under the last known columns until a real header.
+          // The catalog scanner decides whether each intervening row ends it.
+          if (row.headerIdColumn || summary) boundIdColumn = row.headerIdColumn;
         }
-        if (tableBoundary && evidence.census) {
+        if (tableBoundary && evidence.census && (row.headerIdColumn || summary)) {
           censusIdColumn = boundIdColumn;
           censusKeyColumn = censusIdColumn ?? (row.fields === 2 && row.censusProgramColumn ? row.censusCountColumn : undefined);
           censusProgramColumn = row.censusProgramColumn;
           lastProgram = undefined;
-          identity = undefined;
         }
         // Missing IDs must be visible to the catalog scanner. Only a vertical
         // merge spanning this contiguous run in the same bound column may
@@ -657,7 +676,8 @@ function sheetProof(part, refs, rows, evidence) {
           previousRow.row.cells[0]?.[0] === 1;
         // An empty boundary keeps a later retained row from becoming an unrelated label's value.
         if (!evidence.neighbors && !evidence.dateFields && nextContextRow && rowNumber > nextContextRow) rows.push([]);
-        if ((row.neighbors || bareGroup) && previousRow?.number === rowNumber - 1 && previousRow.number > lastRetained &&
+        const layoutNeighbor = row.fields === 2 && (tableBoundary || row.match) && previousRow?.row.boundRecord;
+        if ((row.neighbors || bareGroup || layoutNeighbor) && previousRow?.number === rowNumber - 1 && previousRow.number > lastRetained &&
           keep(previousRow.row, previousRow.number) === false) return false;
         nextContextRow = row.continuation ? rowNumber + 1 : 0;
         dateContext = row.dateField || followsDate ? rowNumber + 1 : 0;

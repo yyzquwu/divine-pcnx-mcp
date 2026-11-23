@@ -73,6 +73,12 @@ export function catalogFormulaWorkbook(mode = 'detail') {
     printedNoon: dateBelow(str('A42', '1/1/2026 12:00 PM')),
     serialEndOfDay: row(41, str('A41', 'Enter End Date')) +
       row(42, '<c r="A42" s="1"><v>46336.99998842592</v></c>'),
+    serialEndOfDayExcelPrecision: row(41, str('A41', 'Enter End Date')) +
+      row(42, '<c r="A42" s="1"><v>46336.9999884259</v></c>'),
+    serialEndOfDayExcelExponent: row(41, str('A41', 'Enter End Date')) +
+      row(42, '<c r="A42" s="1"><v>4.63369999884259E4</v></c>'),
+    serialEndOfDayNearbyDecimal: row(41, str('A41', 'Enter End Date')) +
+      row(42, '<c r="A42" s="1"><v>46336.99998842590001</v></c>'),
     serialEndBeforeClose: row(41, str('A41', 'Enter End Date')) +
       row(42, '<c r="A42" s="1"><v>46336.99998</v></c>'),
     printedEndOfDay: row(41, str('A41', 'Enter End Date: 11/10/2026 11:59:59 PM')),

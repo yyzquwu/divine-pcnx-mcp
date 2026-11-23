@@ -1,5 +1,5 @@
 import { inspectHistory } from './history.mjs';
-import { reports } from './catalog.mjs';
+import { reportProvider, reports } from './catalog.mjs';
 import { requiredColumns } from './catalog-plans-drafts.mjs';
 export class CsvLimit extends Error {}
 export class CatalogSectionMismatch extends Error {}
@@ -86,10 +86,16 @@ const countyParameters = /^parameters?\s+selected(?:\s*:|\s*$)/i;
 const censusColumns = ['Patient ID', 'Program', 'Patient Status', 'Site Admission Date', 'Date of Discharge'];
 const censusKeys = censusColumns.map(norm);
 export const censusProgramLine = /^\s*program\s*:\s*([^\r\n]+?)\s*$/i;
+const censusProgramCaption = /^\s*program\s*:?\s*$/i;
 const censusLevelLine = /^\s*level of care\s*:\s*ASAM\s+\d(?:\.\d)?\s*$/i;
 const censusTotalLine = /^\s*total for (.+?):\s*$/i;
 export const censusWorkbookNeighbors = new RegExp(censusProgramLine.source + '|' + censusLevelLine.source + '|' + censusTotalLine.source, 'i');
 export const catalogColumnCaption = /^[\p{Zs}\t\r\n]*[\p{L}][\p{L}\p{M}\p{N}\p{Zs}\t\r\n._()/&#?%'\u2019-]*$/u;
+export const catalogPageNumber = /^\s*page\s+(\d{1,7})\s+of\s+(\d{1,7})\s*$/i;
+const agencyCaption = norm(reportProvider).replace(/\.$/, '');
+const pageCaptions = new Set(['confidential', agencyCaption, agencyCaption.replace(/,\s*inc$/, '')]);
+const staffRole = /^(?:counselor|practitioner)\s*:?$/i;
+const staffName = /^[\p{L}\p{M}.'’-]+(?:[ \t]+[\p{L}\p{M}.'’-]+){1,4}$/u;
 const summaryName = /^[^:\r\n]+$/;
 const rowDate = /^(?:\d{1,2}\/\d{1,2}\/\d{4}|\d{4}-\d{2}-\d{2})(?:$|[ T]\d{1,2}:\d{2})/;
 const fieldLabel = /^(?:[\p{L}][\p{L}\p{Zs}()/#-]*\s*:|(?:printed(?: on| by)?|run date|report date|date range|(?:(?:enter|data entry) )?(?:start|begin|end) date|provider|programs?(?:\(s\))?)$)/iu;
@@ -110,13 +116,20 @@ function censusSummaryHeader(names, next = []) {
     censusSummaryRow(next, program, clients)) return named;
 }
 
+function pageFooter([caption, page]) {
+  const numbers = catalogPageNumber.exec(page);
+  return pageCaptions.has(norm(caption).replace(/\.$/, '')) && numbers && +numbers[1] > 0 && +numbers[1] <= +numbers[2];
+}
+
 // The active Census schema binds the group's label to the next record and a
 // continuation's Program cell to the immediately preceding record.
 function censusGroupProgram(rows, at, { width, id, program, status }, workbook) {
   const row = rows[at];
   const populated = row.flatMap((cell, index) => cell.trim() ? [index] : []);
-  if (populated.length !== 1) return;
-  const [atColumn] = populated, text = row[atColumn], match = censusProgramLine.exec(text);
+  const [atColumn, valueColumn] = populated;
+  if (populated.length !== 1 && !(populated.length === 2 && atColumn === 0 && censusProgramCaption.test(row[0]))) return;
+  const text = valueColumn === undefined ? row[atColumn] : 'Program: ' + row[valueColumn].trim();
+  const match = censusProgramLine.exec(text);
   const name = match?.[1] ?? text;
   if (/[\r\n]/.test(text) || /[:;]/.test(name)) return;
   const record = r => r && (workbook ? r.length <= width : r.length === width) &&
@@ -124,8 +137,9 @@ function censusGroupProgram(rows, at, { width, id, program, status }, workbook) 
   const next = rows[at + 1], previous = rows[at - 1], label = norm(name);
   const level = match && next?.[0] && censusLevelLine.test(next[0]) && next.slice(1).every(cell => !cell.trim());
   const first = level ? rows[at + 2] : next;
-  if (atColumn === 0 && row.length < width && record(first) && norm(first[program]) === label) return { label, heading: true };
-  if (match && atColumn === program && (workbook || row.length === width) && record(previous) && record(next) &&
+  if (atColumn === 0 && (match ? row.length <= width : row.length < width) &&
+    record(first) && norm(first[program]) === label) return { label, heading: true };
+  if (match && valueColumn === undefined && atColumn === program && (workbook || row.length === width) && record(previous) && record(next) &&
     norm(previous[program]) === label) return { label, heading: false };
 }
 
@@ -255,18 +269,30 @@ export function scanCatalogSections(rows, spec, workbook = false) {
           groupPrograms.set(row, description.label);
           group = description.heading ? description.label : undefined;
         } else {
-          if (row.filter(cell => cell.trim()).length === 1 &&
-            (censusProgramLine.test(row[0] ?? '') || censusProgramLine.test(row[programColumn] ?? ''))) {
+          const fields = row.filter(cell => cell.trim()).length;
+          if (fields === 1 && (censusProgramLine.test(row[0] ?? '') || censusProgramLine.test(row[programColumn] ?? '')) ||
+            fields === 2 && censusProgramCaption.test(row[0] ?? '')) {
             throw new CatalogSectionMismatch('A Census program label has no matching adjacent record.');
           }
           const total = censusTotalLine.exec(row[0] ?? '');
-          if (total && row.filter(cell => cell.trim()).length === 2 && row.slice(1).some(cell => /^\d+$/.test(cell.trim()))) {
+          if (total && fields === 2 && row.slice(1).some(cell => /^\d+$/.test(cell.trim()))) {
             const label = norm(total[1]);
             if (group && group !== label) throw new CatalogSectionMismatch('A Census subtotal differs from its program group.');
             group = undefined;
             censusPrograms.add(label);
           }
         }
+      }
+    }
+    const populated = row.filter(cell => cell.trim());
+    if (id >= 0 && !spec.history && !section.title && !rowTitles.length && populated.length === 2) {
+      const record = candidate => candidate && (workbook ? candidate.length <= columns.length : candidate.length === columns.length) &&
+        recordId.test(candidate[id]?.trim() ?? '');
+      if (record(rows[i - 1])) {
+        if (pageFooter(populated)) continue;
+        if (spec.id === 'progress-note-status' && staffRole.test(populated[0].trim()) &&
+          staffName.test(populated[1].trim()) && !/\b(?:report|table)\s*$/i.test(populated[1]) && record(rows[i + 1]) &&
+          [rows[i - 1], rows[i + 1]].every(candidate => rowDate.test(candidate[columns.indexOf('date of service')]?.trim() ?? ''))) continue;
       }
     }
     // A row with detail values under bound columns still needs its own
@@ -277,8 +303,7 @@ export function scanCatalogSections(rows, spec, workbook = false) {
       !censusTotalLine.test(row[0] ?? ''))) {
       throw new CatalogSectionMismatch('A report detail row has no verifiable identifier.');
     }
-    const populated = row.filter(cell => cell.trim());
-    if (!summaryHeaders.has(row) && (populated.length > 1 && populated.every(cell => catalogColumnCaption.test(cell)) ||
+    if (!summaryHeaders.has(row) && !groupPrograms.has(row) && (populated.length > 1 && populated.every(cell => catalogColumnCaption.test(cell)) ||
       populated.length === 1 && /\b(?:report|table)\s*$/i.test(populated[0].trim()) && !rowTitles.length)) {
       unbound = true;
       id = -1;

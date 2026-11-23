@@ -4,7 +4,7 @@ import { mkdir, lstat } from 'node:fs/promises';
 import path from 'node:path';
 import { prepareAuth, autoSignIn, bootstrapTaskSession, settleOpeningOverlay } from './auth.mjs';
 import { localVault } from './vault.mjs';
-import { reportById, reports } from './catalog.mjs';
+import { reportById, reportProvider, reports } from './catalog.mjs';
 import {catalogName,hasCatalogEvidence,stageCatalog,publishCatalog,catalogCaptureProof,catalogEvidenceCode,catalogEvidenceMessage,catalogRejected} from './catalog-evidence.mjs';
 import { todayPacific } from './catalog-plans-drafts.mjs';
 import { pinFormId, scopeField } from './report-plans-drafts.mjs';
@@ -106,7 +106,7 @@ async function taskCloseClear(page,{href,ownedSubmitId,ownedForm,formProof,taskD
   },{href,printout,formProof,taskDocument,blockers:HOME_BLOCKERS,signedOut,checkCompletion,inputs,textFields:TEXT_FIELDS,choicesOnly,choiceSelector:TASK_CHOICES,capture,allowedEmbed,allowedControl,requiredInputs,searchReceipt})===true;
 }
 export const taskChoiceClear=(page,ownedInputs=[])=>taskCloseClear(page,{href:page.url(),ownedInputs,choicesOnly:true});
-export const provider = 'DIVINE HEALTHCARE SERVICES, INC.';
+export const provider = reportProvider;
 export const programs = [
   'DIVI 1200 Walnut Ave', 'DIVI 17303 Bixby Ave', 'DIVI 2211 Cherry Ave',
   'DIVI 2225 Cherry Ave', 'DIVI 2824 W. 108th St', 'DIVI 315 E. 109th St',

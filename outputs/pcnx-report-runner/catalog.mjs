@@ -1,4 +1,5 @@
 import { newReports } from './catalog-plans-drafts.mjs';
+export const reportProvider = 'DIVINE HEALTHCARE SERVICES, INC.';
 const common = { start: 'Start Date date', end: 'End Date date', provider: 'Select Provider(s)', program: 'Select Program(s) [Leave Blank to Select All]', max_days: 3660 };
 export const reports = [
   { id: 'medication-history', title: 'Patient Medication History Export', form: 'Patient Medication History Export', form_id: 'USER_Report103', provider: 'Provider', program: 'Program', patient: 'Patient Name search', start: 'Begin Date date', history: true, max_days: 36525, date_basis: 'PCNX Begin/End Date parameters; medication date basis under verification', purpose: 'Patient Medication form history, including all six medication slots. Review, start and end dates are distinct; blank route or indication is unknown.' },
