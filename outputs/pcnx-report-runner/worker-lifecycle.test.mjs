@@ -26,7 +26,9 @@ async function until(fn){const end=Date.now()+10000;while(Date.now()<end&&!fn())
 async function fixture(t,{visible=false,...options}={}){
   const dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-worker-life-')),browser=await chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true});
   const nativeClose=browser.close.bind(browser);
-  let originalClose;
+  let originalClose,app;
+  // Setup can fail before the service acquires its lease and registers its own cleanup.
+  t.after(async()=>{if(!app)await nativeClose();});
   browser.close=(...args)=>{
     const pending=nativeClose(...args);
     originalClose??=pending;
@@ -38,7 +40,7 @@ async function fixture(t,{visible=false,...options}={}){
   let workerBrowser,launches=0;
   const pw={chromium:{launch:async opts=>{assert.equal(opts.headless,false);launches++;if(!visible)return browser;workerBrowser=await chromium.launch(opts);configure(workerBrowser);return workerBrowser;}}};
   const r=new Runner(dir,pw);Object.assign(r,{ctx,page,browser,headless:true,auth:{cfg:{reuse_session:false,auto_sign_in:false,headless:true}}});r.open=async()=>r.status();
-  const app=await createServer({port:0,stateDir:dir,downloads:dir,runner:r,browserWorkers:4,alertWebhook:'',...options});
+  app=await createServer({port:0,stateDir:dir,downloads:dir,runner:r,browserWorkers:4,alertWebhook:'',...options});
   t.after(async()=>{
     // All test assertions using the original windows are complete. Dispose only
     // this fixture's native resources, then verify the listener and lease close.
@@ -56,6 +58,18 @@ async function fixture(t,{visible=false,...options}={}){
   });
   return {app,r,page,browser,dir,workerBrowser:()=>workerBrowser,launches:()=>launches,originalClose:()=>originalClose};
 }
+
+test('fixture releases its browser when the service cannot acquire its lease',async t=>{
+  const launch=chromium.launch.bind(chromium),failure=new Error('Synthetic lease refusal');
+  let browser;
+  t.mock.method(chromium,'launch',async options=>{browser=await launch(options);return browser;});
+  t.after(async()=>{if(browser?.isConnected())await browser.close();});
+  await t.test('setup propagates the lease refusal',async child=>{
+    await assert.rejects(fixture(child,{ownershipKernel:{lease:async()=>{throw failure;}}}),error=>error===failure);
+  });
+  assert.ok(browser);
+  assert.equal(browser.isConnected(),false);
+});
 
 // A disconnected Playwright transport can precede Windows Chrome process/temporary
 // profile cleanup. Verify the service retains ownership during that specific refusal
