@@ -23,12 +23,18 @@ export function decodeCsv(data) {
   if (data[0] === 0xff && data[1] === 0xfe) return data.subarray(2).toString('utf16le');
   return new TextDecoder('utf-8', { fatal: true }).decode(data);
 }
+const norm = s => s.replace(/\s+/g, ' ').trim().toLowerCase();
+export function catalogIdentifierColumn(cell,spec){
+  const label=norm(cell);
+  if(spec?.id_column)return label===norm(spec.id_column);
+  if(spec?.id==='financial-eligibility-change')return label==='client';
+  return /^(patid|patient id|member id|client id|patid-ep)$/.test(label);
+}
 export function inspectCsv(data, spec) {
   const text = decodeCsv(data);
   if (/<!doctype\s+html|<html\b|<body\b/i.test(text)) throw new Error('HTML is not a CSV report.');
   const rows = parseCsv(text);
   if (spec?.history) return {...inspectHistory(rows,spec),charset:data[0]===0xff&&data[1]===0xfe?'utf-16le':'utf-8'};
-  const norm = s => s.replace(/\s+/g, ' ').trim().toLowerCase();
   const flat = norm(rows.flat().join(' '));
   const title = spec?.id === 'census' ? 'Census Report' : spec?.form;
   if (title && spec?.id !== 'county-aid-code' && !(spec?.csv_titles ?? [title]).some(x => flat.includes(norm(x)))) throw new Error('Wrong report.');
@@ -38,7 +44,7 @@ export function inspectCsv(data, spec) {
   const zeroServices = totals.length === 1 && totals[0].some(c => /^services:\s*0$/.test(norm(c)));
   const empty = /no data found|no records found/i.test(flat) || zeroServices;
   const fe = spec?.id === 'financial-eligibility-change';
-  const idCol = c => spec?.id_column ? norm(c) === norm(spec.id_column) : fe ? norm(c) === 'client' : /^(patid|patient id|member id|client id|patid-ep)$/i.test(norm(c));
+  const idCol = c => catalogIdentifierColumn(c,spec);
   const header = rows.findIndex(r => r.some(idCol));
   if (!empty && header < 0) throw new Error('Report identifier header missing.');
   if (!rows.length || (!empty && rows[header].length < 3)) throw new Error('Incomplete report.');

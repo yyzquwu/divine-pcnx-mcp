@@ -170,7 +170,7 @@ export async function documents(r,v,id,dir,update,store){
  await r.guardReportForm();
  mark('preflight_ms','Preparing a dedicated PCNX page');
  const task=await r.acquireTaskPage({documentTask:true}),p=task.page,ownedInputs=[],handles=[];
- let identity=null,chartSummary=null,preserveSurface=false,completedCapture,headerEpisode;
+ let identity=null,chartSummary=null,preserveSurface=false,completedCapture,headerEpisode,printoutFailure;
  const cleanupReview=()=>{
    preserveSurface=true;
    Object.assign(completedCapture,{review_required:true,cleanup_warning:'The document results were saved. Review the original task window before more work starts.'});
@@ -355,6 +355,7 @@ export async function documents(r,v,id,dir,update,store){
   await mkdir(dir,{recursive:true});const file=path.join(dir,`${id}.json`),b=JSON.stringify(data,null,2);await acceptDiscovery();await writeFile(file,b,{flag:'wx'});
   return completedCapture={source_file:file,sha256:createHash('sha256').update(b).digest('hex'),url:data.url,generated_at:data.generated_at,identity,form:data.form,...(chartSummary?{chart_summary:chartSummary}:{})};
  }catch(e){
+  if(v.action==='printout'&&e.preserve_viewer)printoutFailure=e;
   if(e.preserve_viewer||previewAction&&['IDENTITY_MISMATCH','SCOPE_MISMATCH'].includes(e.code))preserveSurface=true;
   // A detached/redirected owned page must not hide the operation's original error.
   try{
@@ -365,7 +366,12 @@ export async function documents(r,v,id,dir,update,store){
   throw e;
  }finally{
   try{await task.release({ownedSubmitId,ownedForm:v.form,formProof,ownedInputs,preserveSurface,completedPrintout:completedCapture?.document_identity_verified===true&&completedCapture?.document_dates_verified===true});}
-  catch(e){if(!completedCapture||!e?.worker_review_required)throw e;cleanupReview();}
+  catch(e){
+   if(!e?.worker_review_required)throw e;
+   if(printoutFailure)throw printoutFailure;
+   if(!completedCapture)throw e;
+   cleanupReview();
+  }
   finally{r.busy=false;await Promise.allSettled(handles.map(element=>element.dispose()));}
  }
 }

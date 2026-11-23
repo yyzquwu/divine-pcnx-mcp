@@ -185,14 +185,15 @@ import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { Runner, origin, provider, programs } from './report.mjs';
-import {brokenStylesParts, styledWorkbookParts, zipWorkbook} from './workbook-fixture.mjs';
+import {brokenStylesParts, missingCellStyleParts, referencedStyleParts, zipWorkbook} from './workbook-fixture.mjs';
 import {Queue} from './queue.mjs';
 import {Store} from './store.mjs';
 import {BrowserWorkers} from './browser-workers.mjs';
 import {originalViewerPages} from './report-viewer-proof.mjs';
 import {pageKind} from './harmless-close.mjs';
 const vo = 'https://lasapcnx.netsmartcloud.com';
-const draftWorkbook = zipWorkbook(styledWorkbookParts, {compressed:true});
+const draftWorkbook = zipWorkbook(referencedStyleParts, {compressed:true});
+const missingCellStyleWorkbook = zipWorkbook(missingCellStyleParts, {compressed:true});
 const damagedStylesWorkbook = zipWorkbook(brokenStylesParts, {compressed:true});
 let syntheticBrowser;
 after(async()=>{if(syntheticBrowser)await (await syntheticBrowser).close();});
@@ -222,7 +223,8 @@ async function runFixture(t, heading, {popupUrl=`${vo}/AvatarNX-ReportViewer/Vie
   t.after(async()=>{await ctx.close();await rm(dir,{recursive:true,force:true});});
   await ctx.route('**/*', async route => { const u = new URL(route.request().url());
     if(u.pathname==='/download'){
-      const body=xlsx==='truncated'?draftWorkbook.subarray(0,-22):xlsx==='truncated styles'?damagedStylesWorkbook:xlsx?draftWorkbook:csv;
+      const body=xlsx==='truncated'?draftWorkbook.subarray(0,-22):xlsx==='truncated styles'?damagedStylesWorkbook:
+        xlsx==='missing cell style'?missingCellStyleWorkbook:xlsx?draftWorkbook:csv;
       const send=()=>route.fulfill({contentType:xlsx?'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet':'text/csv',headers:{'Content-Disposition':`attachment; filename="synthetic.${xlsx?'xlsx':'csv'}"`},body});
       if(onDownload)return onDownload(u,send);
       return send();
@@ -414,10 +416,10 @@ test('run: edits on the issuing form or its authorized return preserve both the 
 });
 
 test('run: isolated XLSX publishes a complete workbook and rejects damaged downloads or unexpected controls',async t=>{
-  for(const mode of ['supported','truncated','truncated styles','extra selector','replaced width']){
+  for(const mode of ['supported','truncated','truncated styles','missing cell style','extra selector','replaced width']){
     await t.test(mode,async t=>{
       let requests=0,viewer;
-      const malformed=mode.startsWith('truncated');
+      const malformed=mode.startsWith('truncated')||mode==='missing cell style';
       const r=await runFixture(t,exportedHeading,{xlsx:malformed?mode:true,replaceWidth:mode==='replaced width',
         extraSelector:mode==='extra selector'?'<select id="Foreign"><option>Page Header</option></select>':'',
         onPage:p=>{viewer=p;},

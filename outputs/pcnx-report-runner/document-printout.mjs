@@ -121,7 +121,7 @@ export async function printout(r,v,id,dir,identity,update,rememberInput,{acceptC
  if(!matchingPatient(patient,identity)||!savedChartIdentityMatches(identity,identity)||!sameChartPatient({patid:v.patid??identity.patid,name:v.expected_name??identity.name},identity))throw new ReportError('IDENTITY_MISMATCH','Printout patient differs from the verified chart.',409);
  const process=await p.getByRole('button',{name:'Process',exact:true}).elementHandle({timeout:5000});
  const viewerGuard=watchReportViewer(r,p,'patient-documents',HOME_BLOCKERS);
- let received=false,verifiedPrintout,preserveViewer=false;
+ let received=false,verifiedPrintout,primary;
  const review=()=>Object.assign(new ReportError('WORKER_REVIEW_REQUIRED',verifiedPrintout
   ?'The verified printout download is retained privately. Its original viewer requires review before cleanup.'
   :received?'The original printout file is retained privately. Its viewer requires review before cleanup.':'The printout viewer requires review in its original window before a download can be accepted.',409),
@@ -163,7 +163,6 @@ export async function printout(r,v,id,dir,identity,update,rememberInput,{acceptC
   const verification=verifyPrintout(pages,v,identity);
   const reviewFile=path.join(dir,`${id}.printout-review.json`);
   if(!verification.identity_ok||!verification.dates_ok||!verification.parameters_verified||verification.empty_marker){
-   preserveViewer=true;
    viewerGuard.retain('catalog_result_mismatch');
    await writeFile(reviewFile,JSON.stringify({code:'DOCUMENT_IDENTITY_REVIEW',document_identity_verified:verification.identity_ok,document_dates_verified:verification.dates_ok}),{flag:'wx'}).catch(()=>{});
    throw Object.assign(new ReportError('DOCUMENT_IDENTITY_REVIEW','PDF identity/date labels require review; the original is retained privately and has not been accepted as a verified document.',422),
@@ -175,12 +174,17 @@ export async function printout(r,v,id,dir,identity,update,rememberInput,{acceptC
   await writeFile(reviewFile,JSON.stringify(data,null,2),{flag:'wx'});
   verifiedPrintout=data;
   return data;
- }finally{
+ }catch(error){primary=error;throw error;}
+ finally{
   await process.dispose().catch(()=>{});
-  if(!await viewerGuard.finish({preserve:preserveViewer})){
+  if(!await viewerGuard.finish()){
    const error=review();
-   if(verifiedPrintout)Object.defineProperty(error,'verifiedPrintout',{value:verifiedPrintout});
-   throw error;
+   if(primary instanceof ReportError&&primary.code!=='WORKER_REVIEW_REQUIRED'){
+    Object.assign(primary,{worker_review_required:true,preserve_viewer:true,review_reason:error.review_reason});
+   }else{
+    if(verifiedPrintout)Object.defineProperty(error,'verifiedPrintout',{value:verifiedPrintout});
+    throw error;
+   }
   }
  }
 }

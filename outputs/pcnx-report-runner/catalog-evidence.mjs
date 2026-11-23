@@ -7,7 +7,8 @@ import { isDeepStrictEqual } from 'node:util';
 export const jobAttempt = j => j ? JSON.stringify([j.attempts??null,j.last_started_at??null,j.surface_requeues??0]) : '';
 export const catalogEvidenceCode = 'CATALOG_EVIDENCE_REVIEW_REQUIRED';
 export const catalogEvidenceMessage = 'Saved catalog evidence requires review. The original files are retained and this request will not run again.';
-export const catalogCaptureProof = 'owned-report-export-v1';
+export const catalogCaptureProof = 'owned-report-export-v2';
+const previousCaptureProof = 'owned-report-export-v1';
 export const catalogRejected = code => ['INVALID_DOWNLOAD','REPORT_MISMATCH','IMPORT_INVALID'].includes(code);
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 export function catalogName(f,id){
@@ -56,20 +57,24 @@ export async function publishCatalog(file,data,meta,{id,attempt,filters,result,p
   await unlink(metaPartial);
 }
 
-export async function readCatalogEvidence(file,j,provider,inspect){
+export async function readCatalogEvidence(file,j,provider,{inspect,read}){
   const [artifact,sidecar,partial,metaPartial]=entries(file).map(entry);
   const same=(st,final)=>st===null||st?.isFile?.()&&st.dev===final.dev&&st.ino===final.ino;
   if(!artifact?.isFile?.()||!sidecar?.isFile?.()||!same(partial,artifact)||!same(metaPartial,sidecar))return null;
-  const [data,meta]=await Promise.all([readFile(file),readFile(`${file}.json`,'utf8').then(JSON.parse)]);
+  const [data,meta]=await Promise.all([read(file,j.filters.format).catch(()=>null),readFile(`${file}.json`,'utf8').then(JSON.parse)]);
+  if(!data)return null;
   const {report,start_date,end_date,format}=j.filters,c=meta?.catalog_capture,r=c?.result;
   const generated=Date.parse(meta?.generated_at),started=Date.parse(j.last_started_at);
-  if(c?.proof!==catalogCaptureProof||c.id!==j.id||c.attempt!==jobAttempt(j)||!isDeepStrictEqual(c.filters,j.filters)||!r||
+  if(![catalogCaptureProof,previousCaptureProof].includes(c?.proof)||c.id!==j.id||c.attempt!==jobAttempt(j)||!isDeepStrictEqual(c.filters,j.filters)||!r||
     meta.report!==report||meta.start_date!==start_date||meta.end_date!==end_date||meta.format!==format||meta.provider!==provider||
     r.name!==path.basename(file)||r.format!==format||r.bytes!==data.length||typeof r.empty!=='boolean'||
     !Object.entries(r).every(([k,v])=>isDeepStrictEqual(v,meta[k]))||c.sha256!==sha256(data)||
     !Number.isSafeInteger(j.attempts)||j.attempts<1||!Number.isFinite(started)||
     !Number.isFinite(generated)||generated>Date.now()+60000||generated<started)return null;
-  const {csv}=await inspect(data);
+  const {csv}=await inspect(data,{programs:Array.isArray(r.programs)?r.programs:j.filters.programs,defaults:r.form_defaults});
+  // Earlier receipts can identify a definite rejection but cannot certify
+  // which operation populated a previously blank viewer.
+  if(c.proof!==catalogCaptureProof)return null;
   if(csv&&(r.records!==csv.records||meta.records!==csv.records||r.empty!==csv.empty))return null;
   return {data,meta,result:r};
 }

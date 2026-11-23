@@ -62,7 +62,7 @@ test('Process popup ownership starts from the pinned native click',async t=>{
     await ctx.route('**/*',route=>route.fulfill({contentType:'text/html',
      body:new URL(route.request().url()).origin===origin?form:'<input id="draft" value="SYNTHETIC">'}));
     await task.goto(origin+'/#/printout');
-    const accepted=['immediate','blank then navigate','native listener'].includes(mode);
+    const accepted=['immediate','blank then navigate'].includes(mode);
     const untouched=mode==='replaced Process';
     const popup=untouched||mode==='target reuse'?null:task.waitForEvent('popup',{timeout:6000});
     popup?.catch(()=>{});
@@ -154,7 +154,7 @@ test('printout requires verified receipt before saving and retains verified file
    });
    const supported=kind==='supported';
    if(supported)assert.equal((await run).document_identity_verified,true);
-   else await assert.rejects(run,e=>e.code==='WORKER_REVIEW_REQUIRED'&&e.preserve_viewer===true&&e.worker_review_required===true&&
+   else await assert.rejects(run,e=>e.code===(correct?'WORKER_REVIEW_REQUIRED':'DOCUMENT_IDENTITY_REVIEW')&&e.preserve_viewer===true&&e.worker_review_required===true&&
      (late?/retained privately/.test(e.message):/before a download can be accepted/.test(e.message))&&
      (late&&correct?e.verifiedPrintout?.document_identity_verified===true&&e.verifiedPrintout.document_dates_verified===true:e.verifiedPrintout===undefined));
    assert.deepEqual(remembered,['PATID search','Start Date date','End Date date']);

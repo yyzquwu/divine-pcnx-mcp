@@ -1,13 +1,12 @@
 import http from 'node:http';
 import { randomBytes, randomUUID, timingSafeEqual, createHash } from 'node:crypto';
-import { open, readFile, writeFile, stat } from 'node:fs/promises';
+import { readFile, writeFile, stat } from 'node:fs/promises';
 import { createReadStream, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { Runner, ReportError, validate, provider, programs, origin, inspectExportAsync } from './report.mjs';
+import { Runner, ReportError, validate, provider, programs, origin, inspectCatalogResult, readCatalogBytes } from './report.mjs';
 import { Vault, config as readConfig } from './vault.mjs';
 import { publicReports, reportById } from './catalog.mjs';
-import { maxWorkbookBytes } from './ooxml.mjs';
 import { publicBillingExports, billingReportIds } from './billing-expected.mjs';
 import { Store } from './store.mjs';
 import { Queue, alertHold, signInWaitMessage } from './queue.mjs';
@@ -39,22 +38,9 @@ const root = path.dirname(fileURLToPath(import.meta.url));
 // package.json is the single version source; the MCP worker reads the same file.
 const version = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')).version;
 
-async function catalogWorkbookBytes(file) {
-  const invalid = () => new ReportError('INVALID_DOWNLOAD', 'The download did not contain a complete, readable Excel workbook.', 502);
-  const handle = await open(file, 'r');
-  let bytes;
-  try {
-    const info = await handle.stat(), { size } = info;
-    if (!info.isFile() || size > maxWorkbookBytes) throw invalid();
-    bytes = Buffer.allocUnsafe(size);
-    for (let at = 0; at < size;) {
-      const { bytesRead } = await handle.read(bytes, at, size - at, at);
-      if (!bytesRead) throw invalid();
-      at += bytesRead;
-    }
-    if ((await handle.stat()).size !== size) throw invalid();
-  } finally { await handle.close(); }
-  await inspectExportAsync(bytes);
+async function catalogWorkbookBytes(file, {filters,result}) {
+  const bytes=await readCatalogBytes(file,filters.format);
+  await inspectCatalogResult(bytes,filters,undefined,{programs:result.programs,defaults:result.form_defaults});
   return bytes;
 }
 
@@ -415,7 +401,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
       if (!entry) throw new ReportError(requested === null && job.result.files?.length ? 'FILE_NAME_REQUIRED' : 'NOT_FOUND', requested === null && job.result.files?.length ? 'This job has several files. Add ?name= with a file name from its result.' : 'No such file in this job.', requested === null && job.result.files?.length ? 400 : 404);
       const file = path.join(downloads, entry.name);
       const workbook = job.filters.format === 'xlsx' && reportById(job.filters.report) && !billingReportIds.includes(job.filters.report)
-        ? await catalogWorkbookBytes(file) : null;
+        ? await catalogWorkbookBytes(file,job) : null;
       const size = workbook?.length ?? (await stat(file)).size;
       if (job.result.warnings?.length && !Array.isArray(job.result.files)) res.setHeader('X-PCNX-Date-Scope-Review', 'required');
       res.writeHead(200, { 'Content-Type': entry.format === 'csv' ? `text/csv; charset=${entry.charset || 'utf-8'}` : fileTypes[entry.format] ?? fileTypes.xlsx, 'Content-Length': size, 'Content-Disposition': `attachment; filename="${entry.name}"`, 'X-PCNX-Job': job.id });

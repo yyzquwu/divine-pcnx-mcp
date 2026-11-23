@@ -16,6 +16,7 @@
 // {Month} (several are given names). A patient name, identifier or date of birth therefore cannot appear, whatever the layout.
 import { headerMatches } from './report.mjs';
 import { requiredColumns } from './catalog-plans-drafts.mjs';
+import { catalogIdentifierColumn } from './csv.mjs';
 
 export const MAX_MATCHES = 8, MAX_TEXT = 4000, MAX_TEMPLATE = 120, MAX_LINES = 12, MAX_SHAPES = 8;
 export const HEADER_WORDS = ['Date', 'Dates', 'Range', 'Report', 'Reports', 'Type', 'Review', 'Update', 'Begin', 'End', 'Start', 'Enter',
@@ -100,39 +101,51 @@ export function catalogDateParameters(text, spec, v) {
 
 export const catalogCsvParameters = csv => csv.rows.slice(0,csv.header<0?csv.rows.length:csv.header);
 
-// A provisional popup needs its own printed filter values. Data row values and
-// the form's selections cannot stand in for output parameters.
-export function catalogCsvScope(csv, spec, v, {provider, programs, defaults}) {
-  if(!csv)return false;
-  const cells=catalogCsvParameters(csv).flat().map(s=>s.replace(/\s+/g,' ').trim());
+const normalize = s => s.replace(/\s+/g,' ').trim();
+const columnLabels = spec => new Set([...(requiredColumns[spec.id] || []), ...(typeof spec.date_field === 'string' ?
+  [spec.date_field] : Object.values(spec.date_field || {}))].map(s=>s.toLowerCase()));
+export function catalogWorkbookParameters(sheets, spec){
+  const marks=columnLabels(spec);
+  return sheets.flatMap(rows=>{
+    const cut=rows.findIndex(row=>row.some(cell=>catalogIdentifierColumn(cell,spec))||
+      row.filter(cell=>marks.has(normalize(cell).toLowerCase())).length>=2);
+    return cut<0?rows:rows.slice(0,cut);
+  });
+}
+
+// A result may omit printed parameters only on paths that already allow it.
+// An explicit contradiction fails regardless of how Process opened the viewer.
+export function catalogParametersMatch(rows, spec, v, {provider, programs, defaults}, required=false) {
+  const lines=rows.map(row=>row.flatMap(cell=>cell.split(/\r?\n/).map(normalize))),cells=lines.flat();
   const text=cells.join(' '), labels=[...text.matchAll(dateParameter)].map(m=>m[1]);
-  if(!headerMatches(text,v)||!catalogDateParameters(text,spec,v)||
-    !(labels.some(isRange)||labels.some(s=>/\b(?:start|begin) date$/i.test(s))&&(spec.end===null||labels.some(s=>/\bend date$/i.test(s)))))return false;
+  if(!catalogDateParameters(text,spec,v)||required&&(!headerMatches(text,v)||
+    !(labels.some(isRange)||labels.some(s=>/\b(?:start|begin) date$/i.test(s))&&(spec.end===null||labels.some(s=>/\bend date$/i.test(s))))))return false;
   const same=(a,b)=>a.localeCompare(b,'en',{sensitivity:'accent'})===0;
   const titles=spec.csv_titles??[spec.id==='census'?'Census Report':spec.form];
-  if(!cells.some(cell=>titles.some(title=>same(cell,title))))return false;
-  const proves=(names,expected)=>{
-    const found=cells.flatMap((cell,i)=>{
+  if(required&&!cells.some(cell=>titles.some(title=>same(cell,title))))return false;
+  const matches=(names,expected)=>{
+    const found=lines.flatMap(line=>line.flatMap((cell,i)=>{
       const colon=cell.indexOf(':');
-      return colon>=0&&names.some(name=>same(cell.slice(0,colon).trim(),name))?[cell.slice(colon+1).trim()||cells[i+1]||'']:[];
-    });
-    return found.length>0&&found.every(value=>expected(value));
+      if(colon>=0&&names.some(name=>same(cell.slice(0,colon).trim(),name)))return [cell.slice(colon+1).trim()||line[i+1]||''];
+      return i+1<line.length&&names.some(name=>same(cell,name))?[line[i+1]]:[];
+    }));
+    return (!required||found.length>0)&&found.every(expected);
   };
-  if(!proves(['Provider','Providers','Provider(s)'],value=>same(value,provider)))return false;
-  if(spec.program&&!proves(['Program','Programs','Program(s)'],value=>{
-    if(v.programs[0]==='ALL'&&same(value,'All'))return true;
+  if(!matches(['Provider','Providers','Provider(s)'],value=>same(value,provider)))return false;
+  if(spec.program&&!matches(['Program','Programs','Program(s)'],value=>{
+    if(v.programs?.[0]==='ALL'&&same(value,'All'))return true;
     const names=value.split(/[,;]/).map(s=>s.trim());
-    return names.length===programs.length&&programs.every(name=>names.some(s=>same(s,name)));
+    return names.length===programs?.length&&programs.every(name=>names.some(s=>same(s,name)));
   }))return false;
   const choices=(spec.choices??[]).filter(([name])=>name!=='Submitted/Closed?');
   if(spec.reporting_criteria)choices.push(['Report Criteria',spec.reporting_criteria]);
-  if(spec.status&&!proves(['Batch Status'],value=>same(value,spec.status)||spec.status==='Submitted'&&same(value,'Open')))return false;
-  if(spec.date_bases&&!spec.basis_header&&!proves([spec.basis_label??'Date Selector'],value=>same(value,spec.date_bases[v.date_basis])))return false;
+  if(spec.status&&!matches(['Batch Status'],value=>same(value,spec.status)||spec.status==='Submitted'&&same(value,'Open')))return false;
+  if(spec.date_bases&&!spec.basis_header&&!matches([spec.basis_label??'Date Selector'],value=>same(value,spec.date_bases[v.date_basis])))return false;
   for(const [key,label] of Object.entries(spec.default_controls??{})){
-    if(defaults?.[key]?.state!=='read')return false;
-    choices.push([label,defaults[key].label]);
+    if(defaults?.[key]?.state==='read')choices.push([label,defaults[key].label]);
+    else if(required)return false;
   }
-  return choices.every(([label,want])=>proves([label],value=>same(value,want)));
+  return choices.every(([label,want])=>matches([label],value=>same(value,want)));
 }
 // The verdict on the combined header text and which part failed (booleans; null = not applicable to this report).
 export function headerChecks(text, v, spec) {
@@ -176,7 +189,7 @@ export function headerShape(h) {
 // which precedes the rows, so rows cannot reach the check. The diagnostic still describes the whole parent (masked).
 export const MAX_PARENT_LINES = 24;
 export function headerPart(text, spec) {
-  const marks = new Set([...(requiredColumns[spec?.id] || []), ...(typeof spec?.date_field === 'string' ? [spec.date_field] : Object.values(spec?.date_field || {}))].map(s => String(s).trim().toLowerCase()));
+  const marks = spec ? columnLabels(spec) : new Set();
   const lines = String(text ?? '').slice(0, MAX_TEXT).split(/\r?\n/), cut = lines.findIndex(l => marks.has(l.replace(/\s+/g, ' ').trim().toLowerCase()));
   return (cut < 0 ? lines : lines.slice(0, cut)).slice(0, MAX_PARENT_LINES).join('\n');
 }

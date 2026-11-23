@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto';
 import {opaqueShadowClear} from './opaque-shadow.mjs';
 
 export const viewerOrigin='https://lasapcnx.netsmartcloud.com';
@@ -21,6 +22,7 @@ export const reportViewerCurrent=p=>!!registered.get(p)?.current();
 const samePages=(a,b)=>a.length===b.length&&a.every(p=>b.includes(p)&&!p.isClosed());
 const blank=url=>url===''||url==='about:blank';
 const approved=url=>URL.canParse(url)&&url.startsWith('https://')&&new URL(url).origin===viewerOrigin;
+const maxPostProofBytes=2*1024*1024;
 const bounded=async action=>{
   let timer;
   try{return await Promise.race([action(),new Promise(resolve=>{timer=setTimeout(()=>resolve(false),2500);})]);}
@@ -117,9 +119,9 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
   if(!contexts.has(ctx))contexts.set(ctx,{pages:new Set(),watchers:new Set()});
   const {pages:pending,watchers}=contexts.get(ctx);
   let viewer,href,control,controlHref,frames,urls,changed=false,blocked=false,closing=false,closedDuringCleanup=false,stopped=false,reject,reason;
-  let dispatched=false,session,processMarker,processDispatched=false,opening=false,openedUrl,openingSeen=false,returnedPopup=false,pageObserved;
-  let openerTarget,openerFrame,priorTargets,boundPopup,listenerPopup=false,scopeAccepted=false;
-  let receiptCurrent,stopReceipt;
+  let dispatched=false,session,processMarker,processDispatched=false,opening=false,openedUrl,blankDestination,openingSeen=false,returnedPopup=false,pageObserved;
+  let openerTarget,openerFrame,priorTargets,boundPopup,scopeAccepted=false;
+  let viewerRequest,receiptCurrent,stopReceipt;
   const mainWorlds=new Map();
   const preControlRequests=new WeakMap();
   const firstPage=new Promise(resolve=>{pageObserved=resolve;});
@@ -132,9 +134,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     if(mainWorlds.get(event.executionContextId)!==openerFrame?.id){refuse('viewer_process_unverified');return;}
     const phase=event.args[1].value;
     if(phase==='click'&&!processDispatched&&!openingSeen&&!changed)processDispatched=true;
-    else if((phase==='open'||phase==='open_listener')&&processDispatched&&!opening&&!openingSeen&&!changed){
-      opening=true;listenerPopup=phase==='open_listener';
-    }
+    else if(phase==='open'&&processDispatched&&!opening&&!openingSeen&&!changed)opening=true;
     else if(phase==='returned'&&opening&&openedUrl!==undefined&&!changed){opening=false;returnedPopup=true;}
     else refuse('viewer_process_unverified');
   };
@@ -147,9 +147,19 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
   };
   const earlyRequest=req=>{
     if(dispatched||!req.isNavigationRequest())return;
+    // The first popup request can arrive before Playwright creates its frame.
+    // An extra root viewer request before control admission makes it ambiguous.
+    if(!frames&&!req.redirectedFrom()&&VIEWER_URL.test(req.url())){
+      if(viewerRequest)refuse('viewer_attempt_unverified');
+      else viewerRequest=req;
+    }
     try{
       const frame=req.frame();
-      if(frames){if(frame===control)refuse('download_before_ok');return;}
+      if(frames){
+        if(frame===control)refuse('download_before_ok');
+        if(frame===viewer.mainFrame())invalidate();
+        return;
+      }
       if(!req.redirectedFrom())preControlRequests.set(frame,(preControlRequests.get(frame)??0)+1);
     }catch{/* The popup's first request may precede its Playwright frame. */}
   };
@@ -158,7 +168,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     const url=frame.url();
     if(frames){invalidate();return;}
     if(frame===viewer.mainFrame()){
-      if(href&&href!==url||!blank(url)&&!VIEWER_URL.test(url))invalidate();
+      if(href||!blank(url)&&!VIEWER_URL.test(url))invalidate();
       else if(VIEWER_URL.test(url))href=url;
     }else if(frame===control){
       if(controlHref&&controlHref!==url||!blank(url)&&!approved(url))invalidate();
@@ -241,7 +251,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
         for(const p of baseline)if(p!==opener&&await p.opener()===opener){observed.add(p);pending.add(p);}
         openingSeen=true;refuse('viewer_before_process');return false;
       }
-      activation=await element.evaluateHandle((el,{href,marker,verify,allowNamed})=>{
+      activation=await element.evaluateHandle((el,{href,marker,verify,allowNamed,viewerPattern})=>{
         const originalDocument=document,formId=el.id;
         const name=e=>(e.getAttribute('aria-labelledby')?.trim().split(/\s+/).map(id=>e.getRootNode().getElementById(id)?.textContent).join(' ')||
           e.getAttribute('aria-label')||e.innerText||e.value||'').trim();
@@ -260,7 +270,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
         const handler=el.onclick,descriptor=Object.getOwnPropertyDescriptor(window,'open'),nativeOpen=descriptor?.value;
         if(typeof nativeOpen!=='function'||!descriptor.writable||
           !/^function open\(\) \{ \[native code\] \}$/.test(Function.prototype.toString.call(nativeOpen)))return null;
-        let armed=true,clicked=false,accepted,handling=false,opened=false;
+        let armed=true,clicked=false,accepted,handling=false,opened=false,blankPopup,blankName,destination;
         const emit=console.debug.bind(console);
         // Keep a JavaScript frame on the stack around the existing IDL handler.
         // A Promise or timer completion cannot run inside this synchronous scope,
@@ -273,15 +283,29 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
         };
         const wrappedOpen=function(){
           const inClick=armed&&accepted&&window.event===accepted&&accepted.eventPhase!==0;
-          if(!inClick||handler&&!handling)return Reflect.apply(nativeOpen,this,arguments);
+          if(!inClick||!handling)return Reflect.apply(nativeOpen,this,arguments);
           const target=arguments[1];
           const newTarget=target===undefined||target===''||typeof target==='string'&&target.toLowerCase()==='_blank';
           if(!newTarget&&!(allowNamed&&typeof target==='string'&&/^[a-zA-Z][\w.-]{0,63}$/.test(target)&&target!==window.name)){
             emit(marker,'target_unverified');return null;
           }
-          if(opened){emit(marker,'multiple');return Reflect.apply(nativeOpen,this,arguments);}
-          opened=true;emit(marker,handling?'open':'open_listener');
+          if(opened){
+            // A synchronous reopen into the exact WindowProxy supplies a destination
+            // for an otherwise blank popup. A later callback cannot supply this proof.
+            const url=arguments[0];
+            if(blankPopup&&target===blankName&&!destination&&arguments.length===2&&
+              typeof url==='string'&&new RegExp(viewerPattern).test(url)){
+              const popup=Reflect.apply(nativeOpen,this,arguments);
+              if(popup===blankPopup&&!popup.closed){destination=url;return popup;}
+              emit(marker,'multiple');return popup;
+            }
+            emit(marker,'multiple');return Reflect.apply(nativeOpen,this,arguments);
+          }
+          opened=true;emit(marker,'open');
           const popup=Reflect.apply(nativeOpen,this,arguments);
+          if(!newTarget&&popup&&!popup.closed&&(arguments[0]===''||arguments[0]==='about:blank')){
+            blankName=target;blankPopup=popup;
+          }
           emit(marker,popup&&!popup.closed?'returned':'unreturned');
           return popup;
         };
@@ -304,14 +328,15 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
         if(handler)el.onclick=wrappedHandler;
         window.open=wrappedOpen;
         window.addEventListener('click',observe,true);
-        return {clicked:()=>clicked,revoke:()=>{armed=false;},restore};
-      },{href:opener.url(),marker:processMarker,verify,allowNamed});
+        return {proof:()=>({clicked,destination}),revoke:()=>{armed=false;},restore};
+      },{href:opener.url(),marker:processMarker,verify,allowNamed,viewerPattern:VIEWER_URL.source});
       if(!await activation.evaluate(a=>!!a)||changed||r.page!==opener||!inventory()){
         refuse('viewer_process_unverified');return false;
       }
       click=element.click({timeout:5000});
       await wait(click);
-      const clicked=await activation.evaluate(a=>a.clicked());
+      const {clicked,destination}=await activation.evaluate(a=>a.proof());
+      if(blank(openedUrl)&&VIEWER_URL.test(destination??''))blankDestination=destination;
       if(!clicked)refuse('viewer_process_unverified');
       return clicked&&processDispatched&&!changed;
     }catch{
@@ -363,11 +388,15 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     if(proven&&popupCurrent(p)){boundPopup=p;return true;}
     refuse('viewer_ownership_unverified');return false;
   }
-  const requiresResultScope=()=>listenerPopup||blank(openedUrl);
+  const requiresResultScope=()=>blank(openedUrl);
   const resultScopeClear=()=>!requiresResultScope()||scopeAccepted;
   const waitForControls=async(p,timeout)=>{
-    if(!await bindPopup(p)||!href||p.url()!==href||!blank(openedUrl)&&openedUrl!==href){
+    if(!await bindPopup(p)||!href||p.url()!==href){
       refuse('viewer_ownership_unverified');return null;
+    }
+    if(viewerRequest?.url()!==href||(blank(openedUrl)?blankDestination!==href:openedUrl!==href)||
+      !await bounded(async()=>viewerRequest.frame()===p.mainFrame()&&!!await viewerRequest.response())||!popupCurrent(p)){
+      refuse('viewer_attempt_unverified');return null;
     }
     const start=performance.now(),holder=await wait(p.waitForSelector('iframe#Viewer',{state:'visible',timeout}));
     try{control=await holder.contentFrame();if(!control)return null;navigation(control);}
@@ -469,7 +498,11 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
         if(!requests.has(req))return false;
         root=req;count++;
       }
-      return count===requests.size&&root.url()===destination;
+      if(count!==requests.size||root.url()!==destination.url||root.method()!==destination.method)return false;
+      if(destination.method==='GET')return true;
+      const body=root.postDataBuffer();
+      return root.headers()['content-type']?.split(';',1)[0]==='application/x-www-form-urlencoded'&&
+        body&&body.length<=maxPostProofBytes&&createHash('sha256').update(body).digest('hex')===destination.bodyHash;
     };
     ctx.on('request',request);ctx.on('requestfailed',failed);viewer.on('download',download);viewer.on('console',dispatch);
     stopReceipt=()=>{
@@ -479,12 +512,15 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     try{
       ok=await targetHandle('ok');
       if(!ok.asElement()||!await clear()){reason??='export_ok_unverified';return null;}
-      activation=await ok.evaluateHandle((el,{href,marker})=>{
+      activation=await ok.evaluateHandle((el,{href,marker,maxPostProofBytes})=>{
         const nav=window.navigation,handler=el.onclick;
         if(!nav)return null;
+        const form=el.closest('form#form1,form#aspnetForm'),nativeSubmit=HTMLFormElement.prototype.submit;
+        const pinSubmit=handler&&form&&form.submit===nativeSubmit&&!Object.hasOwn(form,'submit')&&
+          /^function submit\(\) \{ \[native code\] \}$/.test(Function.prototype.toString.call(nativeSubmit));
         const values=()=>[...document.querySelectorAll('select,input:not([type="hidden"])')].filter(e=>e.checkVisibility({visibilityProperty:true})).map(e=>[e,e.value,e.checked,e.selectedIndex]);
         const state=values(),originalLabel=(el.getAttribute('aria-label')||el.innerText||el.value||'').trim();
-        let armed=true,accepted,handling=false,destination,ambiguous=false;
+        let armed=true,accepted,handling=false,destination,postback,ambiguous=false;
         const emit=console.debug.bind(console);
         const wrapped=function(event){
           if(!armed||event!==accepted||event.currentTarget!==el||this!==el)return Reflect.apply(handler,this,arguments);
@@ -492,17 +528,45 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
           try{return Reflect.apply(handler,this,arguments);}
           finally{handling=false;}
         };
+        const selfPost=()=>form.isConnected&&form.contains(el)&&form.submit===wrappedSubmit&&form.method==='post'&&
+          form.enctype==='application/x-www-form-urlencoded'&&
+          ['', '_self'].includes(form.target||document.querySelector('base[target]')?.target||'');
+        const wrappedSubmit=function(){
+          if(armed){
+            if(handling&&this===form&&!postback&&!destination&&selfPost())postback=form.action;
+            else ambiguous=true;
+          }
+          try{return Reflect.apply(nativeSubmit,this,arguments);}
+          finally{if(postback&&!selfPost())ambiguous=true;}
+        };
+        async function bodyHash(formData){
+          const pairs=[];
+          const lines=s=>s.replace(/\r\n?|\n/g,'\r\n');
+          let size=0;
+          for(const [name,value] of formData){
+            if(typeof value!=='string'||(size+=name.length+value.length)>maxPostProofBytes)return null;
+            pairs.push([lines(name),lines(value)]);
+          }
+          const body=new URLSearchParams(pairs).toString();
+          if(body.length>maxPostProofBytes)return null;
+          return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(body))),
+            b=>b.toString(16).padStart(2,'0')).join('');
+        }
         const navigate=event=>{
           if(!armed||!event.isTrusted||event.destination.sameDocument)return;
           const nativeAction=accepted&&event.userInitiated&&event.sourceElement===el;
-          if(!(handling||nativeAction)||destination)ambiguous=true;
-          else destination=event.destination.url;
+          const url=event.destination.url,formData=event.formData;
+          // Chromium sends the postback navigation after the handler returns,
+          // with the actual form and submitted data as its native source.
+          const formAction=postback&&event.sourceElement===form&&url===postback&&selfPost()&&form.action===postback&&formData;
+          if(destination||postback&&!formAction||!(handling||nativeAction||formAction)){ambiguous=true;return;}
+          destination={url,method:formData?'POST':'GET',hash:formData?bodyHash(formData):null};
         };
         const observe=event=>{
           if(!event.composedPath().includes(el))return;
           const live=values();
           if(!armed||accepted||!event.isTrusted||event.button!==0||event.detail!==1||location.href!==href||!el.isConnected||el.onclick!==(handler?wrapped:null)||
-            !el.checkVisibility({visibilityProperty:true})||el.matches(':disabled')||el.closest('[aria-disabled="true"],[inert]')||
+            pinSubmit&&form.submit!==wrappedSubmit||!el.checkVisibility({visibilityProperty:true})||el.matches(':disabled')||el.closest('[aria-disabled="true"],[inert]')||
             (el.getAttribute('aria-label')||el.innerText||el.value||'').trim()!==originalLabel||
             live.length!==state.length||live.some((row,i)=>row.some((x,j)=>x!==state[i][j]))){
             event.preventDefault();event.stopImmediatePropagation();return;
@@ -510,18 +574,25 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
           accepted=event;emit(marker);
         };
         if(handler)el.onclick=wrapped;
+        if(pinSubmit)Object.defineProperty(form,'submit',{value:wrappedSubmit,writable:true,configurable:true});
         nav.addEventListener('navigate',navigate,true);
         window.addEventListener('click',observe,true);
         return {
-          destination:()=>accepted&&!ambiguous?destination:null,
+          async destination(){
+            if(!accepted||ambiguous||!destination)return null;
+            const hash=await destination.hash;
+            if(ambiguous||destination.method==='POST'&&!hash)return null;
+            return {url:destination.url,method:destination.method,bodyHash:hash};
+          },
           revoke:()=>{armed=false;},
           dispose:()=>{
             if(handler&&el.onclick===wrapped)el.onclick=handler;
+            if(pinSubmit&&form.submit===wrappedSubmit)delete form.submit;
             nav.removeEventListener('navigate',navigate,true);
             window.removeEventListener('click',observe,true);
           }
         };
-      },{href:controlHref,marker});
+      },{href:controlHref,marker,maxPostProofBytes});
       if(!await activation.evaluate(a=>!!a)||!await clear())return null;
       const expired=new Promise((_,reject)=>{timer=setTimeout(()=>{
         const e=new Error('The report did not produce a verified browser download.');e.name='TimeoutError';reject(e);
@@ -529,11 +600,14 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
       click=ok.asElement().click({timeout:Math.min(timeout,5000)});
       const receipt=async()=>{
         await click;
-        destination=await activation.evaluate(a=>a.destination());
-        if(!destination||!approved(destination))return null;
+        // Native form navigation can arrive after the click command returns.
+        // Only inspect the candidate attachment after Chromium delivers it.
         const dl=await arrival;
+        destination=await activation.evaluate(a=>a.destination());
+        if(!destination||!approved(destination.url))return null;
         if(!provenance(dl)||!await clear()||await dl.failure())return null;
-        if(await activation.evaluate(a=>a.destination())!==destination)return null;
+        const latest=await activation.evaluate(a=>a.destination());
+        if(!latest||latest.url!==destination.url||latest.method!==destination.method||latest.bodyHash!==destination.bodyHash)return null;
         return await clear()&&provenance(dl)?dl:null;
       };
       const dl=await Promise.race([wait(receipt()),expired]);

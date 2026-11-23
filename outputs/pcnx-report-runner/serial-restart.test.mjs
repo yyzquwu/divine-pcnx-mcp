@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { link, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { link, mkdtemp, mkdir, readFile, rm, truncate, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
@@ -10,7 +10,8 @@ import { createServer } from './server.mjs';
 import { origin, provider, ReportError, Runner, HOME_BLOCKERS } from './report.mjs';
 import { originalViewerPages, watchReportViewer } from './report-viewer-proof.mjs';
 import { Store } from './store.mjs';
-import { brokenStylesParts, styledWorkbookParts, zipWorkbook } from './workbook-fixture.mjs';
+import { maxWorkbookBytes } from './ooxml.mjs';
+import { brokenStylesParts, missingCellStyleParts, referencedStyleParts, zipWorkbook } from './workbook-fixture.mjs';
 
 const at=()=>new Date().toISOString();
 const doc={report:'patient-documents',action:'lookup',query:'Synthetic Fixture',programs:['ALL'],format:'json'};
@@ -107,6 +108,29 @@ test('serial document retention binds its attempt and only attended proof can se
   assert.deepEqual([recoveries,state.presented,state.connects,task.isClosed()],[2,2,0,true]);
   assert.deepEqual(api.app.store.workerHolds(),[]);
   assert.equal(api.app.queue.paused,false);
+});
+
+test('serial printout retains the original and the primary clinical error across restart',async t=>{
+  const f=await fixture(t),first=syntheticRunner(),before=await f.launch(first.runner);
+  before.app.queue.documents=async()=>{
+    first.retain();
+    throw Object.assign(new ReportError('DOCUMENT_IDENTITY_REVIEW','Synthetic printout identity mismatch.',422),
+      {worker_review_required:true,preserve_viewer:true});
+  };
+  const {id}=before.app.queue.submit({...doc,action:'printout',patid:'123',expected_name:'Fictional Example',
+    form:'Progress Note Printout',start_date:'2026-07-08',end_date:'2026-07-09'});
+  const failed=await before.app.queue.wait(id);
+  assert.equal(failed.code,'DOCUMENT_IDENTITY_REVIEW');
+  assert.ok(failed.cleanup_warning);
+  assert.equal(failed.result,undefined);
+  assert.equal(before.app.store.workerHolds()[0].job_id,id);
+  assert.equal(first.runner.page.isClosed(),false);
+  await before.app.close({forceWorkerReview:true});
+
+  const after=await f.launch(syntheticRunner().runner);
+  assert.equal(after.app.store.job(id).code,'DOCUMENT_IDENTITY_REVIEW');
+  assert.equal(after.app.store.workerHolds()[0].job_id,id);
+  assert.equal(after.app.queue.paused,true);
 });
 
 test('serial restart rejects Connect at new clean Home and acknowledges only the lost attempt after presentation',async t=>{
@@ -448,6 +472,45 @@ test('finalized evidence completes its exact checkpointed job and keeps the sepa
   }
 });
 
+test('restart rejects an explicit provider conflict and holds an older receipt without attempt proof',async t=>{
+  const f=await fixture(t),seed=f.open(),filters={...report,format:'csv'};
+  const conflict=job(randomUUID(),filters),unproven=job(randomUUID(),filters);
+  seed.save(conflict);seed.save(unproven);
+  const wrong=Buffer.from(csv.toString().replace('\r\n','\r\n"Provider: Fictional Other Provider"\r\n'));
+  const oldProof='owned-report-export-v1';
+  await publish(f,conflict,wrong,{proof:oldProof});
+  await publish(f,unproven,csv,{proof:oldProof});
+  seed.close();
+  for(let pass=0;pass<2;pass++){
+    const fake=syntheticRunner(),{app}=await f.launch(fake.runner);
+    assert.equal(app.store.job(conflict.id).code,'REPORT_MISMATCH');
+    assert.equal(app.store.job(unproven.id).code,catalogEvidenceCode);
+    for(const j of [conflict,unproven])assert.equal(app.store.job(j.id).download_url,undefined);
+    assert.deepEqual(app.store.snapshots(),[]);
+    assert.deepEqual(fake.state.runs,[]);
+    assert.equal(app.queue.paused,true);
+    await app.close({forceWorkerReview:true});
+  }
+});
+
+test('oversized workbook stays under review on restart and returns 503 before download',async t=>{
+  const f=await fixture(t),seed=f.open(),interrupted=job(randomUUID()),completed=job(randomUUID());
+  seed.save(interrupted);
+  const interruptedFile=await publish(f,interrupted,xlsx);
+  const completedFile=await publish(f,completed,xlsx,{proof:null});
+  for(const file of [interruptedFile,completedFile])await truncate(file,maxWorkbookBytes+1);
+  seed.save({...completed,state:'complete',result:{name:path.basename(completedFile),format:'xlsx'}});
+  seed.close();
+
+  const fake=syntheticRunner(),{app}=await f.launch(fake.runner);
+  assert.deepEqual(fake.state.runs,[]);
+  assert.equal(app.store.job(interrupted.id).code,catalogEvidenceCode);
+  const response=await fetch(app.base+`/api/jobs/${completed.id}/download`,{headers:{'X-PCNX-Token':app.token}});
+  assert.equal(response.status,503);
+  assert.equal(response.headers.get('content-disposition'),null);
+  assert.equal((await response.json()).code,'WORKBOOK_VALIDATION_UNAVAILABLE');
+});
+
 test('restart rejects matching but invalid catalog evidence without creating a surface hold',async t=>{
   for(const held of [false,true])await t.test(held?'existing worker checkpoint':'no outstanding window',async t=>{
     const f=await fixture(t),seed=f.open(),filters={...report,format:'csv'};
@@ -490,10 +553,15 @@ test('restart rejects matching but invalid catalog evidence without creating a s
 });
 
 test('linked styles are checked during recovery and before serving legacy catalog downloads',async t=>{
-  const f=await fixture(t),seed=f.open(),good=job(randomUUID()),bad=job(randomUUID());
-  const legacyGood=job(randomUUID()),legacyBad=job(randomUUID());
-  const intact=zipWorkbook(styledWorkbookParts,{compressed:true}),damaged=zipWorkbook(brokenStylesParts,{compressed:true});
-  for(const [j,bytes,legacy] of [[good,intact,false],[bad,damaged,false],[legacyGood,intact,true],[legacyBad,damaged,true]]){
+  const f=await fixture(t),seed=f.open(),good=job(randomUUID()),legacyGood=job(randomUUID()),legacyLimit=job(randomUUID());
+  const intact=zipWorkbook(referencedStyleParts,{compressed:true});
+  const book='xl/workbook.xml',oversized=zipWorkbook({...referencedStyleParts,[book]:referencedStyleParts[book]+' '.repeat(4*1024**2)},{compressed:true});
+  const damaged=[brokenStylesParts,missingCellStyleParts].map(parts=>({
+    job:job(randomUUID()),legacy:job(randomUUID()),bytes:zipWorkbook(parts,{compressed:true})
+  }));
+  const samples=[[good,intact,false],[legacyGood,intact,true],[legacyLimit,oversized,true],
+    ...damaged.flatMap(({job,legacy,bytes})=>[[job,bytes,false],[legacy,bytes,true]])];
+  for(const [j,bytes,legacy] of samples){
     seed.save(j);
     const file=await publish(f,j,bytes,{proof:legacy?null:catalogCaptureProof});
     if(legacy)seed.save({...j,state:'complete',result:{name:path.basename(file),bytes:bytes.length,format:'xlsx'},
@@ -503,24 +571,31 @@ test('linked styles are checked during recovery and before serving legacy catalo
 
   for(let pass=0;pass<2;pass++){
     const fake=syntheticRunner(),{app,request}=await f.launch(fake.runner);
-    const {store,queue}=app,saved=store.job(bad.id),route=j=>`/api/jobs/${j.id}/download`;
-    assert.deepEqual([saved.state,saved.code,saved.attempts,saved.result,saved.download_url],['failed','INVALID_DOWNLOAD',1,undefined,undefined]);
-    assert.deepEqual(saved.report_failure,{primary_stage:'validate_report',primary_code:'INVALID_DOWNLOAD',attempt:1});
+    const {store,queue}=app,route=j=>`/api/jobs/${j.id}/download`;
     assert.equal(queue.paused,false);
     assert.deepEqual(fake.state.runs,[]);
-    assert.equal((await request(route(bad))).status,409);
     const get=j=>fetch(app.base+route(j),{headers:{'X-PCNX-Token':app.token}});
-    const refused=await get(legacyBad);
-    assert.equal(refused.status,502);
-    assert.equal(refused.headers.get('content-disposition'),null);
-    assert.equal((await refused.json()).code,'INVALID_DOWNLOAD');
+    for(const {job,legacy,bytes} of damaged){
+      const saved=store.job(job.id);
+      assert.deepEqual([saved.state,saved.code,saved.attempts,saved.result,saved.download_url],['failed','INVALID_DOWNLOAD',1,undefined,undefined]);
+      assert.deepEqual(saved.report_failure,{primary_stage:'validate_report',primary_code:'INVALID_DOWNLOAD',attempt:1});
+      assert.equal((await request(route(job))).status,409);
+      const refused=await get(legacy);
+      assert.equal(refused.status,502);
+      assert.equal(refused.headers.get('content-disposition'),null);
+      assert.equal((await refused.json()).code,'INVALID_DOWNLOAD');
+      for(const j of [job,legacy])assert.deepEqual(await readFile(fileFor(f,j)),bytes);
+    }
     for(const j of [good,legacyGood]){
       const accepted=await get(j);
       assert.equal(accepted.status,200);
       assert.match(accepted.headers.get('content-disposition'),/attachment/);
       assert.deepEqual(Buffer.from(await accepted.arrayBuffer()),intact);
     }
-    for(const j of [bad,legacyBad])assert.deepEqual(await readFile(fileFor(f,j)),damaged);
+    const unavailable=await get(legacyLimit);
+    assert.equal(unavailable.status,503);
+    assert.equal(unavailable.headers.get('content-disposition'),null);
+    assert.equal((await unavailable.json()).code,'WORKBOOK_VALIDATION_UNAVAILABLE');
     await app.close();
   }
 });

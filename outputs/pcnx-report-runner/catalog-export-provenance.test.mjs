@@ -22,14 +22,27 @@ const queue=(t,r)=>{
 const files=r=>readdir(r.dir);
 const outbox=store=>store.db.prepare('SELECT COUNT(*) n FROM archive_outbox').get().n;
 const oldScript="<script>const previous=setInterval(()=>{if(window.oldReady){clearInterval(previous);location.href='/download?previous';}},20)</script>";
+const aspButton=handler=>`<script>{
+  const ok=document.querySelector('#submit');ok.type='button';ok.id='btnOk';
+  window.__doPostBack=()=>document.getElementById('aspnetForm').submit();
+  ok.setAttribute('onclick',${JSON.stringify(handler)});
+}</script>`;
+const oldPostback=`<script>const previous=setInterval(()=>{
+  if(window.oldReady){clearInterval(previous);window.__doPostBack();}
+},20)</script>`;
 let browser;
 const runFixture=async(t,options={})=>fixture(t,{browser:await (browser??=catalogBrowser()),...options});
 after(async()=>{if(browser)await (await browser).close();});
 
 test('catalog accepts an owned current attachment through the normal queue', {timeout:180000}, async t=>{
-  for(const name of ['inline','native submit','named','listener','delegated','blank'])await t.test(name,async t=>{
-    const source=['listener','delegated','blank'].includes(name)?scoped():csv;
-    const {r,ctx}=await runFixture(t,{processMode:name==='native submit'?'inline':name,nativeSubmit:name==='native submit',download:()=>source});
+  const handlers={'form.submit':'this.form.submit()',postback:"__doPostBack('ok','')"};
+  for(const name of ['inline','native submit','form.submit','postback','named','bound-blank'])await t.test(name,async t=>{
+    const source=name==='bound-blank'?scoped():csv;
+    const nativeSubmit=name==='native submit'||!!handlers[name];
+    const {r,ctx}=await runFixture(t,{processMode:nativeSubmit?'inline':name,nativeSubmit,
+      controlScript:handlers[name]?aspButton(handlers[name]):'',download:()=>source});
+    const posts=[];
+    if(nativeSubmit)ctx.on('request',req=>{if(new URL(req.url()).pathname==='/download')posts.push([req.method(),req.postData()]);});
     const {q,store}=queue(t,r);
     const job=await q.wait(q.submit(filters).id,{timeoutMs:15000});
     assert.equal(job.state,'complete',JSON.stringify(job.report_failure));
@@ -38,6 +51,7 @@ test('catalog accepts an owned current attachment through the normal queue', {ti
     assert.equal(await readFile(file,'utf8'),source);
     assert.equal(JSON.parse(await readFile(file+'.json','utf8')).catalog_capture.proof,catalogCaptureProof);
     assert.deepEqual(store.snapshots().map(s=>s.id),[job.id]);
+    if(nativeSubmit)assert.deepEqual(posts,[['POST','__VIEWSTATE=fixture']]);
     assert.equal(originalViewerPages(r,ctx).size,0);
     assert.equal(r.page.url(),origin+'/#/home');
   });
@@ -47,22 +61,39 @@ test('catalog keeps ambiguous or mismatched results out of the archive and holds
   for(const [name,options,reason,requestCount] of [
     ['delayed previous attachment after no-op OK',
       {okAction:'window.oldReady=true',controlScript:oldScript,download:()=>scoped(2025)},'download_origin_unverified',1],
-    ['old report navigates the new blank viewer',
-      {processMode:'stale-blank',heading:u=>'<p>Date Range: 10/01/'+(u.search?2025:2026)+' - 10/02/'+(u.search?2025:2026)+'</p>'},
-      'catalog_result_mismatch',0],
+    ['delayed previous POST from the same pinned form after no-op OK',
+      {nativeSubmit:true,controlScript:aspButton('window.oldReady=true')+oldPostback,download:()=>scoped()},
+      'download_origin_unverified',1],
+    ['old report with identical filters navigates the new blank viewer',
+      {processMode:'stale-blank-inline',download:()=>scoped().replace('Fictional Person','Earlier Fixture Edition')},
+      'viewer_attempt_unverified',0],
+    ['unbound navigation from the current Process callback',
+      {processMode:'blank-inline',download:()=>scoped()},'viewer_attempt_unverified',0],
+    ['direct listener without synchronous proof',
+      {processMode:'listener',download:()=>scoped()},'viewer_process_unverified',0],
+    ['delegated listener without synchronous proof',
+      {processMode:'delegated',download:()=>scoped()},'viewer_process_unverified',0],
+    ['older Promise opens a nonblank viewer inside a current click listener',
+      {processMode:'listener-old-microtask',download:()=>scoped().replace('Fictional Person','Earlier Fixture Edition')},
+      'viewer_process_unverified',0],
     ['current heading with a previous-year qualifying CSV',
       {download:()=>scoped(2025)},'catalog_result_mismatch',1],
-    ['blank viewer without scope in the attachment',
-      {processMode:'blank'},'catalog_result_scope_unverified',1],
-    ['blank viewer with conflicting programs',
-      {processMode:'blank',download:()=>scoped(2026,'Previous Program')},'catalog_result_scope_unverified',1],
+    ['bound blank viewer without scope in the attachment',
+      {processMode:'bound-blank'},'catalog_result_scope_unverified',1],
+    ['bound blank viewer with conflicting programs',
+      {processMode:'bound-blank',download:()=>scoped(2026,'Previous Program')},'catalog_result_mismatch',1],
+    ['current inline viewer with a conflicting returned provider',
+      {download:()=>scoped().replace(provider,'Fictional Other Provider')},'catalog_result_mismatch',1],
+    ['current inline viewer with a conflicting provider in a multiline parameter cell',
+      {download:()=>csv.replace('\r\n','\r\n"Date Range: 10/01/2026 - 10/02/2026\nProvider(s): Fictional Other Provider\nProgram(s): All"\r\n')},
+      'catalog_result_mismatch',1],
     ['failed download', {attachment:route=>route.abort()},'download_origin_unverified',1]
   ])await t.test(name,async t=>{
     const {r,ctx}=await runFixture(t,options);
     let requested=0;
     ctx.on('request',req=>{if(new URL(req.url()).pathname==='/download')requested++;});
-    const late=name.startsWith('delayed');
-    const oldRequest=late?ctx.waitForEvent('request',{predicate:req=>req.url().endsWith('/download?previous'),timeout:15000}):null;
+    const oldRequest=name.startsWith('delayed')?ctx.waitForEvent('request',{predicate:req=>
+      req.url().endsWith('/download?previous')||req.url().endsWith('/download')&&req.method()==='POST',timeout:15000}):null;
     oldRequest?.catch(()=>{});
     const {q,store}=queue(t,r);
     const job=await q.wait(q.submit(filters).id,{timeoutMs:15000});

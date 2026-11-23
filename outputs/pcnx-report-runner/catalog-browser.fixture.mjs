@@ -27,14 +27,18 @@ export async function fixture(t,{homeDelay=0,parallel=false,holdControls,retainQ
  t.after(async()=>{await (provided?ctx:browser).close();await rm(dir,{recursive:true,force:true});});
  const viewer=vo+'/AvatarNX-ReportViewer/View.aspx?synthetic';
  const button='document.querySelector("[id^=nxSubmitButton_]")';
- const markup=processMode==='inline'||processMode==='named'?form:form.replace(' onclick="window.run()"','');
+ const markup=['inline','named','bound-blank','blank-inline','stale-blank-inline'].includes(processMode)?form:form.replace(' onclick="window.run()"','');
  const bind=processMode==='delegated'?`if(!window.bound){window.bound=true;document.addEventListener('click',e=>{if(e.target===${button})window.run();})}`:
    markup===form?'':`${button}.addEventListener('click',window.run);`;
- const previous=processMode==='stale-blank'?`let pending;const old=setInterval(()=>{if(pending){
+ const staleBlank=processMode.startsWith('stale-blank');
+ const staleListener=processMode==='listener-old-microtask';
+ const previous=staleListener?`let releaseOld;new Promise(resolve=>{releaseOld=resolve}).then(()=>window.open(${JSON.stringify(viewer.replace('synthetic','old'))}));`:
+   staleBlank?`let pending;const old=setInterval(()=>{if(pending){
    clearInterval(old);pending.location.href=${JSON.stringify(viewer.replace('synthetic','old'))};
  }},25);`:'';
- const open=processMode==='stale-blank'?"pending=window.open('about:blank')":processMode==='blank'?
-   `const popup=window.open('about:blank');setTimeout(()=>{popup.location.href=${JSON.stringify(viewer)};},80);`:
+ const open=staleListener?'releaseOld()':staleBlank?"pending=window.open('about:blank')":processMode.startsWith('blank')?
+   `const popup=window.open('about:blank');setTimeout(()=>{popup.location.href=${JSON.stringify(viewer)};},80);`:processMode==='bound-blank'?
+   `window.open('about:blank','pcnxReportViewer');window.open(${JSON.stringify(viewer)},'pcnxReportViewer');`:
    `window.open(${JSON.stringify(viewer)}${processMode==='named'?",'pcnxReportViewer'":''})`;
  const main=`<script>${previous}window.home=()=>{location.hash='/home';document.body.innerHTML=${JSON.stringify(home)}};window.form=()=>{location.hash='/form/report';document.body.innerHTML=${JSON.stringify(markup)};${bind}};window.run=()=>{document.body.innerHTML=${JSON.stringify(dialog)};${missingPopup?'':open}};onload=home;</script>`;
  const options=(nativeSubmit?`<form id="aspnetForm" method="post" action="/download">
