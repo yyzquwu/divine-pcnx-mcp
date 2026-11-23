@@ -129,6 +129,7 @@ const viewerPairLabel = /^(?:(?:select )?(?:providers?|programs?)(?:\(s\))?|docu
 const viewerScopeLabel = /\b(?:report type|parameters selected|date selector|changes for)\b|(?:^|\s)(?:provider|program|document status|total records)(?:\(s\)|s)?\s*:/i;
 const viewerOtherWindow = /\b(?:(?:prior|previous|second|additional|comparison|alternate)\s+(?:date(?:s|\s+range)?|period|range)|(?:admission|discharge)\s+dates)\b/i;
 const viewerContinuation = /^[\s([{]*(?:(?:and|or|plus|either|alternatively|from|to|through|thru|also|another|additional|extend(?:s|ed)?|continuation|continued|until|ending|between)\b|[-–—+&,;])/i;
+const extraViewerInterval = new RegExp(String.raw`^\s*(?:and|or|plus|also\s+includes?)\s+${DATE_LIKE.source}\s*(?:[-–—]|to|through|thru)\s*${DATE_LIKE.source}(?=\s|[.,;)]|$)`, 'iu');
 const viewerDates = new RegExp(dateParameter.source + String.raw`|\b(from|reporting\s+period)\s*:`, 'gi');
 
 function viewerStamp(text) {
@@ -757,7 +758,7 @@ const viewerBannerSelector = 'header,[role=banner]';
 // Inspect one snapshot of the visible matches. Cache work by DOM container,
 // then deduplicate equal scope text only after inspecting the elements.
 function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern, flatColumnPattern, captionPattern, pairPattern, supplementalPairPattern,
-  datePattern, recordPattern, heading, continuationPattern, dateFragment, printPattern, numberedPageSelector, headerSelector,
+  datePattern, recordPattern, heading, continuationPattern, extraIntervalPattern, dateFragment, printPattern, numberedPageSelector, headerSelector,
   maxText, maxScope, maxHeadings, maxRows }) {
   const count = elements.length, scopes = new Map(), hosts = new WeakMap(), pageTables = new WeakMap(), boundaries = new WeakMap();
   if (count > maxHeadings) return { count, examined: 0, limited: true, matches: [] };
@@ -776,6 +777,7 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
   const idValue = /^\d+(?:-\d+)?$/;
   const bodySummary = /^(?:total records\s*:\s*\d+|no records for this program\.?)$/i;
   const headingStart = new RegExp('^(?:' + heading + ')', 'i');
+  const extraInterval = new RegExp(extraIntervalPattern, 'iu');
   const headingLabel = new RegExp('^(?:' + heading + ')\\s*$', 'i');
   const intervalTail = new RegExp('(?:' + continuationPattern + ')\\s*(?:' + dateFragment + ')', 'iu');
   const limit = s => s.slice(0, maxText + 1);
@@ -1077,13 +1079,21 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
   }
   for (const el of elements) {
     const row = el.closest(rowSelector), table = row?.closest(tableSelector);
-    if (!table) continue;
+    if (!table || extraInterval.test(read(el))) continue;
     if (!headerRowsByTable.has(table)) headerRowsByTable.set(table, new Set());
     headerRowsByTable.get(table).add(row);
   }
   for (const el of elements) {
     const own = limit(read(el)), row = el.closest(rowSelector);
     if (!row && inFlatRecord(el)) { examined++; continue; }
+    if (extraInterval.test(own)) {
+      // A freestanding interval can extend the report scope. Text in a
+      // detail column cannot establish that scope.
+      if (!el.closest('nav,[role=navigation]') && (!row || visibleCells(row).length <= 1))
+        ambiguous ??= { own, parent: null, scope: own };
+      examined++;
+      continue;
+    }
     const table = row?.closest(tableSelector);
     const repeat = table && !pageGroup(table, row) ? repeatedTable(table) : null;
     if (repeat?.pages) {
@@ -1159,11 +1169,12 @@ export async function readCatalogHeader(content, spec, v, { emptyText = 'No Data
   const dom = { useParent, columns: [...columnLabels(spec)], titles: [spec.form, spec.title, ...(spec.csv_titles ?? [])].filter(Boolean).map(key),
     columnPattern: viewerColumn.source, flatColumnPattern: viewerFlatColumns.source, captionPattern: catalogColumnCaption.source, pairPattern,
     supplementalPairPattern: checkPatientScope ? supplementalPatientPair(spec).source : null, datePattern: viewerDates.source,
-    recordPattern: viewerRecord.source, heading, continuationPattern: viewerContinuation.source, dateFragment: DATE_LIKE.source, printPattern: viewerPrint.source,
+    recordPattern: viewerRecord.source, heading, continuationPattern: viewerContinuation.source, extraIntervalPattern: extraViewerInterval.source, dateFragment: DATE_LIKE.source, printPattern: viewerPrint.source,
     numberedPageSelector: viewerPageSelector, headerSelector: viewerBannerSelector,
     maxText: MAX_TEXT, maxScope: VIEWER_DOM_TEXT,
     maxHeadings: MAX_VIEWER_HEADINGS, maxRows: MAX_VIEWER_ROWS };
-  const scan = structural ? await all.evaluateAll(viewerDomHeaders, dom) : await viewerTextHeaders(all, useParent);
+  const scopeNodes = structural && typeof all.or === 'function' ? all.or(content.getByText(extraViewerInterval).filter({ visible: true })) : all;
+  const scan = structural ? await scopeNodes.evaluateAll(viewerDomHeaders, dom) : await viewerTextHeaders(all, useParent);
   const { count, examined, limited, ambiguous, matches } = scan;
   const empty = await content.getByText(emptyText, { exact: true }).count() > 0;
   const checked = matches.map(m => headerChecks(m.scope, v, spec, structural));

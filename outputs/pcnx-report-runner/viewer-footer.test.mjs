@@ -15,6 +15,15 @@ test('footers outside a detail table must agree with the report header', async t
     await page.setContent('<section><p>' + period + '</p>' + grid + '<footer>' + footer + '</footer></section>');
     assert.equal((await readCatalogHeader(page, spec, filters)).ok, expected);
   }
+  const tail = 'also includes 01/01/2025 - 02/01/2025';
+  for (const [layout, expected] of [
+    [grid + '<p>and 01/01/2025 - 02/01/2025</p>', false],
+    [grid.replace('</table>', '<tr><td colspan="4">' + tail + '</td></tr></table>'), false],
+    [grid.replace('Example', tail), true]
+  ]) {
+    await page.setContent('<p>' + period + '</p>' + layout);
+    assert.equal((await readCatalogHeader(page, spec, filters)).ok, expected);
+  }
 });
 
 test('a print timezone qualifies the timestamp only', () => {
