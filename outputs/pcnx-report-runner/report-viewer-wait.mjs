@@ -1,8 +1,7 @@
 // Workstream J (Nov 12 2026): a value-free record of the report viewer wait, for the case the PCNX reports guide (p.4) describes:
 // the report window stays blank (about:blank) when too many reports run at once. Diagnosis only: no retry, no concurrency change.
-// Today (unchanged): Process opens the popup (wait_report_popup, up to 180 s), then the popup must reach the viewer URL
-// (wait_report_viewer, up to 180 s); a popup that stays on about:blank fails there with PCNX_TIMEOUT after ~180 s, the popup is
-// closed by run()'s finally (unless a review must preserve it) and the owned form returns Home through task.release.
+// Process opens the popup (wait_report_popup, up to 180 s), then the popup must reach the viewer URL
+// (wait_report_viewer, up to 180 s). A popup that stays on about:blank keeps the timeout diagnostic and stays open for review.
 // Added: report_failure.viewer = { url_class, blank, wait_ms, other_report_runs } on a failure at either stage, where
 // other_report_runs counts the other catalog exports (Runner.run, any worker) in this process at the moment of failure.
 let running = 0;

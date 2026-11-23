@@ -1,4 +1,5 @@
 import {shadowFreeContext} from './synthetic-shadow.fixture.mjs';
+import {closeVaultWorkers} from './vault.mjs';
 // 0.18.43 auto-reconnect latch: integration tests. A real Runner, real auth.mjs routing and the real server, on a fully
 // synthetic PCNX surface (plain objects, no browser). State is in temp directories; the server binds port 0.
 import test from 'node:test';
@@ -22,6 +23,7 @@ import { AutoReconnect, CODES, installAutoReconnect, currentAutoReconnect, gateR
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const dirs = [];
+test.afterEach(closeVaultWorkers);
 test.after(() => Promise.all(dirs.map(d => rm(d, { recursive: true, force: true }))));
 const tempDir = async () => { const d = await mkdtemp(path.join(tmpdir(), 'pcnx-arr-')); dirs.push(d); return d; };
 const until = async (fn, ms = 4000) => { const end = Date.now() + ms; while (Date.now() < end) { if (await fn()) return true; await new Promise(r => setTimeout(r, 5)); } return false; };

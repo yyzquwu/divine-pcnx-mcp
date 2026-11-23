@@ -5,13 +5,13 @@ import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
 import path from 'node:path';
 import {guard,canon,nameKey} from './documents.mjs';
-import {ReportError,provider,dateText,openExportDialog,DIALOG_SELECTOR} from './report.mjs';
+import {ReportError,provider,dateText,openExportDialog,HOME_BLOCKERS} from './report.mjs';
 export {openExportDialog} from './report.mjs';
 import {watchDownload} from './download.mjs';
 import {pdfPython} from './document-pdf.mjs';
 import {setInquiryDates} from './inquiry.mjs';
+import {viewerOrigin,viewerUrl,watchReportViewer} from './report-viewer-proof.mjs';
 
-const viewerOrigin='https://lasapcnx.netsmartcloud.com';
 const iso=s=>{const [m,d,y]=s.split('/');return `${y}-${m.padStart(2,'0')}-${d.padStart(2,'0')}`;};
 export function verifyPrintout(pages,v,identity){
  const text=pages.map(p=>p.text).join('\n'),rx=/Parameters Selected:\s*Patient:\s*([^\n]*?)\s*\((\d+)\),\s*Date Range:\s*(\d{1,2}\/\d{1,2}\/\d{4})\s*-\s*(\d{1,2}\/\d{1,2}\/\d{4})/g,params=[...text.matchAll(rx)];
@@ -58,7 +58,7 @@ export async function openPrintoutViewer(p,{timeout=120000}={}){
  await p.getByRole('button',{name:'Process',exact:true}).click();
  return await popup;
 }
-export async function printout(r,v,id,dir,identity,update){
+export async function printout(r,v,id,dir,identity,update,rememberInput){
  const p=r.page,med=v.form==='Patient Medications Printout',field=p.getByRole('textbox',{name:med?'Patient Name (PATID) search':'PATID search',exact:true});
  guard(p);const patient=await field.inputValue();
  if(canon(patient.match(/\((\d+)\)/)?.[1]||'')!==identity.patid)throw new ReportError('IDENTITY_MISMATCH','Printout patient differs from the verified chart.',409);
@@ -66,17 +66,24 @@ export async function printout(r,v,id,dir,identity,update){
  await p.getByRole('option',{name:provider,exact:true}).click();
  const selected=await p.getByRole('option').evaluateAll(es=>es.filter(e=>e.classList.contains('ui-state-highlight')).map(e=>e.textContent.trim()));
  if(selected.length!==1||selected[0]!==provider)throw new ReportError('SCOPE_MISMATCH','Printout provider did not match Divine.',409);
- await setInquiryDates(p,p.getByRole('textbox',{name:'Start Date date',exact:true}),p.getByRole('textbox',{name:'End Date date',exact:true}),v.start_date,v.end_date);
+ const start=p.getByRole('textbox',{name:'Start Date date',exact:true}),end=p.getByRole('textbox',{name:'End Date date',exact:true});
+ await setInquiryDates(p,start,end,v.start_date,v.end_date);
  guard(p);if(await field.inputValue()!==patient)throw new ReportError('IDENTITY_MISMATCH','Printout patient changed before generation.',409);
+ if(rememberInput){await rememberInput(field,patient);await rememberInput(start,dateText(v.start_date));await rememberInput(end,dateText(v.end_date));}
+ guard(p);if(await field.inputValue()!==patient)throw new ReportError('IDENTITY_MISMATCH','Printout patient changed before generation.',409);
+ if(await start.inputValue()!==dateText(v.start_date)||await end.inputValue()!==dateText(v.end_date))throw new ReportError('FILTER_MISMATCH','Printout dates changed before generation.',409);
  update('Generating the patient-specific source printout');
- let viewer,download;
+ const viewerGuard=watchReportViewer(r,p,'patient-documents',HOME_BLOCKERS);
+ const review=()=>Object.assign(new ReportError('WORKER_REVIEW_REQUIRED','The printout viewer requires review in its original window. Any received source file is retained privately.',409),{worker_review_required:true,preserve_viewer:true});
+ const requireViewer=async()=>{if(!await viewerGuard.clear())throw review();};
+ let download;
  try{
-  viewer=await openPrintoutViewer(p);
-  await viewer.waitForURL(`${viewerOrigin}/AvatarNX-ReportViewer/View.aspx?**`,{timeout:120000,waitUntil:'domcontentloaded'});
-  if(new URL(viewer.url()).origin!==viewerOrigin)throw new ReportError('UNVERIFIED_ORIGIN','Report viewer origin was not approved.',403);
-  const frame=viewer.frameLocator('#Viewer');await frame.getByRole('button',{name:'Export',exact:true}).waitFor({state:'visible',timeout:180000});
-  await openExportDialog(frame);await frame.locator('#FormatOptions').selectOption({label:'Adobe Acrobat (PDF)'});
-  download=watchDownload(r.ctx,120000);await frame.getByRole('button',{name:'Ok',exact:true}).click();const dl=await download.promise;
+  const viewer=await viewerGuard.wait(openPrintoutViewer(p));
+  await viewerGuard.wait(viewer.waitForURL(viewerUrl,{timeout:120000,waitUntil:'domcontentloaded'}));
+  const frame=await viewerGuard.waitForControls(viewer,180000);if(!frame)throw review();
+  await openExportDialog(frame,requireViewer);await requireViewer();await frame.locator('#FormatOptions').selectOption({label:'Adobe Acrobat (PDF)'});
+  await requireViewer();
+  download=watchDownload(r.ctx,120000,viewer);await frame.getByRole('button',{name:'Ok',exact:true}).click();const dl=await download.promise;
   if(new URL(dl.url()).origin!==viewerOrigin)throw new ReportError('UNVERIFIED_ORIGIN','Download did not come from the approved report viewer.',403);
   await mkdir(dir,{recursive:true});const file=path.join(dir,`${id}.pdf`);await dl.saveAs(file);const b=await readFile(file);
   if(b.length<100||b.length>20*1024*1024||b.subarray(0,5).toString()!=='%PDF-')throw new ReportError('INVALID_DOWNLOAD','Printout was not a supported PDF.',502);
@@ -89,5 +96,5 @@ export async function printout(r,v,id,dir,identity,update){
   await writeFile(path.join(dir,`${id}.printout-review.json`),JSON.stringify(data,null,2));
   if(!verification.identity_ok||!verification.dates_ok)throw new ReportError('DOCUMENT_IDENTITY_REVIEW','PDF identity/date labels require review; the original is retained privately and has not been accepted as a verified document.',422);
   return data;
- }finally{download?.dispose();if(viewer&&!viewer.isClosed()&&(!r.preserveTaskReview||!await viewer.locator(DIALOG_SELECTOR).count()))await viewer.close().catch(()=>{});}
+ }finally{download?.dispose();if(!await viewerGuard.finish())throw review();}
 }

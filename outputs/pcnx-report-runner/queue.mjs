@@ -253,6 +253,7 @@ export class Queue {
           }
           j.result = await runner.run(j.filters,j.id,(message,metrics) => { j.message = message;j.performance={...j.performance,...jobTiming(metrics),attempt:j.attempts};this.store.save(j); });
           checkInterrupt();
+          if(!worker&&j.result?.review_required)this.startHold('report_review',{code:'WORKER_REVIEW_REQUIRED',job:j});
           j.download_url = `/api/jobs/${j.id}/download`;
           if (j.filters.format === 'csv') {
             const ingestAt=performance.now();await this.store.ingest(j,this.dir);

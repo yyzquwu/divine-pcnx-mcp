@@ -5,10 +5,11 @@ import {mkdtemp,readFile} from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import {chromium} from 'playwright';
-import {Runner,ReportError,origin} from './report.mjs';
+import {Runner,ReportError,origin,HOME_BLOCKERS} from './report.mjs';
 import {BrowserWorkers} from './browser-workers.mjs';
 import {ALLOW_LIST,classifyWorker,pageKind} from './harmless-close.mjs';
 import {createServer} from './server.mjs';
+import {viewerOrigin,watchReportViewer} from './report-viewer-proof.mjs';
 
 // 0.18.45 workstream A: the owner's named allow-list of harmless windows a worker may close by itself. Synthetic pages only.
 const home='<div>AVPM | DIVI | Fictional provider</div><button>Logout</button><input aria-label="What can I help you find?">';
@@ -22,7 +23,7 @@ const taskChart=(html='')=>async r=>{const p=await r.ctx.newPage();await p.goto(
 async function until(fn){const end=Date.now()+10000;while(Date.now()<end&&!await fn())await tick();assert.ok(await fn());}
 async function fixture(t,limit=4){
   const browser=await chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true}),dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-autoclose-')),ctx=await browser.newContext();
-  const route=r=>r.fulfill({contentType:'text/html',body:home});
+  const route=r=>{const u=new URL(r.request().url());return r.fulfill({contentType:'text/html',body:u.origin!==viewerOrigin?home:u.pathname.endsWith('View.aspx')?'<iframe id="Viewer" src="/controls"></iframe>':'<button>Export</button>'});};
   await ctx.route('**/*',route);const page=await ctx.newPage();await page.goto(origin+'/#/home');
   const owner=new Runner(dir,{chromium:{launch:async()=>browser}});Object.assign(owner,{ctx,page,browser,headless:true,auth:{cfg:{reuse_session:false}}});owner.open=async()=>owner.status();
   const newContext=browser.newContext.bind(browser);browser.newContext=async options=>{const c=await newContext(options);await c.route('**/*',route);return c;};
@@ -77,15 +78,40 @@ test('own_report_date_warning: only the exact future-date warning over this job\
     assert.equal((await f.workers.autoCloseHeld(key,{job:{id,filters:census},error})).closed,false,id);assert.equal(r.page.isClosed(),false);
   }
 });
-test('own_report_viewer and blank_popup: pages this job\'s context opened, with no dialog',async t=>{
+test('own_report_viewer: requires the Process popup, registered frame, and current clear viewer proof',async t=>{
   const f=await fixture(t);
-  const {r,key}=await f.retain('viewer',async r=>{const v=await r.ctx.newPage();await v.goto('https://lasapcnx.netsmartcloud.com/AvatarNX-ReportViewer/View.aspx?synthetic=1');await r.ctx.newPage();await r.page.setContent(form());});
-  assert.equal(r.ctx.pages().length,3);
-  assert.deepEqual(await f.workers.autoCloseHeld(key,{job:{id:'viewer',filters:census},error:new ReportError('PCNX_TIMEOUT','x')}),{closed:true,verified:true,rule:'blank_popup+own_report_form+own_report_viewer'});
-  const bad=await f.retain('viewer-dialog',async r=>{const v=await r.ctx.newPage();await v.goto('https://lasapcnx.netsmartcloud.com/AvatarNX-ReportViewer/View.aspx?synthetic=2');await v.setContent('<div role="dialog">Report warning</div>');});
+  async function register(r){
+    await r.page.setContent(form());const guard=watchReportViewer(r,r.page,'census',HOME_BLOCKERS),pending=r.page.waitForEvent('popup');
+    await r.page.evaluate(url=>{window.open(url);},viewerOrigin+'/AvatarNX-ReportViewer/View.aspx?synthetic=1');
+    const viewer=await pending;assert.ok(await guard.waitForControls(viewer,10000));
+    assert.equal(await guard.finish({preserve:true}),true);return viewer;
+  }
+  const {r,key}=await f.retain('viewer',register);
+  assert.equal(r.ctx.pages().length,2);
+  assert.deepEqual(await f.workers.autoCloseHeld(key,{job:{id:'viewer',filters:census},error:new ReportError('PCNX_TIMEOUT','x')}),{closed:true,verified:true,rule:'own_report_form+own_report_viewer'});
+  const bad=await f.retain('viewer-dialog',async r=>{const viewer=await register(r);await viewer.frameLocator('#Viewer').locator('body').evaluate(e=>e.insertAdjacentHTML('beforeend','<div role="dialog">Report warning</div>'));});
   assert.equal((await f.workers.autoCloseHeld(bad.key,{job:{id:'viewer-dialog',filters:census}})).closed,false);
+  const unregistered=await f.retain('unregistered-viewer',async r=>{const v=await r.ctx.newPage();await v.goto(viewerOrigin+'/AvatarNX-ReportViewer/View.aspx?synthetic=2');});
+  assert.equal((await f.workers.autoCloseHeld(unregistered.key,{job:{id:'unregistered-viewer',filters:census}})).closed,false);
   const other=await f.retain('other-origin',async r=>{const v=await r.ctx.newPage();await v.goto('https://example.invalid/synthetic');});
   assert.equal((await f.workers.autoCloseHeld(other.key,{job:{id:'other-origin',filters:census}})).closed,false);
+  for(const [id,change] of [
+    ['opaque',p=>p.frameLocator('#Viewer').locator('body').evaluate(body=>{const host=document.createElement('div');body.append(host);host.attachShadow({mode:'closed'}).innerHTML='<input type="password">';})],
+    ['changed-frame',async p=>{const frame=p.frames()[1];await frame.goto(`${viewerOrigin}/controls-replaced`);assert.match(frame.url(),/controls-replaced$/);}],
+    ['native',async p=>{
+      const prompt=p.waitForEvent('dialog');
+      await p.frameLocator('#Viewer').locator('body').evaluate(()=>setTimeout(()=>alert('Synthetic review'),0));
+      const dialog=await prompt;
+      return ()=>dialog.dismiss(); // Fixture teardown after assertions. The connector never answers it.
+    }]
+  ]){
+    let viewer,cleanup;
+    const {r,key}=await f.retain(id,async r=>{viewer=await register(r);cleanup=await change(viewer);});
+    try{
+      assert.equal((await f.workers.autoCloseHeld(key,{job:{id,filters:census}})).closed,false,id);
+      assert.equal(viewer.isClosed(),false,id);
+    }finally{await cleanup?.();await r.ctx.close();f.workers.forget(key);}
+  }
 });
 test('own_chart_view: a read-only chart page of a document job only',async t=>{
   const f=await fixture(t);
@@ -183,7 +209,10 @@ test('review fix 11: home_clean needs Logout and the Divine banner, not only the
   t.after(async()=>{
     try{await app.close({forceWorkerReview:true});}
     catch(e){if(e.code!=='SHUTDOWN_INCOMPLETE')throw e;t.diagnostic('Fixture teardown is retrying after a bounded browser-close timeout.');}
-    finally{await browser.close();if(app.server.listening)await app.close({forceWorkerReview:true});}
+    finally{
+      try{await browser.close();if(app.server.listening)await app.close({forceWorkerReview:true});}
+      finally{if(app.server.listening){app.server.closeAllConnections();app.server.close();}}
+    }
     assert.equal(app.server.listening,false);
   });
   // A chart page with text a person typed is not harmless: the window goes out of the pool, the queue keeps running.

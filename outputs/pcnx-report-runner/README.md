@@ -10,6 +10,8 @@ Saved-data queries, verified cache hits and file validation can finish without o
 
 A visible embedded page can contain a verification prompt or unfinished work that the surrounding Home page does not show. The connector preserves that surface for review. It also checks a document tab immediately before closing it, including forms that appeared after the read began.
 
+Document lookups verify the new task tab before writing the first search. On a chart or printout, each populated editable text field must still match a field and value the job verified. Catalog and printout cleanup checks the original Process popup, its opener, its viewer frames and their current controls. A sign-in popup, unfamiliar layout or unresolved warning stays open for attended review. The control page continues to check for review requests while an export waits.
+
 Clean Home also requires clear editable text fields. A document lookup may close its own Home tab with its original query still in the same input. A changed or replaced input requires review. The Chromium check for closed author shadow roots uses the worker’s existing private browser connection. A closed root, an unavailable check, or a document beyond the scan budget requires review.
 
 An ordinary MCP Connect request runs in the background. Use the control page’s Connect button for attended review. The Windows Connect script explicitly requests an interactive sign-in. Running the connector in a separate Windows desktop session would require provisioning that session for its vault identity and giving the operator access to its original windows. The synthetic benchmark uses a headless browser override for timing and records the mode that the service requested.

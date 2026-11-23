@@ -34,7 +34,10 @@ async function fixture(t,{visible=false,...options}={}){
   t.after(async()=>{
     try{await app.close({forceWorkerReview:true});}
     catch(e){if(e.code!=='SHUTDOWN_INCOMPLETE')throw e;t.diagnostic('Fixture teardown is retrying after a bounded browser-close timeout.');}
-    finally{await workerBrowser?.close();await browser.close();if(app.server.listening)await app.close({forceWorkerReview:true});}
+    finally{
+      try{await workerBrowser?.close();await browser.close();if(app.server.listening)await app.close({forceWorkerReview:true});}
+      finally{if(app.server.listening){app.server.closeAllConnections();app.server.close();}}
+    }
     assert.equal(app.server.listening,false);
   });
   return {app,r,page,browser,dir,workerBrowser:()=>workerBrowser,launches:()=>launches};
@@ -186,6 +189,48 @@ test('an owned printout submit cannot authorize closing a second form',async t=>
   assert.equal(done.state,'failed');assert.equal(f.app.workers.held.size,1);
   assert.equal(await page.getByLabel('Draft').inputValue(),'Synthetic text');
   assert.equal(f.app.store.workerHolds().length,1);
+});
+for(const kind of ['prefilled search','closed-root prompt'])test(`document startup preserves a ${kind} before the first lookup write`,async t=>{
+  const f=await fixture(t),bootstrap=f.r.bootstrapTaskSession;
+  let calls=0,page;
+  f.r.bootstrapTaskSession=async(p,...args)=>{
+    const result=await bootstrap(p,...args);
+    if(++calls===2){
+      page=p;
+      await p.evaluate(kind=>{
+        const input=document.querySelector('input');
+        document.body.dataset.writes='0';
+        input.oninput=()=>document.body.dataset.writes='1';
+        if(kind==='prefilled search')input.value='Existing synthetic text';
+        else document.body.appendChild(document.createElement('div')).attachShadow({mode:'closed'}).innerHTML='<input autocomplete="one-time-code">';
+      },kind);
+    }
+    return result;
+  };
+  const job=f.app.queue.submit(filters);
+  assert.equal((await f.app.queue.wait(job.id)).state,'failed');
+  await until(()=>!f.app.queue.busy);
+  assert.equal(page.isClosed(),false);
+  assert.equal(await page.locator('body').getAttribute('data-writes'),'0');
+  if(kind==='prefilled search')assert.equal(await page.locator('input').inputValue(),'Existing synthetic text');
+  assert.equal(f.app.store.workerHolds().length,1);
+});
+for(const owned of [false,true])test(`chart cleanup ${owned?'accepts an exact task-owned':'preserves an unowned'} populated editable field outside a form`,async t=>{
+  const f=await fixture(t);let page;
+  f.app.queue.documents=async(v,id,u,w)=>{
+    const task=await w.acquireTaskPage();page=task.page;
+    await page.evaluate(()=>{location.hash='/docking/view/chart';document.body.insertAdjacentHTML('beforeend','<input aria-label="Draft" value="Synthetic edit">');});
+    const element=await page.getByLabel('Draft').evaluateHandle(e=>e);
+    try{await task.release({ownedInputs:owned?[{element,value:'Synthetic edit'}]:[]});}
+    finally{await element.dispose();}
+    return {};
+  };
+  const job=f.app.queue.submit(filters);
+  assert.equal((await f.app.queue.wait(job.id)).state,owned?'complete':'failed');
+  await until(()=>!f.app.queue.busy);
+  assert.equal(page.isClosed(),owned);
+  if(!owned)assert.equal(await page.getByLabel('Draft').inputValue(),'Synthetic edit');
+  assert.equal(f.app.store.workerHolds().length,owned?0:1);
 });
 for(const kind of ['readonly-chart','owned-printout'])test(`${kind} task cleanup still succeeds without a review hold`,async t=>{
   const f=await fixture(t);

@@ -20,6 +20,7 @@ import {gatedBootstrap,routingAttempt,guardFor,isRefusal,noteRoutingFailure,rout
 import {readCatalogHeader,readControlDefaults,dateShapes} from './report-header.mjs'; // workstream J
 import {withTitleOverride} from './report-title-overrides.mjs'; // workstream J
 import {runStarted,viewerWaitState} from './report-viewer-wait.mjs'; // workstream J: blank-viewer diagnosis
+import {viewerUrl,watchReportViewer} from './report-viewer-proof.mjs';
 import {isBlankProgramRequest,BLANK_PROGRAMS,blankProgramSelection} from './program-scope.mjs';
 import {opaqueShadowClear} from './opaque-shadow.mjs';
 // 0.18.45: tags a main-window surface met before a job opened anything (hold-policy.mjs uses the same codes).
@@ -52,17 +53,16 @@ export async function homeSurfaceBlocked(page,{allowLogin=false,allowDialogs=fal
 
 // One renderer turn immediately before a document tab is closed. The tab can still be on its
 // read-only chart route or on the specific printout form opened by this request.
-async function taskCloseClear(page,{href,ownedSubmitId,ownedForm,ownedSearch,signedOut=false,checkCompletion=false}){
+async function taskCloseClear(page,{href,ownedSubmitId,ownedForm,ownedInputs=[],signedOut=false,checkCompletion=false}){
   const printout=['Progress Note Printout','Patient Medications Printout'].includes(ownedForm)?ownedSubmitId:null;
   const buttons='button:visible,[role="button"]:visible,input[type="button"]:visible,input[type="submit"]:visible';
   const fields='textarea:not([readonly]):visible,[contenteditable]:not([contenteditable="false"]):visible';
-  // A lookup leaves its own query on Home. Only the original input with that exact value is owned.
-  const isHome=href===HOME_URL;
-  const search=isHome&&ownedSearch&&await ownedSearch.element.evaluate(e=>e.isConnected).catch(()=>false)?ownedSearch:null;
-  const selectors=[DIALOG_SELECTOR,TASK_AUTH_INPUT_SELECTOR,HOME_FORM_SELECTOR,EMBEDDED_SELECTOR,HOME_LOGIN_SELECTOR,buttons,fields];
-  if(isHome)selectors.push(visibleSelectors(TEXT_FIELDS));
+  // A field is owned only while its original element and the job's last expected value both match.
+  const inputs=[];
+  for(const field of ownedInputs)if(await field.element.evaluate(e=>e.isConnected).catch(()=>false))inputs.push(field);
+  const selectors=[DIALOG_SELECTOR,TASK_AUTH_INPUT_SELECTOR,HOME_FORM_SELECTOR,EMBEDDED_SELECTOR,HOME_LOGIN_SELECTOR,buttons,fields,visibleSelectors(TEXT_FIELDS)];
   if(!await opaqueShadowClear(page))return false;
-  return await page.locator(selectors.join(',')).evaluateAll((els,{href,printout,blockers,signedOut,checkCompletion,isHome,search,textFields})=>{
+  return await page.locator(selectors.join(',')).evaluateAll((els,{href,printout,blockers,signedOut,checkCompletion,inputs,textFields})=>{
     if(location.href!==href||els.some(e=>e.matches(blockers.auth+','+blockers.embedded)||!checkCompletion&&e.matches(blockers.dialogs)))return false;
     const submits=els.filter(e=>e.id.startsWith('nxSubmitButton_'));
     const own=!!printout&&submits.length===1&&submits[0].id===printout;
@@ -70,7 +70,7 @@ async function taskCloseClear(page,{href,ownedSubmitId,ownedForm,ownedSearch,sig
     const forms=els.filter(e=>e.matches('form,[role="form"]'));
     if(forms.length&&(!own||forms.length!==1||!forms[0].contains(submits[0])&&submits[0].form!==forms[0]))return false;
     return els.every(e=>{
-      if(isHome&&e.matches(textFields)&&!e.readOnly&&!e.disabled&&e.value.trim()&&!(search&&e===search.element&&e.value===search.value))return false;
+      if(e.matches(textFields)&&!e.readOnly&&!e.disabled&&e.value.trim()&&inputs.findLast(field=>field.element===e)?.value!==e.value)return false;
       if(e.matches('textarea,[contenteditable]')&&String(e.value??e.textContent??'').trim())return false;
       const label=(e.getAttribute('aria-labelledby')?.trim().split(/\s+/).map(id=>e.getRootNode().getElementById(id)?.textContent??'').join(' ')
         ||e.getAttribute('aria-label')||e.innerText||e.value||'').trim().replace(/\s+/g,' ');
@@ -78,7 +78,7 @@ async function taskCloseClear(page,{href,ownedSubmitId,ownedForm,ownedSearch,sig
       return own&&e===submits[0]||!e.matches('button,[role="button"],input[type="button"],input[type="submit"]')||
         !/^(?:save|submit|sign|finali[sz]e)\b/i.test(label)&&(label!=='Discard'||own);
     });
-  },{href,printout,blockers:HOME_BLOCKERS,signedOut,checkCompletion,isHome,search,textFields:TEXT_FIELDS})===true;
+  },{href,printout,blockers:HOME_BLOCKERS,signedOut,checkCompletion,inputs,textFields:TEXT_FIELDS})===true;
 }
 export const provider = 'DIVINE HEALTHCARE SERVICES, INC.';
 export const programs = [
@@ -158,8 +158,9 @@ export async function returnReportPage(r,p,spec){
   await dialog.getByRole('button',{name:'Yes',exact:true}).click();
   if(!await r.waitAuthenticated(p))fail('SIGN_IN_REQUIRED','The owned report page did not return to its authenticated state.',409);
 }
-export async function openExportDialog(frame){
+export async function openExportDialog(frame,beforeClick){
   for(let n=0;n<2;n++){
+    await beforeClick?.();
     await frame.getByRole('button',{name:'Export',exact:true}).click();
     if(await frame.locator('#FormatOptions').waitFor({state:'visible',timeout:15000}).then(()=>true,()=>false))return;
   }
@@ -316,6 +317,7 @@ export class Runner {
     if(!reuseOnly)await this.background();
     const p=this.page,context=this.ctx;
     if(!context||!await rd(this.isAuthenticated(p))){const held=await rd(this.modalError(p));if(held)throw held;fail('SIGN_IN_REQUIRED','PCNX sign-in is required before opening a report.',409);}
+    if(context.pages().some(page=>page!==p&&!page.isClosed()))throw Object.assign(new ReportError('WORKER_REVIEW_REQUIRED','An unexpected page is open in the report session. Review its original window.',409),{worker_review_required:true});
     const home=async()=>p.url()===`${origin}/#/home`&&!await rd(p.getByRole('button',{name:'Discard',exact:true}).isVisible())&&await rd(p.locator('[id^="nxSubmitButton_"]:visible').count())===0;
     if(!await home())fail('UNEXPECTED_OPEN_FORM','Return the dedicated PCNX page to Home before exporting. The existing form was preserved.',409);
     const popups=new Set();let released=false,step='close_viewer';
@@ -325,8 +327,7 @@ export class Runner {
       if(released)return;released=true;
       try{
         if(preserveSurface)return;
-        if(this.preserveTaskReview&&[...popups].some(page=>!page.isClosed())){const e=new ReportError('WORKER_REVIEW_REQUIRED','The report left an unexpected popup. Review its original window.',409);e.worker_review_required=true;throw e;}
-        for(const page of popups)if(!page.isClosed())await page.close();
+        if(context.pages().some(page=>page!==p&&!page.isClosed()))throw Object.assign(new ReportError('WORKER_REVIEW_REQUIRED','The report left an unexpected page. Review its original window.',409),{worker_review_required:true});
         if(this.ctx!==context||this.page!==p||p.isClosed())fail('REPORT_CLEANUP_FAILED','The report session changed before it could return Home.',502);
         step='return_form';await returnReportPage(this,p,spec);
         if(!await this.isAuthenticated(p)){const held=await this.modalError(p);if(held)throw held;fail('SIGN_IN_REQUIRED','PCNX requires verification. The browser was kept open.',409);}
@@ -398,6 +399,7 @@ export class Runner {
         if(!ownPrintout&&await page.locator('form:visible,[role="form"]:visible').count())return hold();
         signedOut=!authenticated&&await signedOutHome(page);
         const enterprise=page.getByRole('button',{name:'Login with Enterprise Credentials',exact:true});
+        if(startup&&authenticated&&!await homeDomVerified(page))return hold();
         if((signedOut||authenticated&&!await enterprise.isVisible())&&owns(startup)&&page.url()===url){
           if(!owns())return hold({allowBlankPopup:authenticated&&startup});
           return null;
@@ -405,12 +407,13 @@ export class Runner {
       }catch{/* An unreadable surface requires review. */}
       return hold();
     };
-    const release=async({ownedSubmitId,ownedForm,ownedSearch,requiredHome=false}={})=>{
+    const release=async({ownedSubmitId,ownedForm,ownedInputs,requiredHome=false,preserveSurface=false}={})=>{
       if(released||preserved)return;
       released=true;
+      if(preserveSurface){hold();return;}
       try{
         if(worker&&acquired&&ownedSubmitId){
-          if(!owns()||!await anchorClear()||!await taskCloseClear(page,{href:page.url(),ownedSubmitId,ownedForm,checkCompletion:true})||!owns())throw hold();
+          if(!owns()||!await anchorClear()||!await taskCloseClear(page,{href:page.url(),ownedSubmitId,ownedForm,ownedInputs,checkCompletion:true})||!owns())throw hold();
           if(await returnOwnedPrintout(page,DIALOG_SELECTOR,origin,{form:ownedForm,submitId:ownedSubmitId})&&!await this.waitAuthenticated(page))throw hold();
         }
         const options={finish:true,ownedSubmitId,ownedForm,requiredHome};
@@ -431,7 +434,7 @@ export class Runner {
         if(worker){
           const href=page.url();
           const final=await reviewError(options);if(final)throw final;
-          if(!owns()||new URL(href).origin!==origin||!await opaqueShadowClear(anchor)||!await taskCloseClear(page,{href,ownedSubmitId,ownedForm,ownedSearch,signedOut})||!owns()||page.url()!==href)throw hold();
+          if(!owns()||new URL(href).origin!==origin||!await opaqueShadowClear(anchor)||!await taskCloseClear(page,{href,ownedSubmitId,ownedForm,ownedInputs,signedOut})||!owns()||page.url()!==href)throw hold();
           await page.close();
           if(this.ctx!==context||this.page!==page||anchor.isClosed()||context.pages().length!==1||context.pages()[0]!==anchor)throw hold();
           this.page=anchor;
@@ -874,8 +877,10 @@ export class Runner {
     }catch(e){throw this.preserveTaskReview?e:mainSurface(e);}
     this.busy = true;
     const p = task.page;
-    let viewer, download, result, primary,interruptedStage,confirmationReason,preserveSurface=false,stage='report_setup';
+    let viewer, viewerGuard, download, result, primary,interruptedStage,confirmationReason,preserveSurface=false,stage='report_setup';
     let viewerFrom=null;const runDone=runStarted(); // workstream J (report-viewer-wait.mjs)
+    const viewerReview=()=>Object.assign(new ReportError('WORKER_REVIEW_REQUIRED','The report viewer requires review in its original window.',409),{worker_review_required:true});
+    const requireViewer=async()=>{if(!await viewerGuard.clear())throw viewerReview();};
     const reviewDate=reason=>{
       preserveSurface=true;interruptedStage??=stage;confirmationReason??=reason;stage='report_date_confirmation';
       return new ReportError('REPORT_DATE_REVIEW_REQUIRED',reason==='date_entry_rejected'?'PCNX did not register the requested report dates. The report form was preserved for review; no alternate dates or unverified export were accepted.':'The report date confirmation requires review in the dedicated PCNX window. No dates were changed and no unverified warning was accepted.',409);
@@ -930,19 +935,20 @@ export class Runner {
       const formDefaults = spec.default_controls ? await readControlDefaults(p, spec) : null; // workstream J: left untouched, recorded
       mark('report_filters_ms','Running PCNX report');
       const popupDeadline=Date.now()+180000;
+      viewerGuard=watchReportViewer(this,p,v.report,HOME_BLOCKERS);
       const popup = p.waitForEvent('popup', { timeout: 180000 });
       popup.catch(() => {});
       stage='process_click';
       await confirmation.perform(()=>process.click());
       stage='wait_report_popup';viewerFrom=Date.now();
-      viewer = await waitReportPopup(popup,confirmation,{deadline:popupDeadline,validation:active=>checkRejectedReportDates(p,spec,active,reviewDate)});
+      viewer = await waitReportPopup(viewerGuard.wait(popup),confirmation,{deadline:popupDeadline,validation:active=>checkRejectedReportDates(p,spec,active,reviewDate)});
       stage='wait_report_viewer';viewerFrom=Date.now();
       update('Waiting for PCNX report viewer');
-      await viewer.waitForURL('https://lasapcnx.netsmartcloud.com/AvatarNX-ReportViewer/View.aspx?**', { timeout: 180000, waitUntil: 'domcontentloaded' });
+      await viewerGuard.wait(viewer.waitForURL(viewerUrl, { timeout: 180000, waitUntil: 'domcontentloaded' }));
       update('Waiting for report export controls');
-      const frame = viewer.frameLocator('#Viewer');
       stage='wait_export_controls';
-      await frame.getByRole('button', { name: 'Export', exact: true }).waitFor({ state: 'visible', timeout: spec.history ? 600000 : 180000 });
+      const frame=await viewerGuard.waitForControls(viewer,spec.history?600000:180000);
+      if(!frame)throw viewerReview();
       // Inspect only the report header/empty-result marker; do not log patient records.
       const content = frame.frameLocator('iframe[id$="_iframe"]:visible');
       update('Verifying report date header');
@@ -968,8 +974,9 @@ export class Runner {
       }
       mark('report_render_ms','Opening report export options');
       stage='report_export_options';
-      await openExportDialog(frame);
+      await openExportDialog(frame,requireViewer);
       update(`Configuring ${v.format.toUpperCase()} export`);
+      await requireViewer();
       await frame.locator('#FormatOptions').selectOption({ label: v.format === 'csv' ? 'Separated Values (CSV)' : 'Microsoft Excel Record (XLSX)' });
       if (v.format === 'csv') {
         await frame.locator('#Delimiter').fill('"');
@@ -984,6 +991,7 @@ export class Runner {
         for (const name of ['Export object formatting', 'Maintain relative object position', 'Maintain column alignment'])
           await frame.getByRole('checkbox', { name, exact: true }).check();
       }
+      await requireViewer();
       download = watchDownload(this.ctx, spec.id === 'census' || spec.history ? 600000 : 120000, viewer);
       mark('report_export_options_ms','Waiting for the report download');
       await frame.getByRole('button', { name: 'Ok', exact: true }).click();
@@ -1045,15 +1053,14 @@ export class Runner {
       // Keep the authenticated tab and context; restore Home after success or failure.
       let cleanup;
       try{
-        if(this.preserveTaskReview&&viewer&&!viewer.isClosed()&&await viewer.locator(DIALOG_SELECTOR).count()){preserveSurface=true;cleanup=new ReportError('WORKER_REVIEW_REQUIRED','The report viewer has a warning that requires review in its original window.',409);cleanup.worker_review_required=true;}
-        if(!preserveSurface)await viewer?.close();
-      }catch{cleanup=new ReportError('REPORT_CLEANUP_FAILED','The owned report viewer could not close cleanly.',502);}
+        if(viewerGuard&&!await viewerGuard.finish({preserve:preserveSurface})){preserveSurface=true;cleanup=viewerReview();}
+      }catch{preserveSurface=true;cleanup=viewerReview();}
       try{await task.release({preserveSurface});}catch(e){cleanup=e;}finally{this.busy=false;runDone();}
       if(cleanup){
-        if(result)result.cleanup_warning='The verified report was saved, but PCNX could not finish returning Home. The browser was kept open for review.';
+        if(result&&!primary){result.cleanup_warning='The verified report was saved, but PCNX could not finish returning Home. The browser was kept open for review.';if(cleanup.worker_review_required)result.review_required=true;}
         else {cleanup.report_failure=reportFailure({...primary,...(!primary?{primary_code:reportCode(cleanup.code),primary_stage:'report_cleanup'}:{}),cleanup_code:reportCode(cleanup.code)});throw cleanup;}
       }
-      if(result&&!cleanup)mark('report_cleanup_ms','Report saved; PCNX returned to Home');
+      if(result&&!primary&&!cleanup)mark('report_cleanup_ms','Report saved; PCNX returned to Home');
     }
   }
   // Read-only verdict for shutdown, with the same final Home evidence used by worker teardown.

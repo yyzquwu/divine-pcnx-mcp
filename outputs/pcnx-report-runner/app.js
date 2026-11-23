@@ -3,7 +3,7 @@ const key = new URLSearchParams(location.hash.slice(1)).get('token');
 if (key) { sessionStorage.setItem('pcnx-token', key); history.replaceState(null, '', '/'); }
 const token = sessionStorage.getItem('pcnx-token') || '';
 let active = false, latest, catalog = [];
-let saved, workerReviewGeneration;
+let saved, workerReviewGeneration, statusRequest = 0;
 async function savedStatus() {
   try {
     const {snapshots} = await (await api('/api/data/snapshots')).json();
@@ -32,8 +32,10 @@ async function api(url, body) {
   return r;
 }
 async function status() {
+  const request = ++statusRequest;
   try {
     const s = await (await api('/api/status')).json();
+    if (request !== statusRequest) return;
     $('status').textContent = ({ ready: 'Ready to export', closed: s.auto_sign_in ? 'Automatic sign-in configured' : 'Not connected', sign_in_required: 'Sign-in needed', wrong_provider: 'Select Divine Healthcare', review_required: 'PCNX dialog open: review', report_review_required: 'PCNX review required', running: 'Export in progress' })[s.state];
     if (s.hold?.reason === 'sign_in') $('status').textContent = 'Waiting for PCNX Home';
     workerReviewGeneration = s.worker_review?.generation;
@@ -43,7 +45,7 @@ async function status() {
     const guidance=s.worker_review?.message ?? (s.hold?.reason === 'sign_in' ? s.hold.next_step : s.message);
     $('session-message').textContent = reports.length ? `${guidance} Affected reports include ${reports.join(', ')}.` : guidance;
     $('run').disabled = active;
-  } catch (e) { $('status').textContent = 'Connection unavailable'; $('session-message').textContent = e.message; $('run').disabled = true; }
+  } catch (e) { if (request !== statusRequest) return; $('status').textContent = 'Connection unavailable'; $('session-message').textContent = e.message; $('run').disabled = true; }
   await savedStatus();
 }
 function message(text, error = false) { $('job').textContent = text; $('job').classList.toggle('error', error); }
@@ -97,7 +99,7 @@ $('form').onsubmit = async e => {
   e.preventDefault();
   const selected = $('scope').value === 'all' ? ['ALL'] : [...document.querySelectorAll('#programs input:checked')].map(i => i.value);
   if (!selected.length) { message('Select at least one program.', true); return; }
-  active = true; $('run').disabled = true; $('open').disabled = true; $('download').hidden = true;
+  active = true; $('run').disabled = true; $('download').hidden = true;
   try {
     latest = await (await api('/api/reports/export', { report: $('report').value, start_date: $('start').value, end_date: $('end').value, programs: selected, format: $('format').value, ...(!$('basis-wrap').hidden ? { date_basis: $('date-basis').value } : {}) })).json();
     while (['queued','running'].includes(latest.state)) {
@@ -108,7 +110,7 @@ $('form').onsubmit = async e => {
     message(latest.message, latest.state === 'failed');
     if (latest.state === 'complete') { $('download').hidden = false; await download(); }
   } catch (e) { message(e.message, true); }
-  finally { active = false; $('open').disabled = false; await status(); }
+  finally { active = false; await status(); }
 };
 const today = new Date();
 const localDate = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -125,4 +127,4 @@ try {
   }
 } catch (e) { message(e.message, true); }
 await status();
-setInterval(() => { if (!active) status(); }, 10000);
+setInterval(status, 10000);

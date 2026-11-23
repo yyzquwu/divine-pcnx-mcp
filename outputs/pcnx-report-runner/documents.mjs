@@ -1,7 +1,7 @@
 import {mkdir,writeFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import path from 'node:path';
-import {ReportError,origin} from './report.mjs';
+import {ReportError,origin,homeDomVerified} from './report.mjs';
 import {validateSageRequest as validateSage} from './sage-client-search.mjs';
 
 export function guard(p){if(new URL(p.url()).origin!==origin)throw new ReportError('UNVERIFIED_ORIGIN','Document access stopped: the browser is not on the approved PCNX origin.',403);}
@@ -58,21 +58,33 @@ export async function documents(r,v,id,dir,update,store){
  if((await r.status()).state!=='ready')throw new ReportError('SIGN_IN_REQUIRED','Complete normal PCNX verification.',409);
  await r.guardReportForm();
  mark('preflight_ms','Preparing a dedicated PCNX page');
- const task=await r.acquireTaskPage(),p=task.page;let identity=null,chartSummary=null,ownedSearch=null;
+ const task=await r.acquireTaskPage(),p=task.page,ownedInputs=[];let identity=null,chartSummary=null,preserveSurface=false;
+ const review=()=>{
+   preserveSurface=true;
+   throw Object.assign(new ReportError('WORKER_REVIEW_REQUIRED','The original document page contains an unverified field and was preserved for review.',409),{worker_review_required:true});
+ };
+ const rememberInput=async(locator,value)=>{
+   const element=await locator.evaluateHandle(e=>e);
+   ownedInputs.push({element,value});
+   return element;
+ };
  const fillSearch=async(search,value)=>{
-   if(r.preserveTaskReview){
-     await ownedSearch?.element.dispose();
-     ownedSearch={element:await search.evaluateHandle(element=>element),value};
-   }
-   await search.fill(value);
+   const previous=ownedInputs.at(-1);
+   const element=await rememberInput(search,value);
+   if(!previous&&(!await homeDomVerified(p)||r.page!==p||r.ctx!==p.context()))review();
+   const retained=previous&&await previous.element.evaluate(e=>e.isConnected).catch(()=>false)?previous:null;
+   if(!await element.evaluate((e,prior)=>e.isConnected&&(e.value===''||e===prior?.element&&e.value===prior.value),retained))review();
+   await element.fill(value);
  };
  r.busy=true;
  try{
   mark('task_page_ms','Inspecting approved PCNX document controls');
   const discard=p.getByRole('button',{name:'Discard',exact:true});
   guard(p);if(!p.url().endsWith('/home')||await discard.isVisible())throw new ReportError('FORM_OPEN','The owned document page did not open at an empty PCNX Home.',409);
+  if(!r.preserveTaskReview&&!await homeDomVerified(p))review();
   if(['lookup','index','profile','document','documents','loc','chart'].includes(v.action)||v.patid){
-   const query=v.patid||v.query,search=p.getByRole('textbox',{name:'What can I help you find?',exact:true});await search.fill('');
+   const query=v.patid||v.query,search=p.getByRole('textbox',{name:'What can I help you find?',exact:true});
+   if(await search.inputValue()!=='')review();
    await p.getByRole('row').filter({hasText:/\(\d+\)/}).first().waitFor({state:'hidden'});await fillSearch(search,query);
    const resultPattern=v.patid?new RegExp(`\\(0*${canon(v.patid)}\\)`):/\(\d+\)/;
    await p.getByRole('row').filter({hasText:resultPattern}).first().waitFor({state:'visible',timeout:30000}).catch(()=>{});
@@ -128,14 +140,14 @@ export async function documents(r,v,id,dir,update,store){
    guard(p);await row.getByText(v.form,{exact:true}).click();await p.getByRole('button',{name:'Process',exact:true}).waitFor({state:'visible',timeout:25000});
    const submits=await p.locator('[id^="nxSubmitButton_"]:visible').evaluateAll(es=>es.map(e=>e.id));if(submits.length===1)ownedSubmitId=submits[0];
    if(v.patid&&await p.getByRole('textbox',{name:'Select Client',exact:true}).isVisible()){
-    const field=p.getByRole('textbox',{name:'Select Client',exact:true});guard(p);await field.fill(v.patid);
+    const field=p.getByRole('textbox',{name:'Select Client',exact:true});guard(p);await fillSearch(field,v.patid);
     const hit=p.getByRole('row').filter({hasText:new RegExp(`\\(0*${canon(v.patid)}\\)`)});await hit.first().waitFor({state:'visible'});
     if(await hit.count()!==1)throw new ReportError('PATIENT_AMBIGUOUS','Patient ID is not unique in the live selection.',409);
     guard(p);await hit.click();await p.getByRole('button',{name:'OK',exact:true}).click();await p.waitForLoadState('networkidle',{timeout:10000}).catch(()=>{});
    }
   }
   if(v.action==='printout'){
-   const data=await (await import('./document-printout.mjs')).printout(r,v,id,dir,identity,update),file=path.join(dir,`${id}.json`),b=JSON.stringify(data,null,2);await writeFile(file,b);
+   const data=await (await import('./document-printout.mjs')).printout(r,v,id,dir,identity,update,rememberInput),file=path.join(dir,`${id}.json`),b=JSON.stringify(data,null,2);await writeFile(file,b);
    return {snapshot_id:id,source_file:file,sha256:createHash('sha256').update(b).digest('hex'),identity,pdf:data.pdf,pages:data.pages.length,document_count:data.documents.length,document_identity_verified:data.document_identity_verified,document_dates_verified:data.document_dates_verified,generated_at:data.generated_at,coverage:data.coverage};
   }
   guard(p);const data={url:p.url(),form:v.form||null,identity,...(chartSummary?{chart_summary:chartSummary}:{}),controls:await p.locator('body').ariaSnapshot(),generated_at:new Date().toISOString(),changed_clinical_records:false};
@@ -143,8 +155,9 @@ export async function documents(r,v,id,dir,update,store){
   if(v.form&&await discard.isVisible()){guard(p);await discard.click();await p.waitForURL(`${origin}/#/home`);}
   return {source_file:file,sha256:createHash('sha256').update(b).digest('hex'),url:data.url,generated_at:data.generated_at,identity,form:data.form,...(chartSummary?{chart_summary:chartSummary}:{})};
  }catch(e){
+  if(e.preserve_viewer)preserveSurface=true;
   // A detached/redirected owned page must not hide the operation's original error.
   try{guard(p);await mkdir(dir,{recursive:true});await writeFile(path.join(dir,`${id}.failure.json`),JSON.stringify({url:p.url(),controls:await p.locator('body').ariaSnapshot(),error:String(e.message),...(e.document_diagnostics?{document_diagnostics:e.document_diagnostics}:{}),generated_at:new Date().toISOString()},null,2));}catch{}
   throw e;
- }finally{try{await task.release({ownedSubmitId,ownedForm:v.form,ownedSearch});}finally{r.busy=false;await ownedSearch?.element.dispose().catch(()=>{});}}
+ }finally{try{await task.release({ownedSubmitId,ownedForm:v.form,ownedInputs,preserveSurface});}finally{r.busy=false;await Promise.all(ownedInputs.map(field=>field.element.dispose().catch(()=>{})));}}
 }

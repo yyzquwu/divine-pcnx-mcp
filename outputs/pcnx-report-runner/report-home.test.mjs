@@ -41,27 +41,32 @@ async function fixture(t,{homeDelay=0,parallel=false,holdControls}={}){
  return {r,p,ctx,counts:()=>({saves,closes})};
 }
 
+async function waitForFixture(condition,stage){
+ const deadline=Date.now()+45000;
+ while(!condition()&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,15));
+ assert.ok(condition(),stage);
+}
 test('a live report export overlaps a patient read with independently verified saved results',async t=>{
- let unblock,reached;const gate=new Promise(r=>unblock=r),atViewer=new Promise(r=>reached=r);
- const f=await fixture(t,{parallel:true,holdControls:async()=>{reached();await gate;}}),store=new Store(':memory:'),workers=new BrowserWorkers(f.r,2),q=new Queue(store,f.r,f.r.dir,null,{workers});
- t.after(async()=>{unblock();q.closing=true;while(q.busy)await new Promise(r=>setTimeout(r,10));await workers.close();store.close();});
+ let unblock,atViewer=false;const gate=new Promise(r=>unblock=r);
+ const f=await fixture(t,{parallel:true,holdControls:async()=>{atViewer=true;await gate;}}),store=new Store(':memory:'),workers=new BrowserWorkers(f.r,2),q=new Queue(store,f.r,f.r.dir,null,{workers});
+ t.after(async()=>{unblock();q.closing=true;try{await waitForFixture(()=>!q.busy,'queue did not drain');}finally{await workers.close();store.close();}});
  q.documents=(v,id,update,r)=>documents(r,v,id,f.r.dir,update,store);
- const report=q.submit(filters);await atViewer;
+ const report=q.submit(filters);await waitForFixture(()=>atViewer,'report did not reach the synthetic viewer');
  const lookup=q.submit(validateDocuments({action:'lookup',query:'123'}));
- const read=await q.wait(lookup.id);assert.equal(read.state,'complete');assert.equal(read.result.candidates[0].patid,'123');assert.equal(store.job(report.id).state,'running');assert.equal(workers.active.size,1);
+ const read=await q.wait(lookup.id,{timeoutMs:45000});assert.equal(read.state,'complete');assert.equal(read.result.candidates[0].patid,'123');assert.equal(store.job(report.id).state,'running');await waitForFixture(()=>workers.active.size===1,'lookup context did not close');
  unblock();const exported=await q.wait(report.id);assert.equal(exported.state,'complete');assert.equal(exported.result.records,1);assert.equal(await readFile(path.join(f.r.dir,exported.result.name),'utf8'),csv);
- assert.equal(q.paused,false);assert.deepEqual(f.r.browser.contexts(),[f.ctx]);assert.equal(f.r.page,f.p);assert.equal((await f.r.status()).session_surface.at_home,true);
+ await waitForFixture(()=>!q.busy,'export did not drain');assert.equal(q.paused,false);assert.equal(f.r.browser.contexts().length,1);assert.ok(f.r.browser.contexts()[0]===f.ctx&&f.r.page===f.p);assert.equal((await f.r.status()).session_surface.at_home,true);
 });
 test('four jobs run together: two verified CSV downloads and two independent patient reads',async t=>{
- let unblock,reached,n=0;const gate=new Promise(r=>unblock=r),bothViewers=new Promise(r=>reached=r);
- const f=await fixture(t,{parallel:true,holdControls:async()=>{if(++n===2)reached();await gate;}}),store=new Store(':memory:'),workers=new BrowserWorkers(f.r),q=new Queue(store,f.r,f.r.dir,null,{workers});
- t.after(async()=>{unblock();q.closing=true;while(q.busy)await new Promise(r=>setTimeout(r,10));await workers.close();store.close();});
+ let unblock,n=0;const gate=new Promise(r=>unblock=r);
+ const f=await fixture(t,{parallel:true,holdControls:async()=>{n++;await gate;}}),store=new Store(':memory:'),workers=new BrowserWorkers(f.r),q=new Queue(store,f.r,f.r.dir,null,{workers});
+ t.after(async()=>{unblock();q.closing=true;try{await waitForFixture(()=>!q.busy,'queue did not drain');}finally{await workers.close();store.close();}});
  q.documents=(v,id,update,r)=>documents(r,v,id,f.r.dir,update,store);q.paused=true;
  const reports=[q.submit(filters),q.submit({...filters,programs:[programs[0]]})],reads=['123','456'].map(query=>q.submit(validateDocuments({action:'lookup',query})));
- q.paused=false;void q.pump();assert.equal(q.active.size,4);await bothViewers;
- const read=await Promise.all(reads.map(j=>q.wait(j.id)));assert.deepEqual(read.map(j=>j.result.candidates[0].patid),['123','456']);assert.ok(reports.every(j=>store.job(j.id).state==='running'));
- unblock();const downloaded=await Promise.all(reports.map(j=>q.wait(j.id)));assert.ok(downloaded.every(j=>j.state==='complete'&&j.result.records===1));assert.notEqual(downloaded[0].result.name,downloaded[1].result.name);
- for(const j of downloaded)assert.equal(await readFile(path.join(f.r.dir,j.result.name),'utf8'),csv);assert.equal(q.paused,false);assert.deepEqual(f.r.browser.contexts(),[f.ctx]);
+ q.paused=false;void q.pump();assert.equal(q.active.size,4);await waitForFixture(()=>n===2,'both reports did not reach their synthetic viewers');
+ const read=await Promise.all(reads.map(j=>q.wait(j.id,{timeoutMs:45000})));assert.deepEqual(read.map(j=>j.state),['complete','complete']);assert.deepEqual(read.map(j=>j.result.candidates[0].patid),['123','456']);assert.ok(reports.every(j=>store.job(j.id).state==='running'));
+ unblock();const downloaded=await Promise.all(reports.map(j=>q.wait(j.id,{timeoutMs:45000})));assert.ok(downloaded.every(j=>j.state==='complete'&&j.result.records===1));assert.notEqual(downloaded[0].result.name,downloaded[1].result.name);
+ await waitForFixture(()=>!q.busy,'exports did not drain');for(const j of downloaded)assert.equal(await readFile(path.join(f.r.dir,j.result.name),'utf8'),csv);assert.equal(q.paused,false);assert.equal(f.r.browser.contexts().length,1);assert.ok(f.r.browser.contexts()[0]===f.ctx);
 });
 
 test('two complete CSV exports reuse one signed-in page and finish at Home without login routing',async t=>{

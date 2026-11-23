@@ -381,6 +381,10 @@ async function measure(ref, capacity, repetition) {
       await closeOwnedBrowsers();
       try { await app.close(); } catch (retry) {
         event('service-close-retry-error', {code: retry.code ?? retry.name});
+        // Preserve both failures in the evidence, then dispose the benchmark's own
+        // ephemeral listener so it cannot keep the command alive after the run.
+        app.server.closeAllConnections();
+        app.server.close();
       }
     }
     await closeOwnedBrowsers();

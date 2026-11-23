@@ -43,7 +43,7 @@ function clear(result,loaderId){
 
 // A short, read-only proof over Playwright's existing private connection. At most
 // one scan can be in flight per page, even if its caller has already timed out.
-export async function opaqueShadowClear(page){
+export async function opaqueShadowClear(page,{frameUrls,frameProbe,frameInputs}={}){
   if(!page||page.isClosed())return false;
   const ctx=page.context?.(),href=page.url();
   if(typeof ctx?.newCDPSession!=='function')return false;
@@ -55,15 +55,27 @@ export async function opaqueShadowClear(page){
       session=await ctx.newCDPSession(page);
       if(!current())return false;
       const {frameTree}=await session.send('Page.getFrameTree');
-      const frame=frameTree?.frame;
-      if(!current()||!frame?.id||!frame.loaderId)return false;
-      const {executionContextId}=await session.send('Page.createIsolatedWorld',{frameId:frame.id,worldName:'pcnx-opaque-shadow'});
-      if(!current()||!Number.isSafeInteger(executionContextId))return false;
-      const {result,exceptionDetails}=await session.send('Runtime.evaluate',{
-        expression:`(${candidates})(${JSON.stringify({href,limits,html})})`,contextId:executionContextId,
-        silent:true,timeout:limits.ms,serializationOptions:{serialization:'deep',maxDepth:1,additionalParameters:{maxNodeDepth:0,includeShadowTree:'none'}}
-      });
-      return current()&&!exceptionDetails&&clear(result,frame.loaderId);
+      const frames=[];
+      function collect(tree){
+        if(!tree?.frame||frames.length>=(frameUrls?.length??1))return false;
+        frames.push(tree.frame);
+        return !frameUrls||(!tree.childFrames||tree.childFrames.every(collect));
+      }
+      if(!current()||!collect(frameTree)||frameUrls&&(frames.length!==frameUrls.length||frames.some((f,i)=>f.url!==frameUrls[i])))return false;
+      const scans=await Promise.all(frames.map(async(frame,i)=>{
+        if(!frame.id||!frame.loaderId)return false;
+        const {executionContextId}=await session.send('Page.createIsolatedWorld',{frameId:frame.id,worldName:'pcnx-opaque-shadow'});
+        if(!current()||!Number.isSafeInteger(executionContextId))return false;
+        const scan=`(${candidates})(${JSON.stringify({href:frameUrls?.[i]??href,limits,html})})`;
+        // The optional viewer probe and its closed-shadow scan share one renderer turn per frame.
+        const expression=frameProbe?`(()=>{const hosts=${scan};return hosts&&(${frameProbe})(${JSON.stringify(frameInputs[i])})?hosts:null;})()`:scan;
+        const {result,exceptionDetails}=await session.send('Runtime.evaluate',{
+          expression,contextId:executionContextId,
+          silent:true,timeout:limits.ms,serializationOptions:{serialization:'deep',maxDepth:1,additionalParameters:{maxNodeDepth:0,includeShadowTree:'none'}}
+        });
+        return current()&&!exceptionDetails&&clear(result,frame.loaderId);
+      }));
+      return scans.every(Boolean);
     }catch{return false;}
   };
   const timeout=new Promise(resolve=>{timer=setTimeout(()=>{expired=true;resolve(false);},limits.ms);});

@@ -181,18 +181,18 @@ test('title override: strict validation, default unchanged, search title only; t
 });
 
 // End to end through Runner.run with an invented PCNX surface (no network): Documents in Draft on its live form shape.
-import { mkdtemp } from 'node:fs/promises';
+import { mkdtemp, readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { Runner, origin, provider, programs } from './report.mjs';
 const vo = 'https://lasapcnx.netsmartcloud.com';
-async function runFixture(t, heading, { popupUrl = `${vo}/AvatarNX-ReportViewer/View.aspx?synthetic`, onPage } = {}) {
+async function runFixture(t, heading, { popupUrl = `${vo}/AvatarNX-ReportViewer/View.aspx?synthetic`, onPage, lateWarning = false } = {}) {
   const s = drafts, auth = '<div>AVPM | DIVI | Fictional provider</div><button>Logout</button>';
   const home = auth + `<input aria-label="What can I help you find?"><div role="row"><button>Undock ${s.form}</button><span onclick="window.form()">${s.form}</span></div>`;
   const form = auth + `<button onclick="window.home()">Discard</button><button id="nxSubmitButton_${s.form_id}" onclick="window.run()">Process</button><button>${s.provider} Clear</button><div role="option" class="ui-state-highlight">${provider}</div><div role="option" class="ui-state-highlight">${programs[0]}</div><input aria-label="${s.start}"><input aria-label="${s.end}"><button>${s.program} Clear</button><button>${s.program} All</button><label id="ds">Document Status</label><div class="p-dropdown"><input role="combobox" aria-labelledby="ds"><span class="p-dropdown-label">All</span></div>`;
   const dialog = `<div role="alertdialog" aria-label="Form Return"><p>${s.form} has completed. Do you wish to return to form?</p><button onclick="window.form()">Yes</button></div>`;
   const main = `<script>window.home=()=>{location.hash='/home';document.body.innerHTML=${JSON.stringify(home)}};window.form=()=>{location.hash='/form/report';document.body.innerHTML=${JSON.stringify(form)}};window.run=()=>{document.body.innerHTML=${JSON.stringify(dialog)};window.open('${popupUrl}')};onload=home;</script>`;
-  const controls = '<button onclick="document.querySelector(\'#options\').hidden=false">Export</button><iframe id="report_iframe" src="/heading"></iframe><div id="options" hidden><select id="FormatOptions"><option>Separated Values (CSV)</option></select><input id="Delimiter"><input id="Separator"><label><input type="radio">Isolate Page/Report Sections</label><label><input type="radio">Isolate Group Sections</label><label><input type="checkbox">Preserve Date Formatting</label><label><input type="checkbox">Preserve Number Formatting</label><button onclick="location.href=\'/download\'">Ok</button></div>';
+  const controls = `<button onclick="document.querySelector('#options').hidden=false">Export</button><iframe id="report_iframe" src="/heading"></iframe><div id="options" hidden><select id="FormatOptions"><option>Separated Values (CSV)</option></select><input id="Delimiter"><input id="Separator"><label><input type="radio">Isolate Page/Report Sections</label><label><input type="radio">Isolate Group Sections</label><label><input type="checkbox">Preserve Date Formatting</label><label><input type="checkbox">Preserve Number Formatting</label><button onclick="location.href='/download';${lateWarning?'document.querySelector(\'#warning\').hidden=false':''}">Ok</button></div><div id="warning" role="alertdialog" hidden>Verification required</div>`;
   const csv = `"${s.form}"\r\n"Enter Start Date: 1/1/2026","Enter End Date: 11/10/2026"\r\n"Patient Name (ID)","Episode","Form","Program","Form Status","Note Date"\r\n"Fictional,Ana (00123)","1","Progress Note","DIVI 1200 Walnut Ave","Draft","10/2/2026"\r\n`;
   const browser = await chromium.launch({ channel: 'chrome', headless: true }), ctx = await browser.newContext({ acceptDownloads: true }); t.after(() => browser.close());
   await ctx.route('**/*', route => { const u = new URL(route.request().url());
@@ -227,7 +227,7 @@ test('title rule: + accepted for discovery and the override, brackets and other 
   try { assert.deepEqual(configureTitleOverrides({ report_title_overrides: { 'documents-in-draft': 'Documents 2023+' } }).titles, { 'documents-in-draft': 'Documents 2023+' }); } finally { configureTitleOverrides({}); }
 });
 
-// G: the blank report window (guide p.4). Unit shape, then the real run() path with a popup that never leaves about:blank.
+// G: the blank report window (guide p.4). A Process popup without viewer proof stays open for review.
 import { errors } from 'playwright';
 import { viewerWaitState, viewerShape, runStarted, reportRunsActive } from './report-viewer-wait.mjs';
 test('viewer wait: url classes, bounded numbers, other running catalog exports', () => {
@@ -243,16 +243,26 @@ test('viewer wait: url classes, bounded numbers, other running catalog exports',
   assert.deepEqual(reportFailure({ viewer: { url_class: 'https://x/?Zyxwvut', wait_ms: 1e12, other_report_runs: 99, extra: 'Zyxwvut' } }).viewer, { url_class: 'unknown', blank: false, wait_ms: 3600000, other_report_runs: 64 });
   assert.deepEqual(viewerShape(reportFailure({ viewer: viewerWaitState(fake('about:blank'), 0, 5) }).viewer), { url_class: 'blank', blank: true, wait_ms: 5, other_report_runs: 0 });
 });
-test('run: a popup that stays on about:blank fails PCNX_TIMEOUT at wait_report_viewer with report_failure.viewer, and is closed', async t => {
+test('run: a Process popup that stays on about:blank keeps its timeout diagnostic and is preserved for review', async t => {
   let popup;
   const r = await runFixture(t, '<p>unused</p>', { popupUrl: 'about:blank', onPage: pg => { popup = pg; pg.waitForURL = async () => { await new Promise(res => setTimeout(res, 50)); throw new errors.TimeoutError('synthetic viewer timeout'); }; } });
   const e = await r.run(dv, 'j-blank', () => {}).catch(x => x);
-  assert.equal(e.code, 'PCNX_TIMEOUT');
+  assert.equal(e.code, 'WORKER_REVIEW_REQUIRED');
   const f = reportFailure({ ...e.report_failure, attempt: 1 });
   assert.equal(f.primary_stage, 'wait_report_viewer');
   assert.equal(f.viewer.url_class, 'blank'); assert.equal(f.viewer.blank, true); assert.ok(f.viewer.wait_ms >= 40, String(f.viewer.wait_ms)); assert.equal(f.viewer.other_report_runs, 0);
-  assert.equal(popup.isClosed(), true);
-  assert.equal(f.cleanup_code, undefined); // the owned form went through the existing Home-return rules (task.release) cleanly
-  assert.equal(r.page.url(), `${origin}/#/home`);
+  assert.equal(popup.isClosed(), false);
+  assert.equal(f.primary_code, 'PCNX_TIMEOUT');
+  assert.equal(f.cleanup_code, 'OTHER_REPORT_ERROR');
+  assert.equal(r.page.url(), `${origin}/#/form/report`);
   assert.equal(reportRunsActive(), 0);
+});
+test('run: a warning appearing after Download retains the verified file and original viewer',async t=>{
+  let viewer;
+  const r=await runFixture(t,'<div>Enter Start Date: 01/01/2026</div><div>Enter End Date: 11/10/2026</div>'+bodyRows,{lateWarning:true,onPage:p=>{viewer=p;}});
+  const result=await r.run(dv,'j-late-warning',()=>{});
+  assert.equal(result.records,1);assert.equal(result.review_required,true);assert.match(result.cleanup_warning,/verified report was saved/);
+  assert.equal(viewer.isClosed(),false);assert.equal(await viewer.frameLocator('#Viewer').getByRole('alertdialog').isVisible(),true);
+  assert.equal(r.page.url(),`${origin}/#/form/report`);
+  assert.match(await readFile(path.join(r.dir,result.name),'utf8'),/Fictional,Ana/);
 });

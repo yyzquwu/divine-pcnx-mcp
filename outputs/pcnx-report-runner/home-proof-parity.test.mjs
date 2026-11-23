@@ -10,6 +10,8 @@ import {createServer} from './server.mjs';
 import {Store} from './store.mjs';
 import {startHoldWatch} from './hold-policy.mjs';
 import {classifyWorker} from './harmless-close.mjs';
+import {closeVaultWorkers} from './vault.mjs';
+test.afterEach(closeVaultWorkers);
 
 const normal='<div>AVPM | DIVI | Synthetic</div><button>Logout</button><input id="homeviewSearchText" aria-label="What can I help you find?"><input id="customizeToggle" type="checkbox">';
 const initial='<!doctype html><body>'+normal+'</body>';
@@ -39,7 +41,10 @@ async function fixture(t,{lost=false}={}){
   let app;
   t.after(async()=>{
     try{await app?.close({forceWorkerReview:true});}
-    finally{await Promise.all(browsers.map(b=>b.close()));await rm(dir,{recursive:true,force:true});}
+    finally{
+      if(app?.server.listening){app.server.closeAllConnections();app.server.close();}
+      await Promise.all(browsers.map(b=>b.close()));await rm(dir,{recursive:true,force:true});
+    }
   });
   const launch=async()=>{
     const browser=await chromium.launch({channel:'chrome',headless:true,args:[

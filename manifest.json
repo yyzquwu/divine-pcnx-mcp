@@ -1,8 +1,8 @@
 {
   "version": "0.18.53",
   "repository": "yyzquwu/divine-pcnx-mcp",
-  "built_at": "2026-11-23T04:42:07.0000000Z",
-  "source_date_epoch": 1795408927,
+  "built_at": "2026-11-23T04:54:25.0000000Z",
+  "source_date_epoch": 1795409665,
   "files": [
     {
       "path": ".gitignore",
@@ -78,7 +78,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/README.md",
-      "sha256": "f92a1858b6d2d3091f35f96832bacd5ab4732fb27c7f51a0feae36e705f64521"
+      "sha256": "bf90e0562a064bb0bb12c1ec5e4da058bae80c3e33f87275539136be8a8a4f9a"
     },
     {
       "path": "outputs/pcnx-report-runner/Start PCNX Reports.cmd",
@@ -98,7 +98,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/app.js",
-      "sha256": "3a6a25101f8e82ee2184067f0d7bfc3c09c1a02f90e4776eace81b3fe894cd80"
+      "sha256": "8d8b92c3af7994c3d60d688ffae066058d56155d018d22d9e3a91339b542fb66"
     },
     {
       "path": "outputs/pcnx-report-runner/archive-bridge.mjs",
@@ -150,7 +150,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/auto-reconnect-routing.test.mjs",
-      "sha256": "5327ec31d11f9c486e9c8ec7764d28a2a5fce6e7037d76aa120ff1ff7e62c2a2"
+      "sha256": "3004587236d5eae5eea60cc94a48a7cdb372cee45851743ace3edfb111ecd566"
     },
     {
       "path": "outputs/pcnx-report-runner/auto-reconnect.mjs",
@@ -522,7 +522,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/chart-bundle.test.mjs",
-      "sha256": "37ea50b686db36e00785ddfa72bc503a92c40b572cc7b41e2094b181c388c951"
+      "sha256": "435597706e556b1e0d5564c632a09890a693e87d46f9c162c5179a9b6ea2823e"
     },
     {
       "path": "outputs/pcnx-report-runner/chart-navigation.mjs",
@@ -670,11 +670,11 @@
     },
     {
       "path": "outputs/pcnx-report-runner/document-printout-lifecycle.test.mjs",
-      "sha256": "d4a47dc3543f4daa9b2f62b22bdc8b5d72f34efc314599178165285bbd97a8ee"
+      "sha256": "bec849eb44481c71a5b99d4ca03365abb5c2aa78641582ab7941d695a765bb0e"
     },
     {
       "path": "outputs/pcnx-report-runner/document-printout.mjs",
-      "sha256": "a6dd90f902fa140b0ec19ce1b7ce64810e7d8fffa9d7547d1826780195c2346f"
+      "sha256": "92b535f3a9c2db53a01d086daa49781e956eb354044e738dbbf5420f06a7bbb0"
     },
     {
       "path": "outputs/pcnx-report-runner/document-store.mjs",
@@ -706,7 +706,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/documents.mjs",
-      "sha256": "8a87002460f77325f01aec240213dffaf9b1cb38de288a268ee6db3ecc42e42c"
+      "sha256": "42b0ee4b878f3479e17f1a661a0b93c5b7b22c06ceddf3ba40ab4e1adaf013c1"
     },
     {
       "path": "outputs/pcnx-report-runner/documents.test.mjs",
@@ -742,7 +742,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/harmless-close.mjs",
-      "sha256": "a49706a3ea03ab372aede91a103d7225f38089e5e537f3b7ffd7abc5eccbcdba"
+      "sha256": "041bf0c50251b44c72f3109af24f63290d45b2a156845e7ac3fb90284ef3e349"
     },
     {
       "path": "outputs/pcnx-report-runner/history.mjs",
@@ -758,7 +758,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/home-proof-parity.test.mjs",
-      "sha256": "217d66cde64759eeceb3ee51ea84d1804cbda3ab96f89105ace5f732ab7dea42"
+      "sha256": "7631be41ecc127200590ec8b65728674a8ad4665106166cafdfd5f6d07923f26"
     },
     {
       "path": "outputs/pcnx-report-runner/home-readiness-regression.test.mjs",
@@ -806,7 +806,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/j-reports.test.mjs",
-      "sha256": "46ea9742daff3c29073976e62b5d672e891ebc8c4345649fa1646743a78bda63"
+      "sha256": "2a011ea510b47cc472ccd330bd0fc72cb5cac2a9eb29c4d6dac58cf069608964"
     },
     {
       "path": "outputs/pcnx-report-runner/job-timing.mjs",
@@ -922,7 +922,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/opaque-shadow.mjs",
-      "sha256": "e8784f0c0765683c3243b9386515a7120012605dc52bc8494d1c05740ce08b66"
+      "sha256": "a7116fb93a5f7b41104a6394e921854ab1f85fc935aff6bf819fceceb2b214a7"
     },
     {
       "path": "outputs/pcnx-report-runner/opaque-shadow.test.mjs",
@@ -1058,11 +1058,11 @@
     },
     {
       "path": "outputs/pcnx-report-runner/queue-session.test.mjs",
-      "sha256": "3ddb305f7843ef65a75389c9b933a69420b80a7498205d9995dd2d7353a6776b"
+      "sha256": "839e3f15cc8a055bb8fc9e4d79f23327f1efe09f61c854d98aee16ecfafd8a65"
     },
     {
       "path": "outputs/pcnx-report-runner/queue.mjs",
-      "sha256": "091a2d8893dc7b973ab3ad4de0a2e9fc34db736649567653e4d86c0876fc7b5c"
+      "sha256": "b69b4aedb08e8cc0157b33d26e75cc24c67d0f159bad445d509e6f45a040b9e6"
     },
     {
       "path": "outputs/pcnx-report-runner/reconciliation-integration.test.mjs",
@@ -1134,7 +1134,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/report-home.test.mjs",
-      "sha256": "ccdf115dc4ad9281c5f5a99ca7652ae7edf03f1b7926b4427ee44c2c8e255e12"
+      "sha256": "208077db131699508f61cfd9e0982c8a039dfbf5eefa6ae49e63edbf71762097"
     },
     {
       "path": "outputs/pcnx-report-runner/report-plans-drafts.mjs",
@@ -1157,12 +1157,16 @@
       "sha256": "5e609940bb03cd0219aaea7ce68476c0e0eec731ab6b12c5b9de1e0c45a13f4b"
     },
     {
+      "path": "outputs/pcnx-report-runner/report-viewer-proof.mjs",
+      "sha256": "1bbd6f12981448ae2b3e69922412bc3916a3fd5126d3620dfa6d5a5cd42cfc48"
+    },
+    {
       "path": "outputs/pcnx-report-runner/report-viewer-wait.mjs",
-      "sha256": "4aa2a2681630b4f8a995639b4162c5c5c928fda8ec91660d7590064cb0c467fe"
+      "sha256": "8a86e6267966e73dbca46982570c39a860c4e45e9799dbf671fee1a15c36078d"
     },
     {
       "path": "outputs/pcnx-report-runner/report.mjs",
-      "sha256": "d7b3904cd6b21c9aad0c2cecb45dcaca92139b648fd3e517139dba3a7a097e5e"
+      "sha256": "05d4282e3113688a8da655302a69224ca751af5499809fbba48bba0b8f08fc4a"
     },
     {
       "path": "outputs/pcnx-report-runner/request-keys.test.mjs",
@@ -1334,7 +1338,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/ui.test.mjs",
-      "sha256": "b56052115597d19119f478904ccafbe77f4bf42b80622604119e44d85b149081"
+      "sha256": "65d828608af7d6c551e9372790ce134a2bc1baeda0530adff66904610d7d5edb"
     },
     {
       "path": "outputs/pcnx-report-runner/usage.mjs",
@@ -1362,7 +1366,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/worker-autoclose.test.mjs",
-      "sha256": "23daaec1f091f05baf9d110c38fc9bad618df6ccb142de95bf98d3043b67f2a6"
+      "sha256": "7bcfc13a5705f68561b4b7641b50974c603584dc79981e1ffc34d50e4552ea34"
     },
     {
       "path": "outputs/pcnx-report-runner/worker-concurrency-recovery.fixture.mjs",
@@ -1386,7 +1390,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/worker-lifecycle.test.mjs",
-      "sha256": "0b99da2b4c6d2bb2c454c35226cd4f517d1854261b5c8e24671557be5c1ff84c"
+      "sha256": "ca9ef3e4532a83723ea79ad517745d18941031f50b73f02b9d36a42a95b02e07"
     },
     {
       "path": "outputs/pcnx-report-runner/worker-review-handover.mjs",
@@ -1406,7 +1410,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/worker-throughput.bench.mjs",
-      "sha256": "d5185e1b39542cbc8568af4a98e9bb0e6a1bea92de3496946fa4008398fe0bcb"
+      "sha256": "55d18b093c95f5827b697d521a47ea1c912a4efdb529ff78108e4e1d38fc326e"
     },
     {
       "path": "outputs/pcnx-report-runner/worker-throughput.fixture.mjs",

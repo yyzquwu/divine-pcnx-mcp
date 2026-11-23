@@ -10,8 +10,9 @@ import {origin,dateText,HOME_URL,HOME_BLOCKERS,homeDomVerified,homeSurfaceBlocke
 import {reportById} from './catalog.mjs';
 import {futureDateWarningShape} from './report-date-confirmation.mjs';
 import {opaqueShadowClear} from './opaque-shadow.mjs';
+import {VIEWER_URL,reportViewerClear,reportViewerCurrent,wasReportViewer} from './report-viewer-proof.mjs';
 
-export const VIEWER_URL=/^https:\/\/lasapcnx\.netsmartcloud\.com\/AvatarNX-ReportViewer\/View\.aspx(?:\?|$)/;
+export {VIEWER_URL} from './report-viewer-proof.mjs';
 // The named list. Each entry's identification rule is in pageKind below and in the release notes.
 export const ALLOW_LIST=Object.freeze(['own_report_form','own_report_date_warning','own_report_viewer','blank_popup','own_chart_view']);
 const ALLOWED=new Set([...ALLOW_LIST,'home_clean']);
@@ -35,7 +36,6 @@ function probe({href,blockers}){
   const route=location.href===href,auth=q(blockers.auth+','+blockers.login+','+blockers.embedded).length>0||buttons.some(b=>label(b)==='Login with Enterprise Credentials');
   if(!route||auth)return {route,auth};
   const editable=all('input:not([type=hidden]):not([readonly]),textarea:not([readonly]),[contenteditable]:not([contenteditable="false"])').filter(e=>{
-    if(e.getAttribute('aria-label')==='What can I help you find?')return false;
     const type=(e.getAttribute('type')||'').toLowerCase();if(['button','submit','reset','image'].includes(type))return false;
     if(['checkbox','radio'].includes(type))return e.checked;
     return e.isContentEditable&&e.tagName!=='INPUT'&&e.tagName!=='TEXTAREA'?!!e.textContent.trim():!!String(e.value??'').trim();
@@ -81,16 +81,17 @@ export async function pageKind(p,{anchor,task=false,job,error}){
   if(p.isClosed())return 'unknown';
   const f=job?.filters||{},spec=reportById(f.report),docs=f.report==='patient-documents'&&DOC_ACTIONS.has(f.action),printout=docs&&f.action==='printout';
   const url=p.url();
-  const blankPopup=!anchor&&url==='about:blank',viewer=!anchor&&VIEWER_URL.test(url);
-  if(!blankPopup&&!viewer){let u;try{u=new URL(url);}catch{return 'unknown';}if(u.origin!==origin)return 'unknown';}
+  if(wasReportViewer(p)||VIEWER_URL.test(url)){
+    // A Process popup never falls through to the generic blank or chart allow-list.
+    return !anchor&&(spec||printout)&&await reportViewerClear(p,f.report)?'own_report_viewer':'unknown';
+  }
+  const blankPopup=!anchor&&url==='about:blank';
+  if(!blankPopup){let u;try{u=new URL(url);}catch{return 'unknown';}if(u.origin!==origin)return 'unknown';}
   if(url===HOME_URL&&!await homeSurfaceBlocked(p)&&await homeDomVerified(p))return 'home_clean';
   if(!await opaqueShadowClear(p)||p.url()!==url)return 'unknown';
   // blank_popup: a page this job's context opened that never left about:blank and shows nothing.
   if(blankPopup)return await blank(p)?'blank_popup':'unknown';
-  // own_report_viewer: the exact PCNX report viewer (catalog export or document printout), no dialog over it.
-  const inspect=()=>p.evaluate(probe,{href:url,blockers:HOME_BLOCKERS});
-  if(viewer)return (spec||printout)&&await inspect().then(s=>s.route&&!s.dialogs&&!s.auth&&!s.forms)?'own_report_viewer':'unknown';
-  const s=await inspect();
+  const s=await p.evaluate(probe,{href:url,blockers:HOME_BLOCKERS});
   if(!s.route||s.auth)return 'unknown';
   // own_report_form / own_report_date_warning: the job's own catalog form on the worker's anchor page, pinned by
   // its exact Process id, with no other form and with dates that are blank or exactly the requested ones.
@@ -142,7 +143,8 @@ export async function autoClose(r,{job,error,owner,budgetMs,beforeClose=()=>true
     const final=remaining>0&&await classifyWorker(r,{job,error,budgetMs:remaining});
     const now=ctx.pages();
     if(!final?.harmless||performance.now()-started>=(budgetMs??4000)||final.pages.length!==c.pages.length||final.pages.some((p,i)=>p!==c.pages[i]||final.kinds[i]!==c.kinds[i])
-      ||r.ctx!==ctx||r.page!==anchor||now.length!==c.pages.length||now.some(p=>!c.pages.includes(p)||p.isClosed())||!beforeClose())return {closed:false,reason:'changed'};
+      ||r.ctx!==ctx||r.page!==anchor||now.length!==c.pages.length||now.some(p=>!c.pages.includes(p)||p.isClosed())||!beforeClose()
+      ||final.pages.some((p,i)=>final.kinds[i]==='own_report_viewer'&&!reportViewerCurrent(p)))return {closed:false,reason:'changed'};
   }catch{return {closed:false,reason:'changed'};}
   try{await r.close({context:ctx});}catch{return {closed:false,reason:'close_failed'};}
   const gone=r.ctx===null&&c.pages.every(p=>p.isClosed());
