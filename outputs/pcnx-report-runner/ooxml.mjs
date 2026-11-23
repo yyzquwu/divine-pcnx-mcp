@@ -362,40 +362,62 @@ const xmlBoolean = value => validEnum(booleans, value?.trim());
 const decimal = value => /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(value?.trim() ?? '') && Number.isFinite(Number(value));
 const fraction = value => decimal(value) && Number(value) >= 0 && Number(value) <= 1;
 
-// Validate the finite style choices consumed by spreadsheet readers, including differential fills.
-// Ignore extension subtrees, which may carry a writer's separate compatibility vocabulary.
-function styleVocabulary(e, attrs, parents) {
-  const parent = parents.at(-1), grandparent = parents.at(-2);
-  let rule;
-  if (parent.name === 'fill' && ['fills', 'dxf'].includes(grandparent?.name)) {
-    if (parent.fillKind || !['patternFill', 'gradientFill'].includes(e.name)) return false;
-    parent.fillKind = e.name;
-    rule = styleEnums[e.name];
-    if (e.name === 'gradientFill' && ['degree', 'left', 'right', 'top', 'bottom'].some(name => attrs.has(name) && !decimal(attrs.get(name)))) return false;
-  } else if (parent.name === 'patternFill' && grandparent?.name === 'fill') {
-    if (!['fgColor', 'bgColor'].includes(e.name) || (parent.colors ??= new Set()).has(e.name)) return false;
-    parent.colors.add(e.name);
-  } else if (parent.name === 'gradientFill' && grandparent?.name === 'fill') {
+function colorAttributes(attrs) {
+  const rgb = attrs.get('rgb'), indexed = attrs.get('indexed'), theme = attrs.get('theme'), tint = attrs.get('tint');
+  return (rgb === undefined || /^[\da-f]{8}$/i.test(rgb)) && (indexed === undefined || unsigned(indexed) >= 0) &&
+    (theme === undefined || unsigned(theme) >= 0) && (tint === undefined || decimal(tint) && Math.abs(Number(tint)) <= 1) &&
+    xmlBoolean(attrs.get('auto'));
+}
+
+const gradientGeometry = ['degree', 'left', 'right', 'top', 'bottom'];
+const fillAttributes = { fill: new Set(), patternFill: words('patternType'), gradientFill: new Set(['type', ...gradientGeometry]),
+  stop: words('position'), color: words('auto indexed rgb theme tint') };
+const whitespaceOnly = value => !/[^ \t\r\n]/.test(value);
+
+// Spreadsheet readers need a concrete pattern or gradient. Pattern attributes and colors are optional.
+function fillVocabulary(e, attrs, parent) {
+  if (e.uri !== parent.uri) return false;
+  let allowed = fillAttributes[e.name];
+  if (e.name === 'fill' && !parent.fillNode) {
+    e.end = () => e.hasFill === true;
+  } else if (parent.name === 'fill') {
+    if (parent.hasFill || !['patternFill', 'gradientFill'].includes(e.name)) return false;
+    parent.hasFill = true;
+    const [attribute, choices] = styleEnums[e.name];
+    if (!validEnum(choices, attrs.get(attribute)) || e.name === 'gradientFill' &&
+        gradientGeometry.some(name => attrs.has(name) && !decimal(attrs.get(name)))) return false;
+  } else if (parent.name === 'patternFill') {
+    if (e.name !== 'fgColor' && e.name !== 'bgColor' || parent.lastColor === 'bgColor' || parent.lastColor === e.name) return false;
+    parent.lastColor = e.name;
+    allowed = fillAttributes.color;
+  } else if (parent.name === 'gradientFill') {
     const position = attrs.get('position'), stops = parent.stops ??= new Set();
     if (e.name !== 'stop' || !fraction(position) || stops.has(Number(position))) return false;
     stops.add(Number(position));
     e.end = () => e.hasColor === true;
-  } else if (parent.name === 'stop' && grandparent?.name === 'gradientFill') {
+  } else if (parent.name === 'stop') {
     if (e.name !== 'color' || parent.hasColor) return false;
     parent.hasColor = true;
-  } else if (parent.name === 'border' && borderSides.has(e.name)) {
+  } else return false;
+  for (const name of attrs.keys()) {
+    if (!allowed.has(name) && name !== 'xmlns' && !name.startsWith('xmlns:')) return false;
+  }
+  e.fillNode = true;
+  e.text = whitespaceOnly;
+  return allowed !== fillAttributes.color || colorAttributes(attrs);
+}
+
+function styleVocabulary(e, attrs, parents) {
+  const parent = parents.at(-1), grandparent = parents.at(-2);
+  let rule;
+  if (parent.name === 'border' && borderSides.has(e.name)) {
     rule = styleEnums.borderSide;
   } else if (parent.name === 'font' && ['fonts', 'dxf'].includes(grandparent?.name)) {
     if (['scheme', 'vertAlign', 'u'].includes(e.name)) rule = styleEnums[e.name];
   } else if (e.name === 'alignment' && ['xf', 'dxf'].includes(parent.name)) {
     return validEnum(horizontalAlignments, attrs.get('horizontal')) && validEnum(verticalAlignments, attrs.get('vertical'));
   }
-  if (styleColors.has(e.name) && ['font', 'patternFill', 'stop', ...borderSides].includes(parent.name)) {
-    const rgb = attrs.get('rgb'), indexed = attrs.get('indexed'), theme = attrs.get('theme'), tint = attrs.get('tint');
-    if (rgb !== undefined && !/^[\da-f]{8}$/i.test(rgb) || indexed !== undefined && unsigned(indexed) < 0 ||
-        theme !== undefined && unsigned(theme) < 0 || tint !== undefined && (!decimal(tint) || Math.abs(Number(tint)) > 1) ||
-        !xmlBoolean(attrs.get('auto'))) return false;
-  }
+  if (styleColors.has(e.name) && (parent.name === 'font' || borderSides.has(parent.name)) && !colorAttributes(attrs)) return false;
   return !rule || validEnum(rule[1], attrs.get(rule[0]));
 }
 
@@ -411,12 +433,17 @@ const builtInCalendarFormats = new Set([14, 15, 22]);
 function stylesProof(part, counts, refs, evidence) {
   const formats = new Set(), custom = new Set();
   return readPart(part, 'styleSheet', sheetType, (e, attrs, parents) => {
+    const parent = parents.at(-1);
+    if (parent.fillNode && !fillVocabulary(e, attrs, parent)) return false;
     if (e.uri !== parents[0].uri) return;
     if (parents.length === 1 && styleItems.has(e.name)) {
       if (Object.hasOwn(counts, e.name)) return false;
       counts[e.name] = 0;
     }
     const table = parents[1]?.name;
+    if (e.name === 'fill' && parent.uri === e.uri && (parents.length === 2 && table === 'fills' ||
+        parents.length === 3 && table === 'dxfs' && parents[1].uri === e.uri && parent.name === 'dxf') &&
+        !fillVocabulary(e, attrs, parent)) return false;
     if (styleItems.has(table) && parents.every(p => p.uri === e.uri && p.name !== 'extLst') &&
         styleVocabulary(e, attrs, parents) === false) return false;
     if (parents.length !== 2 || parents[1].uri !== e.uri || styleItems.get(table) !== e.name) return;
@@ -495,8 +522,7 @@ function dateCell(value, type, style, evidence) {
 }
 
 function retainRow(row, rows, evidence) {
-  if (!row.match || !row.cells.length) return;
-  if ((evidence.cells += row.width) > maxEvidenceCells) throw new WorkbookLimit();
+  if (row.chars > MiB || (evidence.cells += row.width) > maxEvidenceCells) throw new WorkbookLimit();
   const values = Array(row.width).fill('');
   for (const [column, value] of row.cells) {
     if (values[column - 1] !== '') return false;
@@ -508,7 +534,7 @@ function retainRow(row, rows, evidence) {
 }
 
 function sheetProof(part, refs, rows, evidence) {
-  let sheetData = 0, rowNumber = 0;
+  let sheetData = 0, rowNumber = 0, nextContextRow = 0;
   return readPart(part, 'worksheet', sheetType, (e, attrs, parents) => {
     if (e.uri !== parents[0].uri) return;
     if (parents.length === 1 && e.name === 'sheetData') sheetData++;
@@ -525,7 +551,13 @@ function sheetProof(part, refs, rows, evidence) {
       rowNumber = explicit === undefined ? rowNumber + 1 : unsigned(explicit);
       if (rowNumber <= previous || rowNumber > maxSheetRow) return false;
       e.row = { column: 0, width: 0, chars: 0, inferRow: explicit === undefined, cells: [], match: !evidence.marker };
-      e.end = () => retainRow(e.row, rows, evidence);
+      e.end = () => {
+        const row = e.row, context = nextContextRow === rowNumber;
+        // An empty boundary keeps a later retained row from becoming an unrelated label's value.
+        if (nextContextRow && rowNumber > nextContextRow) rows.push([]);
+        nextContextRow = row.continuation ? rowNumber + 1 : 0;
+        if (context || row.match && row.width) return retainRow(row, rows, evidence);
+      };
       return;
     }
     const row = parents[2];
@@ -559,7 +591,7 @@ function sheetProof(part, refs, rows, evidence) {
         if (evidence?.marker && cell.formula) {
           // A cached value or literal in the expression locates a potential scope field.
           // Keep a marker in its column without using the formula or its cache as evidence.
-          const cachedScope = value !== '' && (shared ? evidence.isSharedMarker(value) : evidence.marker.test(value));
+          const cachedScope = value !== '' && (shared ? evidence.sharedFlags(value) & 1 : evidence.marker.test(value));
           const literalScope = [...cell.formula.text.matchAll(/"((?:[^"]|"")*)"/g)]
             .some(([, text]) => evidence.marker.test(text.replaceAll('""', '"')));
           value = cachedScope || literalScope ? workbookFormulaScope : workbookFormulaValue;
@@ -567,7 +599,11 @@ function sheetProof(part, refs, rows, evidence) {
         }
         if (evidence && (!cell.formula || evidence.marker) && value !== '') {
           const r = row.row;
-          if (!r.match && !cell.formula) r.match = shared ? evidence.isSharedMarker(value) : evidence.marker.test(value);
+          if (!cell.formula && evidence.marker && (!r.match || evidence.continuation && !r.continuation)) {
+            const flags = shared ? evidence.sharedFlags(value) : evidence.textFlags(value);
+            r.match ||= !!flags;
+            r.continuation ||= !!(flags & 2);
+          }
           if (cell.formula) r.chars += value.length;
           else if (!shared) {
             value = dateCell(value, type, style === undefined ? 0 : unsigned(style), evidence);
@@ -624,9 +660,13 @@ function linkedPartProof(part, name, type) {
 
 function makeEvidence(collectRows) {
   if (!collectRows) return;
-  const marker = collectRows instanceof RegExp ? new RegExp(collectRows.source, collectRows.flags.replace(/[gy]/g, '')) : undefined;
-  return { marker, needed: new Set(), strings: new Map(), calendarFormats: new Set(), baseCalendarStyles: new Set(), calendarStyles: new Set(),
-    cells: 0, chars: 0, isSharedMarker: () => false, addChars(n) { if ((this.chars += n) > MiB) throw new WorkbookLimit(); } };
+  const stateless = pattern => pattern && new RegExp(pattern.source, pattern.flags.replace(/[gy]/g, ''));
+  const marker = stateless(collectRows instanceof RegExp ? collectRows : collectRows.marker);
+  const continuation = stateless(collectRows.continuation);
+  const textFlags = value => continuation?.test(value) ? 3 : +marker.test(value);
+  return { marker, continuation, textFlags, needed: new Set(), strings: new Map(), calendarFormats: new Set(),
+    baseCalendarStyles: new Set(), calendarStyles: new Set(), cells: 0, chars: 0, sharedFlags: () => 0,
+    addChars(n) { if ((this.chars += n) > MiB) throw new WorkbookLimit(); } };
 }
 
 function packageProof(data, entries, collectRows) {
@@ -683,11 +723,13 @@ function packageProof(data, entries, collectRows) {
     const part = read(sharedStrings);
     if (!part) return false;
     if (evidence?.marker) {
-      // One bit per possible <si/> entry. Keep the string text only for cells in retained rows.
-      const markers = Buffer.alloc(Math.ceil(part.length / 40));
-      evidence.isSharedMarker = index => !!(markers[index >> 3] & (1 << (index & 7)));
+      // Use a bounded bitset for marker kinds. Keep string text only for cells in retained rows.
+      const bits = evidence.continuation ? 2 : 1, perByte = 8 / bits, mask = (1 << bits) - 1;
+      const markers = Buffer.alloc(Math.ceil(part.length / (5 * perByte)));
+      evidence.sharedFlags = index => markers[Math.floor(index / perByte)] >> (index % perByte * bits) & mask;
       if (!sharedStringsProof(part, counts, () => true, (index, value) => {
-        if (evidence.marker.test(value)) markers[index >> 3] |= 1 << (index & 7);
+        const flags = evidence.textFlags(value);
+        if (flags) markers[Math.floor(index / perByte)] |= flags << (index % perByte * bits);
       })) return false;
     } else if (!sharedStringsProof(part, counts)) return false;
   }
@@ -724,7 +766,7 @@ function packageProof(data, entries, collectRows) {
     const value = typeof cell === 'number' ? evidence.strings.get(cell) : cell;
     if ((chars += value.length) > MiB) throw new WorkbookLimit();
     return value;
-  })).filter(row => row.some(value => value !== '')));
+  })).filter(row => evidence.continuation || row.some(value => value !== '')));
   return { valid: true, rows };
 }
 
