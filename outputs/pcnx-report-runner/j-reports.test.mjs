@@ -67,12 +67,20 @@ test('header checks: exact dates (standalone M/D/YYYY), labelled basis, both bas
   const dates = 'Enter Start Date: 01/01/2026\nEnter End Date: 11/10/2026';
   for (const footer of [' Printed: 11/23/2026', '\nPrint Date: 11/23/2026', '\nGenerated: 11/23/2026 09:15',
     '\nRun Date/Time: 11/23/2026 9:15 AM', '\n11/23/2026 9:15 AM',
+    '\nPrinted: 11/23/2026 9:15 AM\tPage 1 of 3', '\nPage 1 of 3 Printed: 11/23/2026 9:15 AM',
+    '\nPrinted on 11/23/2026 at 9:15 AM by Synthetic User', '\nPrinted: 11/23/2026 9:15 AM (PST)',
+    '\nRun Date: 11/23/2026 Run Time: 9:15 AM',
     '\nSynthetic row\t03/14/1961', '\nZyxwvut, Qorbal (0045127)\n03/14/1961']) {
     assert.equal(headerChecks(dates + footer, dv, drafts).ok, true, footer);
   }
   assert.equal(headerChecks(dates + '\nand 01/01/2025 - 11/10/2025', dv, drafts).ok, false);
   for(const extra of [' Printed: 11/23/2026 and 01/01/2025 - 11/10/2025',
     '\nPrinted: and 01/01/2025 - 11/10/2025', '\nReport Date: 02/31/2026', '\n11/23/2026', '\n12:00 PM',
+    '\nPrinted: 11/23/2026 9:15 AM by Synthetic User to Dec 31 2026',
+    '\nPrinted: 11/23/2026 9:15 AM (PST) and 12/31/2026',
+    '\nRun Date: 11/23/2026 Run Time: 9:71 AM Page 1 of 3',
+    '\nPrinted: 11/23/2026 9:15 AM Page 3 of 3 to 12/31/2026',
+    '\nPrinted: 02/31/2026 9:15 AM Page 1 of 3', '\nPrinted: 11/23/2026 9:15 AM Page 3 of 2',
     '\nSynthetic row\t03/14/1961\nand 01/01/2025 - 11/10/2025', '\nSynthetic row\t03/14/1961\n, 12/31/2026',
     '\nClient Name\nUnknown caption\tthrough 12/31/2026', '\nPlus\t12/01/2026 - 12/31/2026']){
     assert.equal(headerChecks(dates + extra,dv,drafts).ok,false,extra);
@@ -261,9 +269,52 @@ test('browser: repeated page headings confirm the request only when every scope 
   assert.deepEqual([lateTable.diagnostic.examined, lateTable.diagnostic.checks.end_date], [30, false]);
   assert.equal((await read('<table><tbody>' + tablePage(nHead) +
     '<tr><td>Date Range: 10/01/2026 - 10/09/2026</td></tr></tbody></table>')).ok, false);
-  const ambiguous = await read('<table><tbody>' + tablePage(nHead).repeat(9) + '</tbody></table>');
+  assert.equal((await read('<table><tbody>' + tablePage(nHead).repeat(9) + '</tbody></table>')).ok, true);
+
+  const banner = text => '<tr><td colspan="2">Progress Note Status Report<br>' + text + '</td></tr>';
+  const caption = '<tr><th>Patient ID</th><th>Last Name</th></tr>';
+  const record = '<tr><td>0045127</td><td>Fictional</td></tr>';
+  const repeated = (...headings) => '<table>' + headings.map(h => banner(h) + caption + record).join('') + '</table>';
+  const wrongEnd = nHead.replace('10/02/2026', '10/09/2026');
+  assert.equal((await read(repeated(nHead, nHead, nHead))).ok, true);
+  const lateBanner = await read(repeated(...Array(29).fill(nHead), wrongEnd));
+  assert.equal(lateBanner.ok, false);
+  assert.deepEqual([lateBanner.diagnostic.examined, lateBanner.diagnostic.checks.end_date], [30, false]);
+  assert.equal(lateBanner.diagnostic.scan_ambiguous, undefined);
+  assert.doesNotMatch(JSON.stringify(reportFailure({ header: lateBanner.diagnostic })), /10\/09\/2026|0045127|Fictional/);
+  const mixed = (head, columns) => '<table><thead>' + banner(nHead) + caption + '</thead><tbody>' + record +
+    '</tbody><tbody>' + banner(head) + columns + record + '</tbody></table>';
+  assert.equal((await read(mixed(nHead, caption))).ok, true);
+  const ambiguous = await read(mixed(wrongEnd, ''));
   assert.equal(ambiguous.ok, false);
   assert.equal(ambiguous.diagnostic.scan_ambiguous, true);
+  const foot = h => '<table><thead>' + banner(nHead) + caption + '</thead><tbody>' + record + '</tbody><tfoot>' + banner(h) + '</tfoot></table>';
+  assert.equal((await read(foot(nHead))).ok, true);
+  const lateFooter = await read(foot(wrongEnd));
+  assert.equal(lateFooter.ok, false);
+  assert.equal(lateFooter.diagnostic.checks.end_date, false);
+  const split = h => '<tr><th scope="row">Date Range:</th><td>' + h.slice('Date Range: '.length) + '</td></tr>';
+  const paired = h => '<table>' + split(nHead) + caption + record + split(h) + caption + record + '</table>';
+  assert.equal((await read(paired(nHead))).ok, true);
+  assert.equal((await read(paired(wrongEnd))).ok, false);
+  assert.equal((await read('<table>' + banner(nHead) + caption + record +
+    '<tr><td colspan="2">and 01/01/2025 - 02/01/2025</td></tr></table>')).ok, false);
+  const stamp = i => '<p>Printed: 11/23/2026 9:15 AM Page ' + (i + 1) + ' of 3</p>';
+  const stamped = extra => copies(3, i => '<p>' + nHead + '</p>' +
+    (i === 2 ? extra : '') + body + stamp(i));
+  assert.equal((await read(stamped(''))).ok, true);
+  assert.equal((await read(stamped('<p>through 12/31/2026</p>'))).ok, false);
+  const twoNumbers = await read(repeated(nHead, nHead + '<br>Page 2 of 3<br>Page 3 of 3'));
+  assert.equal(twoNumbers.ok, false);
+  assert.equal(twoNumbers.diagnostic.scan_ambiguous, true);
+  assert.equal((await read(repeated(nHead, ''))).ok, false);
+  const shadowed = await read('<section><table>' + caption + record + '</table><table>' + banner('') +
+    '<tr><td>Printed By: Synthetic Reviewer</td></tr><tr><th scope="row">Date Range:</th><td>10/01/2026 - 10/09/2026</td></tr>' +
+    caption + record + banner(nHead) + caption + record + '</table></section>');
+  assert.equal(shadowed.ok, false);
+  assert.equal(shadowed.diagnostic.scan_ambiguous, true);
+  const siblingTable = '<table><tr><th scope="row">Prior Period:</th><td>01/01/2025 - 02/01/2025</td></tr></table>';
+  assert.equal((await read('<header>' + siblingTable + repeated(nHead, nHead) + '</header>')).ok, false);
 
   const capped = await read(copies(513, () => '<p>' + nHead + '</p>'));
   assert.equal(capped.ok, false);
@@ -307,6 +358,21 @@ test('browser: a logical page reads parameter siblings and verifies its own comp
   assert.equal(flatPages.diagnostic.scan_ambiguous, true);
   const grid = '<table><tr><th>Patient ID</th><th>Form</th></tr><tr><td>0045127</td><td>' + draftEnd + '</td></tr></table>';
   assert.equal((await read('<section><header>' + table(draftStart) + '</header>' + grid + '</section>', drafts, dv)).ok, false);
+  const tableRows = (fields, data) => draftTitleRow + fields.map(f => '<tr><td colspan="2">' + f + '</td></tr>').join('') +
+    '<tr><th>Patient ID</th><th>Form</th></tr><tr><td>0045127</td><td>' + data + '</td></tr>';
+  const oneTable = (...pages) => '<table>' + pages.map(f => tableRows(f, draftEnd)).join('') + '</table>';
+  assert.equal((await read(oneTable([draftStart, draftEnd], [draftStart, draftEnd]), drafts, dv)).ok, true);
+  assert.equal((await read(oneTable([draftStart, draftEnd], [draftStart]), drafts, dv)).ok, false);
+  assert.equal((await read(oneTable([draftStart], [draftEnd]), drafts, dv)).ok, false);
+
+  const county = reportById('county-aid-code'), cv = { ...nv, report: county.id };
+  const countyPage = patid => '<tr><td colspan="2">County and Aid Code Report<br>Parameters Selected: PATID: ' + patid +
+    ', From: 10/01/2026 - 10/02/2026</td></tr><tr><th>Patid-Ep</th><th>271 Posted Date</th></tr>' +
+    '<tr><td>00123-1</td><td>10/01/2026</td></tr>';
+  const all = await read('<table>' + countyPage('N/A').repeat(2) + '</table>', county, cv);
+  assert.deepEqual([all.ok, all.patient_selector], [true, 'all']);
+  const scoped = await read('<table>' + countyPage('N/A') + countyPage('00123') + '</table>', county, cv);
+  assert.deepEqual([scoped.ok, scoped.patient_selector], [false, 'conflict']);
 });
 
 test('browser: Document Status left at its default is recorded as form vocabulary, or withheld / not found', async t => {

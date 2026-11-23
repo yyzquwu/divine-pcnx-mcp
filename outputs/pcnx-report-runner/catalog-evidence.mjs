@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { readBoundedFile } from './bounded-file.mjs';
 import { maxCsvBytes, validationUnavailable } from './catalog-validation.mjs';
 import { maxWorkbookBytes } from './ooxml.mjs';
+import { hasCatalogPatientScope } from './catalog.mjs';
 
 export const jobAttempt = j => j ? JSON.stringify([j.attempts??null,j.last_started_at??null,j.surface_requeues??0]) : '';
 export const catalogEvidenceCode = 'CATALOG_EVIDENCE_REVIEW_REQUIRED';
@@ -13,8 +14,10 @@ export const catalogEvidenceMessage = 'Saved catalog evidence requires review. T
 export const catalogCaptureProof = 'owned-report-export-v2';
 const previousCaptureProof = 'owned-report-export-v1';
 export const countyCaptureProof = 'owned-report-export-v3-county-selector';
-export const catalogProofFor = report => report === 'county-aid-code' ? countyCaptureProof : catalogCaptureProof;
-export const countyScopeProved = scope => ['all','omitted'].includes(scope?.viewer) &&
+const dischargeCaptureProof = 'owned-report-export-v3-discharge-selector';
+export const catalogProofFor = report => report === 'discharge-reason' ? dischargeCaptureProof :
+  report === 'county-aid-code' ? countyCaptureProof : catalogCaptureProof;
+export const patientScopeProved = scope => ['all','omitted'].includes(scope?.viewer) &&
   ['all','omitted'].includes(scope.attachment) && (scope.viewer === 'all' || scope.attachment === 'all') &&
   Object.keys(scope).length === 2;
 export const catalogRejected = code => ['INVALID_DOWNLOAD','REPORT_MISMATCH','IMPORT_INVALID'].includes(code);
@@ -43,10 +46,11 @@ export function catalogMetadataMatches(meta,job,digest){
   if(!meta||typeof meta!=='object'||Array.isArray(meta))return false;
   if([job.result,meta].some(record=>Object.hasOwn(record,'sha256')&&record.sha256!==digest))return false;
   const capture=meta.catalog_capture, scope=job.result.patient_scope;
-  // Only a County receipt from the current viewer check can attest patient
-  // scope. A completed legacy export can have no such claim.
-  if(capture?.proof===countyCaptureProof||[job.result,meta,capture?.result].some(record=>record&&Object.hasOwn(record,'patient_scope'))){
-    if(job.filters.report!=='county-aid-code'||capture?.proof!==countyCaptureProof||!countyScopeProved(scope)||
+  // Only the report's current receipt can attest patient scope. Completed
+  // legacy exports can have no such claim.
+  if([countyCaptureProof,dischargeCaptureProof].includes(capture?.proof)||
+    [job.result,meta,capture?.result].some(record=>record&&Object.hasOwn(record,'patient_scope'))){
+    if(!hasCatalogPatientScope(job.filters.report)||capture?.proof!==catalogProofFor(job.filters.report)||!patientScopeProved(scope)||
       !isDeepStrictEqual(scope,meta.patient_scope)||!isDeepStrictEqual(scope,capture.result?.patient_scope))return false;
   }
   if(!Object.hasOwn(meta,'catalog_capture'))return true;
@@ -128,10 +132,10 @@ export async function readCatalogEvidence(file,j,provider,inspectFile){
   });
   if(!checked)return null;
   const {csv,data,patientSelector}=checked;
-  // Earlier receipts can identify a definite attachment rejection. County
-  // receipts also need the viewer/file scope check to create a new snapshot.
+  // Earlier receipts can identify a definite attachment rejection. Current
+  // patient-scope receipts bind the viewer check before a new snapshot is created.
   if(c.proof!==catalogProofFor(report)||!catalogMetadataMatches(meta,{...j,result:r},c.sha256)||
-    (report==='county-aid-code'&&r.patient_scope.attachment!==patientSelector))return null;
+    (hasCatalogPatientScope(report)&&r.patient_scope.attachment!==patientSelector))return null;
   if(csv&&(r.records!==csv.records||meta.records!==csv.records||r.empty!==csv.empty))return null;
   return {data,meta,result:{...r,sha256:c.sha256}};
 }

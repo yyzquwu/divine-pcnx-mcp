@@ -4,8 +4,8 @@ import { mkdir, lstat } from 'node:fs/promises';
 import path from 'node:path';
 import { prepareAuth, autoSignIn, bootstrapTaskSession, settleOpeningOverlay } from './auth.mjs';
 import { localVault } from './vault.mjs';
-import { reportById, reportProvider, reports } from './catalog.mjs';
-import {catalogName,hasCatalogEvidence,stageCatalog,publishCatalog,catalogProofFor,countyScopeProved,catalogEvidenceCode,catalogEvidenceMessage,catalogRejected} from './catalog-evidence.mjs';
+import { hasCatalogPatientScope, reportById, reportProvider, reports } from './catalog.mjs';
+import {catalogName,hasCatalogEvidence,stageCatalog,publishCatalog,catalogProofFor,patientScopeProved,catalogEvidenceCode,catalogEvidenceMessage,catalogRejected} from './catalog-evidence.mjs';
 import { todayPacific } from './catalog-plans-drafts.mjs';
 import { pinFormId, scopeField } from './report-plans-drafts.mjs';
 import { inspectCsv, CsvLimit, CsvSchemaError, CatalogSectionMismatch } from './csv.mjs';
@@ -1174,7 +1174,7 @@ export class Runner {
         viewerPatientSelector = h.patient_selector;
         if (!h.ok) {
           if (viewerPatientSelector === 'conflict') {
-            throw Object.assign(new ReportError('REPORT_MISMATCH', 'The report viewer selected a patient instead of all patients.', 502),
+            throw Object.assign(new ReportError('REPORT_MISMATCH', 'The report viewer has a conflicting or unrecognized parameter for this all-patient request.', 502),
               {header:h.diagnostic,worker_review_required:true,review_reason:'catalog_result_mismatch'});
           }
           console.error(JSON.stringify({ event: 'date_header_mismatch', date_shapes: dateShapes(h.text), characters: h.characters }));
@@ -1221,8 +1221,8 @@ export class Runner {
       if(!scopeVerified){
         throw Object.assign(viewerReview(),{review_reason:'catalog_result_scope_unverified'});
       }
-      const patientScope = spec.id === 'county-aid-code' ? { viewer:viewerPatientSelector, attachment:patientSelector } : undefined;
-      if(patientScope&&!countyScopeProved(patientScope)) {
+      const patientScope = hasCatalogPatientScope(spec.id) ? { viewer:viewerPatientSelector, attachment:patientSelector } : undefined;
+      if(patientScope&&!patientScopeProved(patientScope)) {
         throw Object.assign(new ReportError('REPORT_MISMATCH', 'The viewer and attachment did not confirm the all-patient selection.', 502),
           {worker_review_required:true,review_reason:'catalog_result_scope_unverified'});
       }

@@ -1,5 +1,5 @@
 import { inspectHistory } from './history.mjs';
-import { reportProvider, reports } from './catalog.mjs';
+import { allCatalogPatients, reportProvider, reports } from './catalog.mjs';
 import { requiredColumns } from './catalog-plans-drafts.mjs';
 export class CsvLimit extends Error {}
 export class CatalogSectionMismatch extends Error {}
@@ -42,6 +42,7 @@ export function catalogIdentifierLabels(spec) {
   if (spec?.id_column) return [spec.id_column];
   if (spec?.id === 'financial-eligibility-change') return ['Client'];
   if (spec?.id === 'diagnosis-history') return ['Client Name (PATID)'];
+  if (spec?.id === 'county-aid-code') return ['Patid-Ep'];
   return ['PATID', 'Patient ID', 'Member ID', 'Client ID', 'PATID-EP'];
 }
 export function catalogRecordIdentifier(spec) {
@@ -78,11 +79,13 @@ function sectionHeading(text, spec, ownTitles) {
   }
   return { name, ambiguous: true };
 }
-const workbookIds = spec => [...catalogIdentifierLabels(spec), ...(!spec.id_column && !spec.history ? ['PATID #'] : [])];
-export const catalogWorkbookIdentifiers = [...new Set(reports.flatMap(workbookIds))];
+export const catalogWorkbookIdentifierLabels = spec => [...catalogIdentifierLabels(spec),
+  ...(!spec.id_column && !spec.history && spec.id !== 'county-aid-code' ? ['PATID #'] : [])];
+export const catalogWorkbookIdentifiers = [...new Set(reports.flatMap(catalogWorkbookIdentifierLabels))];
 const knownIds = new Set(catalogWorkbookIdentifiers.map(norm));
 const emptyLine = /^(?:no data found|no records found)\b/i;
 const countyParameters = /^parameters?\s+selected(?:\s*:|\s*$)/i;
+const hasSelectedParameters = row => row.some(cell => countyParameters.test(cell.trim()));
 const censusColumns = ['Patient ID', 'Program', 'Patient Status', 'Site Admission Date', 'Date of Discharge'];
 const censusKeys = censusColumns.map(norm);
 export const censusProgramLine = /^\s*program\s*:\s*([^\r\n]+?)\s*$/i;
@@ -149,7 +152,7 @@ function censusGroupProgram(rows, at, { width, id, program, status }, workbook) 
 // starts a new section and an uncaptioned repeated table must use the same columns.
 export function scanCatalogSections(rows, spec, workbook = false) {
   const ownTitles = new Set(reportTitles(spec).map(titleKey));
-  const ids = new Set((workbook ? workbookIds(spec) : catalogIdentifierLabels(spec)).map(norm));
+  const ids = new Set((workbook ? catalogWorkbookIdentifierLabels(spec) : catalogIdentifierLabels(spec)).map(norm));
   const recordId = catalogRecordIdentifier(spec);
   const sectionRecord = catalogSectionRecord(spec);
   const sections = [], details = [], summaryHeaders = new Set(), groupPrograms = new Map(), censusPrograms = new Set(), censusGroupBindings = new Map();
@@ -211,8 +214,12 @@ export function scanCatalogSections(rows, spec, workbook = false) {
       summary = undefined;
     }
     const indices = names.flatMap((name, index) => ids.has(name) ? [index] : []);
-    const hasHeader = indices.length && (names.filter(Boolean).length > 1 || !workbook) ||
-      names.some(name => knownIds.has(name)) && names.filter(Boolean).length >= 3;
+    const populatedColumns = names.filter(Boolean).length;
+    const dischargeParameter = spec.id === 'discharge-reason' && indices.length && populatedColumns <= 2 &&
+      (hasSelectedParameters(row) || (header < 0 || section.title) && section.rows.some(hasSelectedParameters) &&
+        (populatedColumns === 1 || row.some(cell => cell.trim() && (!catalogColumnCaption.test(cell) || allCatalogPatients(cell.trim())))));
+    const hasHeader = !dischargeParameter && (indices.length && (populatedColumns > 1 || !workbook) ||
+      names.some(name => knownIds.has(name)) && populatedColumns >= 3);
     if (hasHeader) {
       if (workbook) {
         // Excel layout can use spacer columns. Compare named columns across
@@ -225,7 +232,7 @@ export function scanCatalogSections(rows, spec, workbook = false) {
         canonical ??= labels;
       } else {
         if (header < 0 && !section.title && (spec.id !== 'county-aid-code' ||
-          !section.rows.some(row => row.some(cell => countyParameters.test(cell.trim()))))) throw new Error('Wrong report.');
+          !section.rows.some(hasSelectedParameters))) throw new Error('Wrong report.');
         const position = new Map(names.map((name, index) => [name, index]));
         if (indices.length !== 1 || names.length < 3 || position.has('') || position.size !== names.length) {
           throw new CsvSchemaError('Invalid or ambiguous report section columns.');
@@ -357,7 +364,7 @@ export function inspectCsv(data, spec) {
   if (zeroServices && !['client id','date of service','date billed','cpt code','voided?'].every(c => canonical?.includes(c))) throw new Error('Zero-service report columns missing.');
   if (zeroServices && (dataRows.length || metadata.some(row => row.length === canonical.length && norm(row[canonical.indexOf('client id')])))) throw new Error('Zero-service total contradicts client records.');
   if (spec.id === 'financial-eligibility-change' && !empty && !['client','audit value','date of change','episode number','guarantor','guarantor plan','plan level start date','plan level end date','coverage effective date','coverage expiration date'].every(c => canonical.includes(c))) throw new Error('Financial eligibility audit columns missing.');
-  if (spec.id === 'county-aid-code' && !empty && (!sections[0]?.rows.some(row => row.some(cell => countyParameters.test(cell.trim()))) ||
+  if (spec.id === 'county-aid-code' && !empty && (!sections[0]?.rows.some(hasSelectedParameters) ||
     !['patid-ep','eligibility period','271 posted date'].every(c => canonical.includes(c)) || !canonical.some(x => /^eligibil[i]?ty info$/.test(x)))) throw new Error('Eligibility report columns or parameter header missing.');
   return { rows, sections, header, dataRows, empty: empty || dataRows.length === 0, empty_marker: zeroServices ? 'Services: 0' : emptyMarker ? 'No Data Found' : null, source_batch_status: batchStatus || null, records: dataRows.length, charset, layout };
 }

@@ -33,7 +33,7 @@ export async function fixture(t,{report=spec,homeDelay=0,parallel=false,holdCont
  t.after(async()=>{await (provided?ctx:browser).close();await rm(dir,{recursive:true,force:true});});
  const viewer=vo+'/AvatarNX-ReportViewer/View.aspx?synthetic';
  const button='document.querySelector("[id^=nxSubmitButton_]")';
- const baseForm=formMarkup(report)+censusChoices(report), home=homeMarkup(report);
+ const baseForm=formMarkup(report)+(report.clear??[]).map(label=>`<button>${label} Clear</button>`).join('')+censusChoices(report), home=homeMarkup(report);
  const markup=['inline','named','bound-blank','blank-inline','stale-blank-inline'].includes(processMode)?baseForm:baseForm.replace(' onclick="window.run()"','');
  const bind=processMode==='delegated'?`if(!window.bound){window.bound=true;document.addEventListener('click',e=>{if(e.target===${button})window.run();})}`:
    markup===baseForm?'':`${button}.addEventListener('click',window.run);`;

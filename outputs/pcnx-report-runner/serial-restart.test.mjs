@@ -834,27 +834,41 @@ test('County and Aid Code checks selector fields only as viewer parameters',()=>
   for (const [suffix, expected] of [
     ['', 'omitted'],
     ['\nPATID: N/A','all'],
+    ['\nPATID(s): (All)','all'],
+    ['\nPATID # = <All>','all'],
+    ['\nPATID: Not Selected','all'],
     ['\nClient ID\tAll Patients','all'],
     ['\nPATID:\n00123','conflict'],
     ['\nSelect Client ID\t00123','conflict'],
     ['\nPATID: All\nPatient ID: 00123','conflict'],
+    ['\nClient Number:\t00123','conflict'],
+    ['\nLookup Token:\tFictional Person','conflict'],
+    ['\nPATID: None','conflict'],
+    ['\nPATID: *','conflict'],
     ['\nPatid-Ep\t271 Posted Date\tEligibility Period\n00123-1\t1/2/2026\tActive','omitted'],
+    ['\nPatient ID\tPatient Name\tPatid-Ep\t271 Posted Date\n00123\tFictional Person\t00123-1\t1/2/2026','omitted'],
   ]) {
     const check=headerChecks(header+suffix,filters,spec,true);
     assert.equal(check.patient_selector,expected,suffix);
     assert.equal(check.ok,expected!=='conflict',suffix);
   }
   assert.equal(headerChecks(header.replace('From:','PATID 00123, From:'),filters,spec).ok,false);
+  assert.equal(headerChecks(header.replace('From:','MRN: 00123, From:'),filters,spec).patient_selector,'conflict');
+  assert.equal(headerChecks(header+' Lookup Token: Fictional Person',filters,spec).patient_selector,'conflict');
 });
 
 test('County and Aid Code holds conflicting viewer selectors before opening export', {timeout:120000}, async t=>{
   const browser=await catalogBrowser(), spec=reportById('county-aid-code');
   t.after(()=>browser.close());
   const filters={report:spec.id,start_date:'2026-01-01',end_date:'2026-07-31',programs:['ALL'],format:'csv'};
-  for(const attachmentSelector of ['','PATID: N/A, ']) await t.test(attachmentSelector?'all-patient attachment':'omitted attachment selector',async t=>{
+  for(const [name,heading,attachmentSelector] of [
+    ['MRN with omitted attachment selector','<p>Parameters Selected: MRN: 00123, From: 1/1/2026 to 7/31/2026</p>',''],
+    ['unknown field with all-patient attachment','<header><p>Parameters Selected: From: 1/1/2026 to 7/31/2026</p><table><tr><th scope="row">Lookup Token:</th><td>Fictional Person</td></tr></table></header>',
+      'PATID: (All), ']
+  ]) await t.test(name,async t=>{
     let downloads=0;
     const {r,ctx}=await browserFixture(t,{report:spec,browser,
-      heading:()=>'<p>Parameters Selected: PATID: 00123, From: 1/1/2026 to 7/31/2026</p>',
+      heading:()=>heading,
       download:()=>{
         downloads++;
         return `"Parameters Selected: ${attachmentSelector}From: 1/1/2026 to 7/31/2026"\r\n`+
@@ -867,7 +881,7 @@ test('County and Aid Code holds conflicting viewer selectors before opening expo
     const queue=new Queue(store,r,r.dir);
     const saved=await queue.wait(queue.submit(filters).id,{timeoutMs:30000});
     assert.equal(saved.code,'REPORT_MISMATCH');
-    assert.match(saved.message,/instead of all patients/);
+    assert.match(saved.message,/all-patient request/);
     assert.equal(saved.report_failure.primary_stage,'verify_report_header');
     assert.equal(saved.report_failure.header.checks.patient_selector,'conflict');
     assert.doesNotMatch(JSON.stringify(saved.report_failure),/00123/);
@@ -886,7 +900,9 @@ test('County and Aid Code current receipt binds the viewer and attachment withou
   const filters={report:'county-aid-code',start_date:'2026-01-01',end_date:'2026-07-31',programs:['ALL'],format:'csv'};
   const source=Buffer.from('"Parameters Selected: From: 1/1/2026 to 7/31/2026"\r\n'+
     '"Patid-Ep","271 Posted Date","Eligibility Period","Eligibilty Info"\r\n"00123-1","1/2/2026","01/01/2026 - 01/31/2026","Active Coverage"\r\n');
-  const explicit=Buffer.from(source.toString().replace('Parameters Selected:','Parameters Selected: PATID: N/A,'));
+  const withSelector=selector=>Buffer.from(source.toString().replace('Parameters Selected:',`Parameters Selected: ${selector},`));
+  const explicit=withSelector('PATID # = (All)');
+  const unknown=withSelector('Lookup Token: Fictional Person');
   const proof=catalogProofFor(filters.report), good={viewer:'all',attachment:'omitted'};
   const samples=[];
   try {
@@ -894,30 +910,36 @@ test('County and Aid Code current receipt binds the viewer and attachment withou
       ['current',proof,good], ['old',catalogCaptureProof,undefined], ['removed',proof,undefined],
       ['unproved',proof,{viewer:'omitted',attachment:'omitted'}], ['wrong attachment',proof,{viewer:'all',attachment:'all'}],
       ['legacy carrying a new claim',catalogCaptureProof,good],
-      ['attachment proved',proof,{viewer:'omitted',attachment:'all'},explicit]
+      ['attachment proved',proof,{viewer:'omitted',attachment:'all'},explicit],
+      ['unrecognized field',proof,good,unknown]
     ]) {
       const pending=job(randomUUID(),filters);
       const valid=name==='current'||name==='attachment proved';
       const file=await publish(f,pending,bytes,{proof:version,patientScope:scope});
       const {catalog_capture}=JSON.parse(await readFile(file+'.json','utf8'));
-      if(!valid) await assert.rejects(seed.ingest({...pending,result:catalog_capture.result},f.dir),{code:'IMPORT_INVALID'});
+      if(!valid) await assert.rejects(seed.ingest({...pending,result:catalog_capture.result},f.dir),
+        {code:name==='unrecognized field'?'REPORT_MISMATCH':'IMPORT_INVALID'});
       seed.save(pending);
       samples.push({name,pending,file,valid,scope,bytes});
     }
-    const legacy=job(randomUUID(),filters), file=fileFor(f,legacy);
-    await writeFile(file,source);
-    seed.save({...legacy,state:'complete',result:{name:path.basename(file),bytes:source.length,format:'csv'},finished_at:at()});
+    const legacy=[];
+    for(const [bytes,status] of [[source,200],[withSelector('PATID: Not Selected'),200],[unknown,502]]){
+      const saved=job(randomUUID(),filters), file=fileFor(f,saved);
+      await writeFile(file,bytes);
+      seed.save({...saved,state:'complete',result:{name:path.basename(file),bytes:bytes.length,format:'csv'},finished_at:at()});
+      legacy.push({id:saved.id,bytes,status});
+    }
     const fake=syntheticRunner(),{app}=await f.launch(fake.runner);
     try {
       await app.queue.catalogRecovery;
       for(const {name,pending,file,valid,scope,bytes} of samples){
         const recovered=app.store.job(pending.id), batch=app.store.batch(pending.id);
         if(valid){
-          assert.equal(recovered.state,'complete');
+          assert.equal(recovered.state,'complete',JSON.stringify({name,code:recovered.code}));
           assert.deepEqual(recovered.result.patient_scope,scope);
           assert.deepEqual(batch.patient_scope,scope);
         }else{
-          assert.equal(recovered.code,catalogEvidenceCode,name);
+          assert.equal(recovered.code,name==='unrecognized field'?'REPORT_MISMATCH':catalogEvidenceCode,name);
           assert.equal(batch,null,name);
         }
         assert.deepEqual(await readFile(file),bytes,name);
@@ -932,10 +954,16 @@ test('County and Aid Code current receipt binds the viewer and attachment withou
       const changedProof=await get(current.pending.id);
       assert.equal(changedProof.status,409);
       assert.equal(changedProof.headers.get('Content-Disposition'),null);
-      const legacyResponse=await get(legacy.id);
-      assert.equal(legacyResponse.status,200);
-      assert.deepEqual(Buffer.from(await legacyResponse.arrayBuffer()),source);
-      assert.equal(app.store.job(legacy.id).result.patient_scope,undefined);
+      for(const {id,bytes,status} of legacy){
+        const legacyResponse=await get(id);
+        assert.equal(legacyResponse.status,status);
+        if(status===200) assert.deepEqual(Buffer.from(await legacyResponse.arrayBuffer()),bytes);
+        else {
+          assert.equal(legacyResponse.headers.get('Content-Disposition'),null);
+          assert.equal((await legacyResponse.json()).code,'REPORT_MISMATCH');
+        }
+        assert.equal(app.store.job(id).result.patient_scope,undefined);
+      }
       assert.deepEqual(fake.state.runs,[]);
       assert.equal(app.store.db.prepare('SELECT count(*) n FROM archive_outbox').get().n,2);
     } finally {await app.close();}
@@ -963,7 +991,9 @@ test('County and Aid Code captures the packaged From header and verifies each sa
   let captured, interrupted;
   for(const [name,body,code] of cases)await t.test(name,async t=>{
     // The viewer is correct in every case. The attachment has to prove its own metadata and schema.
-    const {r}=await browserFixture(t,{report:spec,browser,heading:()=>`<p>${header}</p>`,download:()=>body});
+    const {r}=await browserFixture(t,{report:spec,browser,heading:()=>`<p>${header.replace('PATID: N/A','PATID(s): (All)')}</p>`+
+      '<table><tr><th scope="col">Patient ID</th><th scope="col">Patient Name</th><th scope="col">Patid-Ep</th><th scope="col">271 Posted Date</th></tr>'+
+      '<tr><td>00123</td><td>Fictional Person</td><td>00123-1</td><td>1/2/2026</td></tr></table>',download:()=>body});
     const store=code?new Store(':memory:'):f.open();
     t.after(()=>store.close());
     if(!code)r.dir=f.dir;
@@ -1052,6 +1082,143 @@ test('County and Aid Code captures the packaged From header and verifies each sa
     }
     assert.deepEqual(fake.state.runs,[]);
     await app.close();
+  }
+});
+
+test('Discharge Reason Excel recovery requires current patient scope and serves the original workbook', async t=>{
+  const f=await fixture(t), seed=f.open();
+  const filters={report:'discharge-reason',start_date:'2026-09-01',end_date:'2026-09-21',programs:['ALL'],format:'xlsx'};
+  const current=job(randomUUID(),filters), conflict=job(randomUUID(),filters), legacy=job(randomUUID(),filters);
+  const book=selector=>{
+    const rows=[['Discharge Reason Report'],[`Parameters Selected: ${selector}, 9/1/2026 to 9/21/2026`],
+      ['PATID','Patient Name','Program','Date of Discharge','Discharge Reason'],
+      ['00123','Fictional Person','DIVI Synthetic','9/3/2026','Completed']];
+    const xml=rows.map((row,index)=>`<row r="${index+1}">`+row.map((value,column)=>
+      `<c r="${String.fromCharCode(65+column)}${index+1}" t="inlineStr"><is><t>${value}</t></is></c>`).join('')+'</row>').join('');
+    return zipWorkbook({...workbookParts,[sheetPath]:workbookParts[sheetPath].replace(/<sheetData>.*<\/sheetData>/s,`<sheetData>${xml}</sheetData>`)});
+  };
+  const bytes=book('PATID '), narrowed=book('PATID 00123'), scope={viewer:'omitted',attachment:'all'};
+  try {
+    const proof=catalogProofFor(filters.report);
+    await publish(f,current,bytes,{proof,patientScope:scope});
+    await publish(f,conflict,narrowed,{proof,patientScope:scope});
+    await publish(f,legacy,bytes);
+    for(const pending of [current,conflict,legacy]) seed.save(pending);
+  }finally{seed.close();}
+  const fake=syntheticRunner(),{app}=await f.launch(fake.runner);
+  try {
+    assert.equal(app.store.job(current.id).state,'complete');
+    assert.deepEqual(app.store.job(current.id).result.patient_scope,scope);
+    const get=id=>fetch(`${app.base}/api/jobs/${id}/download`,{headers:{'X-PCNX-Token':app.token}});
+    const response=await get(current.id);
+    assert.equal(response.status,200);
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()),bytes);
+    assert.equal(app.store.job(conflict.id).code,'REPORT_MISMATCH');
+    assert.equal((await get(conflict.id)).status,409);
+    assert.equal(app.store.job(legacy.id).code,catalogEvidenceCode);
+    assert.equal((await get(legacy.id)).status,409);
+    assert.deepEqual(fake.state.runs,[]);
+  }finally{await app.close();}
+});
+
+test('Discharge Reason carries all-patient proof through capture, archive, recovery and downloads', {timeout:180000}, async t=>{
+  const f=await fixture(t), browser=await catalogBrowser(), spec=reportById('discharge-reason'), [site]=programs;
+  t.after(()=>browser.close());
+  const filters={report:spec.id,start_date:'2026-09-01',end_date:'2026-09-21',programs:[site],format:'csv'};
+  const range='9/1/2026 to 9/21/2026', blank=`Parameters Selected: PATID , ${range}`;
+  const omitted=`Parameters Selected: ${range}`, narrowed=`Parameters Selected: PATID 00123, ${range}`;
+  assert.equal(headerChecks(`Parameters Selected:\tPATID 00123, ${range}`,filters,spec,true).patient_selector,'conflict');
+  const body=header=>`"Discharge Reason Report"\r\n"${header}"\r\n`+
+    '"PATID","Patient Name","Program","Date of Discharge","Discharge Reason"\r\n'+
+    `"00123","Fictional Person","${site}","9/3/2026","Completed"\r\n`+
+    `"00123","Fictional Person","${site}","9/5/2026","Other episode"\r\n`;
+  const samples=[
+    {name:'printed blank viewer',viewer:blank,attachment:omitted,scope:{viewer:'all',attachment:'omitted'}},
+    {name:'printed blank attachment',viewer:omitted,attachment:blank,scope:{viewer:'omitted',attachment:'all'}},
+    {name:'single patient in viewer',viewer:narrowed,attachment:blank,stage:'verify_report_header',
+      markup:`<table><tr><th scope="row">Parameters Selected:</th><td>PATID 00123, ${range}</td></tr></table>`},
+    {name:'single patient in attachment',viewer:blank,attachment:narrowed,stage:'validate_report'},
+    {name:'no printed selector in either source',viewer:omitted,attachment:omitted,stage:'validate_report'}
+  ];
+  const completed=[];
+  for(const sample of samples) await t.test(sample.name,async t=>{
+    const {viewer,attachment,scope,stage}=sample;
+    let requests=0, interrupted;
+    const {r,ctx}=await browserFixture(t,{report:spec,browser,heading:()=>sample.markup??`<p>${viewer}</p>`,
+      download:()=>{requests++;return body(attachment);}});
+    const store=stage?new Store(':memory:'):f.open();
+    t.after(()=>store.close());
+    if(scope) r.dir=f.dir;
+    const queue=new Queue(store,r,r.dir), original=r.run.bind(r);
+    r.run=(filters,id,...args)=>{
+      interrupted=structuredClone(store.job(id));
+      return original(filters,id,...args);
+    };
+    const saved=await queue.wait(queue.submit(filters).id,{timeoutMs:30000});
+    if(stage) {
+      assert.equal(saved.code,'REPORT_MISMATCH',JSON.stringify(saved.report_failure));
+      assert.equal(saved.report_failure.primary_stage,stage);
+      assert.equal(store.batch(saved.id),null);
+      await assert.rejects(stat(fileFor({dir:r.dir},saved)),{code:'ENOENT'});
+      if(stage==='verify_report_header'){
+        assert.equal(saved.report_failure.header.checks.patient_selector,'conflict');
+        assert.doesNotMatch(JSON.stringify(saved.report_failure),/00123/);
+        assert.equal(requests,0);
+        const [held]=[...originalViewerPages(r,ctx)].filter(page=>!page.isClosed());
+        assert.ok(held);
+        assert.equal(await held.frameLocator('#Viewer').locator('#options').isHidden(),true);
+      }else assert.equal(requests,1);
+      return;
+    }
+    assert.equal(saved.state,'complete',JSON.stringify(saved.report_failure));
+    const batch=store.batch(saved.id), bytes=Buffer.from(body(attachment));
+    assert.deepEqual(saved.filters,filters);
+    assert.deepEqual(saved.result.patient_scope,scope);
+    assert.deepEqual([batch.records,batch.unique_clients],[2,1]);
+    assert.deepEqual(batch.patient_scope,scope);
+    assert.deepEqual(await readFile(fileFor(f,saved)),bytes);
+    const {catalog_capture}=JSON.parse(await readFile(fileFor(f,saved)+'.json','utf8'));
+    assert.equal(catalog_capture.proof,catalogProofFor(spec.id));
+    assert.deepEqual(catalog_capture.result.patient_scope,scope);
+    completed.push({saved,interrupted,bytes,scope});
+  });
+  assert.equal(completed.length,2);
+  const original=completed[0], seed=f.open();
+  const oldPending=job(randomUUID(),filters), conflicting=job(randomUUID(),filters);
+  try {
+    for (const sql of ['DELETE FROM rows WHERE batch=?','DELETE FROM archive_outbox WHERE snapshot_id=?','DELETE FROM batches WHERE id=?'])
+      seed.db.prepare(sql).run(original.saved.id);
+    seed.save(original.interrupted);
+    const oldFile=await publish(f,oldPending,Buffer.from(body(blank)),{records:2});
+    const {catalog_capture}=JSON.parse(await readFile(oldFile+'.json','utf8'));
+    await assert.rejects(seed.ingest({...oldPending,result:catalog_capture.result},f.dir),{code:'IMPORT_INVALID'});
+    seed.save(oldPending);
+    const badFile=fileFor(f,conflicting), badBytes=Buffer.from(body(narrowed));
+    await writeFile(badFile,badBytes);
+    seed.save({...conflicting,state:'complete',result:{name:path.basename(badFile),bytes:badBytes.length,format:'csv'},finished_at:at()});
+  } finally {seed.close();}
+  for(const phase of ['interrupted','restarted']){
+    const fake=syntheticRunner(),{app}=await f.launch(fake.runner);
+    try {
+      const get=id=>fetch(`${app.base}/api/jobs/${id}/download`,{headers:{'X-PCNX-Token':app.token}});
+      for(const {saved,bytes,scope} of completed){
+        const response=await get(saved.id);
+        assert.equal(response.status,200);
+        assert.deepEqual(Buffer.from(await response.arrayBuffer()),bytes);
+        assert.deepEqual(app.store.job(saved.id).result.patient_scope,scope);
+        assert.deepEqual(app.store.batch(saved.id).patient_scope,scope);
+        assert.equal(app.store.query(spec.id,{snapshot_id:saved.id,patid:'00123',site}).records,2);
+      }
+      assert.equal(app.store.job(oldPending.id).code,catalogEvidenceCode);
+      assert.equal((await get(oldPending.id)).status,409);
+      const refused=await get(conflicting.id);
+      assert.equal(refused.status,502);
+      assert.equal(refused.headers.get('content-disposition'),null);
+      assert.equal((await refused.json()).code,'REPORT_MISMATCH');
+      assert.equal(app.store.db.prepare('SELECT count(*) n FROM archive_outbox').get().n,2);
+      assert.deepEqual(fake.state.runs,[]);
+      t.diagnostic(JSON.stringify({phase,currentExports:2,episodesEach:2,oldPendingHttp:409,conflictingLegacyHttp:502,browserReplays:0}));
+    } finally {await app.close();}
   }
 });
 

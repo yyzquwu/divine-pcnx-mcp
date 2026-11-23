@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { assertCatalogCsv, catalogIdentifierLabels, CatalogSectionMismatch, inspectCsv, CsvLimit } from './csv.mjs';
-import { reportById } from './catalog.mjs';
+import { hasCatalogPatientScope, reportById } from './catalog.mjs';
 import { rowColumns, endDateReports } from './catalog-plans-drafts.mjs';
 import { ReportError, provider, readCatalogBytes } from './report.mjs';
 import { inspectCatalogParameters } from './report-header.mjs';
@@ -234,8 +234,8 @@ export class Store {
     if (!scope.matches) {
       err('REPORT_MISMATCH', 'The saved report parameters did not match the requested scope.', 502);
     }
-    if(j.filters.report==='county-aid-code'&&(proof!==currentProof||j.result.patient_scope?.attachment!==scope.patientSelector))
-      err('IMPORT_INVALID','Saved County and Aid Code evidence does not prove the all-patient selection.',502);
+    if(hasCatalogPatientScope(j.filters.report)&&(proof!==currentProof||j.result.patient_scope?.attachment!==scope.patientSelector))
+      err('IMPORT_INVALID','Saved report evidence does not prove the all-patient selection.',502);
     const fe = j.filters.report === 'financial-eligibility-change';
     const ids = new Set(catalogIdentifierLabels(spec).map(x => x.toLowerCase()));
     const id = h.findIndex(x => spec.history ? x === histId(spec.id) : ids.has(x.toLowerCase()));

@@ -326,7 +326,7 @@ const workbookRows = (rows, merges=[]) => {
   const rowXml = rows.map((row, index) => {
     const n = index + 1;
     const cells = row?.map((value, col) => value &&
-      `<c r="${String.fromCharCode(65 + col)}${n}" t="inlineStr"><is><t>${value}</t></is></c>`).join('');
+      `<c r="${String.fromCharCode(65 + col)}${n}" t="inlineStr"><is><t>${value.replaceAll('&','&amp;').replaceAll('<','&lt;')}</t></is></c>`).join('');
     return cells ? `<row r="${n}">${cells}</row>` : '';
   }).join('');
   const mergeXml = merges.length ? `<mergeCells>${merges.map(ref => `<mergeCell ref="${ref}"/>`).join('')}</mergeCells>` : '';
@@ -337,14 +337,15 @@ const workbookRows = (rows, merges=[]) => {
 test('County and Aid Code binds the returned patient selector independently of its detail IDs', async () => {
   const report='county-aid-code', start_date='2026-01-01', end_date='2026-07-31';
   const provider='Provider: DIVINE HEALTHCARE SERVICES, INC.', range='From: 1/1/2026 to 7/31/2026';
-  const envelope='Parameters Selected: ', columns=['Patid-Ep','271 Posted Date','Eligibility Period','Eligibilty Info'];
-  const details=[['00123-1','1/2/2026','01/01/2026 - 01/31/2026','Active Coverage'],
-    ['00123-2','1/3/2026','01/01/2026 - 01/31/2026','PATID: 00123']];
+  const envelope='Parameters Selected: ', columns=['Patid-Ep','271 Posted Date','Eligibility Period','Eligibilty Info',
+    'Patient ID','Patient Name','MRN'];
+  const details=[['00123-1','1/2/2026','01/01/2026 - 01/31/2026','Active Coverage','00123','Fictional Person','123'],
+    ['00123-2','1/3/2026','01/01/2026 - 01/31/2026','PATID: 00123','00123','Fictional Person','123']];
   for (const [format, encode] of [['csv',csvRows],['xlsx',workbookRows]]) {
     const verify=(...metadata)=>inspectCatalogResult(encode([...metadata,columns,...details]),
       {report,start_date,end_date,programs:['ALL'],format});
     const line=value=>[envelope+`PATID: ${value}, ${provider}, ${range}`];
-    for (const value of ['N/A','all','All Patients','All Clients','Blank','']) {
+    for (const value of ['N/A','all','(All)','<All>','All Patients','All Clients','Blank','(blank)','Not Selected','']) {
       const result=await verify(line(value));
       assert.equal(result.patientSelector,'all',format);
       if(result.csv) assert.equal(result.csv.records,2,format);
@@ -352,7 +353,10 @@ test('County and Aid Code binds the returned patient selector independently of i
     assert.equal((await verify([envelope+provider+', '+range])).patientSelector,'omitted',format);
     await verify([envelope+`PATID , ${provider}, ${range}`]);
     await verify([envelope,provider,range],['Client ID:','','All Clients']);
-    for (const value of ['00123','Synthetic Name','0','N/A; 00123','All Patients (00123)']) {
+    assert.equal((await verify([envelope+provider+', '+range],['PATID # = (All)'])).patientSelector,'all',format);
+    assert.equal((await verify([envelope+provider+', '+range],['PATID','N/A'])).patientSelector,'all',format);
+    await verify(line('N/A'),['Printed by: Synthetic Operator']);
+    for (const value of ['00123','Synthetic Name','0','N/A; 00123','All Patients (00123)','None','*']) {
       await assert.rejects(verify(line(value)),{code:'REPORT_MISMATCH'},format);
     }
     await assert.rejects(verify([envelope+`PATID: N/A, Patient ID: 00123, ${provider}, ${range}`]),{code:'REPORT_MISMATCH'},format);
@@ -360,6 +364,40 @@ test('County and Aid Code binds the returned patient selector independently of i
     await assert.rejects(verify([envelope,provider,range],['Client ID:','','00123']),{code:'REPORT_MISMATCH'},format);
     await assert.rejects(verify([envelope,provider,range],['Client ID:'],['00123']),{code:'REPORT_MISMATCH'},format);
     await assert.rejects(verify([envelope,provider,range],['PATID: N/A','00123']),{code:'REPORT_MISMATCH'},format);
+    for(const field of ['PATID(s): 00123','Patient ID(s): 00123','Select PATID: 00123','Patient: Fictional Person',
+      'MRN: 00123','Client Number: 00123','Lookup Token: Fictional Person','Unverified Selector: All']) {
+      await assert.rejects(verify([envelope+field+', '+provider+', '+range]),{code:'REPORT_MISMATCH'},format);
+      await assert.rejects(verify(line('N/A'),[field]),{code:'REPORT_MISMATCH'},format);
+    }
+    await assert.rejects(verify(line('N/A'),['Client Number:','00123']),{code:'REPORT_MISMATCH'},format);
+    await assert.rejects(verify([envelope,provider,range],['Lookup Token: 00123']),{code:'REPORT_MISMATCH'},format);
+  }
+});
+
+test('Discharge Reason separates the blank patient parameter and the printed interval from the detail table', async () => {
+  const filters={report:'discharge-reason',start_date:'2026-09-01',end_date:'2026-09-21',programs:['ALL']};
+  const date='9/1/2026 to 9/21/2026';
+  const columns=['PATID','Patient Name','Program','Date of Discharge','Discharge Reason'];
+  const detail=['00123','Fictional Person','Synthetic Site','9/5/2026','Completed'];
+  for(const [format,encode] of [['csv',csvRows],['xlsx',workbookRows]]) {
+    const inspect=(fields,rows=[detail])=>inspectCatalogResult(encode([
+      ['Discharge Reason Report'], ...fields, columns, ...rows
+    ]),{...filters,format});
+    const header=patient=>[[`Parameters Selected: ${patient}, ${date}`]];
+    for(const value of ['PATID ','PATID: ','PATID = (All)','PATID: N/A']) {
+      const result=await inspect(header(value));
+      assert.equal(result.patientSelector,'all',`${format} ${value}`);
+      if(result.csv) assert.equal(result.csv.records,1);
+    }
+    assert.equal((await inspect([[`Parameters Selected: ${date}`]])).patientSelector,'omitted',format);
+    assert.equal((await inspect([['Parameters Selected:',`PATID , ${date}`]])).patientSelector,'all',format);
+    assert.equal((await inspect([['Parameters Selected:'],['PATID','(All)'],['Date Range: '+date]])).patientSelector,'all',format);
+    for(const value of ['PATID 00123','PATID: 00123','PATID EXAMPLE, ALPHA (00123)','Lookup Token: 00123','PATID: None'])
+      await assert.rejects(inspect(header(value)),{code:'REPORT_MISMATCH'},`${format} ${value}`);
+    await assert.rejects(inspect([[`Parameters Selected: PATID , 9/1/2025 to 9/21/2025`]]),{code:'REPORT_MISMATCH'},format);
+    await assert.rejects(inspect([...header('PATID '),['MRN: 00123']]),{code:'REPORT_MISMATCH'},format);
+    await assert.rejects(inspect([['Parameters Selected:',`PATID 00123, ${date}`]]),{code:'REPORT_MISMATCH'},format);
+    await assert.rejects(inspect([['Parameters Selected:'],['PATID','00123'],['Date Range: '+date]]),{code:'REPORT_MISMATCH'},format);
   }
 });
 

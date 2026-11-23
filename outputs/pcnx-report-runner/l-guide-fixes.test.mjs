@@ -173,9 +173,21 @@ test('authorizationScope reports counts only: rows, distinct numbers, only-in-bl
 async function ingest(store,dir,report,columns,rows,extra={}){
   const f={report,start_date:'2026-10-01',end_date:'2026-10-31',programs:['ALL'],format:'csv',...extra},s=reportById(report),id=`ing-${++n}`,name=`${report}_${id}.csv`;
   const q=v=>`"${String(v).replace(/"/g,'""')}"`,csv=[q(s.id==='census'?'Census Report':s.form),...(s.status?[q('Batch Status: '+s.status)]:[]),columns.map(q).join(','),...rows.map(r=>columns.map(c=>q(r[c]??'')).join(','))].join('\r\n')+'\r\n';
-  const {writeFile}=await import('node:fs/promises');await writeFile(path.join(dir,name),csv);
-  await writeFile(path.join(dir,name+'.json'),JSON.stringify({...f,records:rows.length,provider,generated_at:new Date().toISOString(),programs:['ALL']}));
-  const j={id,filters:f,state:'running',result:{name,records:rows.length}};store.save(j);return store.ingest(j,dir);
+  const j={id,filters:f,state:'running',attempts:1,last_started_at:new Date().toISOString(),result:{name,records:rows.length,format:'csv'}};
+  const file=path.join(dir,name);
+  const meta={...f,...j.result,provider,generated_at:new Date().toISOString(),programs:['ALL']};
+  if(report==='discharge-reason'){
+    const {catalogProofFor,jobAttempt,stageCatalog,publishCatalog}=await import('./catalog-evidence.mjs');
+    const patient_scope={viewer:'all',attachment:'omitted'};
+    j.result.patient_scope=patient_scope;
+    const bytes=await stageCatalog(file,Buffer.from(csv));
+    await publishCatalog(file,bytes,{...meta,patient_scope},{id,attempt:jobAttempt(j),filters:f,result:j.result,proof:catalogProofFor(report)});
+  }else{
+    const {writeFile}=await import('node:fs/promises');
+    await writeFile(file,csv);
+    await writeFile(file+'.json',JSON.stringify(meta));
+  }
+  store.save(j);return store.ingest(j,dir);
 }
 test('Progress Note Status, Discharge Reason and Provider Services fill status/site on new captures; old empty captures still filter', async t => {
   const dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-l-ing-'));t.after(()=>rm(dir,{recursive:true,force:true}));
