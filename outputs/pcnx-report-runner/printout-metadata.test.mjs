@@ -27,6 +27,15 @@ test('legacy printouts derive page linkage without returning every document',()=
  const m=pagePrintoutMetadata(d,{offset:1,limit:1});assert.equal(m.documents_total,2);assert.equal(m.documents.length,1);assert.equal(m.documents[0].document_ref,`${sha}:p1-2`);assert.equal(m.documents[0].service_date,'2026-10-01');assert.equal(m.document_metadata_scope.derived,true);assert.equal(d.documents,undefined);
 });
 
+test('note metadata preserves blank fields and reads only their labelled values',()=>{
+ const note=lines=>pagePrintoutMetadata({form:'Progress Note Printout',pdf:{sha256:sha},
+  pages:[{text:['Date of Service: 10/01/2026',...lines].join('\n')}]}).documents[0];
+ const blank=note(['Note Type:', 'Service Type: Counseling']);
+ assert.deepEqual([blank.note_type,blank.service_type],[null,'Counseling']);
+ const printed=note(['Narrative mentions Note Type: Other','NOTE TYPE: Group   SERVICE TYPE: Counseling']);
+ assert.deepEqual([printed.note_type,printed.service_type],['Group','Counseling']);
+});
+
 test('a complete final signature can close a note before another date on the same page',()=>{
  const form='Progress Note Printout',pdf={sha256:sha};
  const pages=[{text:['Date of Service: 10/01/2026','First entry.',

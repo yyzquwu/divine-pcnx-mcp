@@ -267,7 +267,7 @@ test('public saved printout reads recheck digest-bound page coverage before and 
   assert.equal(inspected[1].coverage,kind==='scan'||kind==='outline'?'uninspectable':kind==='blank'?'blank':'text');
   extracted[kind]=inspected;
  }
- for(const kind of [...Object.keys(pdfs),'coverage','page_count','text_mismatch','bytes','changed']){
+ for(const kind of [...Object.keys(pdfs),'line_endings','coverage','page_count','text_mismatch','bytes','changed']){
   const id=ids[kind]=randomUUID(),file=path.join(privateDir,id+'.json'),original=files[kind]=path.join(privateDir,id+'.pdf');
   const pdf=pdfs[kind]??pdfs.text,inspected=extracted[kind]??extracted.text;
   const pages=inspected.map(({page,text})=>({page,text}));
@@ -277,6 +277,7 @@ test('public saved printout reads recheck digest-bound page coverage before and 
   if(kind==='coverage')pages[1].coverage='blank';
   if(kind==='page_count')pages.pop();
   if(kind==='text_mismatch')pages[1].text+='\nExtra text';
+  if(kind==='line_endings')for(const p of pages)p.text=p.text.replace(/\r?\n/g,'\r\n')+'\r\n';
   const meta={source_file:original,sha256:hash(pdf),bytes:pdf.length+Number(kind==='bytes')};
   const evidence=JSON.stringify({action:'printout',form:filters.form,identity,
    request:{patient,provider,start_date:filters.start_date,end_date:filters.end_date,verified_before_generation:true},
@@ -304,9 +305,9 @@ test('public saved printout reads recheck digest-bound page coverage before and 
   }
   for(const [kind,id] of Object.entries(ids)){
    const [status,res]=await read(id,1);
-   if(kind==='text'||kind==='blank'){
+   if(kind==='text'||kind==='blank'||kind==='line_endings'){
     assert.equal(status,200,kind);
-    assert.equal(res.rows[0].coverage,kind);
+    assert.equal(res.rows[0].coverage,kind==='line_endings'?'text':kind);
     assert.equal(res.source.document_identity_verified,true);
     assert.equal(res.source.document_dates_verified,true);
    }else{

@@ -118,7 +118,8 @@ async function savedPrintoutPages(store,dir,id,d,result){
  if(sha256!==d.pdf.sha256||d.pdf.bytes!==undefined&&bytes!==d.pdf.bytes||
   result.pdf&&(result.pdf.sha256!==sha256||result.pdf.bytes!==undefined&&result.pdf.bytes!==bytes))throw changed();
  const review=message=>new ReportError('DOCUMENT_IDENTITY_REVIEW',message+' The original PDF is retained privately.',409);
- const textDigest=text=>hash(JSON.stringify(text));
+ // PDF readers can use different line endings or terminate a page with a newline.
+ const textDigest=text=>hash(JSON.stringify(text.replace(/\r\n?/g,'\n').replace(/\n+$/,'')));
  let proofs=savedPrintoutProofs.get(store);
  if(!proofs){proofs=new Map();savedPrintoutProofs.set(store,proofs);}
  let inspection=proofs.get(sha256);

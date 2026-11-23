@@ -92,7 +92,9 @@ const headingAnnotation=new RegExp(String.raw`^(?:${pageNumberToken}|\(Episode\s
 const nameParticle=/ (?:(?:d[aeiou]|del|della|la|le|van|von|der|den) )+/g;
 const pageField=new RegExp(String.raw`^(?:Parameters Selected|Provider(?: Name)?|Program(?: Completing Form)?|DOB|Date of Birth|${clinicalField})\b${fieldSeparator}`,'iu');
 const pageDate=new RegExp(String.raw`^(?:${clinicalField})\b${fieldSeparator}`,'iu');
-const noteField=/^(Note Type|Service Type|Provider Name|Program(?: Completing Form)?|(?:Service )?(?:Start|End) Time|Location|Duration|CPT Code)\s*[:=]\s*(.*)$/i;
+const noteLabels=String.raw`Note Type|Service Type|Provider Name|Program(?: Completing Form)?|(?:Service )?(?:Start|End) Time|Location|Duration|CPT Code`;
+const noteField=new RegExp(`^(${noteLabels})\\s*[:=]\\s*(.*)$`,'i');
+const printedNoteLabel=new RegExp(String.raw`(?:^|[ \t]+)(${noteLabels}|${clinicalField}|Patient Name(?: \(PATID\))?|DOB|(?:Final|Draft) - Electronically Signed)[ \t]*[:=]`,'gi');
 const demographicSeparator=String.raw`(?:\s*[:=]\s*|\s+)`;
 const demographicValue=String.raw`(?:(?:DOB|Date of Birth)${demographicSeparator}\(?${date}\)?|Age${demographicSeparator}\(?\d{1,3}\)?|(?:Phone|Telephone)${demographicSeparator}\(?\d{3}\)?[ -]*\d{3}[ -]\d{4}|(?:Sex|Gender)${demographicSeparator}(?:Female|Male|F|M|X|Unknown))`;
 const patientDemographic=new RegExp(String.raw`^\(?(?:(?:DOB|Date of Birth|Age|Phone|Telephone|Sex|Gender)\s*[:=]|${demographicValue}(?=$|[\s,;|)]))`,'i');
@@ -337,7 +339,16 @@ export function describePrintout(pages,form,sha){
  for(const [k,{page,cut,day}] of starts.entries()){
   const next=starts[k+1],end=next?next.page+Number(next.cut>0):pages.length;
   const text=pages.slice(page,end).map((p,i)=>p.text.slice(i?0:cut,page+i===next?.page?next.cut:undefined)).join('\n');
-  const value=label=>text.match(new RegExp(`${label}:\\s*([^\\n]+)`))?.[1]?.trim()||null;
+  const fields=new Map();
+  for(const line of text.split(/\r\n?|\n/)){
+   const labels=[...line.matchAll(printedNoteLabel)];
+   if(!labels.length||line.slice(0,labels[0].index).trim())continue;
+   for(const [i,m] of labels.entries()){
+    const key=m[1].toLowerCase();
+    if(!fields.has(key))fields.set(key,line.slice(m.index+m[0].length,labels[i+1]?.index).trim());
+   }
+  }
+  const value=label=>fields.get(label.toLowerCase())||null;
   const [sig,...otherSignatures]=text.matchAll(signature),final=sig?.[1].toLowerCase()==='final';
   if(otherSignatures.some(m=>m.slice(1).some((s,i)=>s?.trim()!==sig[i+1]?.trim())))return null;
   if(final&&(!sig[3]||!sig[4]))return null;
