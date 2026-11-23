@@ -450,8 +450,12 @@ test('catalog ingestion binds the capture pair to the job and attempt before add
     owner.result={...capture.result,sha256:capture.sha256};
     const later=Buffer.from(csv.toString().replace('99000001','99000002'));
     const foreign=JSON.parse(await readFile((await publish(f,other,later))+'.json','utf8'));
+    const {catalog_capture:originalReceipt,...metadataOnly}=meta;
     for(const [data,receipt] of [
       [later,foreign],
+      [csv,metadataOnly],
+      [csv,{...meta,catalog_capture:{...originalReceipt,proof:undefined}}],
+      [csv,{...meta,catalog_capture:{...originalReceipt,proof:'owned-report-export-v1'}}],
       [csv,{...meta,catalog_capture:{...capture,id:other.id}}],
       [csv,{...meta,catalog_capture:{...capture,attempt:jobAttempt({...owner,attempts:2})}}]
     ]){

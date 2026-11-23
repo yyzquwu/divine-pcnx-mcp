@@ -211,7 +211,11 @@ export class Store {
     const [bytes, meta] = evidence?[evidence.data,evidence.meta]:await Promise.all([readCatalogBytes(f,'csv'),readCatalogMetadata(f)]);
     if(bytes.length>maxCsvBytes)throw csvUnavailable();
     const sha256=createHash('sha256').update(bytes).digest('hex');
-    if(!catalogMetadataMatches(meta,j,sha256))err('IMPORT_INVALID','Saved catalog evidence does not match this job and attempt.',502);
+    // Fresh captures carry a digest in the runner result. Removing the sidecar's
+    // capture block must not downgrade them to the old receipt-less import path.
+    const requiresProof=Object.hasOwn(j.result,'sha256')||Object.hasOwn(meta??{},'catalog_capture');
+    if(!catalogMetadataMatches(meta,j,sha256)||requiresProof&&meta.catalog_capture?.proof!==catalogCaptureProof)
+      err('IMPORT_INVALID','Saved catalog evidence does not match this job and attempt.',502);
     const spec = reportById(j.filters.report);
     let csv;
     try {
