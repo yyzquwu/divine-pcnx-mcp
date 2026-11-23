@@ -42,6 +42,12 @@ test('note metadata preserves blank fields and reads only their labelled values'
   'Provider Name:','Example Staff','Service Start Time:','09:00 AM','First synthetic narrative.']);
  assert.deepEqual([wrapped.note_type,wrapped.service_type,wrapped.site,wrapped.provider_name,wrapped.service_start_time],
   ['Individual','Counseling','Example Center','Example Staff','09:00 AM']);
+ for(const name of ['Example Staff','Jordan Q.',"María O’Neill"]){
+  assert.equal(note(['Provider Name:',name,'The client discussed the visit.']).provider_name,name);
+ }
+ assert.equal(note(['Rendering Provider Name:','Jordan Q.','Service End Time: 10:00 AM']).provider_name,'Jordan Q.');
+ assert.equal(note(['Provider Name:','The client discussed the visit.']).provider_name,null);
+ assert.equal(note(['Provider Name:','Note Type: Individual']).provider_name,null);
  const unbound=note(['Note Type:','This sentence begins the note.','Service Type: Counseling']);
  assert.equal(unbound.note_type,null);
  const cross=pagePrintoutMetadata({form:'Progress Note Printout',pdf:{sha256:sha},

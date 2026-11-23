@@ -405,6 +405,10 @@ function noteStarts(pages,field){
  }
  return pending?.typed?null:starts;
 }
+// A wrapped provider can be the last labelled field before narrative begins.
+// Each name component starts with a capital or is a single printed initial.
+const providerNamePart=String.raw`(?:\p{Lu}[\p{L}\p{M}'’-]+|\p{Lu}\.?)`;
+const printedProviderName=new RegExp(`^${providerNamePart}(?:,? +${providerNamePart}){1,5}$`,'u');
 export function describePrintout(pages,form,sha){
  const field=dateField(form),starts=noteStarts(pages,field);
  if(!starts)return null;
@@ -425,9 +429,10 @@ export function describePrintout(pages,form,sha){
      if(!val&&labels.length===1&&noteField.test(line.trim())){
       const below=rows[row+1]?.trim()??'';
       const clockField=/^(?:service )?(?:start|end) time$/.test(key),following=rows[row+2]?.trim()??'';
+      const providerValue=key==='provider name'&&printedProviderName.test(below);
       const isolatedValue=clockField ? /^\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?$/i.test(below)
        : !!below&&!pageFurniture(below)&&!formField(below)&&!patientHeading(below,true)&&
-         !/[:=!?]|[.;]$/.test(below)&&(formField(following)||/^(?:Final|Draft) - Electronically Signed:/i.test(following));
+         (providerValue||(!/[:=!?]|[.;]$/.test(below)&&(formField(following)||/^(?:Final|Draft) - Electronically Signed:/i.test(following))));
       if(isolatedValue)val=below;
      }
      if(!fields.has(key))fields.set(key,val);
