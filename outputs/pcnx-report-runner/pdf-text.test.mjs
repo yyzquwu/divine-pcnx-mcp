@@ -8,6 +8,7 @@ import path from 'node:path';
 import os from 'node:os';
 import {verifyPrintout} from './document-printout.mjs';
 import {pdfPython} from './document-pdf.mjs';
+import {catalogBrowser} from './catalog-browser.fixture.mjs';
 
 const run=promisify(execFile),script=fileURLToPath(new URL('./pdf_text.py',import.meta.url));
 const py=process.env.PCNX_PYTHON||path.join(os.homedir(),'.cache','codex-runtimes','codex-primary-runtime','dependencies','python','python.exe');
@@ -215,4 +216,27 @@ c.save()`,file],opts);
  const primary=JSON.parse((await run(pdfPython(),[script,file,'--inspect'],opts)).stdout.trim().slice('PCNX_PDF_JSON='.length));
  assert.deepEqual(primary.map(p=>p.coverage),expected);
  assert.deepEqual((await read(file,'--inspect')).map(p=>p.coverage),expected);
+});
+
+test('both PDF backends prove Chrome underlines with skip-ink clearance',async t=>{
+ const dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-pdf-chrome-underline-'));
+ t.after(()=>clean(dir));
+ const browser=await catalogBrowser();
+ t.after(()=>browser.close());
+ const page=await browser.newPage(),file=path.join(dir,'synthetic.pdf');
+ await page.route('**/*',route=>route.abort());
+ for(const [font,extra,expected] of [
+  ['Arial','',['text','text']],
+  ['Arial','text-decoration-skip-ink:none',['text','uninspectable']],
+  ['Courier New','',['uninspectable','uninspectable']]
+ ]){
+  await page.setContent(`<style>@page{size:letter;margin:.6in}body{font:12px "${font}";color:#000}
+   p{margin:0 0 11px}section+section{break-before:page}.title{text-decoration:underline;${extra}}</style>
+   <section><p class="title">PROGRESS NOTE PRINTOUT</p><p>First synthetic entry.</p></section>
+   <section><p class="title">ALPHA EXAMPLE (000123)</p><p>Date of Service: 07/09/2026</p></section>`);
+  await page.pdf({path:file,preferCSSPageSize:true,printBackground:true});
+  const primary=JSON.parse((await run(pdfPython(),[script,file,'--inspect'],opts)).stdout.trim().slice('PCNX_PDF_JSON='.length));
+  assert.deepEqual(primary.map(p=>p.coverage),expected);
+  assert.deepEqual((await read(file,'--inspect')).map(p=>p.coverage),expected);
+ }
 });

@@ -1,5 +1,8 @@
-import io,json,re,sys
+import io,json,os,re,sys
 from bisect import bisect_right
+from functools import lru_cache
+from pathlib import Path
+from struct import iter_unpack,unpack_from,error as StructError
 src = sys.argv[1]
 check = '--inspect' in sys.argv[2:]
 if check:
@@ -96,6 +99,314 @@ def margin_rule(kind, rect, body, bounds):
  if kind == 'line':
   return y < bottom and y-bounds[1] <= min(72,(bounds[3]-bounds[1])/6) and x <= left+6 and r >= right
  return False
+
+
+def truetype(data):
+ if not data.startswith(b'\0\1\0\0') or len(data) > 4*1024*1024: raise ValueError()
+ count, = unpack_from('>H',data,4)
+ if not 1 <= count <= 64: raise ValueError()
+ tables = {}
+ for name,_,offset,length in iter_unpack('>4sIII',data[12:12+count*16]):
+  if name in tables or offset < 12+count*16 or offset+length > len(data): raise ValueError()
+  tables[name] = data[offset:offset+length]
+ head,hhea,hmtx,glyf = (tables[k] for k in (b'head',b'hhea',b'hmtx',b'glyf'))
+ units, = unpack_from('>H',head,18)
+ fmt, = unpack_from('>h',head,50)
+ n, = unpack_from('>H',tables[b'maxp'],4)
+ metrics, = unpack_from('>H',hhea,34)
+ if fmt not in (0,1) or not 16 <= units <= 16384 or not 1 <= metrics <= n <= 16384: raise ValueError()
+ offsets = [x*(1 if fmt else 2) for x, in iter_unpack('>I' if fmt else '>H',tables[b'loca'])]
+ if len(offsets) != n+1 or offsets[-1] > len(glyf) or offsets != sorted(offsets): raise ValueError()
+ glyphs = [glyf[a:b] for a,b in zip(offsets,offsets[1:])]
+ widths = list(iter_unpack('>Hh',hmtx[:metrics*4]))
+ widths.extend((widths[-1][0],lsb) for lsb, in iter_unpack('>h',hmtx[metrics*4:]))
+ if len(widths) != n: raise ValueError()
+ return tables,units,glyphs,widths
+
+
+@lru_cache(maxsize=1)
+def system_arial():
+ if sys.platform != 'win32': raise ValueError()
+ with (Path(os.environ.get('SystemRoot',r'C:\Windows'))/'Fonts'/'arial.ttf').open('rb') as font:
+  reference = truetype(font.read(4*1024*1024+1))
+ cmap = reference[0][b'cmap']
+ count, = unpack_from('>H',cmap,2)
+ offsets = [o for platform,enc,o in iter_unpack('>HHI',cmap[4:4+count*8]) if (platform,enc) == (3,1)]
+ if len(offsets) != 1: raise ValueError()
+ fmt,length,_,twice = unpack_from('>4H',cmap,offsets[0]); seg = twice//2
+ cm = cmap[offsets[0]:offsets[0]+length]
+ if fmt != 4 or not 1 <= seg <= 4096: raise ValueError()
+ ends = unpack_from('>'+str(seg)+'H',cm,14)
+ starts = unpack_from('>'+str(seg)+'H',cm,16+2*seg)
+ deltas = unpack_from('>'+str(seg)+'h',cm,16+4*seg)
+ result = {}
+ for char in range(32,127):
+  i = bisect_right(ends,char-1)
+  if i >= seg or char < starts[i]: raise ValueError()
+  base = 16+6*seg+2*i
+  off, = unpack_from('>H',cm,base)
+  glyph = unpack_from('>H',cm,base+off+2*(char-starts[i]))[0] if off else char
+  if not glyph: raise ValueError()
+  result[char] = (glyph+deltas[i]) & 65535
+ return reference,result
+
+
+def unicode_map(data):
+ # A Chrome writer's ASCII Identity-H ToUnicode map, without external CMaps.
+ if len(data) > 8192: raise ValueError()
+ lines = [s.strip() for s in data.splitlines() if s.strip()]
+ header = [b'/CIDInit /ProcSet findresource begin',b'12 dict begin',b'begincmap',b'/CIDSystemInfo',
+           b'<<  /Registry (Adobe)',b'/Ordering (UCS)',b'/Supplement 0',b'>> def',
+           b'/CMapName /Adobe-Identity-UCS def',b'/CMapType 2 def',b'1 begincodespacerange',
+           b'<0000> <FFFF>',b'endcodespacerange']
+ if lines[:len(header)] != header or lines[-4:] != [b'endcmap',b'CMapName currentdict /CMap defineresource pop',b'end',b'end']: raise ValueError()
+ i,stop,result = len(header),len(lines)-4,{}
+ while i < stop:
+  match = re.fullmatch(rb'([1-9][0-9]?) beginbf(char|range)',lines[i])
+  if not match: raise ValueError()
+  count,kind = int(match[1]),match[2]
+  if i+count+1 >= stop or lines[i+count+1] != b'endbf'+kind: raise ValueError()
+  for line in lines[i+1:i+count+1]:
+   pattern = rb'<([0-9A-F]{4})>\s+<([0-9A-F]{4})>'
+   record = re.fullmatch(pattern+(rb'\s+<([0-9A-F]{4})>' if kind == b'range' else b''),line)
+   if not record: raise ValueError()
+   a,*rest = (int(v,16) for v in record.groups())
+   b,u = (a,rest[0]) if kind == b'char' else rest
+   if b < a or not 32 <= u <= u+b-a <= 126: raise ValueError()
+   for glyph in range(a,b+1):
+    if glyph in result: raise ValueError()
+    result[glyph] = u+glyph-a
+  i += count+2
+ return result
+
+
+def arial_glyphs(data, cmap, widths, default):
+ try:
+  tables,units,glyphs,metrics = truetype(data)
+  (ref,ru,rg,rm),ascii_gids = system_arial()
+  allowed = {b'OS/2',b'VDMX',b'cmap',b'cvt ',b'fpgm',b'gasp',b'glyf',b'hdmx',b'head',b'hhea',b'hmtx',b'loca',b'maxp',b'name',b'post',b'prep'}
+  if (not set(tables) <= allowed or units != ru or tables[b'head'][16:20] != ref[b'head'][16:20]
+      or any(tables.get(k) != ref.get(k) for k in (b'VDMX',b'cvt ',b'fpgm',b'gasp',b'post',b'prep'))): return None
+  result = {}
+  for g,u in unicode_map(cmap).items():
+   if ascii_gids[u] != g or glyphs[g] != rg[g] or metrics[g] != rm[g]: return None
+   advance,lsb = metrics[g]
+   w = widths.get(g,default)
+   if abs(w-advance*1000/units) > .002: return None
+   if glyphs[g]:
+    contours,x0,y0,x1,y1 = unpack_from('>5h',glyphs[g])
+    if contours <= 0 or x0 >= x1 or y0 >= y1: return None
+    overshift = lsb-x0
+    box = (min(x0,lsb)/units,y0/units,(x1+max(0,overshift))/units,y1/units)
+   elif u == 32: box = None
+   else: return None
+   result[g] = (chr(u),w/1000,box,(rg[g],units,overshift) if box else None)
+  return result
+ except (IndexError,KeyError,OSError,StructError,ValueError): return None
+
+
+def cid_widths(tokens):
+ # Accept only the two PDF /W forms, with bounded CIDs and unique entries.
+ result,i = {},0
+ while i < len(tokens):
+  a,j = tokens[i:i+2]; i += 2
+  if not isinstance(a,int) or not 0 <= a < 65536: raise ValueError()
+  if isinstance(j,list): ws = j
+  else:
+   if not isinstance(j,int) or not 0 <= j-a <= 512 or i == len(tokens): raise ValueError()
+   ws = [tokens[i]]*(j-a+1); i += 1
+  for g,w in enumerate(ws,a):
+   if g in result or g >= 65536 or not isinstance(w,(int,float)) or not 0 <= w <= 2000: raise ValueError()
+   result[g] = w
+  if len(result) > 1024: raise ValueError()
+ return result
+
+
+@lru_cache(maxsize=128)
+def glyph_segments(glyph):
+ # Decode simple TrueType contours only after byte comparison with Arial.
+ count, = unpack_from('>h',glyph,0)
+ ends = unpack_from('>'+str(count)+'H',glyph,10)
+ n = ends[-1]+1
+ if n > 512 or any(b <= a for a,b in zip(ends,ends[1:])): raise ValueError()
+ i = 10+count*2
+ size, = unpack_from('>H',glyph,i); i += 2+size
+ flags = []
+ while len(flags) < n:
+  flag = glyph[i]; i += 1
+  repeat = glyph[i]+1 if flag & 8 else 1; i += bool(flag & 8)
+  flags.extend([flag]*repeat)
+ if len(flags) != n: raise ValueError()
+ coords = []
+ for short,same in ((2,16),(4,32)):
+  axis,pos = [],0
+  for flag in flags:
+   if flag & short:
+    pos += glyph[i] if flag & same else -glyph[i]; i += 1
+   elif not flag & same:
+    pos += unpack_from('>h',glyph,i)[0]; i += 2
+   axis.append(pos)
+  coords.append(axis)
+ result,start = [],0
+ for end in ends:
+  points = list(zip(coords[0][start:end+1],coords[1][start:end+1],flags[start:end+1])); start = end+1
+  outline = []
+  for a,b in zip(points,points[1:]+points[:1]):
+   outline.append(a)
+   if not a[2]&1 and not b[2]&1: outline.append(((a[0]+b[0])/2,(a[1]+b[1])/2,1))
+  first = next(i for i,p in enumerate(outline) if p[2]&1)
+  outline = outline[first:]+outline[:first+1]
+  a,i = outline[0][:2],1
+  while i < len(outline):
+   b,on = outline[i][:2],outline[i][2]&1
+   c = b if on else outline[i+1][:2]
+   result.append((a,b,c)); a = c; i += 1 if on else 2
+ return result
+
+
+def stroke_hits_ink(stroke, ink):
+ r,(glyph,_,shift),x,y,scale = ink
+ if not touches(stroke,r): return False
+ lo,hi = (stroke[1]-y-.02)/scale,(stroke[3]-y+.02)/scale
+ def hull(a,b,c,depth):
+  low,high = min(a[1],b[1],c[1]),max(a[1],b[1],c[1])
+  if high < lo or low > hi: return
+  if depth == 0 or lo <= low <= high <= hi:
+   yield a[0]; yield b[0]; yield c[0]; return
+  p = ((a[0]+b[0])/2,(a[1]+b[1])/2); q = ((b[0]+c[0])/2,(b[1]+c[1])/2)
+  mid = ((p[0]+q[0])/2,(p[1]+q[1])/2)
+  yield from hull(a,p,mid,depth-1); yield from hull(mid,q,c,depth-1)
+ # Near the underline, bound the actual contour band rather than the entire
+ # parenthesis or descender. A quadratic stays inside its control-point hull.
+ xs = [v for a,b,c in glyph_segments(glyph) for v in hull(a,b,c,8)]
+ return bool(xs) and x+(min(xs)+min(0,shift))*scale-.02 <= stroke[2] and x+(max(xs)+max(0,shift))*scale+.02 >= stroke[0]
+
+
+def chrome_proof(raw,bounds,text,read_resources):
+ if len(raw) > 128*1024 or b' W' not in raw and b'\nW' not in raw: return False
+ try:
+  fonts,states = read_resources()
+  if len(fonts) != 1: return False
+  name,a = next(iter(fonts.items()))
+  if (set(a) != {'/Type','/Subtype','/BaseFont','/Encoding','/DescendantFonts','/ToUnicode'} or a['/Type'] != '/Font'
+      or a['/Subtype'] != '/Type0' or a['/Encoding'] != '/Identity-H'
+      or not re.fullmatch(r'/[A-Z]{6}\+ArialMT',a['/BaseFont']) or len(a['/DescendantFonts']) != 1): return False
+  cid = a['/DescendantFonts'][0]
+  if (set(cid) != {'/Type','/Subtype','/FontDescriptor','/BaseFont','/CIDToGIDMap','/CIDSystemInfo','/W','/DW'}
+      or cid['/Type'] != '/Font' or cid['/Subtype'] != '/CIDFontType2' or cid['/BaseFont'] != a['/BaseFont']
+      or cid['/CIDToGIDMap'] != '/Identity' or cid['/CIDSystemInfo'] != {'/Registry':'Adobe','/Ordering':'Identity','/Supplement':0}): return False
+  desc = cid['/FontDescriptor']
+  if (set(desc) != {'/Type','/FontName','/Flags','/Ascent','/Descent','/StemV','/CapHeight','/ItalicAngle','/FontBBox','/FontFile2'}
+      or desc['/Type'] != '/FontDescriptor' or desc['/FontName'] != a['/BaseFont'] or desc['/Flags'] != 4 or desc['/ItalicAngle'] != 0): return False
+  metrics = [desc[k] for k in ('/Ascent','/Descent','/StemV','/CapHeight')]
+  if (not isinstance(desc['/FontBBox'],list) or len(desc['/FontBBox']) != 4 or
+      any(not isinstance(v,(int,float)) or not -4096 <= v <= 4096 for v in metrics+desc['/FontBBox'])): return False
+  if not isinstance(desc['/FontFile2'],bytes) or not isinstance(a['/ToUnicode'],bytes): return False
+  if not isinstance(cid['/DW'],(int,float)) or not 0 <= cid['/DW'] <= 2000: return False
+  proved = arial_glyphs(desc['/FontFile2'],a['/ToUnicode'],cid_widths(cid['/W']),cid['/DW'])
+  valid = {k.encode() for k,v in states.items() if set(v) <= {'/Type','/CA','/ca','/BM','/SMask'} and
+           v.get('/CA',1) == 1 and v.get('/ca',1) == 1 and v.get('/BM','/Normal') == '/Normal' and v.get('/SMask','/None') == '/None'}
+  return bool(proved) and chrome_underline(raw,bounds,text,{name.encode():proved},valid)
+ except (AttributeError,IndexError,KeyError,OverflowError,RuntimeError,StopIteration,StructError,TypeError,ValueError): return False
+
+
+def chrome_underline(raw, bounds, text, fonts, states):
+ # Chrome paints a thin rectangle before its text. Its skip-ink clips use
+ # page-sized rectangular clips with small rectangular cutouts.
+ if len(raw) > 128*1024 or not fonts or max(map(abs,bounds)) > 2048: return False
+ args,stack,rects,corners,rows,ink = [],[],[],[],[],[]
+ sx,sy,dx,dy = 1,1,0,0
+ clip,holes,gray = bounds,(),0
+ pending,mark,bt,pos,end = None,None,False,None,0
+ for i,m in enumerate(token.finditer(raw)):
+  if m.start() != end or i >= 12000: return False
+  end,op = m.end(),m[0]
+  if not op.strip(b'\x00\t\n\f\r ') or op.startswith(b'%'): continue
+  if op[:1] in b'/<+-0123456789.':
+   args.append(float(op) if operand.fullmatch(op) else op)
+   if len(args) > 6: return False
+   continue
+  a,args = args,[]
+  n,nums = len(a),all(isinstance(v,float) for v in a)
+  if pending and op != b'n': return False
+  clean = not bt and not rects and not corners
+  if op == b'q' and clean and not n and len(stack) < 8:
+   stack.append((sx,sy,dx,dy,clip,holes,gray))
+  elif op == b'Q' and clean and not n and stack:
+   sx,sy,dx,dy,clip,holes,gray = stack.pop()
+  elif op == b'cm' and clean and n == 6 and nums and a[1:3] == [0,0] and a[0] == abs(a[3]) and .125 <= a[0] <= 4:
+   sx,sy,dx,dy = sx*a[0],sy*a[3],dx+sx*a[4],dy+sy*a[5]
+   if sx > 4 or max(abs(dx),abs(dy)) > 4096: return False
+  elif op in (b'rg',b'RG') and clean and nums and n == 3 and min(a) == max(a) and 0 <= a[0] <= 1:
+   if op == b'rg': gray = a[0]
+  elif op == b'gs' and clean and n == 1 and a[0] in states: pass
+  elif op == b're' and not bt and not corners and n == 4 and nums and a[2] > 0 and a[3] > 0:
+   x,y,w,h = a
+   y0,y1 = sorted((y*sy+dy,(y+h)*sy+dy))
+   rects.append((x*sx+dx,y0,(x+w)*sx+dx,y1))
+  elif op in (b'm',b'l') and not bt and n == 2 and nums and (not corners if op == b'm' else 1 <= len(corners) < 5):
+   corners.append((a[0]*sx+dx,a[1]*sy+dy))
+  elif op == b'h' and not bt and not n and len(corners) == 5 and corners[0] == corners[-1]:
+   xs,ys = zip(*corners)
+   if len(set(xs)) != 2 or len(set(ys)) != 2 or len(set(corners)) != 4 or any((x != a and y != b) for (x,y),(a,b) in zip(corners,corners[1:])): return False
+   rects.append((min(xs),min(ys),max(xs),max(ys))); corners = []
+  elif op in (b'W',b'W*') and not bt and not corners and not n and 1 <= len(rects) <= (2 if op == b'W*' else 1): pending = op
+  elif op == b'n' and pending and not n:
+   outer = rects[0]
+   if not contains(clip,outer): return False
+   if len(rects) == 2:
+    hole = rects[1]
+    if not contains(outer,hole) or hole[2]-hole[0] > 20 or hole[3]-hole[1] > 10 or len(holes) == 16: return False
+    holes += (hole,)
+   clip,pending,rects = outer,None,[]
+  elif op == b'f' and not bt and not corners and not n and len(rects) == 1 and mark is None and not rows and gray <= .25:
+   rect = rects.pop()
+   if not contains(clip,rect) or not .1 <= rect[3]-rect[1] <= 2 or rect[2]-rect[0] < 36: return False
+   mark = (rect,holes)
+  elif op == b'BT' and clean and not n and sy < 0:
+   bt,pos,font,segments,ready = True,None,None,[],False
+   first_glyph = len(ink)
+  elif op == b'Tf' and bt and n == 2 and a[0] in fonts and isinstance(a[1],float) and 4 <= a[1]*sx <= 36:
+   if font is not None: return False
+   font,size = fonts[a[0]],a[1]
+  elif op == b'Tm' and bt and pos is None and n == 6 and nums and a[:4] == [1,0,0,-1]:
+   pos = start = a[4]; baseline = a[5]
+  elif op == b'Td' and bt and segments and n == 2 and nums and a[0] > 0 and a[1] == 0 and abs(pos+a[0]-cursor) <= .12*size:
+   pos += a[0]; ready = True
+  elif op == b'Tj' and bt and pos is not None and font and (not segments or ready) and n == 1 and isinstance(a[0],bytes) and gray <= .25:
+   match = re.fullmatch(rb'<(?:[0-9A-Fa-f]{4}){1,1024}>',a[0])
+   if not match: return False
+   cursor,visible = pos,[]
+   for gid, in iter_unpack('>H',bytes.fromhex(a[0][1:-1].decode())):
+    if gid not in font: return False
+    char,width,box,geometry = font[gid]; visible.append(char)
+    if box:
+     x0,y0,x1,y1 = box
+     r = ((cursor+size*x0)*sx+dx-.02,(baseline-size*y0)*sy+dy-.02,
+          (cursor+size*x1)*sx+dx+.02,(baseline-size*y1)*sy+dy+.02)
+     if not contains(clip,r) or any(touches(h,r) for h in holes): return False
+     if len(ink) == 4096: return False
+     ink.append((r,geometry,cursor*sx+dx,baseline*sy+dy,size*sx/geometry[1]))
+    cursor += size*width
+   segments.extend(visible); ready = False
+  elif op == b'ET' and bt and not n and segments and not ready:
+   row = (start*sx+dx,baseline*sy+dy,cursor*sx+dx,''.join(segments))
+   boxes = [r for r,*_ in ink[first_glyph:]]
+   if not boxes or rows and (rows[-1][1]-row[1] < 5 or previous_bottom <= max(r[3] for r in boxes)): return False
+   previous_bottom = min(r[1] for r in boxes)
+   rows.append(row); bt = False
+  else: return False
+ if end != len(raw) or args or stack or rects or corners or bt or not rows or not mark: return False
+ if [' '.join(r[3].split()) for r in rows] != [' '.join(s.split()) for s in text.splitlines() if s.strip()]: return False
+ (x,y,r,t),holes = mark
+ left,baseline,right,_ = rows[0]
+ if abs(x-left) > .6 or abs(r-right) > .6 or not 0 < baseline-t <= 4: return False
+ strips = [(x,r)]
+ for h in holes:
+  cut = (max(x,h[0]),y,min(r,h[2]),t)
+  if cut[0] >= cut[2] or h[1] > y or h[3] < t or not any(stroke_hits_ink(cut,glyph) for glyph in ink): return False
+  strips = [part for a,b in strips for part in ((a,min(b,h[0])),(max(a,h[2]),b)) if part[0] < part[1]]
+ return bool(strips) and not any(stroke_hits_ink((a,y,b,t),glyph) for a,b in strips for glyph in ink)
 
 
 def decorations(raw, bounds, fonts):
@@ -273,8 +584,17 @@ try:
 except ModuleNotFoundError as e:
  if e.name != 'pymupdf': raise
  from pypdf import PdfReader
+ from pypdf.generic import StreamObject
  d = PdfReader(io.BytesIO(data) if data is not None else src).pages
  read = lambda p: p.extract_text() or ''
+ def font_value(v,depth=0):
+  if depth > 6: raise ValueError()
+  v = v.get_object()
+  if isinstance(v,StreamObject): return v.get_data()
+  if isinstance(v,dict) and len(v) <= 16: return {str(k):font_value(o,depth+1) for k,o in v.items()}
+  if isinstance(v,list) and len(v) <= 256: return [font_value(o,depth+1) for o in v]
+  if isinstance(v,(int,float,str)): return v
+  raise ValueError()
  def invisible(a):
   if '/A' in a:
    action = a['/A']
@@ -284,7 +604,8 @@ except ModuleNotFoundError as e:
           and ('/Border' in a or '/BS' in a)
           and ('/Border' not in a or a['/Border'] == [0,0,0])
           and ('/BS' not in a or a['/BS'].get('/W') == 0 and a['/BS'].get('/S', '/S') == '/S'))
- def opaque(p, has_text):
+ def opaque(p, text):
+  has_text = bool(text.strip())
   stream = p.get_contents()
   if any(not invisible(a.get_object()) for a in p.annotations or []) or p.get('/Group'): return True
   resources = p['/Resources'] if '/Resources' in p else {}
@@ -296,7 +617,9 @@ except ModuleNotFoundError as e:
            for n,obj in (resources['/Font'] if '/Font' in resources else {}).items()
            if (face := (a := obj.get_object()).get('/BaseFont','')[1:]) in advances and a.get('/Subtype') == '/Type1'
            and all(k[1:] in font_keys for k in a) and a.get('/Encoding') in (None, '/WinAnsiEncoding', '/StandardEncoding')}
-  return not decorations(raw, tuple(map(float, p.mediabox)), fonts)
+  bounds = tuple(map(float,p.mediabox))
+  return not (decorations(raw,bounds,fonts) or chrome_proof(raw,bounds,text,lambda:
+      (font_value(resources['/Font']),font_value(resources['/ExtGState']))))
 else:
  f.TOOLS.mupdf_display_errors(False);f.TOOLS.mupdf_display_warnings(False)
  d,read = (f.open(stream=data,filetype='pdf') if data is not None else f.open(src)),lambda p: p.get_text()
@@ -305,6 +628,21 @@ else:
   native_pdf = m.pdf_document_from_fz_document(d.this)
  def keys(obj):
   return {m.pdf_to_name(m.pdf_dict_get_key(obj,i)) for i in range(m.pdf_dict_len(obj))}
+ def font_value(obj,depth=0):
+  if depth > 6: raise ValueError()
+  if m.pdf_is_stream(obj): return d.xref_stream(m.pdf_to_num(obj))
+  if m.pdf_is_dict(obj) and m.pdf_dict_len(obj) <= 16:
+   return {'/'+k:font_value(m.pdf_dict_gets(obj,k),depth+1) for k in keys(obj)}
+  if m.pdf_is_array(obj) and m.pdf_array_len(obj) <= 256: return [font_value(m.pdf_array_get(obj,i),depth+1) for i in range(m.pdf_array_len(obj))]
+  if m.pdf_is_name(obj): return '/'+m.pdf_to_name(obj)
+  if m.pdf_is_int(obj): return m.pdf_to_int(obj)
+  if m.pdf_is_real(obj): return m.pdf_to_real(obj)
+  if m.pdf_is_string(obj): return m.pdf_to_text_string(obj)
+  raise ValueError()
+ def chrome_resources(p):
+  obj = m.pdf_lookup_page_obj(native_pdf,p.number)
+  res = m.pdf_dict_get_inheritable(obj,m.pdf_new_name('Resources'))
+  return font_value(m.pdf_dict_gets(res,'Font')),font_value(m.pdf_dict_gets(res,'ExtGState'))
  def unsafe_states(p):
   page = m.pdf_lookup_page_obj(native_pdf, p.number)
   resources = [m.pdf_dict_get_inheritable(page, m.pdf_new_name('Resources'))]
@@ -331,7 +669,8 @@ else:
   return (get('Subtype') == ('name','/Link') and fields <= link_keys and fields.intersection(('Border','BS'))
           and ('Border' not in fields or get('Border') == ('array','[0 0 0]'))
           and ('BS' not in fields or get('BS/W') == ('int','0') and get('BS/S') in (('null','null'),('name','/S'))))
- def opaque(p, has_text):
+ def opaque(p, text):
+  has_text = bool(text.strip())
   fonts = p.get_fonts(full=True)
   if (any(not invisible(x) for x,_,_ in p.annot_xrefs()) or any(font[2] == 'Type3' for font in fonts)
       or d.xref_get_key(p.xref,'Group')[0] != 'null' or unsafe_states(p)): return True
@@ -344,7 +683,8 @@ else:
            for x,_,typ,font,name,_,owner in fonts if owner == 0 and font in advances and typ == 'Type1'
            and set(d.xref_get_keys(x)) <= font_keys and (enc := d.xref_get_key(x,'Encoding')) in
            (('null','null'),('name','/WinAnsiEncoding'),('name','/StandardEncoding'))}
-  return not decorations(p.read_contents(), tuple(p.mediabox), names)
+  raw,bounds = p.read_contents(),tuple(p.mediabox)
+  return not (decorations(raw,bounds,names) or chrome_proof(raw,bounds,text,lambda: chrome_resources(p)))
 
 
 def page_data(i, p):
@@ -352,7 +692,7 @@ def page_data(i, p):
  result = {'page': i+1, 'text': text}
  if check:
   has_text = bool(text.strip())
-  result['coverage'] = 'uninspectable' if opaque(p, has_text) else 'text' if has_text else 'blank'
+  result['coverage'] = 'uninspectable' if opaque(p, text) else 'text' if has_text else 'blank'
  return result
 
 
