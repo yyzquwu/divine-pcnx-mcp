@@ -18,21 +18,21 @@ const digest=v=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v);
 const reference=(parent,id)=>uuid(parent)&&typeof id==='string'&&id.startsWith(parent+':')&&/^\d{1,8}$/.test(id.slice(37));
 const invalid=()=>{throw new ReportError('SOURCE_CHANGED','Saved document structure is invalid.',409);};
 const hash=b=>createHash('sha256').update(b).digest('hex');
-const maxSavedPrintoutInspections=4,maxSavedPrintoutProofs=32,savedPrintoutProofs=new WeakMap();
-let activeSavedPrintoutInspections=0;
-const waitingPrintoutReads=[];
-async function readWithPrintoutSlot(read){
- if(activeSavedPrintoutInspections<maxSavedPrintoutInspections)activeSavedPrintoutInspections++;
+const maxSavedPrintoutProofs=32,savedPrintoutProofs=new WeakMap();
+const coldReads={active:0,limit:4,queue:[],maxWaiting:4};
+const cachedReads={active:0,limit:1,queue:[],maxWaiting:15};
+async function readWithPrintoutSlot(lane,read){
+ if(lane.active<lane.limit)lane.active++;
  else{
-  if(waitingPrintoutReads.length>=maxSavedPrintoutInspections){
+  if(lane.queue.length>=lane.maxWaiting){
    throw Object.assign(new ReportError('PDF_VALIDATION_UNAVAILABLE','Saved PDF inspection is busy. Retry the read.',503),{retry_after_seconds:2});
   }
-  await new Promise(resolve=>waitingPrintoutReads.push(resolve));
+  await new Promise(resolve=>lane.queue.push(resolve));
  }
  try{return await read();}
  finally{
-  const next=waitingPrintoutReads.shift();
-  if(next)next();else activeSavedPrintoutInspections--;
+  const next=lane.queue.shift();
+  if(next)next();else lane.active--;
  }
 }
 export const documentCategories=['Patient Information','Admission/Intake','CalOMS','Financial Eligibility','Clinical Documentation','Discharge','ROI','Historical Forms'];
@@ -109,7 +109,7 @@ export async function readSavedIndex(store,dir,id,{exactPath=false}={}){
  return {d,j,file,...verifyIndex(d,j,id)};
 }
 
-async function savedPrintoutPages(store,dir,id,d,result){
+async function savedPrintoutPages(store,dir,id,d,result,cachedProof){
  const file=path.join(dir,`${id}.pdf`),changed=()=>new ReportError('SOURCE_CHANGED','Original PDF failed its path, size or hash check.',409);
  if(typeof d.pdf.source_file!=='string'||path.resolve(d.pdf.source_file)!==path.resolve(file))throw changed();
  const {data,bytes,sha256}=await readPrintout(file,{
@@ -122,11 +122,12 @@ async function savedPrintoutPages(store,dir,id,d,result){
  const textDigest=text=>hash(JSON.stringify(text.replace(/\r\n?/g,'\n').replace(/\n+$/,'')));
  let proofs=savedPrintoutProofs.get(store);
  if(!proofs){proofs=new Map();savedPrintoutProofs.set(store,proofs);}
- let inspection=proofs.get(sha256);
+ // A queued cached read holds the completed proof for result.pdf.sha256.
+ // The file and both recorded digests have been checked above.
+ let inspection=cachedProof??proofs.get(sha256);
  if(!inspection){
   // Readers of the same bytes share extraction. Only digests and coverage are cached.
   inspection=inspectPrintout(data,()=>new ReportError('PDF_TEXT_UNAVAILABLE','Saved PDF page text and graphical coverage could not be inspected. The original is retained privately.',409)).then(pages=>{
-   if(pages.some(p=>p.coverage==='uninspectable'))throw review('A saved PDF page contains content whose identity and dates require visual review.');
    return pages.map(({text,coverage})=>({textSha256:textDigest(text),coverage}));
   });
   if(proofs.size>=maxSavedPrintoutProofs)proofs.delete(proofs.keys().next().value);
@@ -135,6 +136,8 @@ async function savedPrintoutPages(store,dir,id,d,result){
  let proof;
  try{proof=await inspection;}
  catch(error){if(proofs.get(sha256)===inspection)proofs.delete(sha256);throw error;}
+ if(proofs.get(sha256)===inspection)proofs.set(sha256,proof);
+ if(proof.some(p=>p.coverage==='uninspectable'))throw review('A saved PDF page contains content whose identity and dates require visual review.');
  if(proof.length!==d.pages.length||d.pages.some(({text,coverage},i)=>textDigest(text)!==proof[i].textSha256||coverage!==undefined&&coverage!==proof[i].coverage))
   throw review('Saved page text, count or coverage conflicts with the original PDF.');
  return d.pages.map(({page,text},i)=>({page,text,coverage:proof[i].coverage}));
@@ -148,11 +151,13 @@ export async function readDocuments(store,dir,v){
  if(!Number.isInteger(limit)||limit<1||limit>100||!Number.isSafeInteger(offset)||offset<0)throw new ReportError('INVALID_QUERY','Limit must be 1–100 and offset nonnegative.');
  const j=store.job(v.snapshot_id);
  if(!j||j.state!=='complete'||j.filters?.report!=='patient-documents'||typeof j.result?.source_file!=='string')throw new ReportError('NO_SNAPSHOT','No completed patient document snapshot matched.',404);
- const read=()=>readSavedDocument(store,dir,v,j,limit,offset);
- return j.filters.action==='printout'?readWithPrintoutSlot(read):read();
+ if(j.filters.action!=='printout')return readSavedDocument(store,dir,v,j,limit,offset);
+ const proof=savedPrintoutProofs.get(store)?.get(j.result.pdf?.sha256);
+ const cached=Array.isArray(proof)?proof:undefined;
+ return readWithPrintoutSlot(cached?cachedReads:coldReads,()=>readSavedDocument(store,dir,v,j,limit,offset,cached));
 }
 
-async function readSavedDocument(store,dir,v,j,limit,offset){
+async function readSavedDocument(store,dir,v,j,limit,offset,cachedProof){
  const file=path.join(dir,`${v.snapshot_id}.json`);
  const d=await readEvidence(dir,v.snapshot_id,j);
  if(!obj(d)||['entries','pages','candidates','sections','components','items'].some(k=>d[k]!==undefined&&(!Array.isArray(d[k])||d[k].some(r=>!obj(r))))||['profile','document','chart_summary','pdf'].some(k=>d[k]!==undefined&&!obj(d[k])))invalid();
@@ -184,7 +189,7 @@ async function readSavedDocument(store,dir,v,j,limit,offset){
   const {identity,request,verification}=d,f=j.filters,r=j.result;
   if(!d.pdf||!Array.isArray(d.pages)||!d.pages.length||d.pages.length>200||d.pages.some((p,i)=>!obj(p)||p.page!==i+1||typeof p.text!=='string'))invalid();
   if(!validPatid(f.patid)||canon(f.patid)!==canon(identity.patid)||!savedChartIdentityMatches(identity,identity)||r.identity!==undefined&&!savedChartIdentityMatches(r.identity,identity)||!sameChartPatient(patientLabelIdentity(request?.patient),identity)||request.provider!==provider||request.verified_before_generation!==true)throw new ReportError('IDENTITY_MISMATCH','Saved printout request or patient verification evidence conflicts.',409);
-  d.pages=await savedPrintoutPages(store,dir,v.snapshot_id,d,r);
+  d.pages=await savedPrintoutPages(store,dir,v.snapshot_id,d,r,cachedProof);
   const computed=verifyPrintout(d.pages,f,identity);
   const agrees=k=>JSON.stringify(computed[k])===JSON.stringify(verification[k]);
   // A legacy receipt may list only the exact title-case date labels. Every

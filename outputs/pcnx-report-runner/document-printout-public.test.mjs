@@ -295,12 +295,12 @@ test('public saved printout reads recheck digest-bound page coverage before and 
     else assert.deepEqual([status,result.code,result.retry_after_seconds,retry],[503,'PDF_VALIDATION_UNAVAILABLE',2,'2']);
    }
    const args={snapshot_id:ids.text,expected_action:'printout',limit:1,offset:1};
-   const pending=Array.from({length:8},()=>readDocuments(app.store,privateDir,args));
+   const pending=Array.from({length:16},()=>readDocuments(app.store,privateDir,args));
    await assert.rejects(readDocuments(app.store,privateDir,args),e=>
     e.status===503&&e.code==='PDF_VALIDATION_UNAVAILABLE'&&e.retry_after_seconds===2);
    const pages=await Promise.all(pending);
    assert.ok(pages.every(p=>p.rows.length===1&&p.rows[0].page===2&&p.source.document_identity_verified===true));
-   const burst=await Promise.all(Array.from({length:8},()=>read(ids.text,1)));
+   const burst=await Promise.all(Array.from({length:12},()=>read(ids.text,1)));
    assert.ok(burst.every(([status,result])=>status===200&&result.rows[0].page===2));
   }
   for(const [kind,id] of Object.entries(ids)){
@@ -328,6 +328,10 @@ test('public saved printout reads recheck digest-bound page coverage before and 
  const pythonPath=process.env.PYTHONPATH;
  try{
   process.env.PYTHONPATH=dir;
+  const [cachedStatus,cachedResult]=await read(ids.scan,1);
+  assert.deepEqual([cachedStatus,cachedResult.code],[409,'DOCUMENT_IDENTITY_REVIEW']);
+  assert.deepEqual(await readFile(files.scan),pdfs.scan);
+  await app.close();app=await boot();
   const [status,res]=await read(ids.scan,1);
   assert.deepEqual([status,res.code],[409,'DOCUMENT_IDENTITY_REVIEW']);
   assert.match(res.message,/visual review/);
