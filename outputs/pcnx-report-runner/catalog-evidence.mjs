@@ -12,6 +12,11 @@ export const catalogEvidenceCode = 'CATALOG_EVIDENCE_REVIEW_REQUIRED';
 export const catalogEvidenceMessage = 'Saved catalog evidence requires review. The original files are retained and this request will not run again.';
 export const catalogCaptureProof = 'owned-report-export-v2';
 const previousCaptureProof = 'owned-report-export-v1';
+export const countyCaptureProof = 'owned-report-export-v3-county-selector';
+export const catalogProofFor = report => report === 'county-aid-code' ? countyCaptureProof : catalogCaptureProof;
+export const countyScopeProved = scope => ['all','omitted'].includes(scope?.viewer) &&
+  ['all','omitted'].includes(scope.attachment) && (scope.viewer === 'all' || scope.attachment === 'all') &&
+  Object.keys(scope).length === 2;
 export const catalogRejected = code => ['INVALID_DOWNLOAD','REPORT_MISMATCH','IMPORT_INVALID'].includes(code);
 export const catalogResultScope = result => ({
   programs: Array.isArray(result.programs) ? result.programs : undefined,
@@ -37,14 +42,20 @@ export async function readCatalogMetadata(file) {
 export function catalogMetadataMatches(meta,job,digest){
   if(!meta||typeof meta!=='object'||Array.isArray(meta))return false;
   if([job.result,meta].some(record=>Object.hasOwn(record,'sha256')&&record.sha256!==digest))return false;
+  const capture=meta.catalog_capture, scope=job.result.patient_scope;
+  // Only a County receipt from the current viewer check can attest patient
+  // scope. A completed legacy export can have no such claim.
+  if(capture?.proof===countyCaptureProof||[job.result,meta,capture?.result].some(record=>record&&Object.hasOwn(record,'patient_scope'))){
+    if(job.filters.report!=='county-aid-code'||capture?.proof!==countyCaptureProof||!countyScopeProved(scope)||
+      !isDeepStrictEqual(scope,meta.patient_scope)||!isDeepStrictEqual(scope,capture.result?.patient_scope))return false;
+  }
   if(!Object.hasOwn(meta,'catalog_capture'))return true;
-  const capture=meta.catalog_capture;
   return capture?.id===job.id&&capture.attempt===jobAttempt(job)&&
     isDeepStrictEqual(capture.filters,job.filters)&&capture.result?.name===job.result.name&&
     capture.sha256===digest;
 }
 
-export async function completedCatalogMatches(file,job,batch,digest){
+export async function completedCatalogMatches(file,job,batch,digest,patientSelector){
   if(!/^[a-f0-9]{64}$/.test(digest)||batch&&Object.hasOwn(batch,'sha256')&&batch.sha256!==digest)return false;
   let meta;
   try{meta=await readCatalogMetadata(file);}
@@ -52,7 +63,9 @@ export async function completedCatalogMatches(file,job,batch,digest){
     if(error.code!=='ENOENT')return false;
     meta={}; // Some older completed exports have no sidecar; still check the job and batch digests.
   }
-  return catalogMetadataMatches(meta,job,digest);
+  const scope=job.result.patient_scope;
+  return catalogMetadataMatches(meta,job,digest)&&(!scope||scope.attachment===patientSelector)&&
+    (!batch||isDeepStrictEqual(scope,batch.patient_scope));
 }
 
 // Staging filenames are reserved before a download can write to them. A same-ID
@@ -98,7 +111,7 @@ export async function readCatalogEvidence(file,j,provider,inspectFile){
   const meta=await readCatalogMetadata(file);
   const {report,start_date,end_date,format}=j.filters,c=meta?.catalog_capture,r=c?.result;
   const generated=Date.parse(meta?.generated_at),started=Date.parse(j.last_started_at);
-  if(![catalogCaptureProof,previousCaptureProof].includes(c?.proof)||c.id!==j.id||c.attempt!==jobAttempt(j)||!isDeepStrictEqual(c.filters,j.filters)||!r||
+  if(![catalogProofFor(report),catalogCaptureProof,previousCaptureProof].includes(c?.proof)||c.id!==j.id||c.attempt!==jobAttempt(j)||!isDeepStrictEqual(c.filters,j.filters)||!r||
     meta.report!==report||meta.start_date!==start_date||meta.end_date!==end_date||meta.format!==format||meta.provider!==provider||
     r.name!==path.basename(file)||r.format!==format||typeof r.empty!=='boolean'||
     !Object.entries(r).every(([k,v])=>isDeepStrictEqual(v,meta[k]))||
@@ -114,10 +127,11 @@ export async function readCatalogEvidence(file,j,provider,inspectFile){
     return null;
   });
   if(!checked)return null;
-  const {csv,data}=checked;
-  // Earlier receipts can identify a definite rejection but cannot certify
-  // which operation populated a previously blank viewer.
-  if(c.proof!==catalogCaptureProof)return null;
+  const {csv,data,patientSelector}=checked;
+  // Earlier receipts can identify a definite attachment rejection. County
+  // receipts also need the viewer/file scope check to create a new snapshot.
+  if(c.proof!==catalogProofFor(report)||!catalogMetadataMatches(meta,{...j,result:r},c.sha256)||
+    (report==='county-aid-code'&&r.patient_scope.attachment!==patientSelector))return null;
   if(csv&&(r.records!==csv.records||meta.records!==csv.records||r.empty!==csv.empty))return null;
   return {data,meta,result:{...r,sha256:c.sha256}};
 }

@@ -270,6 +270,45 @@ test('browser: repeated page headings confirm the request only when every scope 
   assert.deepEqual([capped.diagnostic.matches, capped.diagnostic.examined, capped.diagnostic.scan_limited], [513, 0, true]);
 });
 
+const draftStart = 'Enter Start Date: 01/01/2026', draftEnd = 'Enter End Date: 11/10/2026';
+const draftPage = (i, ...fields) => '<section><header>' + fields.map(f => '<p>' + f + '</p>').join('') +
+  '<p>Page ' + i + ' of 2</p></header>' + body + '</section>';
+
+test('browser: a logical page reads parameter siblings and verifies its own complete window', async t => {
+  const notes = reportById('progress-note-status');
+  const nv = { ...dv, report: notes.id, start_date: '2026-10-01', end_date: '2026-10-02' };
+  const table = field => '<table><tr><td>' + field + '</td></tr></table>';
+  const range = table('Date Range: 10/01/2026 - 10/02/2026');
+  const prior = '<table><tr><th scope="row">Prior Period:</th><td>01/01/2025 - 02/01/2025</td></tr></table>';
+  const notePage = (...tables) => '<section><header>' + tables.join('') + '</header>' + body + '</section>';
+  const page = await browserPage(t, '');
+  const read = async (html, spec, v) => {
+    await page.setContent(html);
+    return readCatalogHeader(page, spec, v, { timeout: 3000 });
+  };
+  assert.equal((await read(notePage(range, table('Printed by Synthetic User')), notes, nv)).ok, true);
+  for (const html of [notePage(range, prior), notePage(prior, range), notePage(range).repeat(8) + notePage(range, prior),
+    notePage('<div role="region">' + range + '</div>', prior),
+    '<section><div><header>' + range + '</header></div>' + prior + body + '</section>']) {
+    const h = await read(html, notes, nv);
+    assert.equal(h.ok, false);
+    assert.match(h.text, /Prior Period:/);
+  }
+  assert.equal((await read(notePage(range).repeat(9), notes, nv)).ok, true);
+  assert.equal((await read('<header>' + table(draftStart) + table(draftEnd) + '</header>' + body, drafts, dv)).ok, true);
+  assert.equal((await read(draftPage(1, draftStart, draftEnd) + draftPage(2, draftStart, draftEnd), drafts, dv)).ok, true);
+  assert.equal((await read(draftPage(1, draftStart) + draftPage(2, draftEnd), drafts, dv)).ok, false);
+  assert.equal((await read('<p>' + draftStart + '</p><p>Page 1 of 2</p><p>' + draftEnd +
+    '</p><p>Page 2 of 2</p>', drafts, dv)).ok, false);
+  assert.equal((await read('<main><p>' + draftStart + '</p><p>Page 1</p><p>' + draftEnd +
+    '</p><p>Page 2</p></main>', drafts, dv)).ok, false);
+  const flatPages = await read('<p>' + draftStart + '<br>Page 1 of 2<br>' + draftEnd + '<br>Page 2 of 2</p>', drafts, dv);
+  assert.equal(flatPages.ok, false);
+  assert.equal(flatPages.diagnostic.scan_ambiguous, true);
+  const grid = '<table><tr><th>Patient ID</th><th>Form</th></tr><tr><td>0045127</td><td>' + draftEnd + '</td></tr></table>';
+  assert.equal((await read('<section><header>' + table(draftStart) + '</header>' + grid + '</section>', drafts, dv)).ok, false);
+});
+
 test('browser: Document Status left at its default is recorded as form vocabulary, or withheld / not found', async t => {
   const dd = label => `<label id="ds">Document Status</label><div class="p-dropdown"><input role="combobox" aria-labelledby="ds"><span class="p-dropdown-label">${label}</span></div>`;
   assert.deepEqual(await readControlDefaults(await browserPage(t, dd('All')), drafts), { document_status: { state: 'read', kind: 'dropdown', label: 'All' } });
@@ -415,6 +454,21 @@ test('run: Documents in Draft exports on the live form shape, records the Docume
     { onDownload: () => assert.fail('a contradictory viewer heading reached download') });
   await assert.rejects(malformed.run(dv, 'j-extra-interval', () => {}), { code: 'REPORT_MISMATCH' });
   assert.deepEqual(await readdir(malformed.dir), []);
+});
+
+test('run: Drafts export requires complete dates on each printed page', async t => {
+  const both = draftPage(1, draftStart, draftEnd) + draftPage(2, draftStart, draftEnd);
+  const r = await runFixture(t, both);
+  assert.equal((await r.run(dv, 'j-page-match', () => {})).records, 1);
+  for (const html of [
+    draftPage(1, draftStart) + draftPage(2, draftEnd),
+    draftPage(1, draftStart, draftEnd) + draftPage(2, draftStart, 'Enter End Date: 11/30/2026')
+  ]) {
+    const bad = await runFixture(t, html, { onDownload: () => assert.fail('an incomplete page reached download') });
+    await assert.rejects(bad.run(dv, 'j-page-mismatch', () => {}), err => err.code === 'REPORT_MISMATCH' &&
+      err.report_failure?.primary_stage === 'verify_report_header');
+    assert.deepEqual(await readdir(bad.dir), []);
+  }
 });
 // F: "+" is allowed in titles (typed with fill() and matched as exact text only, never in a selector or regex); brackets are not.
 test('title rule: + accepted for discovery and the override, brackets and other punctuation still refused', () => {

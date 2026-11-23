@@ -415,7 +415,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
           await inspectCatalogFile(file,job.filters,undefined,catalogResultScope(job.result),{
             signal:ctl.signal,
             send:async checked=>{
-              if(!await completedCatalogMatches(file,job,store.batch(job.id),checked.sha256))
+              if(!await completedCatalogMatches(file,job,store.batch(job.id),checked.sha256,checked.patientSelector))
                 throw new ReportError('SOURCE_CHANGED','The saved attachment no longer matches this job.',409);
               return send(checked);
             }

@@ -6,7 +6,8 @@ import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { catalogCaptureProof, catalogEvidenceCode, catalogName, jobAttempt, publishCatalog, stageCatalog } from './catalog-evidence.mjs';
+import { catalogCaptureProof, catalogEvidenceCode, catalogName, catalogProofFor, jobAttempt, publishCatalog, stageCatalog } from './catalog-evidence.mjs';
+import { headerChecks } from './report-header.mjs';
 import { createServer } from './server.mjs';
 import { origin, provider, programs, ReportError, Runner, HOME_BLOCKERS } from './report.mjs';
 import { originalViewerPages, watchReportViewer } from './report-viewer-proof.mjs';
@@ -476,10 +477,11 @@ test('catalog ingestion binds the capture pair to the job and attempt before add
   }finally{store.close();}
 });
 // Seed the recovery boundary with bytes already verified at capture time.
-async function publish(f,j,bytes,{metaFilters=j.filters,proof=catalogCaptureProof,records=1}={}){
+async function publish(f,j,bytes,{metaFilters=j.filters,proof=catalogCaptureProof,records=1,patientScope}={}){
   const file=fileFor(f,j);
   const data=await stageCatalog(file,partial=>writeFile(partial,bytes));
-  const result={name:path.basename(file),bytes:bytes.length,format:j.filters.format,empty:false,...(j.filters.format==='csv'?{records}:{})};
+  const result={name:path.basename(file),bytes:bytes.length,format:j.filters.format,empty:false,...(j.filters.format==='csv'?{records}:{}),
+    ...(patientScope&&{patient_scope:patientScope})};
   await publishCatalog(file,data,{...j.filters,...result,provider,generated_at:at()},{id:j.id,attempt:jobAttempt(j),filters:metaFilters,result,proof:proof??undefined});
   return file;
 }
@@ -825,6 +827,121 @@ test('catalog section and window conflicts are refused on recovery and legacy do
   }
 });
 
+test('County and Aid Code checks selector fields only as viewer parameters',()=>{
+  const spec=reportById('county-aid-code');
+  const filters={start_date:'2026-01-01',end_date:'2026-07-31'};
+  const header='Parameters Selected: From: 1/1/2026 to 7/31/2026';
+  for (const [suffix, expected] of [
+    ['', 'omitted'],
+    ['\nPATID: N/A','all'],
+    ['\nClient ID\tAll Patients','all'],
+    ['\nPATID:\n00123','conflict'],
+    ['\nSelect Client ID\t00123','conflict'],
+    ['\nPATID: All\nPatient ID: 00123','conflict'],
+    ['\nPatid-Ep\t271 Posted Date\tEligibility Period\n00123-1\t1/2/2026\tActive','omitted'],
+  ]) {
+    const check=headerChecks(header+suffix,filters,spec,true);
+    assert.equal(check.patient_selector,expected,suffix);
+    assert.equal(check.ok,expected!=='conflict',suffix);
+  }
+  assert.equal(headerChecks(header.replace('From:','PATID 00123, From:'),filters,spec).ok,false);
+});
+
+test('County and Aid Code holds conflicting viewer selectors before opening export', {timeout:120000}, async t=>{
+  const browser=await catalogBrowser(), spec=reportById('county-aid-code');
+  t.after(()=>browser.close());
+  const filters={report:spec.id,start_date:'2026-01-01',end_date:'2026-07-31',programs:['ALL'],format:'csv'};
+  for(const attachmentSelector of ['','PATID: N/A, ']) await t.test(attachmentSelector?'all-patient attachment':'omitted attachment selector',async t=>{
+    let downloads=0;
+    const {r,ctx}=await browserFixture(t,{report:spec,browser,
+      heading:()=>'<p>Parameters Selected: PATID: 00123, From: 1/1/2026 to 7/31/2026</p>',
+      download:()=>{
+        downloads++;
+        return `"Parameters Selected: ${attachmentSelector}From: 1/1/2026 to 7/31/2026"\r\n`+
+          '"Patid-Ep","271 Posted Date","Eligibility Period","Eligibilty Info"\r\n'+
+          '"00123-1","1/2/2026","01/01/2026 - 01/31/2026","Active Coverage"\r\n'+
+          '"00123-2","1/3/2026","01/01/2026 - 01/31/2026","Active Coverage"\r\n';
+      }});
+    const store=new Store(':memory:');
+    t.after(()=>store.close());
+    const queue=new Queue(store,r,r.dir);
+    const saved=await queue.wait(queue.submit(filters).id,{timeoutMs:30000});
+    assert.equal(saved.code,'REPORT_MISMATCH');
+    assert.match(saved.message,/instead of all patients/);
+    assert.equal(saved.report_failure.primary_stage,'verify_report_header');
+    assert.equal(saved.report_failure.header.checks.patient_selector,'conflict');
+    assert.doesNotMatch(JSON.stringify(saved.report_failure),/00123/);
+    assert.equal(downloads,0);
+    const [viewer]=[...originalViewerPages(r,ctx)].filter(page=>!page.isClosed());
+    assert.ok(viewer);
+    assert.equal(await viewer.frameLocator('#Viewer').locator('#options').isHidden(),true);
+    assert.equal(store.batch(saved.id),null);
+    assert.equal(store.db.prepare('SELECT count(*) n FROM archive_outbox').get().n,0);
+    await assert.rejects(stat(fileFor({dir:r.dir},saved)),{code:'ENOENT'});
+  });
+});
+
+test('County and Aid Code current receipt binds the viewer and attachment without upgrading legacy scope',async t=>{
+  const f=await fixture(t), seed=f.open();
+  const filters={report:'county-aid-code',start_date:'2026-01-01',end_date:'2026-07-31',programs:['ALL'],format:'csv'};
+  const source=Buffer.from('"Parameters Selected: From: 1/1/2026 to 7/31/2026"\r\n'+
+    '"Patid-Ep","271 Posted Date","Eligibility Period","Eligibilty Info"\r\n"00123-1","1/2/2026","01/01/2026 - 01/31/2026","Active Coverage"\r\n');
+  const explicit=Buffer.from(source.toString().replace('Parameters Selected:','Parameters Selected: PATID: N/A,'));
+  const proof=catalogProofFor(filters.report), good={viewer:'all',attachment:'omitted'};
+  const samples=[];
+  try {
+    for(const [name,version,scope,bytes=source] of [
+      ['current',proof,good], ['old',catalogCaptureProof,undefined], ['removed',proof,undefined],
+      ['unproved',proof,{viewer:'omitted',attachment:'omitted'}], ['wrong attachment',proof,{viewer:'all',attachment:'all'}],
+      ['legacy carrying a new claim',catalogCaptureProof,good],
+      ['attachment proved',proof,{viewer:'omitted',attachment:'all'},explicit]
+    ]) {
+      const pending=job(randomUUID(),filters);
+      const valid=name==='current'||name==='attachment proved';
+      const file=await publish(f,pending,bytes,{proof:version,patientScope:scope});
+      const {catalog_capture}=JSON.parse(await readFile(file+'.json','utf8'));
+      if(!valid) await assert.rejects(seed.ingest({...pending,result:catalog_capture.result},f.dir),{code:'IMPORT_INVALID'});
+      seed.save(pending);
+      samples.push({name,pending,file,valid,scope,bytes});
+    }
+    const legacy=job(randomUUID(),filters), file=fileFor(f,legacy);
+    await writeFile(file,source);
+    seed.save({...legacy,state:'complete',result:{name:path.basename(file),bytes:source.length,format:'csv'},finished_at:at()});
+    const fake=syntheticRunner(),{app}=await f.launch(fake.runner);
+    try {
+      await app.queue.catalogRecovery;
+      for(const {name,pending,file,valid,scope,bytes} of samples){
+        const recovered=app.store.job(pending.id), batch=app.store.batch(pending.id);
+        if(valid){
+          assert.equal(recovered.state,'complete');
+          assert.deepEqual(recovered.result.patient_scope,scope);
+          assert.deepEqual(batch.patient_scope,scope);
+        }else{
+          assert.equal(recovered.code,catalogEvidenceCode,name);
+          assert.equal(batch,null,name);
+        }
+        assert.deepEqual(await readFile(file),bytes,name);
+      }
+      const get=id=>fetch(`${app.base}/api/jobs/${id}/download`,{headers:{'X-PCNX-Token':app.token}});
+      const current=samples[0], currentResponse=await get(current.pending.id);
+      assert.equal(currentResponse.status,200);
+      assert.deepEqual(Buffer.from(await currentResponse.arrayBuffer()),source);
+      const sidecar=JSON.parse(await readFile(current.file+'.json','utf8'));
+      sidecar.catalog_capture.result.patient_scope.viewer='omitted';
+      await writeFile(current.file+'.json',JSON.stringify(sidecar));
+      const changedProof=await get(current.pending.id);
+      assert.equal(changedProof.status,409);
+      assert.equal(changedProof.headers.get('Content-Disposition'),null);
+      const legacyResponse=await get(legacy.id);
+      assert.equal(legacyResponse.status,200);
+      assert.deepEqual(Buffer.from(await legacyResponse.arrayBuffer()),source);
+      assert.equal(app.store.job(legacy.id).result.patient_scope,undefined);
+      assert.deepEqual(fake.state.runs,[]);
+      assert.equal(app.store.db.prepare('SELECT count(*) n FROM archive_outbox').get().n,2);
+    } finally {await app.close();}
+  } finally {seed.close();}
+});
+
 test('County and Aid Code captures the packaged From header and verifies each saved read', {timeout:240000}, async t=>{
   const f=await fixture(t), browser=await catalogBrowser(), spec=reportById('county-aid-code');
   t.after(()=>browser.close());
@@ -833,8 +950,10 @@ test('County and Aid Code captures the packaged From header and verifies each sa
   const source=`"${header}"\r\n"Patid-Ep","271 Posted Date","Eligibility Period","Eligibilty Info"\r\n`+
     '"00123-1","1/2/2026","01/01/2026 - 01/31/2026","Active Coverage"\r\n'+
     '"00123-2","1/3/2026","01/01/2026 - 01/31/2026","Active Coverage"\r\n';
+  const omittedSource=source.replace('PATID: N/A, ','');
+  const patientScope={viewer:'all',attachment:'omitted'};
   const cases=[
-    ['all-patient output with two episodes of one patient',source,null],
+    ['all-patient viewer and two episodes of one patient with no attachment selector',omittedSource,null],
     ['printed single-patient selector',source.replace('PATID: N/A','PATID: 00123'),'REPORT_MISMATCH'],
     ['different provider',source.replace(provider,'Fictional Other Provider'),'REPORT_MISMATCH'],
     ['previous-year From interval',source.replace('From: 1/1/2026 to 7/31/2026','From: 1/1/2025 to 7/31/2025'),'REPORT_MISMATCH'],
@@ -868,10 +987,15 @@ test('County and Aid Code captures the packaged From header and verifies each sa
     assert.equal(saved.result.records,2);
     assert.equal(store.batch(saved.id).unique_clients,1);
     assert.deepEqual(store.query(spec.id,{patid:'00123'}).rows.map(row=>row['Patid-Ep']),['00123-1','00123-2']);
+    assert.deepEqual(saved.result.patient_scope,patientScope);
+    assert.deepEqual(store.batch(saved.id).patient_scope,patientScope);
     assert.equal(await readFile(fileFor(f,saved),'utf8'),body);
   });
   assert.ok(captured && interrupted);
-  assert.equal(JSON.parse(await readFile(fileFor(f,captured)+'.json','utf8')).catalog_capture.id,captured.id);
+  const receipt=JSON.parse(await readFile(fileFor(f,captured)+'.json','utf8')).catalog_capture;
+  assert.equal(receipt.id,captured.id);
+  assert.equal(receipt.proof,catalogProofFor(spec.id));
+  assert.deepEqual(receipt.result.patient_scope,patientScope);
   const rejected=[];
   const seed=f.open();
   try {
@@ -904,7 +1028,9 @@ test('County and Aid Code captures the packaged From header and verifies each sa
     const response=await get(captured.id);
     assert.equal(app.store.job(captured.id).state,'complete',phase);
     assert.equal(response.status,200,phase);
-    assert.equal(await response.text(),source);
+    assert.equal(await response.text(),omittedSource);
+    assert.deepEqual(app.store.job(captured.id).result.patient_scope,patientScope);
+    assert.deepEqual(app.store.batch(captured.id).patient_scope,patientScope);
     assert.deepEqual(app.store.query(spec.id,{patid:'00123'}).rows.map(row=>row['Patid-Ep']),['00123-1','00123-2']);
     assert.equal(app.store.db.prepare('SELECT count(*) n FROM archive_outbox').get().n,1);
     for(const {label,legacy,pending,data,code} of rejected){

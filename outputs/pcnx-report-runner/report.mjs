@@ -5,7 +5,7 @@ import path from 'node:path';
 import { prepareAuth, autoSignIn, bootstrapTaskSession, settleOpeningOverlay } from './auth.mjs';
 import { localVault } from './vault.mjs';
 import { reportById, reportProvider, reports } from './catalog.mjs';
-import {catalogName,hasCatalogEvidence,stageCatalog,publishCatalog,catalogCaptureProof,catalogEvidenceCode,catalogEvidenceMessage,catalogRejected} from './catalog-evidence.mjs';
+import {catalogName,hasCatalogEvidence,stageCatalog,publishCatalog,catalogProofFor,countyScopeProved,catalogEvidenceCode,catalogEvidenceMessage,catalogRejected} from './catalog-evidence.mjs';
 import { todayPacific } from './catalog-plans-drafts.mjs';
 import { pinFormId, scopeField } from './report-plans-drafts.mjs';
 import { inspectCsv, CsvLimit, CsvSchemaError, CatalogSectionMismatch } from './csv.mjs';
@@ -1158,7 +1158,7 @@ export class Runner {
       const content = frame.frameLocator('iframe[id$="_iframe"]:visible');
       update('Verifying report date header');
       stage='verify_report_header';
-      let empty = false;
+      let empty = false, viewerPatientSelector;
       if (spec.header_combine) { // workstream J (report-header.mjs): all heading matches combined; structure-only diagnostic on failure
         const h = await readCatalogHeader(content, spec, v);
         empty = h.empty;
@@ -1171,7 +1171,12 @@ export class Runner {
       } else if (!spec.history || v.format === 'xlsx') {
         const h = await readCatalogHeader(content, spec, v);
         empty = h.empty;
+        viewerPatientSelector = h.patient_selector;
         if (!h.ok) {
+          if (viewerPatientSelector === 'conflict') {
+            throw Object.assign(new ReportError('REPORT_MISMATCH', 'The report viewer selected a patient instead of all patients.', 502),
+              {header:h.diagnostic,worker_review_required:true,review_reason:'catalog_result_mismatch'});
+          }
           console.error(JSON.stringify({ event: 'date_header_mismatch', date_shapes: dateShapes(h.text), characters: h.characters }));
           throw Object.assign(new ReportError('REPORT_MISMATCH', 'The report header did not confirm the requested date range and basis.', 502),
             {worker_review_required:true,review_reason:'catalog_result_mismatch'});
@@ -1210,16 +1215,22 @@ export class Runner {
       stage='validate_report';
       mark('report_download_ms','Validating downloaded report');
       const field = spec.date_field ? scopeField(spec, v) : spec.id === 'medication-history' ? 'Medication Review Date' : spec.id === 'diagnosis-history' ? (v.date_basis === 'diagnosis-date' ? 'Diagnosis Date' : 'Dx Form Submission Date') : spec.id === 'financial-eligibility-change' ? 'Date of Change' : spec.id === 'county-aid-code' ? '271 Posted Date' : spec.id === 'census' ? 'Site Admission Date' : spec.id === 'discharge-reason' ? 'Date of Discharge' : spec.id === 'authorization-status' ? ({ 'authorization-end': 'End Date', 'authorization-start': 'Begin Date' })[v.date_basis] : 'Date of Service';
-      const {data,bytes,sha256,csv,scopeVerified,dateScope:scope} = await inspectCatalogFile(await dl.path(),v0,spec,{
+      const {data,bytes,sha256,csv,scopeVerified,dateScope:scope,patientSelector} = await inspectCatalogFile(await dl.path(),v0,spec,{
         programs:all?live:v.programs,defaults:formDefaults,scopeRequired:viewerGuard.requiresResultScope(),dateField:field
       });
       if(!scopeVerified){
         throw Object.assign(viewerReview(),{review_reason:'catalog_result_scope_unverified'});
       }
+      const patientScope = spec.id === 'county-aid-code' ? { viewer:viewerPatientSelector, attachment:patientSelector } : undefined;
+      if(patientScope&&!countyScopeProved(patientScope)) {
+        throw Object.assign(new ReportError('REPORT_MISMATCH', 'The viewer and attachment did not confirm the all-patient selection.', 502),
+          {worker_review_required:true,review_reason:'catalog_result_scope_unverified'});
+      }
       if(!viewerGuard.acceptResultScope())throw viewerReview();
       const warnings = scope && (scope.before_start || scope.after_end || scope.missing_or_unreadable || scope.unavailable) ? ['PCNX returned dates outside the requested range or dates that could not be checked. All source records are preserved; review date_scope before reconciliation.'] : [];
       result = { name, bytes, empty: csv ? csv.empty : empty, ...(csv ? { records: csv.records, header_row: csv.header < 0 ? null : csv.header + 1, charset: csv.charset, ...(spec.status ? { source_batch_status: csv.source_batch_status, empty_marker: csv.empty_marker } : {}) } : {}), format: v.format, date_basis: spec.date_bases?.[v.date_basis] || spec.date_basis, ...(spec.status ? { batch_status: spec.status } : {}), programs: spec.agency_wide ? ['ALL'] : all ? live : v.programs };
       if (spec.id === 'county-aid-code') warnings.push('Eligibility Period, not request dates or 271 Posted Date, defines coverage. Missing responses do not establish ineligibility.');
+      if (patientScope) result.patient_scope = patientScope;
       if (spec.id === 'financial-eligibility-change') warnings.push('Financial eligibility audit entries include previous values and open-ended setup dates. They do not independently establish monthly Medi-Cal eligibility.');
       if (spec.history) {
         warnings.push(spec.purpose);
@@ -1237,7 +1248,7 @@ export class Runner {
       admit();
       await stageCatalog(file,data);
       await publishCatalog(file,data,{...v,...result,provider,generated_at:new Date().toISOString(),source:spec.form,purpose:spec.purpose},
-        {id,attempt,filters:v0,result,proof:catalogCaptureProof,admit});
+        {id,attempt,filters:v0,result,proof:catalogProofFor(v.report),admit});
       mark('report_validate_ms','Report validated; returning to Home');
       return result;
     } catch (e) {

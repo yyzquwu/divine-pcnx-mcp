@@ -10,7 +10,7 @@ import { csvUnavailable, maxCsvBytes } from './catalog-validation.mjs';
 import { histId, histPid, entries, quality } from './history.mjs';
 import {chartRequestId} from './document-preflight.mjs';
 import {derivedValue, fallbackSql} from './derived-columns.mjs';
-import {jobAttempt,catalogCaptureProof,catalogEvidenceCode,catalogEvidenceMessage,catalogMetadataMatches,catalogResultScope,readCatalogMetadata} from './catalog-evidence.mjs';
+import {jobAttempt,catalogCaptureProof,catalogProofFor,catalogEvidenceCode,catalogEvidenceMessage,catalogMetadataMatches,catalogResultScope,readCatalogMetadata} from './catalog-evidence.mjs';
 
 export const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
 export const key = f => JSON.stringify(Object.fromEntries(Object.keys(f).sort().map(k=>[k,k==='programs'?[...f[k]].sort():f[k]])));
@@ -214,7 +214,8 @@ export class Store {
     // Fresh captures carry a digest in the runner result. Removing the sidecar's
     // capture block must not downgrade them to the old receipt-less import path.
     const requiresProof=Object.hasOwn(j.result,'sha256')||Object.hasOwn(meta??{},'catalog_capture');
-    if(!catalogMetadataMatches(meta,j,sha256)||requiresProof&&meta.catalog_capture?.proof!==catalogCaptureProof)
+    const proof=meta?.catalog_capture?.proof, currentProof=catalogProofFor(j.filters.report);
+    if(!catalogMetadataMatches(meta,j,sha256)||requiresProof&&![currentProof,catalogCaptureProof].includes(proof))
       err('IMPORT_INVALID','Saved catalog evidence does not match this job and attempt.',502);
     const spec = reportById(j.filters.report);
     let csv;
@@ -233,6 +234,8 @@ export class Store {
     if (!scope.matches) {
       err('REPORT_MISMATCH', 'The saved report parameters did not match the requested scope.', 502);
     }
+    if(j.filters.report==='county-aid-code'&&(proof!==currentProof||j.result.patient_scope?.attachment!==scope.patientSelector))
+      err('IMPORT_INVALID','Saved County and Aid Code evidence does not prove the all-patient selection.',502);
     const fe = j.filters.report === 'financial-eligibility-change';
     const ids = new Set(catalogIdentifierLabels(spec).map(x => x.toLowerCase()));
     const id = h.findIndex(x => spec.history ? x === histId(spec.id) : ids.has(x.toLowerCase()));
@@ -241,6 +244,7 @@ export class Store {
     const data = csv.dataRows.map(r => Object.fromEntries(h.map((k,i) => [k, r[i]])));
     if (spec.history && data.some(r=>spec.agency_wide ? norm(r.Provider)!==provider : j.filters.programs[0]!=='ALL'&&!j.filters.programs.includes(norm(r.Program)))) err('IMPORT_INVALID','History provider or site identity differs from the request.',502);
     const b = { id: j.id, report: j.filters.report, filters: j.filters, generated_at: meta.generated_at, imported_at: now(), coverage_start: meta.start_date, coverage_end: meta.end_date, date_basis: meta.date_basis, programs: meta.programs, records: data.length, unique_clients: new Set(csv.dataRows.map(pid)).size, columns: h, sha256, source_file: f, warnings: meta.warnings || [], empty: csv.empty, interpretation: j.filters.report === 'census' ? 'PCNX admission records; Active is not confirmed housing occupancy.' : 'Source report records; preserve service, site and episode distinctions.' };
+    if(j.result.patient_scope)b.patient_scope=j.result.patient_scope;
     if (spec.history) Object.assign(b,{date_scope:meta.date_scope,quality:quality(spec.id,data),source_layout:csv.source_layout,omitted_fields:csv.omitted_fields,available_programs:meta.available_programs,program_selection:meta.program_selection,interpretation:spec.purpose});
     this.db.exec('BEGIN IMMEDIATE');
     try {

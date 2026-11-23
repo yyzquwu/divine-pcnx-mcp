@@ -166,12 +166,16 @@ test('eligibility export is agency-wide and preserves patient-episode identifier
   assert.equal(parsed.records,3);assert.equal(parsed.dataRows[0][0],'00123-1');
   assert.throws(()=>inspectCsv(Buffer.from(csv.replace('Eligibility Period','Unknown')),spec));
   const {Store}=await import('./store.mjs');const {provider}=await import('./report.mjs');
+  const {catalogProofFor,jobAttempt,publishCatalog,stageCatalog}=await import('./catalog-evidence.mjs');
   const dir=await tempDir('eligibility-'),file=path.join(dir,'source.csv');
   const store=new Store(path.join(dir,'test.sqlite'));
   try {
-    const result={name:'source.csv',records:3,format:'csv'};
-    await writeFile(file,csv);await writeFile(file+'.json',JSON.stringify({...f,records:3,provider,generated_at:new Date().toISOString(),programs:['ALL']}));
-    const job={id:'synthetic-eligibility',filters:f,result};await store.ingest(job,dir);
+    const result={name:'source.csv',records:3,format:'csv',patient_scope:{viewer:'all',attachment:'all'}};
+    const job={id:'synthetic-eligibility',filters:f,result,attempts:1,last_started_at:new Date().toISOString()};
+    const data=await stageCatalog(file,Buffer.from(csv));
+    await publishCatalog(file,data,{...f,...result,provider,generated_at:new Date().toISOString()},
+      {id:job.id,attempt:jobAttempt(job),filters:f,result,proof:catalogProofFor(f.report)});
+    await store.ingest(job,dir);
     const q=store.query(f.report,{patid:'00123'});
     assert.equal(q.records,2);assert.equal(q.unique_clients,1);assert.equal(q.snapshot.unique_clients,2);
     assert.equal(store.query(f.report,{status:'Active Coverage'}).records,2);

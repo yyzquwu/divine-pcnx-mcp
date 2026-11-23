@@ -346,9 +346,10 @@ test('County and Aid Code binds the returned patient selector independently of i
     const line=value=>[envelope+`PATID: ${value}, ${provider}, ${range}`];
     for (const value of ['N/A','all','All Patients','All Clients','Blank','']) {
       const result=await verify(line(value));
+      assert.equal(result.patientSelector,'all',format);
       if(result.csv) assert.equal(result.csv.records,2,format);
     }
-    await verify([envelope+provider+', '+range]);
+    assert.equal((await verify([envelope+provider+', '+range])).patientSelector,'omitted',format);
     await verify([envelope+`PATID , ${provider}, ${range}`]);
     await verify([envelope,provider,range],['Client ID:','','All Clients']);
     for (const value of ['00123','Synthetic Name','0','N/A; 00123','All Patients (00123)']) {
