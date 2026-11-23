@@ -136,14 +136,28 @@ test('a compact heap limit retries formerly heavy CSVs in their original full-he
   assert.ok(bytes.length>MiB && bytes.length<=2*MiB);
   await writeFile(file,bytes);
   await inspect(source());
+  const gate=Promise.withResolvers(), exhausted=Promise.withResolvers();
+  const heavy=admitValidation('xlsx',1,()=>gate.promise);
   const posts=t.mock.method(Worker.prototype,'postMessage',function(){
     queueMicrotask(()=>{
       this.emit('error',Object.assign(new Error('Synthetic compact heap exhaustion'),{code:'ERR_WORKER_OUT_OF_MEMORY'}));
       void this.terminate();
+      exhausted.resolve();
     });
   });
-  const checked=await inspectCatalogFile(file,filters);
-  assert.equal(posts.mock.callCount(),1);
+  const retry=inspectCatalogFile(file,filters);
+  try {
+    await exhausted.promise;
+    posts.mock.restore();
+    const small=source(2026,2),tiny=path.join(out,'tiny.csv');
+    await writeFile(tiny,small);
+    const first=await inspectCatalogFile(tiny,filters,undefined,undefined,{signal:AbortSignal.timeout(10000)});
+    assert.equal(first.sha256,sha(small));
+  } finally {
+    gate.resolve();
+    await heavy;
+  }
+  const checked=await retry;
   assert.deepEqual(checked.data,bytes);
   assert.equal(checked.sha256,sha(bytes));
 });

@@ -17,6 +17,10 @@ const lanes = Array.from({length:2},()=>({running:false,queue:[],responses:0}));
 const compactCsv = (format,size) => format === 'csv' && size <= smallCsvBytes;
 const validationLane = (format,size) => lanes[compactCsv(format,size) ? 0 : 1];
 const aborted = () => new ReportError('REQUEST_ABORTED','The download request was closed.',499);
+class FullHeapRetry {
+  constructor(validate) { this.validate=validate; }
+}
+let detachedRetry=false;
 export function downloadAdmission(format,size,send) {
   const lane = validationLane(format,size);
   if (lane.responses >= 2) {
@@ -44,7 +48,19 @@ export function admitValidation(format, size, validate, {signal}={}) {
     };
     const run = async () => {
       signal?.removeEventListener('abort', abort);
-      try { resolve(await validate()); }
+      try {
+        const result=await validate();
+        if (result instanceof FullHeapRetry) {
+          const retry=admitValidation('csv',maxCsvBytes,result.validate,{signal});
+          // Let small files pass one promoted job. A second simultaneous promotion
+          // keeps its admission until completion to bound retained input buffers.
+          if (detachedRetry) resolve(await retry);
+          else {
+            detachedRetry=true;
+            resolve(retry.finally(()=>{detachedRetry=false;}));
+          }
+        } else resolve(result);
+      }
       catch (error) { reject(error); }
       finally { advance(); }
     };
@@ -161,6 +177,6 @@ export async function runValidator(data, options, settings={}) {
   } catch (error) {
     if (error.code!=='ERR_WORKER_OUT_OF_MEMORY') throw error;
     if (!canRetry) throw csvUnavailable();
-    return admitValidation('csv',maxCsvBytes,()=>workerValidation(data,options,settings),{signal:settings.signal});
+    return new FullHeapRetry(()=>workerValidation(data,options,settings));
   }
 }
