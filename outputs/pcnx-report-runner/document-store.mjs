@@ -2,7 +2,7 @@ import {readFile,realpath,stat} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import path from 'node:path';
 import {ReportError,provider} from './report.mjs';
-import {pagePrintoutMetadata,verifyPrintout} from './document-printout.mjs';
+import {legacyPrintoutDates,pagePrintoutMetadata,verifyPrintout} from './document-printout.mjs';
 import {canon,nameKey,patientLabelIdentity,savedChartIdentityMatches,sameChartPatient,validPatid,validateDocuments} from './documents.mjs';
 import {jobAttempt} from './catalog-evidence.mjs';
 import {snapshotBulk} from './snapshot-bulk.mjs';
@@ -51,7 +51,12 @@ function verifyIndex(d,j,id){
  if(!obj(d)||d.action!=='index'||r.action!==undefined&&r.action!=='index'||d.identity_verified!==true||!obj(identity)||identity.verified_in_chart_header!==true||identity.episode_scope!=='All Episodes'||!sameChartPatient(identity,identity)||!Array.isArray(d.entries))throw new ReportError('SNAPSHOT_TYPE_MISMATCH','A verified All Episodes document index is required.',422);
  const mismatch=()=>{throw new ReportError('IDENTITY_MISMATCH','Saved index patient or episode evidence conflicts with its recorded request.',409);};
  if(!savedChartIdentityMatches(identity,identity)||r.identity!==undefined&&(!obj(r.identity)||!savedChartIdentityMatches(r.identity,identity))||r.identity_verified!==undefined&&r.identity_verified!==true)mismatch();
- for(const source of [d,d.source,r])if(source){for(const k of ['header','selected_client','source_patid','selected_client_verified'])if(Object.hasOwn(source,k)&&!savedChartIdentityMatches({...identity,[k]:source[k]},identity))mismatch();}
+ for(const source of [d,d.source,r])if(source){for(const k of ['header','selected_client','source_patid','source_text','selected_client_verified'])if(Object.hasOwn(source,k)&&!savedChartIdentityMatches({...identity,[k]:source[k]},identity))mismatch();}
+ if(d.candidates!==undefined){
+  if(!Array.isArray(d.candidates)||d.candidates.some(c=>!obj(c)))invalid();
+  const selected=d.candidates.filter(c=>validPatid(c.patid)&&canon(c.patid)===canon(identity.patid));
+  if(selected.length>1||selected.some(c=>typeof c.name!=='string'||!savedChartIdentityMatches({...c,name:identity.name,search_name:c.name},identity)))mismatch();
+ }
  // Validate recorded request fields using the live request contract. Older
  // snapshots can omit the request fields and retain their recorded identity.
  let request;
@@ -117,7 +122,12 @@ export async function readDocuments(store,dir,v){
   const {identity,request,verification}=d,f=j.filters,r=j.result;
   const computed=Array.isArray(d.pages)?verifyPrintout(d.pages,f,identity):null;
   if(!validPatid(f.patid)||canon(f.patid)!==canon(identity.patid)||!savedChartIdentityMatches(identity,identity)||r.identity!==undefined&&!savedChartIdentityMatches(r.identity,identity)||!sameChartPatient(patientLabelIdentity(request?.patient),identity)||request.provider!==provider||request.verified_before_generation!==true)throw new ReportError('IDENTITY_MISMATCH','Saved printout request or patient verification evidence conflicts.',409);
-  if(d.form!==f.form||request.start_date!==f.start_date||request.end_date!==f.end_date||!computed?.identity_ok||!computed?.dates_ok||!computed.parameters_verified||computed.empty_marker||d.document_identity_verified!==true||d.document_dates_verified!==true||['document_identity_verified','document_dates_verified'].some(k=>r[k]!==undefined&&r[k]!==true)||!obj(verification)||Object.keys(computed).some(k=>JSON.stringify(computed[k])!==JSON.stringify(verification[k])))throw new ReportError('DOCUMENT_IDENTITY_REVIEW','Saved printout identity or date verification evidence conflicts.',409);
+  const agrees=k=>JSON.stringify(computed[k])===JSON.stringify(verification[k]);
+  // A legacy receipt may list only the exact title-case date labels. Every
+  // extracted date still has to pass the current range check before reuse.
+  const datesAgree=()=>agrees('document_dates')||Array.isArray(verification.document_dates)&&JSON.stringify(legacyPrintoutDates(d.pages,computed.date_field))===JSON.stringify(verification.document_dates);
+  if(d.form!==f.form||request.start_date!==f.start_date||request.end_date!==f.end_date||!computed?.identity_ok||!computed?.dates_ok||!computed.parameters_verified||computed.empty_marker||d.document_identity_verified!==true||d.document_dates_verified!==true||['document_identity_verified','document_dates_verified'].some(k=>r[k]!==undefined&&r[k]!==true)||!obj(verification)||Object.keys(computed).some(k=>k!=='document_dates'&&!agrees(k))||!datesAgree())throw new ReportError('DOCUMENT_IDENTITY_REVIEW','Saved printout identity or date verification evidence conflicts.',409);
+  d.verification={...verification,document_dates:computed.document_dates};
  }
  if(action==='document'||action==='documents'){
   const identity={...d.identity,episode_scope:'All Episodes'};

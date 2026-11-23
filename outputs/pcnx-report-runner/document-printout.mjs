@@ -5,7 +5,7 @@ import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
 import path from 'node:path';
-import {guard,patientLabelIdentity,sameChartPatient,savedChartIdentityMatches} from './documents.mjs';
+import {explicitPatientIdsMatch,guard,patientLabelIdentity,patientNameFields,sameChartPatient,savedChartIdentityMatches} from './documents.mjs';
 import {ReportError,provider,dateText,openExportDialog,HOME_BLOCKERS} from './report.mjs';
 export {openExportDialog} from './report.mjs';
 import {pdfPython} from './document-pdf.mjs';
@@ -14,37 +14,51 @@ import {viewerOrigin,viewerUrl,watchReportViewer} from './report-viewer-proof.mj
 
 const iso=s=>{const [m,d,y]=s.split('/');return `${y}-${m.padStart(2,'0')}-${d.padStart(2,'0')}`;};
 const date=String.raw`\d{1,2}/\d{1,2}/\d{4}`;
+const dateField=form=>form==='Progress Note Printout'?'Date of Service':'Medication Review Date';
+const dateValue=new RegExp(String.raw`^\s*(${date})(?![\p{L}\p{N}/]|[^\S\r\n]*(?:[-/,;|]|to\b)[^\S\r\n]*\d{1,2}/)`,'iu');
+function clinicalDates(text,field){
+ const label=new RegExp('\\b'+field.replaceAll(' ','\\s+')+'\\s*[:=]','gi');
+ return text.split(label).slice(1).map(value=>value.match(dateValue)?.[1]??null);
+}
+export function legacyPrintoutDates(pages,field){
+ const dates=pages.map(p=>p.text).join('\n').split(field+':').slice(1).map(value=>value.match(dateValue)?.[1]);
+ return dates.length>0&&dates.every(Boolean)?[...new Set(dates.map(iso))]:null;
+}
 const matchingPatient=(text,identity)=>sameChartPatient(patientLabelIdentity(text),identity);
-const identityContinuation=/^\s*(?:[([]\s*(?:\d|PATID\b|MRN\b|ID\b)|(?:PATID|PATIENT ID|MRN|ID)\s*[:#]|(?:PATID|PATIENT ID|MRN)\s+\d|(?:DOB|Age|Phone|Telephone):|(?:[/|]\s*)?[\p{L}][\p{L}\p{M}.,'’ -]+\s+[([]\s*\d+[ \t]*[)\]])/iu;
+const identityContinuation=/^\s*(?:[([]\s*(?:\d|PATID\b|MRN\b|ID\b)|(?:PATID|PATIENT ID|MRN|ID)\s*[:=#]|(?:PATID|PATIENT ID|MRN)\s+\d|(?:DOB|Age|Phone|Telephone):|(?:[/|]\s*)?[\p{L}][\p{L}\p{M}.,'’ -]+\s+[([]\s*\d+[ \t]*[)\]])/iu;
+const adjacentDob=new RegExp(String.raw`^DOB:\s*(?:${date})?$`,'i');
 function printedPatients(page){
- const lines=page.split(/\r?\n/),patients=[];
- for(const [i,line] of lines.entries()){
-  const m=line.match(/^\s*Patient Name \(PATID\):[ \t]*(.*)$/i);
-  if(!m)continue;
-  let next=i+1,patient=m[1].trim();
-  // Some PDF layouts emit the adjacent empty DOB label before the patient value.
-  if(/^DOB:$/i.test(patient))patient='';
-  if(!patient&&/^\s*DOB:\s*$/i.test(lines[next]??''))next++;
+ const labels=patientNameFields(page);
+ // Return one value per label, including empty values. A later patient
+ // label cannot supply a missing value for the preceding label.
+ return labels.map((m,i)=>{
+  const lines=page.slice(m.index+m[0].length,labels[i+1]?.index).split(/\r?\n/);
+  let next=1,patient=lines[0].trim();
+  // Some extracts place the DOB label between a patient label and its value.
+  if(adjacentDob.test(patient))patient='';
+  if(!patient&&adjacentDob.test(lines[next]?.trim()??''))next++;
   if(!patient)patient=lines[next++]?.trim()??'';
-  while(identityContinuation.test(lines[next]??''))patient+=' '+lines[next++].trim();
-  patients.push(patient);
- }
- return patients;
+  while(identityContinuation.test(lines[next]??''))patient+='\n'+lines[next++].trim();
+  return patient;
+ });
 }
 export function verifyPrintout(pages,v,identity){
  const text=pages.map(p=>p.text).join('\n'),rx=new RegExp(String.raw`Parameters Selected:\s*Patient:\s*([^\r\n]+?(?:\r?\n[ \t]*[([][^\r\n]+?)?),\s*Date Range:\s*(${date})\s*-\s*(${date})(?![\d/])`,'gi'),params=[...text.matchAll(rx)];
  const completeParams=params.length>0&&params.length===[...text.matchAll(/Parameters Selected:/gi)].length;
  const parameterPatient=completeParams&&params.every(m=>matchingPatient(m[1],identity)),printed=pages.flatMap(p=>printedPatients(p.text));
- const providers=[...text.matchAll(/Provider:\s*([^\n]+)/g)].map(m=>m[1].trim());
- const identity_ok=parameterPatient&&printed.length>0&&printed.every(p=>matchingPatient(p,identity))&&providers.length>0&&providers.every(s=>s===provider)&&['Progress Note Printout','Patient Medications Printout'].includes(v.form)&&text.split(/\r?\n/).some(line=>line.trim()===v.form.toUpperCase());
+ const providers=text.split(/\bProvider\s*:/i).slice(1).map(part=>{
+  const value=part.trimStart().split(/\r?\n/,1)[0];
+  return value.slice(0,patientNameFields(value)[0]?.index).trim();
+ });
+ const identity_ok=parameterPatient&&printed.length>0&&printed.every(p=>matchingPatient(p,identity))&&pages.every(p=>explicitPatientIdsMatch(p.text,identity.patid))&&providers.length>0&&providers.every(s=>s===provider)&&['Progress Note Printout','Patient Medications Printout'].includes(v.form)&&text.split(/\r?\n/).some(line=>line.trim()===v.form.toUpperCase());
  const ranges_ok=completeParams&&params.every(m=>iso(m[2])===v.start_date&&iso(m[3])===v.end_date);
- const field=v.form==='Progress Note Printout'?'Date of Service':'Medication Review Date',dates=[...text.matchAll(new RegExp(`${field}:\\s*(${date})(?![\\d/])`,'g'))].map(m=>iso(m[1]));
- const dates_ok=ranges_ok&&dates.length>0&&dates.length===text.split(`${field}:`).length-1&&dates.every(d=>Number.isFinite(Date.parse(d))&&new Date(d).toISOString().slice(0,10)===d&&d>=v.start_date&&d<=v.end_date);
- return {identity_ok,dates_ok,date_field:field,document_dates:[...new Set(dates)],parameters_verified:parameterPatient&&ranges_ok,empty_marker:/No Data Found for Selected Parameters/i.test(text)};
+ const field=dateField(v.form),dates=pages.flatMap(p=>clinicalDates(p.text,field)).map(value=>value&&iso(value));
+ const dates_ok=ranges_ok&&dates.length>0&&dates.every(d=>d!==null&&Number.isFinite(Date.parse(d))&&new Date(d).toISOString().slice(0,10)===d&&d>=v.start_date&&d<=v.end_date);
+ return {identity_ok,dates_ok,date_field:field,document_dates:[...new Set(dates.filter(Boolean))],parameters_verified:parameterPatient&&ranges_ok,empty_marker:/No Data Found for Selected Parameters/i.test(text)};
 }
 export function describePrintout(pages,form,sha){
- const field=form==='Progress Note Printout'?'Date of Service':'Medication Review Date',starts=pages.map((p,i)=>new RegExp(`${field}:\\s*\\d{1,2}/\\d{1,2}/\\d{4}`).test(p.text)?i:-1).filter(i=>i>=0);
- return starts.map((i,k)=>{const end=starts[k+1]??pages.length,text=pages.slice(i,end).map(p=>p.text).join('\n'),value=label=>text.match(new RegExp(`${label}:\\s*([^\\n]+)`))?.[1]?.trim()||null,ds=value(field)?.match(/\d{1,2}\/\d{1,2}\/\d{4}/)?.[0],sig=text.match(/Final - Electronically Signed:\s*(\d{2}\/\d{2}\/\d{4});\s*([^\n]+)\s*Date\/Time:\s*([^\n]+)/);
+ const field=dateField(form),starts=pages.map((p,i)=>({i,ds:clinicalDates(p.text,field).find(Boolean)})).filter(p=>p.ds);
+ return starts.map(({i,ds},k)=>{const end=starts[k+1]?.i??pages.length,text=pages.slice(i,end).map(p=>p.text).join('\n'),value=label=>text.match(new RegExp(`${label}:\\s*([^\\n]+)`))?.[1]?.trim()||null,sig=text.match(/Final - Electronically Signed:\s*(\d{2}\/\d{2}\/\d{4});\s*([^\n]+)\s*Date\/Time:\s*([^\n]+)/);
   return {document_ref:`${sha}:p${i+1}-${end}`,source_record_id:null,document_type:form,first_page:i+1,last_page:end,service_date:field==='Date of Service'&&ds?iso(ds):null,document_date:ds?iso(ds):null,date_basis:field,site:value(form==='Progress Note Printout'?'Program':'Program Completing Form'),episode:null,service_type:value('Service Type'),note_type:value('Note Type'),service_start_time:value('Service Start Time'),service_end_time:value('Service End Time'),provider_name:value('Provider Name'),status:sig?'Final':/Draft - Electronically Signed:\s*\d{2}\//.test(text)?'Draft':null,finalized_date:sig?iso(sig[1]):null,finalized_time:sig?.[2].trim()||null,finalized_by:sig?.[3].trim()||null};
  });
 }
