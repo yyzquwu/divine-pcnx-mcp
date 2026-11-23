@@ -31,6 +31,8 @@ const datedPrintoutRow=new RegExp(String.raw`(?:^|\n)[ \t]*(?:${printoutDateLabe
 const rescheduledPrintoutRow=/^\s*DOS[ \t]+\d{1,2}\/\d{1,2}\/\d{4}[ \t]+was[ \t]+(?:rescheduled|canceled|cancelled)\b/i;
 const contactRole=String.raw`Guardian|Parent|Guarantor|Subscriber|Emergency[ \t]+Contact|Responsible[ \t]+Party`;
 const ancillaryRole=String.raw`(?:Insurance(?:[ \t]+(?:Plan|Company|Policy))?|Insurer|Medi-Cal|Payer|Payor|Policy(?:[ \t]+Holder)?|Coverage|${contactRole}|Provider|Program|Service|Episode|Encounter|Facility|Site|Document)`;
+const ancillaryIdentityRole=new RegExp(`^${ancillaryRole}$`,'iu');
+export const qualifiedIdentityRole=value=>ancillaryIdentityRole.test(value);
 const qualifierSeparator=String.raw`(?:[ \t]+|[ \t]*[:=]\s*)`;
 const qualifier=new RegExp(String.raw`\b${ancillaryRole}${qualifierSeparator}$`,'iu');
 const ancillaryId=String.raw`(?:\([^)\r\n]*\)|\[[^\]\r\n]*\]|[^\s,;|]+)`;
