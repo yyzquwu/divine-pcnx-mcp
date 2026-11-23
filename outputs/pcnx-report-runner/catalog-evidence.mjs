@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from 'node:util';
 export const jobAttempt = j => j ? JSON.stringify([j.attempts??null,j.last_started_at??null,j.surface_requeues??0]) : '';
 export const catalogEvidenceCode = 'CATALOG_EVIDENCE_REVIEW_REQUIRED';
 export const catalogEvidenceMessage = 'Saved catalog evidence requires review. The original files are retained and this request will not run again.';
+export const catalogCaptureProof = 'owned-report-export-v1';
 export const catalogRejected = code => ['INVALID_DOWNLOAD','REPORT_MISMATCH','IMPORT_INVALID'].includes(code);
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 export function catalogName(f,id){
@@ -26,6 +27,11 @@ export const hasCatalogEvidence = file => entries(file).some(f=>entry(f)!==null)
 export async function stageCatalog(file,save){
   if(hasCatalogEvidence(file))throw Object.assign(new Error(catalogEvidenceMessage),{code:'EEXIST'});
   const partial=`${file}.partial`;
+  if(Buffer.isBuffer(save)){
+    const handle=await open(partial,'wx',0o600);
+    try{await handle.writeFile(save);await handle.sync();return save;}
+    finally{await handle.close();}
+  }
   await (await open(partial,'wx',0o600)).close();
   await save(partial);
   const handle=await open(partial,'r+');
@@ -33,14 +39,15 @@ export async function stageCatalog(file,save){
   finally{await handle.close();}
 }
 
-export async function publishCatalog(file,data,meta,{id,attempt,filters,result}){
+export async function publishCatalog(file,data,meta,{id,attempt,filters,result,proof,admit}){
   const [artifact,sidecar,partial,metaPartial]=entries(file);
   const handle=await open(metaPartial,'wx',0o600);
   try{
-    const capture={id,attempt,filters,result,sha256:sha256(data)};
+    const capture={id,attempt,filters,result,proof,sha256:sha256(data)};
     await handle.writeFile(JSON.stringify({...meta,catalog_capture:capture},null,2));
     await handle.sync();
   }finally{await handle.close();}
+  admit?.();
   await link(partial,artifact);
   await link(metaPartial,sidecar);
   // A crash after either link leaves the original intact. Recovery accepts
@@ -56,7 +63,7 @@ export async function readCatalogEvidence(file,j,provider,inspect){
   const [data,meta]=await Promise.all([readFile(file),readFile(`${file}.json`,'utf8').then(JSON.parse)]);
   const {report,start_date,end_date,format}=j.filters,c=meta?.catalog_capture,r=c?.result;
   const generated=Date.parse(meta?.generated_at),started=Date.parse(j.last_started_at);
-  if(c?.id!==j.id||c.attempt!==jobAttempt(j)||!isDeepStrictEqual(c.filters,j.filters)||!r||
+  if(c?.proof!==catalogCaptureProof||c.id!==j.id||c.attempt!==jobAttempt(j)||!isDeepStrictEqual(c.filters,j.filters)||!r||
     meta.report!==report||meta.start_date!==start_date||meta.end_date!==end_date||meta.format!==format||meta.provider!==provider||
     r.name!==path.basename(file)||r.format!==format||r.bytes!==data.length||typeof r.empty!=='boolean'||
     !Object.entries(r).every(([k,v])=>isDeepStrictEqual(v,meta[k]))||c.sha256!==sha256(data)||

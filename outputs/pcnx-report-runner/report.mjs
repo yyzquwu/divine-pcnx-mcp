@@ -6,7 +6,7 @@ import { Worker } from 'node:worker_threads';
 import { prepareAuth, autoSignIn, bootstrapTaskSession, settleOpeningOverlay } from './auth.mjs';
 import { localVault } from './vault.mjs';
 import { reportById, reports } from './catalog.mjs';
-import {catalogName,hasCatalogEvidence,stageCatalog,publishCatalog,catalogEvidenceCode,catalogEvidenceMessage,catalogRejected} from './catalog-evidence.mjs';
+import {catalogName,hasCatalogEvidence,stageCatalog,publishCatalog,catalogCaptureProof,catalogEvidenceCode,catalogEvidenceMessage,catalogRejected} from './catalog-evidence.mjs';
 import { todayPacific } from './catalog-plans-drafts.mjs';
 import { pinFormId, scopeField } from './report-plans-drafts.mjs';
 import { inspectCsv, dateScope } from './csv.mjs';
@@ -19,7 +19,7 @@ import {loginTransition} from './login-transition.mjs';
 import {returnOwnedPrintout} from './printout-return.mjs';
 import {reloadLockedHome,lockedHome} from './idle-session.mjs';
 import {gatedBootstrap,routingAttempt,guardFor,isRefusal,noteRoutingFailure,routingFailure} from './auto-reconnect.mjs';
-import {readCatalogHeader,readControlDefaults,dateShapes} from './report-header.mjs'; // workstream J
+import {readCatalogHeader,readControlDefaults,dateShapes,catalogDateParameters,catalogCsvParameters,catalogCsvScope} from './report-header.mjs'; // workstream J
 import {withTitleOverride} from './report-title-overrides.mjs'; // workstream J
 import {runStarted,viewerWaitState} from './report-viewer-wait.mjs'; // workstream J: blank-viewer diagnosis
 import {originalViewerPages,viewerUrl,wasReportViewer,watchReportViewer} from './report-viewer-proof.mjs';
@@ -178,6 +178,17 @@ export async function inspectExportAsync(data,format='xlsx',spec){
   return {bytes:data.length,csv:null};
 }
 export async function readExport(file,format='xlsx',spec){return inspectExportAsync(await readFile(file),format,spec);}
+export async function inspectCatalogResult(data, v, spec=reportById(v.report)){
+  const result=await inspectExportAsync(data,v.format,spec);
+  const {csv}=result;
+  if(csv){
+    const parameters=catalogCsvParameters(csv).flat().join(' ');
+    if(!catalogDateParameters(parameters,spec,v)||spec.history&&!headerMatches(parameters,v))
+      throw Object.assign(new ReportError('REPORT_MISMATCH','The source CSV did not confirm the requested dates and basis.',502),
+        {worker_review_required:true,review_reason:'catalog_result_mismatch'});
+  }
+  return result;
+}
 export async function verifyFile(file,format='xlsx',spec){return (await readExport(file,format,spec)).bytes;}
 // Called only after the verified file and its source metadata have been saved.
 export async function finishExport(r,viewer,result){
@@ -1006,7 +1017,7 @@ export class Runner {
     const [surface,home_verified]=await Promise.all([reportSurface(this.page),this.reportReviewResolved()]);
     return {...surface,home_verified,...(this.homeCheck?{home_check:{...this.homeCheck}}:{})};
   }
-  async run(input, id, update, {attempt} = {}) {
+  async run(input, id, update, {attempt,checkInterrupt} = {}) {
     let clock=Date.now();const mark=(key,message)=>{const now=Date.now();update(message,{[key]:Math.max(0,now-clock)});clock=now;};
     const v0 = validate(input), blankProgram = isBlankProgramRequest(v0.report, v0.programs), v = blankProgram ? { ...v0, programs: ['ALL'] } : v0;
     const name=catalogName(v0,id);
@@ -1122,16 +1133,18 @@ export class Runner {
         if (!h.ok) {
           // 0.18.48 (integration review): shapes and counts only in combine mode; never the dates themselves.
           console.error(JSON.stringify({ event: 'date_header_mismatch', date_shapes: dateShapes(h.text), date_count: (h.text.match(/\d{1,2}\/\d{1,2}\/\d{4}/g) || []).length, characters: h.characters }));
-          throw Object.assign(new ReportError('REPORT_MISMATCH', 'The report header did not confirm the requested date range and basis.', 502), { header: h.diagnostic });
+          throw Object.assign(new ReportError('REPORT_MISMATCH', 'The report header did not confirm the requested date range and basis.', 502),
+            {header:h.diagnostic,worker_review_required:true,review_reason:'catalog_result_mismatch'});
         }
       } else if (!spec.history || v.format === 'xlsx') {
       const heading = content.getByText(spec.heading ? new RegExp(spec.heading, 'i') : spec.id === 'financial-eligibility-change' ? /Changes\s+for\s+/i : spec.id === 'census' ? /Provider\s+Site\s+Admission\s+Dates\s*:/i : ['discharge-reason','county-aid-code','diagnosis-history'].includes(spec.id) ? /Parameters\s+Selected\s*:/i : /Date\s*Range\s*:/i).first();
       await heading.waitFor({ state: 'visible', timeout: 30000 });
       const header = await (spec.header_parent || ['discharge-reason','county-aid-code','diagnosis-history'].includes(spec.id) ? heading.locator('..') : heading).innerText();
       empty = await content.getByText('No Data Found for Selected Parameters', { exact: true }).count() > 0;
-      if (!headerMatches(header, v)) {
-        console.error(JSON.stringify({ event: 'date_header_mismatch', dates: header.match(/\d{1,2}\/\d{1,2}\/\d{4}/g) || [], characters: header.length }));
-        fail('REPORT_MISMATCH', 'The report header did not confirm the requested date range and basis.', 502);
+      if (!headerMatches(header, v)||!catalogDateParameters(header,spec,v)) {
+        console.error(JSON.stringify({ event: 'date_header_mismatch', date_shapes:dateShapes(header), characters: header.length }));
+        throw Object.assign(new ReportError('REPORT_MISMATCH','The report header did not confirm the requested date range and basis.',502),
+          {worker_review_required:true,review_reason:'catalog_result_mismatch'});
       }
       }
       mark('report_render_ms','Opening report export options');
@@ -1158,13 +1171,20 @@ export class Runner {
       stage='wait_report_download';
       const dl=await viewerGuard.receive(spec.id==='census'||spec.history?600000:120000);
       if(!dl)throw viewerReview();
+      const admit=()=>{
+        checkInterrupt?.();
+        if(!viewerGuard.receiptCurrent())throw viewerReview();
+      };
       update('Receiving report file');
-      await mkdir(this.dir, { recursive: true });
+      admit();
+      const data=await readFile(await dl.path());
       stage='validate_report';
-      const data=await stageCatalog(file,partial=>dl.saveAs(partial));
       mark('report_download_ms','Validating downloaded report');
-      const {bytes,csv} = await inspectExportAsync(data, v.format, spec);
-      if (spec.history && csv && !headerMatches(csv.rows.slice(0,csv.header < 0 ? undefined : csv.header).flat().join(' '),v)) fail('REPORT_MISMATCH','Source CSV parameters did not confirm the requested dates and basis.',502);
+      const {bytes,csv} = await inspectCatalogResult(data,v,spec);
+      if(viewerGuard.requiresResultScope()&&!catalogCsvScope(csv,spec,v,{provider,programs:all?live:v.programs,defaults:formDefaults})){
+        throw Object.assign(viewerReview(),{review_reason:'catalog_result_scope_unverified'});
+      }
+      if(!viewerGuard.acceptResultScope())throw viewerReview();
       const field = spec.date_field ? scopeField(spec, v) : spec.id === 'medication-history' ? 'Medication Review Date' : spec.id === 'diagnosis-history' ? (v.date_basis === 'diagnosis-date' ? 'Diagnosis Date' : 'Dx Form Submission Date') : spec.id === 'financial-eligibility-change' ? 'Date of Change' : spec.id === 'county-aid-code' ? '271 Posted Date' : spec.id === 'census' ? 'Site Admission Date' : spec.id === 'discharge-reason' ? 'Date of Discharge' : spec.id === 'authorization-status' ? ({ 'authorization-end': 'End Date', 'authorization-start': 'Begin Date' })[v.date_basis] : 'Date of Service';
       const scope = csv ? dateScope(csv, field, v) : null;
       const warnings = scope && (scope.before_start || scope.after_end || scope.missing_or_unreadable || scope.unavailable) ? ['PCNX returned dates outside the requested range or dates that could not be checked. All source records are preserved; review date_scope before reconciliation.'] : [];
@@ -1183,16 +1203,22 @@ export class Runner {
       if (spec.form_override) result.search_title = spec.form;
       if (spec.all_blank && all) Object.assign(result,{programs:['ALL'],available_programs:live,program_selection:'Blank program filter: all provider data (SAPC guide p32)'});
       if (blankProgram) Object.assign(result,{programs:[BLANK_PROGRAMS],program_selection:blankProgramSelection});
+      await mkdir(this.dir, { recursive: true });
+      admit();
+      await stageCatalog(file,data);
       await publishCatalog(file,data,{...v,...result,provider,generated_at:new Date().toISOString(),source:spec.form,purpose:spec.purpose},
-        {id,attempt,filters:v0,result});
+        {id,attempt,filters:v0,result,proof:catalogCaptureProof,admit});
       mark('report_validate_ms','Report validated; returning to Home');
       return result;
     } catch (e) {
-      if(stage==='validate_report'&&!catalogRejected(e.code)&&hasCatalogEvidence(file))e=evidenceReview();
+      if(stage==='validate_report'&&!e.worker_review_required&&e.code!=='INTERRUPTED'&&!catalogRejected(e.code)&&hasCatalogEvidence(file))e=evidenceReview();
       if(catalogRejected(e.code)||e.code===catalogEvidenceCode)captureFailure=e;
       primary={primary_stage:stage,interrupted_stage:interruptedStage,confirmation_reason:confirmationReason,
         review_reason:e.review_reason??viewerGuard?.refusal(),primary_code:reportCode(e instanceof ReportError?e.code:e.name==='TimeoutError'?'PCNX_TIMEOUT':'PCNX_ERROR'),...(e.mismatch?{mismatch:e.mismatch}:{}),...(e.header?{header:e.header}:{})};
-      if(e.worker_review_required)preserveSurface=true;
+      if(e.worker_review_required){
+        preserveSurface=true;
+        viewerGuard?.retain(e.review_reason);
+      }
       if(e.review_reason?.startsWith('catalog_'))retainCatalogForm(p);
       if(stage==='wait_report_viewer'||stage==='wait_report_popup')primary.viewer=viewerWaitState(viewer,viewerFrom); // workstream J
       // Snapshot before cleanup can close a popup or change the owned page.

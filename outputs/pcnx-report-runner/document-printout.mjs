@@ -108,7 +108,7 @@ export async function printout(r,v,id,dir,identity,update,rememberInput,{acceptC
  if(!matchingPatient(patient,identity)||!savedChartIdentityMatches(identity,identity)||!sameChartPatient({patid:v.patid??identity.patid,name:v.expected_name??identity.name},identity))throw new ReportError('IDENTITY_MISMATCH','Printout patient differs from the verified chart.',409);
  const process=await p.getByRole('button',{name:'Process',exact:true}).elementHandle({timeout:5000});
  const viewerGuard=watchReportViewer(r,p,'patient-documents',HOME_BLOCKERS);
- let received=false,verifiedPrintout;
+ let received=false,verifiedPrintout,preserveViewer=false;
  const review=()=>Object.assign(new ReportError('WORKER_REVIEW_REQUIRED',verifiedPrintout
   ?'The verified printout download is retained privately. Its original viewer requires review before cleanup.'
   :received?'The original printout file is retained privately. Its viewer requires review before cleanup.':'The printout viewer requires review in its original window before a download can be accepted.',409),
@@ -136,7 +136,11 @@ export async function printout(r,v,id,dir,identity,update,rememberInput,{acceptC
   const dl=await viewerGuard.receive(120000);
   if(!dl)throw review();
   await mkdir(dir,{recursive:true});const file=path.join(dir,`${id}.pdf`),stage=await mkdtemp(path.join(dir,'.printout-')),copy=path.join(stage,'download.pdf');
-  try{await dl.saveAs(copy);await copyFile(copy,file,constants.COPYFILE_EXCL);}finally{await unlink(copy).catch(()=>{});await rmdir(stage).catch(()=>{});}
+  try{
+   await dl.saveAs(copy);
+   if(!viewerGuard.receiptCurrent())throw review();
+   await copyFile(copy,file,constants.COPYFILE_EXCL);
+  }finally{await unlink(copy).catch(()=>{});await rmdir(stage).catch(()=>{});}
   received=true;const b=await readFile(file);
   if(b.length<100||b.length>20*1024*1024||b.subarray(0,5).toString()!=='%PDF-')throw new ReportError('INVALID_DOWNLOAD','Printout was not a supported PDF.',502);
   const python=pdfPython();
@@ -146,9 +150,13 @@ export async function printout(r,v,id,dir,identity,update,rememberInput,{acceptC
   const verification=verifyPrintout(pages,v,identity);
   const reviewFile=path.join(dir,`${id}.printout-review.json`);
   if(!verification.identity_ok||!verification.dates_ok||!verification.parameters_verified||verification.empty_marker){
+   preserveViewer=true;
+   viewerGuard.retain('catalog_result_mismatch');
    await writeFile(reviewFile,JSON.stringify({code:'DOCUMENT_IDENTITY_REVIEW',document_identity_verified:verification.identity_ok,document_dates_verified:verification.dates_ok}),{flag:'wx'}).catch(()=>{});
-   throw new ReportError('DOCUMENT_IDENTITY_REVIEW','PDF identity/date labels require review; the original is retained privately and has not been accepted as a verified document.',422);
+   throw Object.assign(new ReportError('DOCUMENT_IDENTITY_REVIEW','PDF identity/date labels require review; the original is retained privately and has not been accepted as a verified document.',422),
+    {worker_review_required:true,preserve_viewer:true});
   }
+  if(!viewerGuard.acceptResultScope())throw review();
   const data={action:'printout',form:v.form,identity,request:{patient,provider,start_date:v.start_date,end_date:v.end_date,verified_before_generation:true},pdf:{source_file:file,bytes:b.length,sha256:createHash('sha256').update(b).digest('hex'),source_origin:viewerOrigin},document_identity_verified:verification.identity_ok,document_dates_verified:verification.dates_ok,verification,pages,generated_at:new Date().toISOString(),coverage:{longitudinal_completeness:false,limitations:['A patient/date-specific printout does not establish all chart or medication history.','Clinical date and identity checks are retained separately from report parameter checks.']}};
   data.documents=describePrintout(pages,v.form,data.pdf.sha256);
   await writeFile(reviewFile,JSON.stringify(data,null,2),{flag:'wx'});
@@ -156,7 +164,7 @@ export async function printout(r,v,id,dir,identity,update,rememberInput,{acceptC
   return data;
  }finally{
   await process.dispose().catch(()=>{});
-  if(!await viewerGuard.finish()){
+  if(!await viewerGuard.finish({preserve:preserveViewer})){
    const error=review();
    if(verifiedPrintout)Object.defineProperty(error,'verifiedPrintout',{value:verifiedPrintout});
    throw error;

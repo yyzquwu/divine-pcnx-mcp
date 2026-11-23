@@ -24,7 +24,7 @@ test('printout refuses a foreign popup and leaves unrelated user work open',asyn
  assert.equal(await unrelated.opener(),user);assert.equal(unrelated.isClosed(),false);assert.equal(await unrelated.locator('#draft').inputValue(),'UNSAVED_SYNTHETIC');assert.equal(await user.locator('#draft').inputValue(),'UNSAVED_SYNTHETIC');assert.equal(task.isClosed(),false);assert.equal(user.isClosed(),false);
 });
 
-test('Process ownership requires a synchronous call from the pinned native click handler',async t=>{
+test('Process popup ownership starts from the pinned native click',async t=>{
  const browser=await launch();t.after(()=>browser.close());
  const viewerUrl=viewerOrigin+'/AvatarNX-ReportViewer/View.aspx?synthetic=causality';
  for(const mode of ['immediate','blank then navigate','old microtask','old timer','current timer','native listener','replaced Process','target reuse','other frame'])
@@ -62,8 +62,8 @@ test('Process ownership requires a synchronous call from the pinned native click
     await ctx.route('**/*',route=>route.fulfill({contentType:'text/html',
      body:new URL(route.request().url()).origin===origin?form:'<input id="draft" value="SYNTHETIC">'}));
     await task.goto(origin+'/#/printout');
-    const accepted=mode==='immediate'||mode==='blank then navigate';
-    const untouched=mode==='native listener'||mode==='replaced Process';
+    const accepted=['immediate','blank then navigate','native listener'].includes(mode);
+    const untouched=mode==='replaced Process';
     const popup=untouched||mode==='target reuse'?null:task.waitForEvent('popup',{timeout:6000});
     popup?.catch(()=>{});
     const result=openPrintoutViewer(task,{timeout:6000});

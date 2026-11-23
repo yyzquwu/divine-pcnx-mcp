@@ -5,12 +5,12 @@ import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { catalogEvidenceCode, catalogName, jobAttempt, publishCatalog, stageCatalog } from './catalog-evidence.mjs';
+import { catalogCaptureProof, catalogEvidenceCode, catalogName, jobAttempt, publishCatalog, stageCatalog } from './catalog-evidence.mjs';
 import { createServer } from './server.mjs';
 import { origin, provider, ReportError, Runner, HOME_BLOCKERS } from './report.mjs';
 import { originalViewerPages, watchReportViewer } from './report-viewer-proof.mjs';
 import { Store } from './store.mjs';
-import { zipWorkbook } from './workbook-fixture.mjs';
+import { brokenStylesParts, styledWorkbookParts, zipWorkbook } from './workbook-fixture.mjs';
 
 const at=()=>new Date().toISOString();
 const doc={report:'patient-documents',action:'lookup',query:'Synthetic Fixture',programs:['ALL'],format:'json'};
@@ -378,11 +378,12 @@ test('interrupted attended acknowledgment preserves the legacy serial hold acros
 const xlsx=zipWorkbook();
 const csv=Buffer.from('"Census Report"\r\n"Patient ID","Program","Patient Status","Site Admission Date","Date of Discharge"\r\n"99000001","Synthetic Site","Active","10/2/2026",""\r\n');
 const fileFor=(f,j)=>path.join(f.dir,catalogName(j.filters,j.id));
-async function publish(f,j,bytes,{metaFilters=j.filters}={}){
+// Seed the recovery boundary with bytes already verified at capture time.
+async function publish(f,j,bytes,{metaFilters=j.filters,proof=catalogCaptureProof}={}){
   const file=fileFor(f,j);
   const data=await stageCatalog(file,partial=>writeFile(partial,bytes));
   const result={name:path.basename(file),bytes:bytes.length,format:j.filters.format,empty:false,...(j.filters.format==='csv'?{records:1}:{})};
-  await publishCatalog(file,data,{...j.filters,...result,provider,generated_at:at()},{id:j.id,attempt:jobAttempt(j),filters:metaFilters,result});
+  await publishCatalog(file,data,{...j.filters,...result,provider,generated_at:at()},{id:j.id,attempt:jobAttempt(j),filters:metaFilters,result,proof:proof??undefined});
   return file;
 }
 
@@ -485,6 +486,42 @@ test('restart rejects matching but invalid catalog evidence without creating a s
   });
 });
 
+test('linked styles are checked during recovery and before serving legacy catalog downloads',async t=>{
+  const f=await fixture(t),seed=f.open(),good=job(randomUUID()),bad=job(randomUUID());
+  const legacyGood=job(randomUUID()),legacyBad=job(randomUUID());
+  const intact=zipWorkbook(styledWorkbookParts,{compressed:true}),damaged=zipWorkbook(brokenStylesParts,{compressed:true});
+  for(const [j,bytes,legacy] of [[good,intact,false],[bad,damaged,false],[legacyGood,intact,true],[legacyBad,damaged,true]]){
+    seed.save(j);
+    const file=await publish(f,j,bytes,{proof:legacy?null:catalogCaptureProof});
+    if(legacy)seed.save({...j,state:'complete',result:{name:path.basename(file),bytes:bytes.length,format:'xlsx'},
+      download_url:`/api/jobs/${j.id}/download`,finished_at:at()});
+  }
+  seed.close();
+
+  for(let pass=0;pass<2;pass++){
+    const fake=syntheticRunner(),{app,request}=await f.launch(fake.runner);
+    const {store,queue}=app,saved=store.job(bad.id),route=j=>`/api/jobs/${j.id}/download`;
+    assert.deepEqual([saved.state,saved.code,saved.attempts,saved.result,saved.download_url],['failed','INVALID_DOWNLOAD',1,undefined,undefined]);
+    assert.deepEqual(saved.report_failure,{primary_stage:'validate_report',primary_code:'INVALID_DOWNLOAD',attempt:1});
+    assert.equal(queue.paused,false);
+    assert.deepEqual(fake.state.runs,[]);
+    assert.equal((await request(route(bad))).status,409);
+    const get=j=>fetch(app.base+route(j),{headers:{'X-PCNX-Token':app.token}});
+    const refused=await get(legacyBad);
+    assert.equal(refused.status,502);
+    assert.equal(refused.headers.get('content-disposition'),null);
+    assert.equal((await refused.json()).code,'INVALID_DOWNLOAD');
+    for(const j of [good,legacyGood]){
+      const accepted=await get(j);
+      assert.equal(accepted.status,200);
+      assert.match(accepted.headers.get('content-disposition'),/attachment/);
+      assert.deepEqual(Buffer.from(await accepted.arrayBuffer()),intact);
+    }
+    for(const j of [bad,legacyBad])assert.deepEqual(await readFile(fileFor(f,j)),damaged);
+    await app.close();
+  }
+});
+
 test('observed invalid, mismatched and rejected imports leave prior CSV data and other jobs available',async t=>{
   const f=await fixture(t),fake=syntheticRunner(),api=await f.launch(fake.runner);
   const filters={...report,format:'csv'};
@@ -537,8 +574,9 @@ test('a genuine browser hold on a rejected catalog result preserves the primary 
   assert.deepEqual(api.app.store.workerHolds(),[]);
 });
 
-test('partial, legacy, changed-hash, changed-scope and older-attempt catalog evidence all require review',async t=>{
+test('incomplete or changed catalog evidence and mismatched attempt or ownership proof require review',async t=>{
   const f=await fixture(t),seed=f.open(),staged=job('staging'),torn=job('torn-metadata'),legacy=job('legacy'),changed=job('changed'),scope=job('scope'),older=job('older');
+  const missingProof=job('missing-proof'),alteredProof=job('altered-proof');
   await stageCatalog(fileFor(f,staged),partial=>writeFile(partial,'first bytes'));
   await writeFile(fileFor(f,torn),xlsx);
   await writeFile(fileFor(f,torn)+'.json.partial','{"incomplete":');
@@ -549,7 +587,9 @@ test('partial, legacy, changed-hash, changed-scope and older-attempt catalog evi
   await writeFile(changedFile,tampered);
   await publish(f,scope,xlsx,{metaFilters:{...report,programs:['Synthetic Other Site']}});
   const olderFile=await publish(f,older,xlsx);
-  const interrupted=[staged,torn,legacy,changed,scope,{...older,state:'queued',attempts:2}];
+  await publish(f,missingProof,xlsx,{proof:null});
+  await publish(f,alteredProof,xlsx,{proof:'synthetic-older-ownership-proof'});
+  const interrupted=[staged,torn,legacy,changed,scope,missingProof,alteredProof,{...older,state:'queued',attempts:2}];
   for(const j of interrupted)seed.save(j);
   seed.close();
   const fake=syntheticRunner(),api=await f.launch(fake.runner),review=await api.reviewStatus();

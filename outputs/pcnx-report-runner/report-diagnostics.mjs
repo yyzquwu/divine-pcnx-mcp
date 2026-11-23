@@ -41,7 +41,7 @@ export function reportFailure(v){
  if(stages.has(v.primary_stage))r.primary_stage=v.primary_stage;
  if(stages.has(v.interrupted_stage))r.interrupted_stage=v.interrupted_stage;
  if(['unknown_dialog','repeated_warning','ownership_changed','submission_refused','verification_failed','native_prompt','probe_timeout','date_entry_rejected','processing_timeout'].includes(v.confirmation_reason))r.confirmation_reason=v.confirmation_reason;
- if(['catalog_form_changed','catalog_form_unverified','catalog_return_unverified','catalog_home_unverified','viewer_ownership_changed','viewer_surface_unverified','download_before_ok','download_origin_unverified','export_ok_unverified'].includes(v.review_reason))r.review_reason=v.review_reason;
+ if(['catalog_form_changed','catalog_form_unverified','catalog_return_unverified','catalog_home_unverified','catalog_result_mismatch','catalog_result_scope_unverified','viewer_before_process','viewer_process_unverified','viewer_ownership_changed','viewer_ownership_unverified','viewer_surface_unverified','download_before_ok','download_origin_unverified','export_ok_unverified'].includes(v.review_reason))r.review_reason=v.review_reason;
  if(codes.has(v.primary_code)||v.primary_code==='OTHER_REPORT_ERROR')r.primary_code=v.primary_code;
  if(codes.has(v.cleanup_code)||v.cleanup_code==='OTHER_REPORT_ERROR')r.cleanup_code=v.cleanup_code;
  if(Number.isSafeInteger(v.attempt)&&v.attempt>0)r.attempt=v.attempt;

@@ -118,8 +118,10 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
   const {pages:pending,watchers}=contexts.get(ctx);
   let viewer,href,control,controlHref,frames,urls,changed=false,blocked=false,closing=false,closedDuringCleanup=false,stopped=false,reject,reason;
   let dispatched=false,session,processMarker,processDispatched=false,opening=false,openedUrl,openingSeen=false,returnedPopup=false,pageObserved;
-  let openerTarget,openerFrame,priorTargets,boundPopup;
+  let openerTarget,openerFrame,priorTargets,boundPopup,listenerPopup=false,scopeAccepted=false;
+  let receiptCurrent,stopReceipt;
   const mainWorlds=new Map();
+  const preControlRequests=new WeakMap();
   const firstPage=new Promise(resolve=>{pageObserved=resolve;});
   const selects=[],csvSections=[];
   const interrupted=new Promise((_,no)=>{reject=no;});interrupted.catch(()=>{});
@@ -130,7 +132,9 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     if(mainWorlds.get(event.executionContextId)!==openerFrame?.id){refuse('viewer_process_unverified');return;}
     const phase=event.args[1].value;
     if(phase==='click'&&!processDispatched&&!openingSeen&&!changed)processDispatched=true;
-    else if(phase==='open'&&processDispatched&&!opening&&!openingSeen&&!changed)opening=true;
+    else if((phase==='open'||phase==='open_listener')&&processDispatched&&!opening&&!openingSeen&&!changed){
+      opening=true;listenerPopup=phase==='open_listener';
+    }
     else if(phase==='returned'&&opening&&openedUrl!==undefined&&!changed){opening=false;returnedPopup=true;}
     else refuse('viewer_process_unverified');
   };
@@ -142,8 +146,12 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     openedUrl=event.url;
   };
   const earlyRequest=req=>{
-    if(!frames||dispatched||!req.isNavigationRequest())return;
-    try{if(req.frame()===control){reason??='download_before_ok';invalidate();}}catch{/* Unbound navigation cannot prove receipt. */}
+    if(dispatched||!req.isNavigationRequest())return;
+    try{
+      const frame=req.frame();
+      if(frames){if(frame===control)refuse('download_before_ok');return;}
+      if(!req.redirectedFrom())preControlRequests.set(frame,(preControlRequests.get(frame)??0)+1);
+    }catch{/* The popup's first request may precede its Playwright frame. */}
   };
   const earlyDownload=()=>{if(!dispatched){reason??='download_before_ok';invalidate();}};
   const navigation=frame=>{
@@ -193,6 +201,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     for(const p of opened)p.off('close',closed);
     viewer?.off('framenavigated',navigation);viewer?.off('frameattached',attached);viewer?.off('framedetached',detached);
     viewer?.off('crash',invalidate);viewer?.off('download',earlyDownload);
+    stopReceipt?.();
     for(const {element} of csvSections)void element.dispose().catch(()=>{});
     void session?.detach().catch(()=>{});
   }
@@ -217,13 +226,14 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
   async function process(element,verify=null){
     if(!element||!await listening||r.page!==opener||!inventory()||processMarker||changed){refuse('viewer_process_unverified');return false;}
     processMarker=crypto.randomUUID();
-    let activation,click;
+    let activation,click,allowNamed=false;
     try{
       const noPendingPopup=await bounded(async()=>{
         if(await element.ownerFrame()!==opener.mainFrame())return false;
         const {targetInfo}=await session.send('Target.getTargetInfo'),{frameTree}=await session.send('Page.getFrameTree');
         const {targetInfos}=await session.send('Target.getTargets');
         openerTarget=targetInfo;openerFrame=frameTree.frame;priorTargets=new Set(targetInfos.map(t=>t.targetId));
+        allowNamed=baseline.length===1&&targetInfos.filter(t=>t.type==='page'&&t.browserContextId===targetInfo.browserContextId).length===1;
         return openerTarget.type==='page'&&openerTarget.browserContextId&&openerFrame.id&&openerFrame.loaderId&&priorTargets.has(openerTarget.targetId)&&
           !targetInfos.some(t=>t.type==='page'&&t.openerId===openerTarget.targetId);
       });
@@ -231,7 +241,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
         for(const p of baseline)if(p!==opener&&await p.opener()===opener){observed.add(p);pending.add(p);}
         openingSeen=true;refuse('viewer_before_process');return false;
       }
-      activation=await element.evaluateHandle((el,{href,marker,verify})=>{
+      activation=await element.evaluateHandle((el,{href,marker,verify,allowNamed})=>{
         const originalDocument=document,formId=el.id;
         const name=e=>(e.getAttribute('aria-labelledby')?.trim().split(/\s+/).map(id=>e.getRootNode().getElementById(id)?.textContent).join(' ')||
           e.getAttribute('aria-label')||e.innerText||e.value||'').trim();
@@ -248,7 +258,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
           el.checkVisibility({visibilityProperty:true})&&!el.matches(':disabled')&&!el.closest('[aria-disabled="true"],[inert]')&&
           name(el)==='Process'&&(verify||sameFields());
         const handler=el.onclick,descriptor=Object.getOwnPropertyDescriptor(window,'open'),nativeOpen=descriptor?.value;
-        if(typeof handler!=='function'||typeof nativeOpen!=='function'||!descriptor.writable||
+        if(typeof nativeOpen!=='function'||!descriptor.writable||
           !/^function open\(\) \{ \[native code\] \}$/.test(Function.prototype.toString.call(nativeOpen)))return null;
         let armed=true,clicked=false,accepted,handling=false,opened=false;
         const emit=console.debug.bind(console);
@@ -262,20 +272,22 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
           finally{handling=false;}
         };
         const wrappedOpen=function(){
-          if(!handling||window.event!==accepted)return Reflect.apply(nativeOpen,this,arguments);
+          const inClick=armed&&accepted&&window.event===accepted&&accepted.eventPhase!==0;
+          if(!inClick||handler&&!handling)return Reflect.apply(nativeOpen,this,arguments);
           const target=arguments[1];
-          if(target!==undefined&&target!==''&&(typeof target!=='string'||target.toLowerCase()!=='_blank')){
+          const newTarget=target===undefined||target===''||typeof target==='string'&&target.toLowerCase()==='_blank';
+          if(!newTarget&&!(allowNamed&&typeof target==='string'&&/^[a-zA-Z][\w.-]{0,63}$/.test(target)&&target!==window.name)){
             emit(marker,'target_unverified');return null;
           }
           if(opened){emit(marker,'multiple');return Reflect.apply(nativeOpen,this,arguments);}
-          opened=true;emit(marker,'open');
+          opened=true;emit(marker,handling?'open':'open_listener');
           const popup=Reflect.apply(nativeOpen,this,arguments);
           emit(marker,popup&&!popup.closed?'returned':'unreturned');
           return popup;
         };
         const restore=()=>{
           armed=false;
-          if(el.onclick===wrappedHandler)el.onclick=handler;
+          if(handler&&el.onclick===wrappedHandler)el.onclick=handler;
           if(window.open===wrappedOpen)Object.defineProperty(window,'open',descriptor);
           window.removeEventListener('click',observe,true);
         };
@@ -284,15 +296,16 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
           if(!original&&!path.some(e=>e instanceof Element&&(formId&&e.id===formId||
             e.matches('button,[role="button"],input[type="button"],input[type="submit"]')&&name(e)==='Process')))return;
           if(!original||!armed||clicked||!event.isTrusted||event.button!==0||event.detail!==1||!valid()||
-            el.onclick!==wrappedHandler||window.open!==wrappedOpen||verify&&!verify.arm()){
+            el.onclick!==(handler?wrappedHandler:null)||window.open!==wrappedOpen||verify&&!verify.arm()){
             event.preventDefault();event.stopImmediatePropagation();return;
           }
           clicked=true;accepted=event;emit(marker,'click');
         };
-        el.onclick=wrappedHandler;window.open=wrappedOpen;
+        if(handler)el.onclick=wrappedHandler;
+        window.open=wrappedOpen;
         window.addEventListener('click',observe,true);
         return {clicked:()=>clicked,revoke:()=>{armed=false;},restore};
-      },{href:opener.url(),marker:processMarker,verify});
+      },{href:opener.url(),marker:processMarker,verify,allowNamed});
       if(!await activation.evaluate(a=>!!a)||changed||r.page!==opener||!inventory()){
         refuse('viewer_process_unverified');return false;
       }
@@ -350,9 +363,12 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     if(proven&&popupCurrent(p)){boundPopup=p;return true;}
     refuse('viewer_ownership_unverified');return false;
   }
+  const requiresResultScope=()=>listenerPopup||blank(openedUrl);
+  const resultScopeClear=()=>!requiresResultScope()||scopeAccepted;
   const waitForControls=async(p,timeout)=>{
-    if(!await bindPopup(p)||!href||p.url()!==href||
-      !blank(openedUrl)&&openedUrl!==href){refuse('viewer_ownership_unverified');return null;}
+    if(!await bindPopup(p)||!href||p.url()!==href||!blank(openedUrl)&&openedUrl!==href){
+      refuse('viewer_ownership_unverified');return null;
+    }
     const start=performance.now(),holder=await wait(p.waitForSelector('iframe#Viewer',{state:'visible',timeout}));
     try{control=await holder.contentFrame();if(!control)return null;navigation(control);}
     finally{await holder.dispose();}
@@ -363,8 +379,10 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     if(content&&blank(content.url()))await wait(content.waitForURL(url=>url.origin===viewerOrigin,{waitUntil:'domcontentloaded',timeout:remaining()}));
     if(content)await wait(content.waitForLoadState('domcontentloaded',{timeout:remaining()}));
     frames=[main,control,...(content?[content]:[])];urls=frames.map(f=>f.url());
+    if(frames.some(f=>(preControlRequests.get(f)??0)>1)){refuse('download_before_ok');return null;}
     if(!urls.every(approved)||!await clear()){blocked=true;return null;}
-    registered.set(viewer,{kind,clear,current});return control;
+    registered.set(viewer,{kind,clear:()=>resultScopeClear()&&clear(),current:()=>resultScopeClear()&&current()});
+    return control;
   };
   const verifySelect=({element,pin,selector,label,selected})=>element.evaluate((el,{pin,selector,label,selected})=>{
     const {option,value}=pin;
@@ -416,13 +434,13 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     return await clear();
   }
 
-  // The marker is emitted in capture on a trusted click of the pinned OK, before
-  // the control's handler. Arming and Playwright actionability checks prove no dispatch.
+  // Require a navigation emitted inside the pinned OK handler or a browser
+  // default action attributed to that exact element by Chromium.
   async function receive(timeout){
-    if(!await clear())return null;
+    if(stopReceipt||!await clear())return null;
     const start=performance.now(),requests=new Set();
     const marker=crypto.randomUUID();
-    let timer,deliver,deliveries=0,received=false,ok,activation,click;
+    let timer,deliver,deliveries=0,received=false,ok,activation,click,destination;
     const inTime=()=>performance.now()-start<timeout;
     const dispatch=m=>{
       if(m.type()!=='debug'||m.text()!==marker)return;
@@ -431,64 +449,104 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     };
     const request=req=>{
       try{
-        if(dispatched&&inTime()&&req.isNavigationRequest()&&req.frame()===control){
+        if(dispatched&&req.isNavigationRequest()&&req.frame()===control){
           if(!approved(req.url())||requests.size===16){reason??='download_origin_unverified';invalidate();}
           else requests.add(req);
         }
       }catch{/* An unbound request cannot prove receipt. */}
     };
+    const failed=req=>{
+      if(requests.has(req)&&req.failure()?.errorText!=='net::ERR_ABORTED')refuse('download_origin_unverified');
+    };
     const arrival=new Promise(resolve=>{deliver=resolve;});
     const download=dl=>{deliveries++;deliver(dl);};
     const provenance=dl=>{
-      if(!dispatched||dl.page()!==viewer||!approved(dl.url())||!inTime()||deliveries!==1)return false;
+      if(!destination||!dispatched||dl.page()!==viewer||!approved(dl.url())||deliveries!==1)return false;
       const matching=[...requests].filter(req=>req.url()===dl.url());
       if(matching.length!==1)return false;
-      for(let req=matching[0];req;req=req.redirectedFrom())if(!requests.has(req))return false;
-      return true;
+      let count=0,root;
+      for(let req=matching[0];req;req=req.redirectedFrom()){
+        if(!requests.has(req))return false;
+        root=req;count++;
+      }
+      return count===requests.size&&root.url()===destination;
     };
-    const receipt=async()=>{
-      const dl=await arrival;
-      if(!provenance(dl)){reason??='download_origin_unverified';return null;}
-      if(!await clear()||await dl.failure()||!await clear())return null;
-      return dl;
+    ctx.on('request',request);ctx.on('requestfailed',failed);viewer.on('download',download);viewer.on('console',dispatch);
+    stopReceipt=()=>{
+      receiptCurrent=null;
+      ctx.off('request',request);ctx.off('requestfailed',failed);viewer.off('download',download);viewer.off('console',dispatch);
     };
-    ctx.on('request',request);viewer.on('download',download);viewer.on('console',dispatch);
     try{
       ok=await targetHandle('ok');
       if(!ok.asElement()||!await clear()){reason??='export_ok_unverified';return null;}
       activation=await ok.evaluateHandle((el,{href,marker})=>{
+        const nav=window.navigation,handler=el.onclick;
+        if(!nav)return null;
         const values=()=>[...document.querySelectorAll('select,input:not([type="hidden"])')].filter(e=>e.checkVisibility({visibilityProperty:true})).map(e=>[e,e.value,e.checked,e.selectedIndex]);
         const state=values(),originalLabel=(el.getAttribute('aria-label')||el.innerText||el.value||'').trim();
-        let armed=true,clicked=false;
+        let armed=true,accepted,handling=false,destination,ambiguous=false;
         const emit=console.debug.bind(console);
+        const wrapped=function(event){
+          if(!armed||event!==accepted||event.currentTarget!==el||this!==el)return Reflect.apply(handler,this,arguments);
+          handling=true;
+          try{return Reflect.apply(handler,this,arguments);}
+          finally{handling=false;}
+        };
+        const navigate=event=>{
+          if(!armed||!event.isTrusted||event.destination.sameDocument)return;
+          const nativeAction=accepted&&event.userInitiated&&event.sourceElement===el;
+          if(!(handling||nativeAction)||destination)ambiguous=true;
+          else destination=event.destination.url;
+        };
         const observe=event=>{
           if(!event.composedPath().includes(el))return;
           const live=values();
-          if(!armed||clicked||!event.isTrusted||event.button!==0||event.detail!==1||location.href!==href||!el.isConnected||
+          if(!armed||accepted||!event.isTrusted||event.button!==0||event.detail!==1||location.href!==href||!el.isConnected||el.onclick!==(handler?wrapped:null)||
             !el.checkVisibility({visibilityProperty:true})||el.matches(':disabled')||el.closest('[aria-disabled="true"],[inert]')||
             (el.getAttribute('aria-label')||el.innerText||el.value||'').trim()!==originalLabel||
             live.length!==state.length||live.some((row,i)=>row.some((x,j)=>x!==state[i][j]))){
             event.preventDefault();event.stopImmediatePropagation();return;
           }
-          clicked=true;emit(marker);
+          accepted=event;emit(marker);
         };
+        if(handler)el.onclick=wrapped;
+        nav.addEventListener('navigate',navigate,true);
         window.addEventListener('click',observe,true);
-        return {clicked:()=>clicked,revoke:()=>{armed=false;},dispose:()=>window.removeEventListener('click',observe,true)};
+        return {
+          destination:()=>accepted&&!ambiguous?destination:null,
+          revoke:()=>{armed=false;},
+          dispose:()=>{
+            if(handler&&el.onclick===wrapped)el.onclick=handler;
+            nav.removeEventListener('navigate',navigate,true);
+            window.removeEventListener('click',observe,true);
+          }
+        };
       },{href:controlHref,marker});
-      if(!await clear())return null;
+      if(!await activation.evaluate(a=>!!a)||!await clear())return null;
       const expired=new Promise((_,reject)=>{timer=setTimeout(()=>{
         const e=new Error('The report did not produce a verified browser download.');e.name='TimeoutError';reject(e);
       },Math.max(1,timeout-(performance.now()-start)));});
       click=ok.asElement().click({timeout:Math.min(timeout,5000)});
-      const [,dl]=await Promise.race([wait(Promise.all([click,receipt()])),expired]);
-      received=!!dl&&await activation.evaluate(a=>a.clicked())&&await clear()&&provenance(dl);
+      const receipt=async()=>{
+        await click;
+        destination=await activation.evaluate(a=>a.destination());
+        if(!destination||!approved(destination))return null;
+        const dl=await arrival;
+        if(!provenance(dl)||!await clear()||await dl.failure())return null;
+        if(await activation.evaluate(a=>a.destination())!==destination)return null;
+        return await clear()&&provenance(dl)?dl:null;
+      };
+      const dl=await Promise.race([wait(receipt()),expired]);
+      received=!!dl&&inTime();
+      if(received)receiptCurrent=()=>!!current()&&provenance(dl);
       return received?dl:null;
     }catch(error){
       if(!changed&&error.name==='TimeoutError'&&dispatched)throw error;
       reason??='export_ok_unverified';return null;
     }finally{
       if(!received){reason??='download_origin_unverified';blocked=true;}
-      clearTimeout(timer);ctx.off('request',request);viewer.off('download',download);viewer.off('console',dispatch);
+      clearTimeout(timer);
+      if(!received)stopReceipt();
       if(activation){
         await bounded(()=>activation.evaluate(a=>a.revoke()));
         void Promise.resolve(click).catch(()=>{}).then(async()=>{
@@ -506,15 +564,23 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     waitForControls,
     clear,
     refusal:()=>reason,
+    retain:code=>{reason??=code;blocked=true;},
     selectFormat:label=>select('select#FormatOptions',label),
     selectPageHeader:()=>xlsx&&select('select#Widths','Page Header'),
     configureCsvSections,
     receive,
+    receiptCurrent:()=>receiptCurrent?.()===true,
+    requiresResultScope,
+    acceptResultScope:()=>{
+      if(!receiptCurrent?.())return false;
+      scopeAccepted=true;
+      return true;
+    },
     async finish({preserve=false}={}){
       try{
         if(openingSeen&&!opened.size&&!pending.size)await bounded(()=>firstPage);
         if(!processDispatched&&!opened.size&&!openingSeen&&inventory())return !changed;
-        if(!await clear()||!current()){blocked=true;return false;}
+        if(!resultScopeClear()||!await clear()||!current()){blocked=true;return false;}
         if(preserve)return true;
         closing=true;await viewer.close();
         const closed=closedDuringCleanup&&viewer.isClosed();

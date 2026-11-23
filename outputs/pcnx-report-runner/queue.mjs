@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { appendFileSync } from 'node:fs';
 import path from 'node:path';
-import { ReportError, inspectExportAsync, provider } from './report.mjs';
+import { ReportError, inspectCatalogResult, provider } from './report.mjs';
 import {reportById} from './catalog.mjs';
 import {jobTiming} from './job-timing.mjs';
 import {boundExport} from './export-policy.mjs';
@@ -96,7 +96,7 @@ export class Queue {
   async recoverCatalog(entries){
     for(const {j,file} of entries){
       try{
-        const evidence=await readCatalogEvidence(file,j,provider,bytes=>inspectExportAsync(bytes,j.filters.format,reportById(j.filters.report)));
+        const evidence=await readCatalogEvidence(file,j,provider,bytes=>inspectCatalogResult(bytes,j.filters));
         if(evidence){
           const recovered={...j,result:evidence.result,download_url:`/api/jobs/${j.id}/download`};
           delete recovered.code;
@@ -311,7 +311,7 @@ export class Queue {
             checkInterrupt();
             Object.assign(j,{state:'complete',message:'Historical coverage response verified. Enrollment and billing qualification remain separate.',finished_at:new Date().toISOString()}); this.store.save(j); break;
           }
-          j.result = await runner.run(j.filters,j.id,(message,metrics) => { j.message = message;j.performance={...j.performance,...jobTiming(metrics),attempt:j.attempts};this.store.save(j); },{attempt:jobAttempt(j)});
+          j.result = await runner.run(j.filters,j.id,(message,metrics) => { j.message = message;j.performance={...j.performance,...jobTiming(metrics),attempt:j.attempts};this.store.save(j); },{attempt:jobAttempt(j),checkInterrupt});
           checkInterrupt();
           if(!worker&&j.result?.review_required)this.startHold('report_review',{code:'WORKER_REVIEW_REQUIRED',job:j});
           j.download_url = `/api/jobs/${j.id}/download`;

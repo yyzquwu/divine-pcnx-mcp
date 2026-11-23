@@ -74,10 +74,70 @@ export function headingAlternatives(source) {
   return out;
 }
 const MDY = /(?<![\d/])(\d{1,2})\/(\d{1,2})\/(\d{4})(?![\d/])/g;
+const isoDate = m => `${m[3]}-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}`;
+const dateParameter = /\b((?:(?:enter|data entry)\s+)?(?:start|begin|end)\s+date|date\s*range|provider\s+site\s+admission\s+dates)\s*:/gi;
+const dateValue = /^(\d{1,2})\/(\d{1,2})\/(\d{4})(?![\d/])/;
+const isRange = label => /range|admission/i.test(label);
+
+// Only a date attached to a parameter label can contradict the requested window.
+// The CSV's detail dates can legitimately extend beyond it (for example Census).
+export function catalogDateParameters(text, spec, v) {
+  const parameters = [...text.matchAll(dateParameter)];
+  for (const [i, label] of parameters.entries()) {
+    const value = text.slice(label.index + label[0].length, parameters[i + 1]?.index).trim().replace(/^from\s+/i, '');
+    if(!value&&isRange(label[1])&&parameters[i+1])continue;
+    const first = value.match(dateValue);
+    if (!first) return false;
+    const isEnd = /\bend\s+date$/i.test(label[1]);
+    if (isoDate(first) !== (isEnd ? v.end_date : v.start_date) || isEnd && spec.end === null) return false;
+    if (isRange(label[1]) && spec.end !== null) {
+      const second = value.slice(first[0].length).replace(/^\s*(?:[-–—]|to\b|through\b|thru\b)?\s*/i, '').match(dateValue);
+      if (!second || isoDate(second) !== v.end_date) return false;
+    }
+  }
+  return !Object.entries(spec.basis_header ?? {}).some(([basis, rx]) => basis !== v.date_basis && new RegExp(rx, 'i').test(text));
+}
+
+export const catalogCsvParameters = csv => csv.rows.slice(0,csv.header<0?csv.rows.length:csv.header);
+
+// A provisional popup needs its own printed filter values. Data row values and
+// the form's selections cannot stand in for output parameters.
+export function catalogCsvScope(csv, spec, v, {provider, programs, defaults}) {
+  if(!csv)return false;
+  const cells=catalogCsvParameters(csv).flat().map(s=>s.replace(/\s+/g,' ').trim());
+  const text=cells.join(' '), labels=[...text.matchAll(dateParameter)].map(m=>m[1]);
+  if(!headerMatches(text,v)||!catalogDateParameters(text,spec,v)||
+    !(labels.some(isRange)||labels.some(s=>/\b(?:start|begin) date$/i.test(s))&&(spec.end===null||labels.some(s=>/\bend date$/i.test(s)))))return false;
+  const same=(a,b)=>a.localeCompare(b,'en',{sensitivity:'accent'})===0;
+  const titles=spec.csv_titles??[spec.id==='census'?'Census Report':spec.form];
+  if(!cells.some(cell=>titles.some(title=>same(cell,title))))return false;
+  const proves=(names,expected)=>{
+    const found=cells.flatMap((cell,i)=>{
+      const colon=cell.indexOf(':');
+      return colon>=0&&names.some(name=>same(cell.slice(0,colon).trim(),name))?[cell.slice(colon+1).trim()||cells[i+1]||'']:[];
+    });
+    return found.length>0&&found.every(value=>expected(value));
+  };
+  if(!proves(['Provider','Providers','Provider(s)'],value=>same(value,provider)))return false;
+  if(spec.program&&!proves(['Program','Programs','Program(s)'],value=>{
+    if(v.programs[0]==='ALL'&&same(value,'All'))return true;
+    const names=value.split(/[,;]/).map(s=>s.trim());
+    return names.length===programs.length&&programs.every(name=>names.some(s=>same(s,name)));
+  }))return false;
+  const choices=(spec.choices??[]).filter(([name])=>name!=='Submitted/Closed?');
+  if(spec.reporting_criteria)choices.push(['Report Criteria',spec.reporting_criteria]);
+  if(spec.status&&!proves(['Batch Status'],value=>same(value,spec.status)||spec.status==='Submitted'&&same(value,'Open')))return false;
+  if(spec.date_bases&&!spec.basis_header&&!proves([spec.basis_label??'Date Selector'],value=>same(value,spec.date_bases[v.date_basis])))return false;
+  for(const [key,label] of Object.entries(spec.default_controls??{})){
+    if(defaults?.[key]?.state!=='read')return false;
+    choices.push([label,defaults[key].label]);
+  }
+  return choices.every(([label,want])=>proves([label],value=>same(value,want)));
+}
 // The verdict on the combined header text and which part failed (booleans; null = not applicable to this report).
 export function headerChecks(text, v, spec) {
   const t = String(text ?? '');
-  const dates = [...t.matchAll(MDY)].map(m => `${m[3]}-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}`);
+  const dates = [...t.matchAll(MDY)].map(isoDate);
   const start_date = dates.includes(v.start_date), end_date = spec.end === null ? null : dates.includes(v.end_date);
   let basis = null;
   if (spec.date_bases && v.date_basis) {
@@ -85,7 +145,7 @@ export function headerChecks(text, v, spec) {
     if (want) basis = new RegExp(want, 'i').test(t) && !Object.entries(spec.basis_header).some(([k, rx]) => k !== v.date_basis && new RegExp(rx, 'i').test(t));
     else basis = t.replace(/\s+/g, ' ').includes(spec.date_bases[v.date_basis]);
   }
-  const ok = start_date && end_date !== false && basis !== false && headerMatches(t, v);
+  const ok = start_date && end_date !== false && basis !== false && headerMatches(t, v) && catalogDateParameters(t, spec, v);
   return { ok, start_date, end_date, basis };
 }
 const block = (text, ownTemplate) => {

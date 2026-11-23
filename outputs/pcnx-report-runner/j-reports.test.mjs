@@ -185,14 +185,15 @@ import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { Runner, origin, provider, programs } from './report.mjs';
-import {zipWorkbook} from './workbook-fixture.mjs';
+import {brokenStylesParts, styledWorkbookParts, zipWorkbook} from './workbook-fixture.mjs';
 import {Queue} from './queue.mjs';
 import {Store} from './store.mjs';
 import {BrowserWorkers} from './browser-workers.mjs';
 import {originalViewerPages} from './report-viewer-proof.mjs';
 import {pageKind} from './harmless-close.mjs';
 const vo = 'https://lasapcnx.netsmartcloud.com';
-const draftWorkbook = zipWorkbook(undefined, {compressed:true});
+const draftWorkbook = zipWorkbook(styledWorkbookParts, {compressed:true});
+const damagedStylesWorkbook = zipWorkbook(brokenStylesParts, {compressed:true});
 let syntheticBrowser;
 after(async()=>{if(syntheticBrowser)await (await syntheticBrowser).close();});
 async function runFixture(t, heading, {popupUrl=`${vo}/AvatarNX-ReportViewer/View.aspx?synthetic`, onPage, xlsx=false,
@@ -221,7 +222,7 @@ async function runFixture(t, heading, {popupUrl=`${vo}/AvatarNX-ReportViewer/Vie
   t.after(async()=>{await ctx.close();await rm(dir,{recursive:true,force:true});});
   await ctx.route('**/*', async route => { const u = new URL(route.request().url());
     if(u.pathname==='/download'){
-      const body=xlsx==='truncated'?draftWorkbook.subarray(0,-22):xlsx?draftWorkbook:csv;
+      const body=xlsx==='truncated'?draftWorkbook.subarray(0,-22):xlsx==='truncated styles'?damagedStylesWorkbook:xlsx?draftWorkbook:csv;
       const send=()=>route.fulfill({contentType:xlsx?'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet':'text/csv',headers:{'Content-Disposition':`attachment; filename="synthetic.${xlsx?'xlsx':'csv'}"`},body});
       if(onDownload)return onDownload(u,send);
       return send();
@@ -291,8 +292,8 @@ test('run: a warning after verified receipt retains the catalog file and origina
   const r=await runFixture(t,'<div>Enter Start Date: 01/01/2026</div><div>Enter End Date: 11/10/2026</div>'+bodyRows,{onPage:p=>{
     viewer=p;
     p.on('download',dl=>{
-      const save=dl.saveAs.bind(dl);
-      dl.saveAs=async file=>{await p.frameLocator('#Viewer').locator('#warning').evaluate(e=>{e.hidden=false;});await save(file);};
+      const localPath=dl.path.bind(dl);
+      dl.path=async()=>{await p.frameLocator('#Viewer').locator('#warning').evaluate(e=>{e.hidden=false;});return localPath();};
     });
   }});
   const result=await r.run(dv,'j-late-warning',()=>{});
@@ -413,10 +414,11 @@ test('run: edits on the issuing form or its authorized return preserve both the 
 });
 
 test('run: isolated XLSX publishes a complete workbook and rejects damaged downloads or unexpected controls',async t=>{
-  for(const mode of ['supported','truncated','extra selector','replaced width']){
+  for(const mode of ['supported','truncated','truncated styles','extra selector','replaced width']){
     await t.test(mode,async t=>{
       let requests=0,viewer;
-      const r=await runFixture(t,exportedHeading,{xlsx:mode==='truncated'?'truncated':true,replaceWidth:mode==='replaced width',
+      const malformed=mode.startsWith('truncated');
+      const r=await runFixture(t,exportedHeading,{xlsx:malformed?mode:true,replaceWidth:mode==='replaced width',
         extraSelector:mode==='extra selector'?'<select id="Foreign"><option>Page Header</option></select>':'',
         onPage:p=>{viewer=p;},
         onDownload:async (url,send)=>{requests++;assert.equal(url.searchParams.get('width'),'Page Header');await send();}
@@ -429,12 +431,14 @@ test('run: isolated XLSX publishes a complete workbook and rejects damaged downl
         assert.deepEqual(await readFile(path.join(r.dir,result.name)),draftWorkbook);
         assert.equal(requests,1);assert.equal(viewer.isClosed(),true);
         assert.equal(originalViewerPages(r,r.ctx).size,0);
-      }else if(mode==='truncated'){
-        await assert.rejects(run,{code:'INVALID_DOWNLOAD'});
-        const files=await readdir(r.dir);
-        assert.equal(files.length,1);
-        assert.match(files[0],/\.xlsx\.partial$/);
-        assert.deepEqual(await readFile(path.join(r.dir,files[0])),draftWorkbook.subarray(0,-22));
+      }else if(malformed){
+        await assert.rejects(run,error=>{
+          assert.equal(error.code,'INVALID_DOWNLOAD');
+          assert.equal(error.report_failure.primary_stage,'validate_report');
+          assert.equal(error.report_failure.primary_code,'INVALID_DOWNLOAD');
+          return true;
+        });
+        assert.deepEqual(await readdir(r.dir),[]);
         assert.equal(requests,1);
       }else{
         await assert.rejects(run,{code:'WORKER_REVIEW_REQUIRED'});

@@ -15,24 +15,48 @@ export {auth};
 export const dialog=`<div role="alertdialog" aria-label="Form Return"><p>${spec.form} has completed. Do you wish to return to form?</p><button onclick="window.form()">Yes</button></div>`;
 const controls='<button onclick="document.querySelector(\'#options\').hidden=false">Export</button><iframe id="report_iframe" src="/heading"></iframe><div id="options" hidden><select id="FormatOptions"><option>Separated Values (CSV)</option></select><input id="Delimiter"><input id="Separator"><label><input type="radio">Isolate Page/Report Sections</label><label><input type="radio">Isolate Group Sections</label><label><input type="checkbox">Preserve Date Formatting</label><label><input type="checkbox">Preserve Number Formatting</label><button onclick="location.href=\'/download\'">Ok</button></div>';
 
-export async function fixture(t,{homeDelay=0,parallel=false,holdControls,retainQuery=false,download=()=>csv,missingPopup=false}={}){
- const browser=await chromium.launch({channel:'chrome',headless:true,args:['--disable-background-networking','--disable-component-update',
-   '--disable-sync','--no-pings','--disable-quic','--proxy-server=http://127.0.0.1:9','--host-resolver-rules=MAP * ~NOTFOUND']});
+export const catalogBrowser=()=>chromium.launch({channel:'chrome',headless:true,args:['--disable-background-networking','--disable-component-update',
+  '--disable-sync','--no-pings','--disable-quic','--proxy-server=http://127.0.0.1:9','--host-resolver-rules=MAP * ~NOTFOUND']});
+
+export async function fixture(t,{homeDelay=0,parallel=false,holdControls,retainQuery=false,download=()=>csv,missingPopup=false,
+ browser:provided,processMode='inline',attachment,heading=()=>'<p>Date Range: 10/01/2026 - 10/02/2026</p>',
+ okAction="location.href='/download'",controlScript='',nativeSubmit=false}={}){
+ const browser=provided??await catalogBrowser();
  const dir=await mkdtemp(path.join(tmpdir(),'pcnx-catalog-fixture-'));
- t.after(async()=>{await browser.close();await rm(dir,{recursive:true,force:true});});
  const ctx=await browser.newContext({acceptDownloads:true,serviceWorkers:'block'});
- const main=`<script>window.home=()=>{location.hash='/home';document.body.innerHTML=${JSON.stringify(home)}};window.form=()=>{location.hash='/form/report';document.body.innerHTML=${JSON.stringify(form)}};window.run=()=>{document.body.innerHTML=${JSON.stringify(dialog)};${missingPopup?'':`window.open('${vo}/AvatarNX-ReportViewer/View.aspx?synthetic')`}};onload=home;</script>`;
+ t.after(async()=>{await (provided?ctx:browser).close();await rm(dir,{recursive:true,force:true});});
+ const viewer=vo+'/AvatarNX-ReportViewer/View.aspx?synthetic';
+ const button='document.querySelector("[id^=nxSubmitButton_]")';
+ const markup=processMode==='inline'||processMode==='named'?form:form.replace(' onclick="window.run()"','');
+ const bind=processMode==='delegated'?`if(!window.bound){window.bound=true;document.addEventListener('click',e=>{if(e.target===${button})window.run();})}`:
+   markup===form?'':`${button}.addEventListener('click',window.run);`;
+ const previous=processMode==='stale-blank'?`let pending;const old=setInterval(()=>{if(pending){
+   clearInterval(old);pending.location.href=${JSON.stringify(viewer.replace('synthetic','old'))};
+ }},25);`:'';
+ const open=processMode==='stale-blank'?"pending=window.open('about:blank')":processMode==='blank'?
+   `const popup=window.open('about:blank');setTimeout(()=>{popup.location.href=${JSON.stringify(viewer)};},80);`:
+   `window.open(${JSON.stringify(viewer)}${processMode==='named'?",'pcnxReportViewer'":''})`;
+ const main=`<script>${previous}window.home=()=>{location.hash='/home';document.body.innerHTML=${JSON.stringify(home)}};window.form=()=>{location.hash='/form/report';document.body.innerHTML=${JSON.stringify(markup)};${bind}};window.run=()=>{document.body.innerHTML=${JSON.stringify(dialog)};${missingPopup?'':open}};onload=home;</script>`;
+ const options=(nativeSubmit?`<form id="aspnetForm" method="post" action="/download">
+    <input type="hidden" name="__VIEWSTATE" value="fixture">${controls.replace(/<button onclick="location[^>]+>Ok/,'<button id="submit" type="submit">Ok').replace('<button onclick=', '<button type="button" onclick=')}</form>`:
+    controls.replace("location.href='/download'",okAction))+controlScript;
  const routeHandler=async route=>{
   const u=new URL(route.request().url());
   if(u.pathname==='/controls')await holdControls?.();
-  if(u.pathname==='/download')return route.fulfill({contentType:'text/csv',headers:{'Content-Disposition':'attachment; filename="synthetic.csv"'},body:download()});
+  if(u.pathname==='/download'){
+   const send=()=>route.fulfill({contentType:'text/csv',headers:{'Content-Disposition':'attachment; filename="synthetic.csv"'},body:download(u)});
+   return attachment?attachment(route,send):send();
+  }
   const app=homeDelay?main.replace('location.hash=\'/home\';document.body.innerHTML=',`location.hash='/home';document.body.innerHTML='<p>Loading</p>';setTimeout(()=>document.body.innerHTML=`).replace('};window.form=',`,${homeDelay})};window.form=`):main;
   const retained=retainQuery?`<script>
     const drawHome=window.home,drawForm=window.form;let originalSearch;
     window.form=()=>{originalSearch=document.querySelector('input[aria-label="What can I help you find?"]')||originalSearch;drawForm();};
     window.home=()=>{drawHome();if(originalSearch)document.querySelector('input[aria-label="What can I help you find?"]').replaceWith(originalSearch);};
   </script>`:'';
-  return route.fulfill({contentType:'text/html',body:u.origin===origin?app+retained:u.pathname==='/controls'?controls:u.pathname==='/heading'?'<p>Date Range: 10/01/2026 - 10/02/2026</p>':'<iframe id="Viewer" src="/controls"></iframe>'});
+  const query=u.search==='?old'?u.search:'';
+  return route.fulfill({contentType:'text/html',body:u.origin===origin?app+retained:
+    u.pathname==='/controls'?options.replace('src="/heading"',`src="/heading${query}"`):
+    u.pathname==='/heading'?heading(u):`<iframe id="Viewer" src="/controls${query}"></iframe>`});
  };
  const routePage=async context=>{
   await context.routeWebSocket('**/*',ws=>ws.close());
