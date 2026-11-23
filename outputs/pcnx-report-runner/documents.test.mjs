@@ -70,7 +70,16 @@ test('MCP document jobs serialize, page saved evidence, retain exact hashes on r
  const root=path.dirname(fileURLToPath(import.meta.url)),stateDir=await mkdtemp(path.join(os.tmpdir(),'pcnx-doc-test-')),dir=path.join(stateDir,'private','documents');
  const runner={status:async()=>({state:'ready'}),close:async()=>{}};let app=await createServer({port:0,stateDir,runner}),active=0,peak=0;
  await mkdir(dir,{recursive:true});
- app.queue.documents=async(v,id)=>{peak=Math.max(peak,++active);await new Promise(r=>setTimeout(r,15));active--;const d={action:v.action,identity:{patid:'123',verified_in_chart_header:true},generated_at:new Date().toISOString(),coverage:{longitudinal_completeness:false},entries:[{document_id:id+':1',document_type:'Fictional note',status:'Draft'},{document_id:id+':2',document_type:'Fictional note',status:'Final'}]},b=JSON.stringify(d),source_file=path.join(dir,id+'.json');await writeFile(source_file,b);return {source_file,sha256:createHash('sha256').update(b).digest('hex')};};
+ app.queue.documents=async(v,id)=>{
+  peak=Math.max(peak,++active);await new Promise(r=>setTimeout(r,15));active--;
+  const identity={patid:'123',name:'Alpha Example',header:'Alpha Example (000123)',episode_scope:'All Episodes',verified_in_chart_header:true},category='Clinical Documentation';
+  const entries=['Draft','Final'].map((status,i)=>{
+   const cells=['Fictional note','1','07/08/2026','10 AM','Synthetic Author',status];
+   return {document_id:id+':'+(i+1),category,document_type:cells[0],status,source:{cells},metadata_fingerprint:createHash('sha256').update(JSON.stringify([category,cells])).digest('hex')};
+  });
+  const d={action:v.action,identity,identity_verified:true,generated_at:new Date().toISOString(),coverage:{longitudinal_completeness:false},...(v.action==='index'?{entries}:{})},b=JSON.stringify(d),source_file=path.join(dir,id+'.json');
+  await writeFile(source_file,b);return {source_file,sha256:createHash('sha256').update(b).digest('hex')};
+ };
  const c=new Client({name:'documents-test',version:'1'});
  try{
   await c.connect(new StdioClientTransport({command:process.execPath,args:[path.join(root,'mcp.mjs')],env:{...process.env,PCNX_TOOLSET:'legacy',PCNX_CONNECTION_FILE:path.join(stateDir,'private','connection.json')},stderr:'pipe'}));

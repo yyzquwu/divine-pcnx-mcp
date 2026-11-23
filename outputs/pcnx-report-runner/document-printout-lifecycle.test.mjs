@@ -24,6 +24,64 @@ test('printout refuses a foreign popup and leaves unrelated user work open',asyn
  assert.equal(await unrelated.opener(),user);assert.equal(unrelated.isClosed(),false);assert.equal(await unrelated.locator('#draft').inputValue(),'UNSAVED_SYNTHETIC');assert.equal(await user.locator('#draft').inputValue(),'UNSAVED_SYNTHETIC');assert.equal(task.isClosed(),false);assert.equal(user.isClosed(),false);
 });
 
+test('Process ownership requires a synchronous call from the pinned native click handler',async t=>{
+ const browser=await launch();t.after(()=>browser.close());
+ const viewerUrl=viewerOrigin+'/AvatarNX-ReportViewer/View.aspx?synthetic=causality';
+ for(const mode of ['immediate','blank then navigate','old microtask','old timer','current timer','native listener','replaced Process','target reuse','other frame'])
+  await t.test(mode,async()=>{
+   const ctx=await browser.newContext();
+   try{
+    const task=await ctx.newPage();
+    const handler={
+     immediate:'window.open(viewerUrl)',
+     'blank then navigate':"window.open('about:blank').location.href=viewerUrl",
+     'old microtask':'releaseOld()',
+     'old timer':'oldReady=true',
+     'current timer':'setTimeout(()=>window.open(viewerUrl),0)',
+     'native listener':null,
+     'replaced Process':'window.open(viewerUrl)',
+     'target reuse':"window.open(viewerUrl,'_self')",
+     'other frame':"document.querySelector('iframe').contentWindow.open(viewerUrl)"
+    }[mode];
+    const form=`<button id="process">Process</button>${mode==='other frame'?'<iframe srcdoc="<p>Synthetic child</p>"></iframe>':''}<script>
+      const viewerUrl=${JSON.stringify(viewerUrl)};
+      window.actions=0;window.opens=0;
+      function openOld(){window.opens++;window.open(viewerUrl);}
+      let releaseOld,oldReady=false;
+      ${mode==='old microtask'?'new Promise(resolve=>{releaseOld=resolve;}).then(openOld);':''}
+      ${mode==='old timer'?'const timer=setInterval(()=>{if(oldReady){clearInterval(timer);openOld();}},50);':''}
+      const process=document.getElementById('process');
+      ${handler===null?'process.addEventListener("click",()=>{window.actions++;window.open(viewerUrl);});':`process.onclick=()=>{window.actions++;${handler};};`}
+      window.originalHandler=process.onclick;window.originalOpen=window.open;
+      ${mode==='replaced Process'? `process.onmousedown=()=>{
+        const replacement=process.cloneNode(true);
+        replacement.onclick=()=>{window.actions++;window.open(viewerUrl);};
+        process.replaceWith(replacement);
+      };`:''}
+    </script>`;
+    await ctx.route('**/*',route=>route.fulfill({contentType:'text/html',
+     body:new URL(route.request().url()).origin===origin?form:'<input id="draft" value="SYNTHETIC">'}));
+    await task.goto(origin+'/#/printout');
+    const accepted=mode==='immediate'||mode==='blank then navigate';
+    const untouched=mode==='native listener'||mode==='replaced Process';
+    const popup=untouched||mode==='target reuse'?null:task.waitForEvent('popup',{timeout:6000});
+    popup?.catch(()=>{});
+    const result=openPrintoutViewer(task,{timeout:6000});
+    if(accepted)assert.equal(await result,await popup);
+    else await assert.rejects(result,{code:'WORKER_REVIEW_REQUIRED',worker_review_required:true});
+    assert.equal(await task.evaluate(()=>window.actions),untouched?0:1);
+    assert.equal(await task.evaluate(()=>process.onclick===window.originalHandler&&window.open===window.originalOpen),true);
+    if(popup){
+     const viewer=await popup;
+     assert.equal(viewer.isClosed(),false);
+     assert.equal(await viewer.locator('#draft').inputValue(),'SYNTHETIC');
+    }else assert.deepEqual(ctx.pages(),[task]);
+    assert.equal(task.isClosed(),false);
+    assert.equal(task.url(),origin+'/#/printout');
+   }finally{await ctx.close();}
+  });
+});
+
 test('printout requires verified receipt before saving and retains verified files on later review',async t=>{
  const browser=await launch();t.after(()=>browser.close());
  const dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-printout-viewer-'));t.after(()=>rm(dir,{recursive:true,force:true}));

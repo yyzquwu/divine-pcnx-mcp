@@ -23,8 +23,15 @@ const filters={report:'patient-documents',action:'lookup',query:'SYNTHETIC',form
 const tick=()=>new Promise(r=>setTimeout(r,10));
 const deferred=()=>{let resolve;return {promise:new Promise(r=>resolve=r),resolve};};
 async function until(fn){const end=Date.now()+10000;while(Date.now()<end&&!fn())await tick();assert.ok(fn());}
-async function fixture(t,{visible=false,closeFixtureBrowser=false,...options}={}){
+async function fixture(t,{visible=false,...options}={}){
   const dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-worker-life-')),browser=await chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true});
+  const nativeClose=browser.close.bind(browser);
+  let originalClose;
+  browser.close=(...args)=>{
+    const pending=nativeClose(...args);
+    originalClose??=pending;
+    return pending;
+  };
   const route=r=>r.fulfill({contentType:'text/html',body:home});
   const configure=b=>{const nc=b.newContext.bind(b);b.newContext=async opts=>{const c=await nc(opts);await c.route('**/*',route);return c;};};configure(browser);
   const ctx=await browser.newContext(),page=await ctx.newPage();await page.goto(origin+'/#/home');
@@ -33,21 +40,46 @@ async function fixture(t,{visible=false,closeFixtureBrowser=false,...options}={}
   const r=new Runner(dir,pw);Object.assign(r,{ctx,page,browser,headless:true,auth:{cfg:{reuse_session:false,auto_sign_in:false,headless:true}}});r.open=async()=>r.status();
   const app=await createServer({port:0,stateDir:dir,downloads:dir,runner:r,browserWorkers:4,alertWebhook:'',...options});
   t.after(async()=>{
-    // These lookup fixtures assert the retained worker before disposing their
-    // synthetic contexts and browser separately from the service shutdown timing tests.
+    // All test assertions using the original windows are complete. Dispose only
+    // this fixture's native resources, then verify the listener and lease close.
     try{
-      if(closeFixtureBrowser){for(const context of browser.contexts())await context.close();await browser.close();}
+      for(const owned of new Set([workerBrowser,browser].filter(Boolean))){
+        try{for(const ctx of owned.contexts())await ctx.close();}
+        finally{await owned.close();}
+      }
+      if(originalClose)await originalClose;
+    }finally{
       await app.close({forceWorkerReview:true});
     }
-    catch(e){if(e.code!=='SHUTDOWN_INCOMPLETE')throw e;t.diagnostic('Fixture teardown is retrying after a bounded browser-close timeout.');}
-    finally{
-      try{await workerBrowser?.close();await browser.close();if(app.server.listening)await app.close({forceWorkerReview:true});}
-      finally{if(app.server.listening){app.server.closeAllConnections();app.server.close();}}
-    }
     assert.equal(app.server.listening,false);
-    if(closeFixtureBrowser)assert.equal(r.billingOwnership.valid(),false);
+    assert.equal(r.billingOwnership.valid(),false);
   });
-  return {app,r,page,browser,dir,workerBrowser:()=>workerBrowser,launches:()=>launches};
+  return {app,r,page,browser,dir,workerBrowser:()=>workerBrowser,launches:()=>launches,originalClose:()=>originalClose};
+}
+
+// A disconnected Playwright transport can precede Windows Chrome process/temporary
+// profile cleanup. Verify the service retains ownership during that specific refusal
+// and releases it only after the original native close finishes.
+async function finishShutdown(f,t){
+  const start=performance.now(),e=await f.app.close().then(()=>null,error=>error);
+  const firstResponseMs=performance.now()-start;
+  if(e){
+    assert.equal(e.code,'SHUTDOWN_INCOMPLETE');
+    assert.equal(f.browser.isConnected(),false);
+    assert.equal(f.app.server.listening,true);
+    assert.equal(f.r.billingOwnership.valid(),true);
+    assert.equal(f.app.queue.busy,false);
+    const native=f.originalClose();
+    assert.ok(native instanceof Promise);
+    t.diagnostic('Chrome disconnected before its close completed. The service retained its lease until retry.');
+    let timer;
+    try{await Promise.race([native,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Original fixture browser close remained pending')),60000);})]);}
+    finally{clearTimeout(timer);}
+    await f.app.close();
+  }
+  assert.equal(f.app.server.listening,false);
+  assert.equal(f.r.billingOwnership.valid(),false);
+  return firstResponseMs;
 }
 test('a headless anchor uses a real visible original worker window that can be reviewed and resumed',async t=>{
   const f=await fixture(t,{visible:true});let worker,runs=0;
@@ -121,14 +153,19 @@ test('app.close drains accepted work before closing its pages and preserves queu
 test('shutdown grace expiry interrupts a blocked read promptly without a spurious review hold',async t=>{
   const f=await fixture(t,{shutdownGraceMs:20,shutdownAbortMs:10000});let entered=false;
   f.app.queue.documents=async(v,id,u,w)=>{entered=true;await w.page.waitForFunction(()=>false,{timeout:60000});return {};};
-  const j=f.app.queue.submit(filters);await until(()=>entered);const start=Date.now();await f.app.close();assert.ok(Date.now()-start<15000);
+  const j=f.app.queue.submit(filters);await until(()=>entered);
+  const save=f.app.store.save.bind(f.app.store);let interruptedAt;
+  f.app.store.save=job=>{const result=save(job);if(job.id===j.id&&job.code==='INTERRUPTED')interruptedAt??=Date.now();return result;};
+  const start=Date.now(),firstResponseMs=await finishShutdown(f,t);
+  assert.ok(interruptedAt>=start&&interruptedAt-start<15000,'The blocked read must be durably interrupted within the grace/abort deadline.');
+  assert.ok(firstResponseMs<15000,'The first shutdown request must succeed or return its bounded refusal promptly.');
   const s=new Store(path.join(f.dir,'private','reports.sqlite'));try{const saved=s.job(j.id);assert.equal(saved.state,'failed');assert.equal(saved.code,'INTERRUPTED');assert.equal(saved.interrupted_by_shutdown,true);assert.equal(s.queueHold(),null);}finally{s.close();}
 });
 test('an unresponsive operation makes close fail within its bound and retains the open database and lease until it settles',async t=>{
   const f=await fixture(t,{shutdownGraceMs:20,shutdownAbortMs:1000}),gate=deferred();let entered=false;
   f.app.queue.documents=async()=>{entered=true;await gate.promise;return {};};const j=f.app.queue.submit(filters);await until(()=>entered);
   const start=Date.now();try{await assert.rejects(f.app.close(),e=>e.code==='SHUTDOWN_INCOMPLETE');assert.ok(Date.now()-start<4000);assert.equal(f.app.server.listening,true);assert.equal(f.app.queue.closing,true);assert.equal(f.app.store.job(j.id).state,'running');}finally{gate.resolve();}
-  await until(()=>!f.app.queue.busy);assert.equal(f.app.store.job(j.id).code,'INTERRUPTED');await f.app.close();assert.equal(f.app.server.listening,false);
+  await until(()=>!f.app.queue.busy);assert.equal(f.app.store.job(j.id).code,'INTERRUPTED');await finishShutdown(f,t);
 });
 test('an idle browser teardown is bounded and a later retry releases retained ownership',async t=>{
   const f=await fixture(t,{shutdownGraceMs:10,shutdownAbortMs:100}),gate=deferred(),original=f.r.close.bind(f.r);let entered=false;
@@ -153,7 +190,7 @@ test('shutdown retry keeps prior in-flight billing teardown attached until it se
   await assert.rejects(app.close(),e=>e.code==='SHUTDOWN_INCOMPLETE');assert.equal(settled,false);assert.equal(app.server.listening,true);assert.equal(app.store.job(j.id).code,'INTERRUPTED');billing.resolve();await app.close();assert.equal(settled,true);assert.equal(app.server.listening,false);
 });
 for(const kind of ['warning','popup','form','draft form','unowned input','replaced search','unverified frame'])test(`real document ${kind} appearing after startup is preserved without publishing lookup evidence`,async t=>{
-  const f=await fixture(t,{closeFixtureBrowser:true});const bootstrap=f.r.bootstrapTaskSession;let calls=0,anchor,task;
+  const f=await fixture(t);const bootstrap=f.r.bootstrapTaskSession;let calls=0,anchor,task;
   f.r.bootstrapTaskSession=async(p,ready,options)=>{
     const result=await bootstrap(p,ready,options);
     if(++calls===1)anchor=p;
@@ -183,7 +220,7 @@ for(const kind of ['warning','popup','form','draft form','unowned input','replac
   assert.equal(done.state,'failed');assert.equal(f.app.queue.pauseReason,null);assert.equal(f.app.workers.outs.size,1);assert.equal(f.app.workers.held.size,1);const held=[...f.app.workers.held.values()][0];assert.ok(held.page===anchor);assert.ok(anchor!==task);assert.equal(anchor.isClosed(),false);assert.ok(f.app.workers.heldSurface(f.app.workers.heldKey(j.id)).pages.includes(task));assert.equal(task.isClosed(),false);if(kind==='draft form')assert.equal(await task.locator('textarea').inputValue(),'Unsaved synthetic note');assert.equal(f.r.taskAuthInvalid,undefined);assert.equal(await f.app.workers.reviewResolved(),false);
 });
 test('a warning first appearing at lookup cleanup retains the original verified bytes and window',async t=>{
-  const f=await fixture(t,{closeFixtureBrowser:true}),acquire=f.app.workers.acquire.bind(f.app.workers);
+  const f=await fixture(t),acquire=f.app.workers.acquire.bind(f.app.workers);
   let page,bytes,reads=0;
   f.app.workers.acquire=async id=>{
     const worker=await acquire(id),acquireTask=worker.acquireTaskPage.bind(worker);

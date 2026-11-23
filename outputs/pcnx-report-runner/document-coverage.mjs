@@ -1,13 +1,10 @@
-import {readFile,stat} from 'node:fs/promises';
-import {createHash} from 'node:crypto';
 import path from 'node:path';
 import {ReportError} from './report.mjs';
 import {canon,nameKey} from './documents.mjs';
+import {documentCategories as cats,readSavedIndex} from './document-store.mjs';
 
 const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
-const cats=['Patient Information','Admission/Intake','CalOMS','Financial Eligibility','Clinical Documentation','Discharge','ROI','Historical Forms'];
 const states=['unread','ambiguous','queued','running','waiting_sign_in','failed','preview_captured'];
-const hash=b=>createHash('sha256').update(b).digest('hex');
 const obj=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
 const fail=(code,message,status=409)=>{throw new ReportError(code,message,status);};
 const guidance={unread:'Request a read-only detail using this exact index snapshot and document_id.',ambiguous:'Metadata is duplicated in the parent index. Obtain a stable source identifier or independently verified printout; do not choose a row by ordinal.',queued:'Poll the existing latest_job_id; do not submit a duplicate request.',running:'Poll the existing latest_job_id until it finishes.',waiting_sign_in:'Complete normal PCNX verification, then resume the existing queue.',failed:'Review failure_code and the existing job. A previous saved detail may still be available; refresh the index if source metadata changed.',preview_captured:'Read latest_detail_snapshot_id through the saved detail reader, which rechecks evidence hashes.'};
@@ -39,24 +36,8 @@ export async function documentCoverage(store,dir,v){
  checkFilters(v);
  if(v.expected_patid!==undefined&&(typeof v.expected_patid!=='string'||!/^\d{1,12}$/.test(v.expected_patid)))fail('INVALID_QUERY','expected_patid must be a numeric-string chart ID of 1–12 digits.',400);
  const limit=v.limit??50,offset=v.offset??0;if(!Number.isSafeInteger(limit)||limit<1||limit>100||!Number.isSafeInteger(offset)||offset<0)fail('INVALID_QUERY','Limit must be 1–100 and offset a nonnegative safe integer.',400);
- const id=v.index_snapshot_id,j=store.job(id),file=path.resolve(dir,id+'.json');
- if(!j||j.state!=='complete'||j.filters?.report!=='patient-documents'||j.filters.action!=='index'||typeof j.result?.source_file!=='string'||path.resolve(j.result.source_file)!==file)fail('NO_SNAPSHOT','No completed document index matched this exact source path.',404);
- let b;try{if((await stat(file)).size>16*1024*1024)fail('SOURCE_TOO_LARGE','Parent index exceeds the supported evidence size.',422);b=await readFile(file);}catch(e){if(e instanceof ReportError)throw e;fail('SOURCE_UNAVAILABLE','The saved parent index could not be read.',404);}
- if(b.length>16*1024*1024)fail('SOURCE_TOO_LARGE','Parent index exceeds the supported evidence size.',422);if(hash(b)!==j.result.sha256)fail('SOURCE_CHANGED','Parent index failed its original hash check.');
- let d;try{d=JSON.parse(b);}catch{fail('SOURCE_CHANGED','Parent index is not valid saved JSON.');}
-  if(!obj(d)||d.action!=='index'||d.identity_verified!==true||d.identity?.verified_in_chart_header!==true||typeof d.identity.name!=='string'||!d.identity.name.trim()||typeof d.identity.patid!=='string'||!/^\d{1,12}$/.test(d.identity.patid)||d.identity.episode_scope!=='All Episodes'||!Array.isArray(d.entries))fail('SNAPSHOT_TYPE_MISMATCH','A verified All Episodes document index is required.',422);
-  if(v.expected_patid!==undefined&&canon(v.expected_patid)!==canon(d.identity.patid))fail('IDENTITY_MISMATCH','The verified parent index does not match the expected chart ID.');
-  if(j.filters.patid!==undefined&&(typeof j.filters.patid!=='string'||canon(j.filters.patid)!==canon(d.identity.patid)))fail('IDENTITY_MISMATCH','The parent index identity differs from its requested patient.');
-  if(j.filters.expected_name!==undefined&&(typeof j.filters.expected_name!=='string'||!j.filters.expected_name.trim()||nameKey(j.filters.expected_name)!==nameKey(d.identity.name)))fail('IDENTITY_MISMATCH','The parent index identity differs from its requested name.');
-  if(j.result.identity!=null&&(!obj(j.result.identity)||typeof j.result.identity.patid!=='string'||typeof j.result.identity.name!=='string'||canon(j.result.identity.patid)!==canon(d.identity.patid)||nameKey(j.result.identity.name)!==nameKey(d.identity.name)))fail('IDENTITY_MISMATCH','The parent index identity differs from its saved completion metadata.');
-  if(d.sections!==undefined&&(!Array.isArray(d.sections)||d.sections.some(s=>!obj(s))))fail('SOURCE_CHANGED','Parent category metadata is invalid.');
- const ids=new Set(),groups=new Map();
- for(const e of d.entries){
-   if(!obj(e))fail('SOURCE_CHANGED','Parent document references or source metadata could not be verified.');
-   const cells=e.source?.cells;
-  if(typeof e.document_id!=='string'||!e.document_id.startsWith(id+':')||!/^\d{1,8}$/.test(e.document_id.slice(id.length+1))||ids.has(e.document_id)||!cats.includes(e.category)||!Array.isArray(cells)||cells.length!==6||cells.some(s=>typeof s!=='string')||!cells[0]||e.document_type!==cells[0]||e.metadata_fingerprint!==hash(JSON.stringify([e.category,cells])))fail('SOURCE_CHANGED','Parent document references or source metadata could not be verified.');
-  ids.add(e.document_id);groups.set(e.metadata_fingerprint,(groups.get(e.metadata_fingerprint)||0)+1);
- }
+ const id=v.index_snapshot_id,{d,j,file,ids,groups}=await readSavedIndex(store,dir,id,{exactPath:true});
+ if(v.expected_patid!==undefined&&canon(v.expected_patid)!==canon(d.identity.patid))fail('IDENTITY_MISMATCH','The verified parent index does not match the expected chart ID.');
  const latest=new Map(),captured=new Map(),sql="SELECT d FROM jobs WHERE json_extract(d,'$.filters.report')='patient-documents' AND json_extract(d,'$.filters.action')='document' AND json_extract(d,'$.filters.index_snapshot_id')=? ORDER BY rowid DESC";
   for(const r of store.stmt(sql).iterate(id)){const job=JSON.parse(r.d),doc=job.filters.document_id;if(!ids.has(doc))continue;if(!latest.has(doc))latest.set(doc,job);if(!captured.has(doc)&&completionValid(job,dir,d.identity,j.result.sha256))captured.set(doc,job);}
  const totals=counts(),rows=d.entries.map(e=>{

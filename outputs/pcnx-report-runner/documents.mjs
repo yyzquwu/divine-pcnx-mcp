@@ -3,28 +3,44 @@ import {createHash} from 'node:crypto';
 import path from 'node:path';
 import {ReportError,origin,HOME_URL,DOCUMENT_CHART_URL,DIALOG_SELECTOR,homeDomVerified,ownedSearchReceipt,rememberOwnedSearch,taskChoiceClear} from './report.mjs';
 import {validateSageRequest as validateSage} from './sage-client-search.mjs';
+import {jobAttempt} from './catalog-evidence.mjs';
 
 export function guard(p){if(new URL(p.url()).origin!==origin)throw new ReportError('UNVERIFIED_ORIGIN','Document access stopped: the browser is not on the approved PCNX origin.',403);}
 export const canon=s=>s.replace(/^0+(?=\d)/,'');
 const suffix=s=>s.toUpperCase().match(/\b(JR|SR)\.?\s*$/)?.[1]||'';
-const baseName=s=>s.replace(/\b(JR|SR)\.?\s*$/i,'').split(',').reverse().join(' ').toUpperCase().replace(/[^A-Z0-9]/g,'');
-export const nameKey=s=>baseName(s)+suffix(s);
+const baseName=s=>s.normalize('NFKC').replace(/\b(JR|SR)\.?\s*$/i,'').split(',').reverse().join(' ').toUpperCase().replace(/[.'’]/g,'').replace(/[^\p{L}\p{M}\p{N}]+/gu,' ').trim();
+export const nameKey=s=>[baseName(s),suffix(s)].filter(Boolean).join(' ');
 const searchNameMatches=(a,b)=>nameKey(a)===nameKey(b)||(!suffix(a)&&!!suffix(b)&&baseName(a)===baseName(b));
 export const validPatid=s=>typeof s==='string'&&/^\d{1,12}$/.test(s);
 export const sameChartPatient=(a,b)=>validPatid(a?.patid)&&validPatid(b?.patid)&&canon(a.patid)===canon(b.patid)&&typeof a.name==='string'&&typeof b.name==='string'&&!!nameKey(a.name)&&nameKey(a.name)===nameKey(b.name);
+const patientIdLabel=String.raw`(?<![\p{L}\p{N}])(?:(?:PATID|PATIENT[ \t]+ID|MRN)(?:[ \t]*#[ \t]*:?|[ \t]*:|[ \t]+(?=\d))|ID(?:[ \t]*#[ \t]*:?|[ \t]*:))`;
+const unrelatedPatientFields=/(?:\b(?:Phone|Telephone)\s*:?\s*)?\(\d{3}\)[ \t]*\d{3}[- ]\d{4}(?!\d)|\bAge\s*:?\s*\(\d{1,3}\)|\(?\bAge:\s*\d{1,3}(?!\d)\)?|\(Age\s+\d{1,3}\)|\bDOB:\s*\(?\d{1,2}\/\d{1,2}\/\d{4}\)?/gi;
+export function patientLabelIdentity(text){
+ if(typeof text!=='string')return null;
+ text=text.replace(unrelatedPatientFields,' ');
+ // Scan bracketed numeric IDs and a closed set of identity labels. Dates,
+ // mixed-text parentheses and bare numbers are not patient identifiers.
+ const markers=new RegExp(String.raw`(?:\([ \t]*(\d+)[ \t]*\)|\[[ \t]*(\d+)[ \t]*\])|(?:[([][ \t]*)?(?:${patientIdLabel})[ \t]*(?:\([ \t]*(\d+)[ \t]*\)|\[[ \t]*(\d+)[ \t]*\]|(\d+)(?![\p{L}\p{N}./-]))?`,'giu');
+ const hits=[...text.matchAll(markers)],ids=hits.map(m=>m.slice(1).find(Boolean));
+ const name=text.slice(0,hits[0]?.index??0).trim();
+ if(!name||!ids.length||ids.some(id=>!validPatid(id)||canon(id)!==canon(ids[0])))return null;
+ for(let i=1;i<hits.length;i++)if(/[\p{L}\p{N}]/u.test(text.slice(hits[i-1].index+hits[i-1][0].length,hits[i].index)))return null;
+ return {name,patid:ids[0]};
+}
 export function chartHeaderPatient(text){
- const h=text.trim(),id=h.match(/^(.+?)\s*\(\s*(\d{1,12})\s*\)/);
- return id&&[...h.matchAll(/\(\s*\d+\s*\)|\bID\s*#\s*:/gi)].length===1?{name:id[1].trim(),patid:id[2]}:null;
+ return patientLabelIdentity(text);
 }
 export function selectedChartPatient(text){
- const s=text.trim(),id=s.match(/^([\s\S]+?)\s+ID\s*#\s*:\s*(\d{1,12})(?![\p{L}\p{N}])/iu);
- return id&&[...s.matchAll(/\bID\s*#\s*:|\(\s*\d+\s*\)/gi)].length===1?{name:id[1].trim(),patid:id[2]}:null;
+ return patientLabelIdentity(text);
 }
 export const savedChartIdentityMatches=(actual,expected)=>sameChartPatient(actual,expected)&&
  (actual.episode_scope===undefined||actual.episode_scope===expected.episode_scope)&&
  (actual.verified_in_chart_header===undefined||actual.verified_in_chart_header===true)&&
  (actual.source_patid===undefined||validPatid(actual.source_patid)&&canon(actual.source_patid)===canon(expected.patid))&&
+ (actual.search_name===undefined||typeof actual.search_name==='string'&&searchNameMatches(actual.search_name,expected.name))&&
  (actual.header===undefined||typeof actual.header==='string'&&sameChartPatient(chartHeaderPatient(actual.header),expected))&&
+ (actual.selected_client===undefined||sameChartPatient(selectedChartPatient(actual.selected_client),expected))&&
+ (actual.selected_client_verified===undefined||actual.selected_client_verified===true)&&
  (actual.expected_name===undefined||typeof actual.expected_name==='string'&&nameKey(actual.expected_name)===nameKey(expected.name))&&
  (actual.expected_name_verified===undefined||actual.expected_name_verified===true);
 export function chartIdentityMatches(header,hit,v){
@@ -44,11 +60,12 @@ export async function verifyChartContext(p,identity,{requiredSelection=false,epi
  if(headers.length!==1||!sameChartPatient(chartHeaderPatient(headers[0]),identity)||clients.length>1||client&&!selected||requiredSelection&&!selected)throw new ReportError('IDENTITY_MISMATCH','The chart header or Selected Client does not match the verified patient.',409);
  const all=episodes[0]?.filter(o=>o.label==='All Episodes'),chosen=episodes[0]?.filter(o=>o.selected);
  if(identity.episode_scope!=='All Episodes'||episodes.length!==1||all.length!==1||chosen.length!==1||chosen[0]!==all[0]||episodeValue!==undefined&&chosen[0].value!==episodeValue)throw new ReportError('SCOPE_MISMATCH','All Episodes was not retained for the verified patient.',409);
- return {selected,episodeValue:chosen[0].value};
+ return {selected,episodeValue:chosen[0].value,...(selected?{selected_client:client}:{})};
 }
+const requestedPatid=v=>v.patid??(validPatid(v.query?.trim())?v.query.trim():undefined);
 export function resolvePatient(candidates,v){
- const hits=candidates.filter(c=>v.patid?c.patid===canon(v.patid):nameKey(c.name)===nameKey(v.query));
- return hits.length===1&&(!v.expected_name||(v.patid?searchNameMatches(hits[0].name,v.expected_name):nameKey(hits[0].name)===nameKey(v.expected_name)))?hits[0]:null;
+ const patid=requestedPatid(v),hits=candidates.filter(c=>patid?c.patid===canon(patid):nameKey(c.name)===nameKey(v.query));
+ return hits.length===1&&(!v.expected_name||(patid?searchNameMatches(hits[0].name,v.expected_name):nameKey(hits[0].name)===nameKey(v.expected_name)))?hits[0]:null;
 }
 const workerDocumentActions=new Set(['discover','lookup','index','printout','profile','document','documents','loc','chart']);
 export const isWorkerDocumentAction=action=>workerDocumentActions.has(action);
@@ -109,7 +126,7 @@ export async function documents(r,v,id,dir,update,store){
    if(!clear)review();
  };
  const acceptChart=(options={})=>acceptCapture({...options,requiredInputs:[headerEpisode.element,...(options.requiredInputs??[])]});
- const acceptAllEpisodes=async()=>{await acceptChart();await verifyChartContext(p,identity,{requiredSelection:true,episodeValue:headerEpisode.value[0]});};
+ const acceptAllEpisodes=async()=>{await acceptChart();return verifyChartContext(p,identity,{requiredSelection:true,episodeValue:headerEpisode.value[0]});};
  const previewGuard={ownedInputs,acceptCapture:acceptChart,owns:()=>task.owns()&&[HOME_URL,DOCUMENT_CHART_URL].includes(p.url()),choicesClear:()=>task.choicesClear(ownedInputs)};
  const pin=async locator=>{
    const element=await locator.elementHandle({timeout:3000});handles.push(element);return element;
@@ -162,7 +179,7 @@ export async function documents(r,v,id,dir,update,store){
     if(!searchReceipt||p.url()!==HOME_URL||!await search.evaluate((e,element)=>e===element,searchElement,{timeout:1000}).catch(()=>false))review();
    };
    await assertSearch();
-   const resultPattern=v.patid?new RegExp(`\\(0*${canon(v.patid)}\\)`):/\(\d+\)/;
+   const requestId=requestedPatid(v),resultPattern=requestId?new RegExp(`\\(0*${canon(requestId)}\\)`):/\(\d+\)/;
    await p.getByRole('row').filter({hasText:resultPattern}).first().waitFor({state:'visible',timeout:30000}).catch(()=>{});
    await assertSearch();
    const rr=await p.getByRole('row').allTextContents(),candidates=rr.filter(s=>/\(\d+\)/.test(s)).map(s=>({patid:canon(s.match(/\((\d+)\)/)[1]),source_patid:s.match(/\((\d+)\)/)[1],name:s.split('\n').map(s=>s.trim()).find(s=>/\(\d+\)/.test(s))?.replace(/\s*\(\d+\).*$/,''),source_text:s.replace(/\s+/g,' ').trim()}));
@@ -230,8 +247,15 @@ export async function documents(r,v,id,dir,update,store){
    const index=v.action==='index'?await (await import('./document-index.mjs')).captureIndex(p,identity,id,update):{};
    if(['lookup','index'].includes(v.action)){
     const data={action:v.action,url:p.url(),candidates,identity,identity_verified:!!identity,...index,controls:await p.locator('body').ariaSnapshot(),generated_at:new Date().toISOString(),changed_clinical_records:false};
-    await mkdir(dir,{recursive:true});const file=path.join(dir,`${id}.json`),b=JSON.stringify(data,null,2);await (identity?acceptAllEpisodes():assertSearch());await writeFile(file,b,{flag:'wx'});
-    return completedCapture={snapshot_id:id,source_file:file,sha256:createHash('sha256').update(b).digest('hex'),url:data.url,generated_at:data.generated_at,candidates,identity,identity_verified:data.identity_verified,records:data.entries?.length,coverage:data.coverage||{longitudinal_completeness:false,limitations:['Search candidates only; no chart selected. Search completeness is not established.']}};
+    await mkdir(dir,{recursive:true});const file=path.join(dir,`${id}.json`);
+    let attempt;
+    if(v.action==='index'){
+     const context=await acceptAllEpisodes(),job=store?.job(id);
+     data.snapshot_id=id;identity.selected_client=context.selected_client;
+     if(job?.last_started_at)attempt=data.attempt=jobAttempt(job);
+    }else await assertSearch();
+    const b=JSON.stringify(data,null,2);await writeFile(file,b,{flag:'wx'});
+    return completedCapture={snapshot_id:id,...(attempt?{attempt}:{}),source_file:file,sha256:createHash('sha256').update(b).digest('hex'),url:data.url,generated_at:data.generated_at,candidates,identity,identity_verified:data.identity_verified,records:data.entries?.length,coverage:data.coverage||{longitudinal_completeness:false,limitations:['Search candidates only; no chart selected. Search completeness is not established.']}};
    }
   }
   if(v.form){
@@ -275,7 +299,7 @@ export async function documents(r,v,id,dir,update,store){
   // A detached/redirected owned page must not hide the operation's original error.
   try{
    guard(p);await mkdir(dir,{recursive:true});
-   const failure=previewAction?{code:e instanceof ReportError?e.code:'DOCUMENT_CAPTURE_FAILED'}:{url:p.url(),controls:await p.locator('body').ariaSnapshot(),error:String(e.message)};
+   const failure=previewAction||['index','printout'].includes(v.action)?{code:e instanceof ReportError?e.code:'DOCUMENT_CAPTURE_FAILED'}:{url:p.url(),controls:await p.locator('body').ariaSnapshot(),error:String(e.message)};
    await writeFile(path.join(dir,`${id}.failure.json`),JSON.stringify({...failure,generated_at:new Date().toISOString()},null,2));
   }catch{}
   throw e;

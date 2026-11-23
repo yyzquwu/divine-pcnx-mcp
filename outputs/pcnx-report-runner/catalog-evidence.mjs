@@ -62,7 +62,7 @@ export async function readCatalogEvidence(file,j,provider,inspect){
     !Object.entries(r).every(([k,v])=>isDeepStrictEqual(v,meta[k]))||c.sha256!==sha256(data)||
     !Number.isSafeInteger(j.attempts)||j.attempts<1||!Number.isFinite(started)||
     !Number.isFinite(generated)||generated>Date.now()+60000||generated<started)return null;
-  const {csv}=inspect(data);
+  const {csv}=await inspect(data);
   if(csv&&(r.records!==csv.records||meta.records!==csv.records||r.empty!==csv.empty))return null;
   return {data,meta,result:r};
 }

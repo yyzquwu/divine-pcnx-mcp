@@ -89,7 +89,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
     queue.startHold('report_review',{code:'INTERRUPTED',job:billingJob});
     if(!workerReviewBlocked)try{await billing.recover();}catch{/* Durable ownership and review remain; Connect can retry termination. */}
   }
-  const workerGeneration=lost=>createHash('sha256').update(JSON.stringify([lease.owner.instance,...lost.map(r=>`${r.id}:${r.loss}`).sort()])).digest('hex');
+  const workerGeneration=lost=>createHash('sha256').update(JSON.stringify([lease.owner.instance,...lost.map(r=>`${r.id}:${r.loss}:${r.revision}`).sort()])).digest('hex');
   let presentedWorkerReview;
   const lostReviewStatus=({lost,fault})=>fault?{state:'journal_unavailable',message:workerJournalError().message}:lost.length?{
     state:'acknowledgment_required',generation:workerGeneration(lost),count:lost.length,hold_since:lost[0].hold_since,message:lostReviewMessage(lost),
@@ -645,7 +645,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
               }
               if(!guarded())throw homeRequired();
               const readyToClear=current();
-              queue.workerReview.acknowledge(readyToClear);
+              queue.workerReview.acknowledge(readyToClear,guarded);
               const review=store.queueReview();
               presentedWorkerReview=null;
               alertHold(alerts,{event:'pcnx_worker_review_acknowledged',code:'WORKER_REVIEW_ACKNOWLEDGED',since:readyToClear[0].hold_since,count:readyToClear.length});

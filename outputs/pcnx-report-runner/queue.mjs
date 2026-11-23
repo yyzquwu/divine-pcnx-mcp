@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { appendFileSync } from 'node:fs';
 import path from 'node:path';
-import { ReportError, inspectExport, provider } from './report.mjs';
+import { ReportError, inspectExportAsync, provider } from './report.mjs';
 import {reportById} from './catalog.mjs';
 import {jobTiming} from './job-timing.mjs';
 import {boundExport} from './export-policy.mjs';
@@ -96,7 +96,7 @@ export class Queue {
   async recoverCatalog(entries){
     for(const {j,file} of entries){
       try{
-        const evidence=await readCatalogEvidence(file,j,provider,bytes=>inspectExport(bytes,j.filters.format,reportById(j.filters.report)));
+        const evidence=await readCatalogEvidence(file,j,provider,bytes=>inspectExportAsync(bytes,j.filters.format,reportById(j.filters.report)));
         if(evidence){
           const recovered={...j,result:evidence.result,download_url:`/api/jobs/${j.id}/download`};
           delete recovered.code;
@@ -106,7 +106,21 @@ export class Queue {
           else this.store.save({...recovered,state:'complete',message:'Excel report recovered from verified local evidence.',finished_at:new Date().toISOString()});
           continue;
         }
-      }catch{/* Ambiguous evidence stays in place for attended review. */}
+      }catch(e){
+        // The reader only validates contents after matching the finalized files,
+        // their hash, the request and its attempt. A rejected report has a known
+        // outcome. Any independently restored surface hold continues to apply.
+        if(catalogRejected(e?.code)){
+          delete j.result;
+          delete j.download_url;
+          delete j.hold_since;
+          delete j.auto_reconnect_code;
+          this.store.save({...j,state:'failed',code:e.code,message:e.message,
+            report_failure:reportFailure({primary_stage:'validate_report',primary_code:e.code,attempt:j.attempts}),
+            finished_at:new Date().toISOString()});
+          continue;
+        }
+      }
       this.failCatalogReview(j);
     }
     if(this.pauseReason==='sign_in'&&!this.store.count(['waiting_sign_in'])){

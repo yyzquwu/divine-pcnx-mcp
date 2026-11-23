@@ -2,6 +2,7 @@ import { createRequire } from 'node:module';
 import { createHash } from 'node:crypto';
 import { readFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
+import { Worker } from 'node:worker_threads';
 import { prepareAuth, autoSignIn, bootstrapTaskSession, settleOpeningOverlay } from './auth.mjs';
 import { localVault } from './vault.mjs';
 import { reportById, reports } from './catalog.mjs';
@@ -9,6 +10,7 @@ import {catalogName,hasCatalogEvidence,stageCatalog,publishCatalog,catalogEviden
 import { todayPacific } from './catalog-plans-drafts.mjs';
 import { pinFormId, scopeField } from './report-plans-drafts.mjs';
 import { inspectCsv, dateScope } from './csv.mjs';
+import { maxWorkbookBytes, validWorkbook } from './ooxml.mjs';
 import {captureSession,installSessionStorage,sessionState,sessionStorage} from './session.mjs';
 import {reportCode,reportFailure,reportSurface} from './report-diagnostics.mjs';
 import {reportDateConfirmation,waitReportPopup} from './report-date-confirmation.mjs';
@@ -20,7 +22,7 @@ import {gatedBootstrap,routingAttempt,guardFor,isRefusal,noteRoutingFailure,rout
 import {readCatalogHeader,readControlDefaults,dateShapes} from './report-header.mjs'; // workstream J
 import {withTitleOverride} from './report-title-overrides.mjs'; // workstream J
 import {runStarted,viewerWaitState} from './report-viewer-wait.mjs'; // workstream J: blank-viewer diagnosis
-import {viewerUrl,wasReportViewer,watchReportViewer} from './report-viewer-proof.mjs';
+import {originalViewerPages,viewerUrl,wasReportViewer,watchReportViewer} from './report-viewer-proof.mjs';
 import {catalogFormProof,retainCatalogForm} from './catalog-form-proof.mjs';
 import {isBlankProgramRequest,BLANK_PROGRAMS,blankProgramSelection} from './program-scope.mjs';
 import {opaqueShadowClear} from './opaque-shadow.mjs';
@@ -159,11 +161,23 @@ export function inspectExport(data, format = 'xlsx', spec) {
   if (format === 'csv') {
     try { return {bytes:size,csv:inspectCsv(data,spec)}; } catch (e) { fail('INVALID_DOWNLOAD', spec?.history ? e.message : 'PCNX did not return a recognizable CSV report.', 502); }
   }
-  if (data[0] !== 0x50 || data[1] !== 0x4b || !data.includes(Buffer.from('[Content_Types].xml')) || !data.includes(Buffer.from('xl/workbook.xml')))
-    fail('INVALID_DOWNLOAD', 'The download is not an Excel workbook. It may be an error or login page.', 502);
+  if (!validWorkbook(data)) invalidWorkbook();
   return {bytes:size,csv:null};
 }
-export async function readExport(file,format='xlsx',spec){return inspectExport(await readFile(file),format,spec);}
+const invalidWorkbook=()=>fail('INVALID_DOWNLOAD', 'The download did not contain a complete, readable Excel workbook.', 502);
+export async function inspectExportAsync(data,format='xlsx',spec){
+  if(format==='csv'||data.length<100)return inspectExport(data,format,spec);
+  if(data.length>maxWorkbookBytes)invalidWorkbook();
+  const valid=await new Promise((resolve,reject)=>{
+    const worker=new Worker(new URL('./ooxml.mjs',import.meta.url),{workerData:{catalogWorkbook:data},execArgv:[]});
+    worker.once('message',resolve);
+    worker.once('error',reject);
+    worker.once('exit',()=>reject(new Error('Workbook validation ended before returning a result.')));
+  });
+  if(!valid)invalidWorkbook();
+  return {bytes:data.length,csv:null};
+}
+export async function readExport(file,format='xlsx',spec){return inspectExportAsync(await readFile(file),format,spec);}
 export async function verifyFile(file,format='xlsx',spec){return (await readExport(file,format,spec)).bytes;}
 // Called only after the verified file and its source metadata have been saved.
 export async function finishExport(r,viewer,result){
@@ -432,7 +446,7 @@ export class Runner {
     const onDialog=()=>{nativePrompt=true;onPrompt();};
     const stopWatching=()=>context?.off('dialog',onDialog);
     const inventory=(allowBlankPopup=false)=>{
-      if(this.ctx!==context||!context||!anchor||anchor.isClosed()||page?.isClosed())return false;
+      if(this.ctx!==context||!context||!anchor||anchor.isClosed()||page?.isClosed()||originalViewerPages(this,context).size)return false;
       const expected=page?[anchor,page]:[anchor],pages=context.pages();
       return new Set(pages).size===pages.length&&expected.every(p=>pages.includes(p))&&pages.every(p=>expected.includes(p)||allowBlankPopup&&!p.isClosed()&&p.url()==='about:blank');
     };
@@ -443,6 +457,7 @@ export class Runner {
         if(worker&&!acquired&&!allowBlankPopup)this.requiresManualStartupReview=true;
         const pages=new Set(taskOrigin.pages);
         try{for(const p of context.pages())pages.add(p);}catch{}
+        for(const p of originalViewerPages(this,context))pages.add(p);
         taskOrigin.pages=[...pages];
       }
       return Object.assign((!documentTask&&issue)||new ReportError('WORKER_REVIEW_REQUIRED',message,409),{worker_review_required:true});
@@ -602,7 +617,8 @@ export class Runner {
     const {ctx,page:anchor,taskPage:task}=review;
     const current=()=>canReview()&&!this.busy&&this.taskReviewOrigin===review&&this.ctx===ctx&&(this.page===task||this.page===anchor);
     const pages=()=>[anchor,...(task&&!task.isClosed()?[task]:[])];
-    const owned=()=>current()&&!anchor.isClosed()&&ctx.pages().length===pages().length&&ctx.pages().every(p=>pages().includes(p));
+    const owned=()=>current()&&!anchor.isClosed()&&!originalViewerPages(this,ctx).size&&
+      ctx.pages().length===pages().length&&ctx.pages().every(p=>pages().includes(p));
     const verified=p=>homeProof({ctx,page:p},{allowedPages:pages()},liveAuthenticated);
     try{
       if(!owned()||!await verified(anchor)||!await taskChoiceClear(anchor)||!owned())return false;
@@ -1087,6 +1103,7 @@ export class Runner {
       }
       stage='wait_report_popup';viewerFrom=Date.now();
       viewer = await waitReportPopup(viewerGuard.wait(popup),confirmation,{deadline:popupDeadline,validation:active=>checkRejectedReportDates(p,spec,active,reviewDate)});
+      if(!await viewerGuard.bindPopup(viewer))throw viewerReview();
       stage='wait_report_viewer';viewerFrom=Date.now();
       update('Waiting for PCNX report viewer');
       await viewerGuard.wait(viewer.waitForURL(viewerUrl, { timeout: 180000, waitUntil: 'domcontentloaded' }));
@@ -1146,7 +1163,7 @@ export class Runner {
       stage='validate_report';
       const data=await stageCatalog(file,partial=>dl.saveAs(partial));
       mark('report_download_ms','Validating downloaded report');
-      const {bytes,csv} = inspectExport(data, v.format, spec);
+      const {bytes,csv} = await inspectExportAsync(data, v.format, spec);
       if (spec.history && csv && !headerMatches(csv.rows.slice(0,csv.header < 0 ? undefined : csv.header).flat().join(' '),v)) fail('REPORT_MISMATCH','Source CSV parameters did not confirm the requested dates and basis.',502);
       const field = spec.date_field ? scopeField(spec, v) : spec.id === 'medication-history' ? 'Medication Review Date' : spec.id === 'diagnosis-history' ? (v.date_basis === 'diagnosis-date' ? 'Diagnosis Date' : 'Dx Form Submission Date') : spec.id === 'financial-eligibility-change' ? 'Date of Change' : spec.id === 'county-aid-code' ? '271 Posted Date' : spec.id === 'census' ? 'Site Admission Date' : spec.id === 'discharge-reason' ? 'Date of Discharge' : spec.id === 'authorization-status' ? ({ 'authorization-end': 'End Date', 'authorization-start': 'Begin Date' })[v.date_basis] : 'Date of Service';
       const scope = csv ? dateScope(csv, field, v) : null;

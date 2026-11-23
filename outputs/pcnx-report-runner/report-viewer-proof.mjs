@@ -8,7 +8,13 @@ const observed=new WeakSet(),registered=new WeakMap();
 // Chromium removes it from its live inventory, including during shutdown.
 const workerViewers=new WeakMap();
 const noViewerPages=new Set();
-export const originalViewerPages=(r,ctx)=>workerViewers.get(r)?.get(ctx)??noViewerPages;
+export const originalViewerPages=(r,ctx)=>workerViewers.get(r)?.get(ctx)?.pages??noViewerPages;
+export function settleOriginalViewerPages(r,ctx){
+  const contexts=workerViewers.get(r),entry=contexts?.get(ctx);
+  if(!entry)return;
+  for(const stop of entry.watchers)stop();
+  contexts.delete(ctx);
+}
 export const wasReportViewer=p=>observed.has(p);
 export function reportViewerClear(p,kind){const proof=registered.get(p);return proof?.kind===kind&&proof.clear();}
 export const reportViewerCurrent=p=>!!registered.get(p)?.current();
@@ -108,25 +114,30 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
   const ctx=r.ctx,baseline=ctx.pages(),opened=new Set();
   let contexts=workerViewers.get(r);
   if(!contexts)workerViewers.set(r,contexts=new WeakMap());
-  if(!contexts.has(ctx))contexts.set(ctx,new Set());
-  const pending=contexts.get(ctx);
+  if(!contexts.has(ctx))contexts.set(ctx,{pages:new Set(),watchers:new Set()});
+  const {pages:pending,watchers}=contexts.get(ctx);
   let viewer,href,control,controlHref,frames,urls,changed=false,blocked=false,closing=false,closedDuringCleanup=false,stopped=false,reject,reason;
-  let dispatched=false,session,processMarker,processDispatched=false,openedUrl,openingSeen=false,pageObserved;
+  let dispatched=false,session,processMarker,processDispatched=false,opening=false,openedUrl,openingSeen=false,returnedPopup=false,pageObserved;
+  let openerTarget,openerFrame,priorTargets,boundPopup;
+  const mainWorlds=new Map();
   const firstPage=new Promise(resolve=>{pageObserved=resolve;});
   const selects=[],csvSections=[];
   const interrupted=new Promise((_,no)=>{reject=no;});interrupted.catch(()=>{});
   const invalidate=()=>{reason??='viewer_ownership_changed';changed=true;reject(new Error('The report viewer requires review.'));};
   const refuse=code=>{reason??=code;invalidate();};
-  // Both events come from the same opener session. A delayed Playwright popup
-  // notification cannot move an earlier window creation past the activation.
   const processDispatch=event=>{
-    if(event.type!=='debug'||event.args.length!==1||event.args[0].value!==processMarker||!processMarker)return;
-    if(processDispatched||openedUrl!==undefined||changed)refuse('viewer_process_unverified');
-    else processDispatched=true;
+    if(event.type!=='debug'||event.args.length!==2||!processMarker||event.args[0].value!==processMarker)return;
+    if(mainWorlds.get(event.executionContextId)!==openerFrame?.id){refuse('viewer_process_unverified');return;}
+    const phase=event.args[1].value;
+    if(phase==='click'&&!processDispatched&&!openingSeen&&!changed)processDispatched=true;
+    else if(phase==='open'&&processDispatched&&!opening&&!openingSeen&&!changed)opening=true;
+    else if(phase==='returned'&&opening&&openedUrl!==undefined&&!changed){opening=false;returnedPopup=true;}
+    else refuse('viewer_process_unverified');
   };
   const windowOpen=event=>{
     openingSeen=true;
-    if(!processDispatched||openedUrl!==undefined){refuse(!processDispatched?'viewer_before_process':'viewer_ownership_changed');return;}
+    if(!processDispatched){refuse('viewer_before_process');return;}
+    if(!opening||openedUrl!==undefined||!event.userGesture){refuse('viewer_process_unverified');return;}
     if(!blank(event.url)&&!VIEWER_URL.test(event.url)){refuse('viewer_ownership_changed');return;}
     openedUrl=event.url;
   };
@@ -171,10 +182,13 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     if(viewer.isClosed())invalidate();else navigation(viewer.mainFrame());
   };
   const native=d=>{if(d.page()===opener||!baseline.includes(d.page()))invalidate();};
+  const openerNavigation=frame=>{if(processMarker&&frame===opener.mainFrame())invalidate();};
   const contextClosed=()=>{invalidate();stop();};
   function stop(){
     if(stopped)return;stopped=true;
-    ctx.off('page',watchPage);ctx.off('request',earlyRequest);ctx.off('dialog',native);ctx.off('close',contextClosed);opener.off('popup',popup);
+    watchers.delete(stop);
+    ctx.off('page',watchPage);ctx.off('request',earlyRequest);ctx.off('dialog',native);ctx.off('close',contextClosed);
+    opener.off('popup',popup);opener.off('framenavigated',openerNavigation);
     for(const p of baseline){p.off('close',invalidate);p.off('crash',invalidate);}
     for(const p of opened)p.off('close',closed);
     viewer?.off('framenavigated',navigation);viewer?.off('frameattached',attached);viewer?.off('framedetached',detached);
@@ -182,7 +196,9 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     for(const {element} of csvSections)void element.dispose().catch(()=>{});
     void session?.detach().catch(()=>{});
   }
-  ctx.on('page',watchPage);ctx.on('request',earlyRequest);ctx.on('dialog',native);ctx.on('close',contextClosed);opener.on('popup',popup);
+  watchers.add(stop);
+  ctx.on('page',watchPage);ctx.on('request',earlyRequest);ctx.on('dialog',native);ctx.on('close',contextClosed);
+  opener.on('popup',popup);opener.on('framenavigated',openerNavigation);
   for(const p of baseline){p.on('close',invalidate);p.on('crash',invalidate);}
 
   const inventory=(withViewer=false)=>r.ctx===ctx&&samePages(withViewer?[...baseline,viewer]:baseline,ctx.pages());
@@ -190,6 +206,11 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     session=await ctx.newCDPSession(opener);
     if(stopped){await session.detach();return false;}
     session.on('Runtime.consoleAPICalled',processDispatch);session.on('Page.windowOpen',windowOpen);
+    session.on('Runtime.executionContextCreated',({context})=>{
+      if(context.auxData?.isDefault)mainWorlds.set(context.id,context.auxData.frameId);
+    });
+    session.on('Runtime.executionContextDestroyed',({executionContextId})=>mainWorlds.delete(executionContextId));
+    session.on('Runtime.executionContextsCleared',()=>mainWorlds.clear());
     await Promise.all([session.send('Runtime.enable'),session.send('Page.enable')]);
     return !stopped&&!changed;
   });
@@ -199,9 +220,12 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     let activation,click;
     try{
       const noPendingPopup=await bounded(async()=>{
-        const {targetInfo}=await session.send('Target.getTargetInfo');
+        if(await element.ownerFrame()!==opener.mainFrame())return false;
+        const {targetInfo}=await session.send('Target.getTargetInfo'),{frameTree}=await session.send('Page.getFrameTree');
         const {targetInfos}=await session.send('Target.getTargets');
-        return !targetInfos.some(t=>t.type==='page'&&t.openerId===targetInfo.targetId);
+        openerTarget=targetInfo;openerFrame=frameTree.frame;priorTargets=new Set(targetInfos.map(t=>t.targetId));
+        return openerTarget.type==='page'&&openerTarget.browserContextId&&openerFrame.id&&openerFrame.loaderId&&priorTargets.has(openerTarget.targetId)&&
+          !targetInfos.some(t=>t.type==='page'&&t.openerId===openerTarget.targetId);
       });
       if(!noPendingPopup){
         for(const p of baseline)if(p!==opener&&await p.opener()===opener){observed.add(p);pending.add(p);}
@@ -223,39 +247,76 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
         const valid=()=>location.href===href&&el.ownerDocument===originalDocument&&el.isConnected&&el.id===formId&&
           el.checkVisibility({visibilityProperty:true})&&!el.matches(':disabled')&&!el.closest('[aria-disabled="true"],[inert]')&&
           name(el)==='Process'&&(verify||sameFields());
-        let armed=true,clicked=false;
+        const handler=el.onclick,descriptor=Object.getOwnPropertyDescriptor(window,'open'),nativeOpen=descriptor?.value;
+        if(typeof handler!=='function'||typeof nativeOpen!=='function'||!descriptor.writable||
+          !/^function open\(\) \{ \[native code\] \}$/.test(Function.prototype.toString.call(nativeOpen)))return null;
+        let armed=true,clicked=false,accepted,handling=false,opened=false;
         const emit=console.debug.bind(console);
+        // Keep a JavaScript frame on the stack around the existing IDL handler.
+        // A Promise or timer completion cannot run inside this synchronous scope,
+        // even in Chromium when window.event still exposes the trusted click.
+        const wrappedHandler=function(event){
+          if(!armed||event!==accepted||event.currentTarget!==el||this!==el)return Reflect.apply(handler,this,arguments);
+          handling=true;
+          try{return Reflect.apply(handler,this,arguments);}
+          finally{handling=false;}
+        };
+        const wrappedOpen=function(){
+          if(!handling||window.event!==accepted)return Reflect.apply(nativeOpen,this,arguments);
+          const target=arguments[1];
+          if(target!==undefined&&target!==''&&(typeof target!=='string'||target.toLowerCase()!=='_blank')){
+            emit(marker,'target_unverified');return null;
+          }
+          if(opened){emit(marker,'multiple');return Reflect.apply(nativeOpen,this,arguments);}
+          opened=true;emit(marker,'open');
+          const popup=Reflect.apply(nativeOpen,this,arguments);
+          emit(marker,popup&&!popup.closed?'returned':'unreturned');
+          return popup;
+        };
+        const restore=()=>{
+          armed=false;
+          if(el.onclick===wrappedHandler)el.onclick=handler;
+          if(window.open===wrappedOpen)Object.defineProperty(window,'open',descriptor);
+          window.removeEventListener('click',observe,true);
+        };
         const observe=event=>{
-          if(!event.composedPath().includes(el))return;
-          if(!armed||clicked||!event.isTrusted||event.button!==0||event.detail!==1||!valid()||verify&&!verify.arm()){
+          const path=event.composedPath(),original=path.includes(el);
+          if(!original&&!path.some(e=>e instanceof Element&&(formId&&e.id===formId||
+            e.matches('button,[role="button"],input[type="button"],input[type="submit"]')&&name(e)==='Process')))return;
+          if(!original||!armed||clicked||!event.isTrusted||event.button!==0||event.detail!==1||!valid()||
+            el.onclick!==wrappedHandler||window.open!==wrappedOpen||verify&&!verify.arm()){
             event.preventDefault();event.stopImmediatePropagation();return;
           }
-          clicked=true;emit(marker);
+          clicked=true;accepted=event;emit(marker,'click');
         };
+        el.onclick=wrappedHandler;window.open=wrappedOpen;
         window.addEventListener('click',observe,true);
-        return {clicked:()=>clicked,revoke:()=>{armed=false;},dispose:()=>window.removeEventListener('click',observe,true)};
+        return {clicked:()=>clicked,revoke:()=>{armed=false;},restore};
       },{href:opener.url(),marker:processMarker,verify});
-      if(changed||r.page!==opener||!inventory())return false;
+      if(!await activation.evaluate(a=>!!a)||changed||r.page!==opener||!inventory()){
+        refuse('viewer_process_unverified');return false;
+      }
       click=element.click({timeout:5000});
       await wait(click);
       const clicked=await activation.evaluate(a=>a.clicked());
       if(!clicked)refuse('viewer_process_unverified');
-      return clicked&&!changed;
+      return clicked&&processDispatched&&!changed;
     }catch{
       if(!changed)refuse('viewer_process_unverified');
       return false;
     }finally{
       if(activation){
-        await bounded(()=>activation.evaluate(a=>a.revoke()));
-        void Promise.resolve(click).catch(()=>{}).then(async()=>{
-          await activation.evaluate(a=>a.dispose()).catch(()=>{});
+        await bounded(()=>activation.evaluate(a=>a?.revoke()));
+        await bounded(async()=>{
+          await Promise.resolve(click).catch(()=>{});
+          await activation.evaluate(a=>a?.restore()).catch(()=>{});
           await activation.dispose().catch(()=>{});
         });
       }
     }
   }
   const current=()=>!blocked&&!changed&&!stopped&&r.page===opener&&viewer&&!viewer.isClosed()&&viewer.url()===href&&inventory(true)&&
-    processDispatched&&openedUrl!==undefined&&frames&&samePagesForFrames();
+    boundPopup===viewer&&frames&&samePagesForFrames();
   function samePagesForFrames(){
     const live=viewer.frames();
     return live.length===frames.length&&frames.every((f,i)=>live.includes(f)&&!f.isDetached()&&f.url()===urls[i]);
@@ -269,9 +330,28 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
   });
   const clear=async()=>{const ok=await probe();if(!ok){reason??='viewer_surface_unverified';blocked=true;}return ok;};
   const wait=promise=>Promise.race([promise,interrupted]);
-  const ownsPopup=p=>!changed&&!stopped&&p===viewer&&r.page===opener&&inventory(true)&&processDispatched&&openedUrl!==undefined;
+  const popupCurrent=p=>!changed&&!stopped&&p===viewer&&r.page===opener&&inventory(true);
+  async function bindPopup(p){
+    if(boundPopup===p)return popupCurrent(p);
+    const proven=await bounded(async()=>{
+      if(!popupCurrent(p)||!returnedPopup||await p.opener()!==opener)return false;
+      const cdp=await ctx.newCDPSession(p);
+      try{
+        const {targetInfo}=await cdp.send('Target.getTargetInfo');
+        const {targetInfos}=await session.send('Target.getTargets');
+        const {frameTree}=await session.send('Page.getFrameTree');
+        const matches=t=>t.type==='page'&&t.openerId===openerTarget.targetId&&t.openerFrameId===openerFrame.id&&
+          t.browserContextId===openerTarget.browserContextId&&!priorTargets.has(t.targetId);
+        const created=targetInfos.filter(t=>t.type==='page'&&t.browserContextId===openerTarget.browserContextId&&!priorTargets.has(t.targetId));
+        return matches(targetInfo)&&created.length===1&&created[0].targetId===targetInfo.targetId&&
+          frameTree.frame.id===openerFrame.id&&frameTree.frame.loaderId===openerFrame.loaderId;
+      }finally{await cdp.detach().catch(()=>{});}
+    });
+    if(proven&&popupCurrent(p)){boundPopup=p;return true;}
+    refuse('viewer_ownership_unverified');return false;
+  }
   const waitForControls=async(p,timeout)=>{
-    if(!ownsPopup(p)||!href||p.url()!==href||
+    if(!await bindPopup(p)||!href||p.url()!==href||
       !blank(openedUrl)&&openedUrl!==href){refuse('viewer_ownership_unverified');return null;}
     const start=performance.now(),holder=await wait(p.waitForSelector('iframe#Viewer',{state:'visible',timeout}));
     try{control=await holder.contentFrame();if(!control)return null;navigation(control);}
@@ -421,7 +501,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
   }
   return {
     process,
-    ownsPopup,
+    bindPopup,
     wait,
     waitForControls,
     clear,
@@ -433,7 +513,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     async finish({preserve=false}={}){
       try{
         if(openingSeen&&!opened.size&&!pending.size)await bounded(()=>firstPage);
-        if(!opened.size&&!changed&&inventory())return true;
+        if(!processDispatched&&!opened.size&&!openingSeen&&inventory())return !changed;
         if(!await clear()||!current()){blocked=true;return false;}
         if(preserve)return true;
         closing=true;await viewer.close();
@@ -441,7 +521,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
         if(closed)pending.delete(viewer);
         return closed&&!changed&&inventory();
       }catch{blocked=true;return false;}
-      finally{if(!opened.size&&!openingSeen||!changed&&closedDuringCleanup)stop();}
+      finally{if(!processDispatched&&!opened.size&&!openingSeen||!changed&&closedDuringCleanup)stop();}
     }
   };
 }

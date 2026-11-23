@@ -12,6 +12,7 @@ import {alertHold} from './queue.mjs';
 import {randomUUID} from 'node:crypto';
 import {ReportError} from './report.mjs';
 import {catalogEvidenceMessage} from './catalog-evidence.mjs';
+import {originalViewerPages,settleOriginalViewerPages} from './report-viewer-proof.mjs';
 
 export const lostWorkerReviewMessage='At least one original PCNX worker page is unavailable. Open PCNX for review, review the affected work, and return the dedicated window and any surviving worker pages to clean authenticated Home. Then acknowledge the lost worker review.';
 export const serialReviewMessage='Review the original document task and return the dedicated session to authenticated Home, then use attended Connect.';
@@ -58,11 +59,20 @@ export function workerReviewJournal(queue,catalogEvidence){
     if(!serial?.original)return null;
     const {original,browser,missing}=serial,{ctx}=original;
     try{
+      // The viewer watcher may register a closed, omitted, or late page after release.
+      // Require explicit presentation even when every retained viewer is still open.
+      const viewers=originalViewerPages(runner,ctx);
+      const added=[...(original.pages??[]),...viewers].filter(p=>p&&!serial.pages.includes(p));
+      if(added.length){serial.pages=[...new Set([...serial.pages,...added])];serial.revision++;}
+      if(viewers.size&&!serial.requiresPresentation){serial.requiresPresentation=true;serial.revision++;}
       const disconnected=browser?.isConnected()===false;
       const live=disconnected?[]:ctx.pages().filter(p=>!p.isClosed());
-      for(const p of serial.pages)if(!live.includes(p)&&(disconnected||!(serial.recovering&&serial.releasing===p&&p.isClosed())))missing.add(p);
-      const exact=new Set(live).size===live.length&&live.every(p=>serial.pages.includes(p)&&!missing.has(p));
-      const confirmed=[...missing].every(p=>p.isClosed());
+      const absent=serial.pages.filter(p=>!live.includes(p)&&(disconnected||!(serial.recovering&&serial.releasing===p&&p.isClosed())));
+      if(absent.length!==serial.absent.length||absent.some(p=>!serial.absent.includes(p)))serial.revision++;
+      serial.absent=absent;
+      for(const p of absent)missing.add(p);
+      const exact=new Set(live).size===live.length&&live.every(p=>serial.pages.includes(p));
+      const confirmed=absent.every(p=>p.isClosed());
       const gone=confirmed&&!live.length&&serial.pages.every(p=>p.isClosed());
       const owned=runner.browser===browser&&runner.ctx===ctx&&ctx.browser()===browser&&browser.contexts().includes(ctx)&&
         (serial.pages.includes(runner.page)||runner.page==null&&missing.has(original.page))&&
@@ -80,7 +90,7 @@ export function workerReviewJournal(queue,catalogEvidence){
   };
   const liveSerial=()=>{
     const surface=serialSurface();
-    return surface?.reviewable&&!surface.loss?surface.checkpoint:null;
+    return surface?.reviewable&&!surface.loss&&!surface.checkpoint.requiresPresentation?surface.checkpoint:null;
   };
   const inspect=()=>{
     let lost=[];
@@ -92,8 +102,9 @@ export function workerReviewJournal(queue,catalogEvidence){
           const live=known.get(row.id);
           const retained=live&&Object.hasOwn(live,'key');
           const surface=retained&&workers.heldSurface?.(live.key);
-          const serialLoss=row.id===serial?.row.id?surfaceSerial?.loss:0;
-          if(!live||serialLoss||retained&&(!workers.held.has(live.key)||surface?.loss))lost.push({...row,loss:serialLoss||surface?.loss||0});
+          const serialReview=row.id===serial?.row.id?surfaceSerial:null;
+          if(!live||serialReview?.loss||serialReview?.checkpoint.requiresPresentation||retained&&(!workers.held.has(live.key)||surface?.loss))
+            lost.push({...row,loss:serialReview?.loss||surface?.loss||0,revision:serialReview?.checkpoint.revision??0});
           known.delete(row.id);
         }
         if(known.size)fail();
@@ -155,7 +166,9 @@ export function workerReviewJournal(queue,catalogEvidence){
         serial.browser=original.ctx?.browser?.()??runner.browser;
         serial.pages=[...new Set([original.page,original.taskPage,...(original.pages??[])])].filter(Boolean);
         serial.missing=new Set();
+        serial.absent=[];serial.revision=0;
         serial.unverified=false;
+        serialSurface();
         if(write(()=>store.retainWorkerHold(serial.row.id))&&queue.pauseReason!=='report_review')
           alertHold(queue.alerts,{event:'pcnx_hold_started',code:'WORKER_REVIEW_REQUIRED',since:serial.row.hold_since,report:'patient-documents'});
         pause();
@@ -165,7 +178,10 @@ export function workerReviewJournal(queue,catalogEvidence){
       return false;
     },
     settleSerial(checkpoint){
-      if(!checkpoint||checkpoint!==serial||fault||!write(()=>store.settleWorkerHolds([checkpoint.row])))throw workerJournalError();
+      if(!checkpoint||checkpoint!==serial||fault)throw workerJournalError();
+      if(liveSerial()!==checkpoint)throw new ReportError('WORKER_REVIEW_CHANGED','The worker review changed. Check connection for the current review.',409);
+      if(!write(()=>store.settleWorkerHolds([checkpoint.row])))throw workerJournalError();
+      settleOriginalViewerPages(runner,checkpoint.original.ctx);
       serial=null;
     },
     reviewCatalog(j){
@@ -176,7 +192,14 @@ export function workerReviewJournal(queue,catalogEvidence){
       inspect();
     },
     requireAvailable(){const s=inspect();if(s.fault)throw workerJournalError();if(s.lost.length)throw lostWorkerReviewError(s.lost);},
-    acknowledge(lost){
+    acknowledge(lost,canAcknowledgeSerial){
+      const current=inspect();
+      if(current.fault)throw workerJournalError();
+      if(lost.length!==current.lost.length||lost.some(r=>!current.lost.some(c=>c.id===r.id&&c.loss===r.loss&&c.revision===r.revision)))
+        throw new ReportError('WORKER_REVIEW_CHANGED','The worker review changed. Check connection for the current review.',409);
+      const serialReview=serial&&lost.some(r=>r.id===serial.row.id)&&serialSurface();
+      if(serialReview&&!serialReview.gone&&(!serialReview.reviewable||!canAcknowledgeSerial?.()))
+        throw new ReportError('WORKER_REVIEW_REQUIRED','Return every surviving original serial page to clean authenticated Home.',409);
       if(liveLost(lost).length)throw new ReportError('WORKER_REVIEW_REQUIRED','Return every surviving worker page to clean authenticated Home.',409);
       if(!write(()=>store.settleWorkerHolds(lost,{interrupt:true})))throw workerJournalError();
       // Remove local bookkeeping for an original that is already conclusively gone.
@@ -184,6 +207,7 @@ export function workerReviewJournal(queue,catalogEvidence){
       for(const [key,row] of held)if(ids.has(row.id)){held.delete(key);workers.forget(key);}
       if(serial&&ids.has(serial.row.id)){
         if(runner.taskReviewOrigin===serial.original){runner.taskReviewOrigin=null;serial.original?.stopWatching?.();}
+        settleOriginalViewerPages(runner,serial.original?.ctx);
         serial=null;
       }
     }

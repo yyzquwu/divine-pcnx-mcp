@@ -1,10 +1,11 @@
-import {readFile,mkdir,writeFile} from 'node:fs/promises';
+import {readFile,mkdir,writeFile,mkdtemp,copyFile,unlink,rmdir} from 'node:fs/promises';
+import {constants} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
 import path from 'node:path';
-import {guard,canon,nameKey} from './documents.mjs';
+import {guard,patientLabelIdentity,sameChartPatient,savedChartIdentityMatches} from './documents.mjs';
 import {ReportError,provider,dateText,openExportDialog,HOME_BLOCKERS} from './report.mjs';
 export {openExportDialog} from './report.mjs';
 import {pdfPython} from './document-pdf.mjs';
@@ -12,14 +13,34 @@ import {setInquiryDates} from './inquiry.mjs';
 import {viewerOrigin,viewerUrl,watchReportViewer} from './report-viewer-proof.mjs';
 
 const iso=s=>{const [m,d,y]=s.split('/');return `${y}-${m.padStart(2,'0')}-${d.padStart(2,'0')}`;};
+const date=String.raw`\d{1,2}/\d{1,2}/\d{4}`;
+const matchingPatient=(text,identity)=>sameChartPatient(patientLabelIdentity(text),identity);
+const identityContinuation=/^\s*(?:[([]\s*(?:\d|PATID\b|MRN\b|ID\b)|(?:PATID|PATIENT ID|MRN|ID)\s*[:#]|(?:PATID|PATIENT ID|MRN)\s+\d|(?:DOB|Age|Phone|Telephone):|(?:[/|]\s*)?[\p{L}][\p{L}\p{M}.,'’ -]+\s+[([]\s*\d+[ \t]*[)\]])/iu;
+function printedPatients(page){
+ const lines=page.split(/\r?\n/),patients=[];
+ for(const [i,line] of lines.entries()){
+  const m=line.match(/^\s*Patient Name \(PATID\):[ \t]*(.*)$/i);
+  if(!m)continue;
+  let next=i+1,patient=m[1].trim();
+  // Some PDF layouts emit the adjacent empty DOB label before the patient value.
+  if(/^DOB:$/i.test(patient))patient='';
+  if(!patient&&/^\s*DOB:\s*$/i.test(lines[next]??''))next++;
+  if(!patient)patient=lines[next++]?.trim()??'';
+  while(identityContinuation.test(lines[next]??''))patient+=' '+lines[next++].trim();
+  patients.push(patient);
+ }
+ return patients;
+}
 export function verifyPrintout(pages,v,identity){
- const text=pages.map(p=>p.text).join('\n'),rx=/Parameters Selected:\s*Patient:\s*([^\n]*?)\s*\((\d+)\),\s*Date Range:\s*(\d{1,2}\/\d{1,2}\/\d{4})\s*-\s*(\d{1,2}\/\d{1,2}\/\d{4})/g,params=[...text.matchAll(rx)];
- const ids=[...text.matchAll(/Patient Name \(PATID\):[\s\S]{0,100}?\((\d+)\)/g)].map(m=>canon(m[1]));
+ const text=pages.map(p=>p.text).join('\n'),rx=new RegExp(String.raw`Parameters Selected:\s*Patient:\s*([^\r\n]+?(?:\r?\n[ \t]*[([][^\r\n]+?)?),\s*Date Range:\s*(${date})\s*-\s*(${date})(?![\d/])`,'gi'),params=[...text.matchAll(rx)];
+ const completeParams=params.length>0&&params.length===[...text.matchAll(/Parameters Selected:/gi)].length;
+ const parameterPatient=completeParams&&params.every(m=>matchingPatient(m[1],identity)),printed=pages.flatMap(p=>printedPatients(p.text));
  const providers=[...text.matchAll(/Provider:\s*([^\n]+)/g)].map(m=>m[1].trim());
- const identity_ok=params.length>0&&params.every(m=>canon(m[2])===identity.patid&&nameKey(m[1])===nameKey(identity.name))&&ids.length>0&&ids.every(p=>p===identity.patid)&&providers.length>0&&providers.every(s=>s===provider)&&text.includes(v.form.toUpperCase());
- const ranges_ok=params.length>0&&params.every(m=>iso(m[3])===v.start_date&&iso(m[4])===v.end_date);
- const field=v.form==='Progress Note Printout'?'Date of Service':'Medication Review Date',dates=[...text.matchAll(new RegExp(`${field}:\\s*(\\d{1,2}/\\d{1,2}/\\d{4})`,'g'))].map(m=>iso(m[1]));
- return {identity_ok,dates_ok:ranges_ok&&dates.length>0&&dates.every(d=>d>=v.start_date&&d<=v.end_date),date_field:field,document_dates:[...new Set(dates)],parameters_verified:ranges_ok,empty_marker:/No Data Found for Selected Parameters/i.test(text)};
+ const identity_ok=parameterPatient&&printed.length>0&&printed.every(p=>matchingPatient(p,identity))&&providers.length>0&&providers.every(s=>s===provider)&&['Progress Note Printout','Patient Medications Printout'].includes(v.form)&&text.split(/\r?\n/).some(line=>line.trim()===v.form.toUpperCase());
+ const ranges_ok=completeParams&&params.every(m=>iso(m[2])===v.start_date&&iso(m[3])===v.end_date);
+ const field=v.form==='Progress Note Printout'?'Date of Service':'Medication Review Date',dates=[...text.matchAll(new RegExp(`${field}:\\s*(${date})(?![\\d/])`,'g'))].map(m=>iso(m[1]));
+ const dates_ok=ranges_ok&&dates.length>0&&dates.length===text.split(`${field}:`).length-1&&dates.every(d=>Number.isFinite(Date.parse(d))&&new Date(d).toISOString().slice(0,10)===d&&d>=v.start_date&&d<=v.end_date);
+ return {identity_ok,dates_ok,date_field:field,document_dates:[...new Set(dates)],parameters_verified:parameterPatient&&ranges_ok,empty_marker:/No Data Found for Selected Parameters/i.test(text)};
 }
 export function describePrintout(pages,form,sha){
  const field=form==='Progress Note Printout'?'Date of Service':'Medication Review Date',starts=pages.map((p,i)=>new RegExp(`${field}:\\s*\\d{1,2}/\\d{1,2}/\\d{4}`).test(p.text)?i:-1).filter(i=>i>=0);
@@ -55,24 +76,28 @@ export function pagePrintoutMetadata(d,{limit=50,offset=0}={}){
 export async function openPrintoutViewer(p,{timeout=120000,element,viewerGuard=watchReportViewer({page:p,ctx:p.context()},p,'patient-documents',HOME_BLOCKERS)}={}){
  const process=element??await p.getByRole('button',{name:'Process',exact:true}).elementHandle({timeout:5000});
  const popup=p.waitForEvent('popup',{timeout});popup.catch(()=>{});
- const unverified=()=>new ReportError('WORKER_REVIEW_REQUIRED','The printout Process activation and its original viewer require review.',409);
+ const unverified=()=>Object.assign(new ReportError('WORKER_REVIEW_REQUIRED','The original printout Process window requires review.',409),
+  {worker_review_required:true,review_reason:viewerGuard.refusal()??'viewer_process_unverified'});
  try{
   if(!await viewerGuard.process(process))throw unverified();
   const viewer=await viewerGuard.wait(popup);
-  if(!viewerGuard.ownsPopup(viewer))throw unverified();
+  if(!await viewerGuard.bindPopup(viewer))throw unverified();
   return viewer;
+ }catch(error){
+  if(viewerGuard.refusal())throw unverified();
+  throw error;
  }finally{if(!element)await process.dispose().catch(()=>{});}
 }
 export async function printout(r,v,id,dir,identity,update,rememberInput,{acceptCapture,pinInput}={}){
  const p=r.page,med=v.form==='Patient Medications Printout',field=p.getByRole('textbox',{name:med?'Patient Name (PATID) search':'PATID search',exact:true});
  guard(p);const patient=await field.inputValue();
- if(canon(patient.match(/\((\d+)\)/)?.[1]||'')!==identity.patid)throw new ReportError('IDENTITY_MISMATCH','Printout patient differs from the verified chart.',409);
+ if(!matchingPatient(patient,identity)||!savedChartIdentityMatches(identity,identity)||!sameChartPatient({patid:v.patid??identity.patid,name:v.expected_name??identity.name},identity))throw new ReportError('IDENTITY_MISMATCH','Printout patient differs from the verified chart.',409);
  const process=await p.getByRole('button',{name:'Process',exact:true}).elementHandle({timeout:5000});
  const viewerGuard=watchReportViewer(r,p,'patient-documents',HOME_BLOCKERS);
  let received=false,verifiedPrintout;
- const review=()=>Object.assign(new ReportError('WORKER_REVIEW_REQUIRED',received
+ const review=()=>Object.assign(new ReportError('WORKER_REVIEW_REQUIRED',verifiedPrintout
   ?'The verified printout download is retained privately. Its original viewer requires review before cleanup.'
-  :'The printout viewer requires review in its original window before a download can be accepted.',409),
+  :received?'The original printout file is retained privately. Its viewer requires review before cleanup.':'The printout viewer requires review in its original window before a download can be accepted.',409),
   {worker_review_required:true,preserve_viewer:true,review_reason:viewerGuard.refusal()??'viewer_surface_unverified'});
  const requireViewer=async()=>{if(!await viewerGuard.clear())throw review();};
  try{
@@ -96,16 +121,23 @@ export async function printout(r,v,id,dir,identity,update,rememberInput,{acceptC
   if(!await viewerGuard.selectFormat('Adobe Acrobat (PDF)'))throw review();
   const dl=await viewerGuard.receive(120000);
   if(!dl)throw review();
-  await mkdir(dir,{recursive:true});const file=path.join(dir,`${id}.pdf`);await dl.saveAs(file);received=true;const b=await readFile(file);
+  await mkdir(dir,{recursive:true});const file=path.join(dir,`${id}.pdf`),stage=await mkdtemp(path.join(dir,'.printout-')),copy=path.join(stage,'download.pdf');
+  try{await dl.saveAs(copy);await copyFile(copy,file,constants.COPYFILE_EXCL);}finally{await unlink(copy).catch(()=>{});await rmdir(stage).catch(()=>{});}
+  received=true;const b=await readFile(file);
   if(b.length<100||b.length>20*1024*1024||b.subarray(0,5).toString()!=='%PDF-')throw new ReportError('INVALID_DOWNLOAD','Printout was not a supported PDF.',502);
   const python=pdfPython();
-  const {stdout}=await promisify(execFile)(python,[fileURLToPath(new URL('./pdf_text.py',import.meta.url)),file],{windowsHide:true,timeout:30000,maxBuffer:24*1024*1024});
-  const pages=JSON.parse(stdout.split('\n').find(s=>s.startsWith('PCNX_PDF_JSON='))?.slice(14)||'null');if(!Array.isArray(pages))throw new ReportError('PDF_TEXT_UNAVAILABLE','PDF text extraction failed; original retained.',502);
+  let pages;
+  try{const {stdout}=await promisify(execFile)(python,[fileURLToPath(new URL('./pdf_text.py',import.meta.url)),file],{windowsHide:true,timeout:30000,maxBuffer:24*1024*1024});pages=JSON.parse(stdout.split('\n').find(s=>s.startsWith('PCNX_PDF_JSON='))?.slice(14)||'null');}catch{}
+  if(!Array.isArray(pages)||pages.some(p=>typeof p?.text!=='string'))throw new ReportError('PDF_TEXT_UNAVAILABLE','PDF text extraction failed; original retained.',502);
   const verification=verifyPrintout(pages,v,identity);
+  const reviewFile=path.join(dir,`${id}.printout-review.json`);
+  if(!verification.identity_ok||!verification.dates_ok||!verification.parameters_verified||verification.empty_marker){
+   await writeFile(reviewFile,JSON.stringify({code:'DOCUMENT_IDENTITY_REVIEW',document_identity_verified:verification.identity_ok,document_dates_verified:verification.dates_ok}),{flag:'wx'}).catch(()=>{});
+   throw new ReportError('DOCUMENT_IDENTITY_REVIEW','PDF identity/date labels require review; the original is retained privately and has not been accepted as a verified document.',422);
+  }
   const data={action:'printout',form:v.form,identity,request:{patient,provider,start_date:v.start_date,end_date:v.end_date,verified_before_generation:true},pdf:{source_file:file,bytes:b.length,sha256:createHash('sha256').update(b).digest('hex'),source_origin:viewerOrigin},document_identity_verified:verification.identity_ok,document_dates_verified:verification.dates_ok,verification,pages,generated_at:new Date().toISOString(),coverage:{longitudinal_completeness:false,limitations:['A patient/date-specific printout does not establish all chart or medication history.','Clinical date and identity checks are retained separately from report parameter checks.']}};
   data.documents=describePrintout(pages,v.form,data.pdf.sha256);
-  await writeFile(path.join(dir,`${id}.printout-review.json`),JSON.stringify(data,null,2));
-  if(!verification.identity_ok||!verification.dates_ok)throw new ReportError('DOCUMENT_IDENTITY_REVIEW','PDF identity/date labels require review; the original is retained privately and has not been accepted as a verified document.',422);
+  await writeFile(reviewFile,JSON.stringify(data,null,2),{flag:'wx'});
   verifiedPrintout=data;
   return data;
  }finally{

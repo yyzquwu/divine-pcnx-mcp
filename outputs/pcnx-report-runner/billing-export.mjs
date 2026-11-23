@@ -10,10 +10,13 @@ import { watchDownload } from './download.mjs';
 import { rejectedReportDates } from './report-dates.mjs';
 import { reportFailure, reportCode, DIALOG_BUTTONS, DIALOG_PHRASES, listEvidenceDetail, listSourceShape } from './report-diagnostics.mjs';
 import { parseCsv, decodeCsv } from './csv.mjs';
+import { ooxmlContainer } from './ooxml.mjs';
 import { BUTTONS, normalize } from './discovery-expected.mjs';
 import { readForm, readDropdownNames, openForm, bindForm, settleHome, INPUT_TYPES, MAX_FIELDS, MAX_LABELS, MAX_SCAN } from './discovery.mjs';
 import { BILLING_EXPORTS, FORMAT_LABELS, EXCEL_SETTINGS, MAX_CHECKS, billingReportIds, exportExpectation, offeredFormats, chooseFormat } from './billing-expected.mjs';
 import { MAX_CHECKS_CEILING, jobCheckLimits, checkGroups, groupsPartial, groupStopNote, acceptPaddedEmpty, jobDeadline, groupDeadline } from './billing-check-groups.mjs';
+
+export { ooxmlContainer };
 
 // Read-only billing report exports (Contract Performance FY2023+, Check/EFT, EOB Summary). Each job opens the report's own form
 // from PCNX search, verifies its controls against exact-phrase allowlists (billing-expected.mjs, discovery-expected.mjs) BEFORE
@@ -2181,27 +2184,6 @@ async function exportOptionsState(viewer, frame, base) {
   const seen = loc => (closed ? null : b(loc.evaluateAll(es => es.filter(e => !!e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden').length)).then(n => Math.min(20, n), () => null));
   return { ...base, viewer_closed: closed, export_button: await probe(frame.getByRole('button', { name: 'Export', exact: true })), format_options: await probe(frame.locator('#FormatOptions')),
     dialogs_seen: { viewer: await seen(viewer?.locator(VIEWER_DIALOGS)), frame: await seen(frame.locator(VIEWER_DIALOGS)) } };
-}
-
-// 0.18.22: the ZIP central directory of an XLSX: its end record, then every central entry; true when it names [Content_Types].xml,
-// xl/workbook.xml and at least one xl/worksheets/*.xml, with every entry inside the buffer. Substrings alone never pass.
-export function ooxmlContainer(data) {
-  try {
-    if (!Buffer.isBuffer(data) || data.length < 22 || data.readUInt32LE(0) !== 0x04034b50) return false;
-    let eocd = -1;
-    for (let i = data.length - 22; i >= Math.max(0, data.length - 22 - 65535); i--) if (data.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
-    if (eocd < 0) return false;
-    const count = data.readUInt16LE(eocd + 10), size = data.readUInt32LE(eocd + 12), start = data.readUInt32LE(eocd + 16);
-    if (!count || count > 10000 || start + size > eocd) return false;
-    const names = new Set();
-    for (let k = 0, at = start; k < count; k++) {
-      if (at + 46 > eocd || data.readUInt32LE(at) !== 0x02014b50) return false;
-      const n = data.readUInt16LE(at + 28), x = data.readUInt16LE(at + 30), m = data.readUInt16LE(at + 32), local = data.readUInt32LE(at + 42);
-      if (at + 46 + n + x + m > eocd || local + 30 > start || data.readUInt32LE(local) !== 0x04034b50) return false;
-      names.add(data.subarray(at + 46, at + 46 + n).toString('utf8')); at += 46 + n + x + m;
-    }
-    return names.has('[Content_Types].xml') && names.has('xl/workbook.xml') && [...names].some(s => /^xl\/worksheets\/[^/]+\.xml$/i.test(s));
-  } catch { return false; }
 }
 
 // 0.18.14 backfill (POST /api/reports/billing-capture {job_id}): captures the verified files a FAILED Check/EFT job lists in

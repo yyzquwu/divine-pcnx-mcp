@@ -185,13 +185,14 @@ import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { Runner, origin, provider, programs } from './report.mjs';
-import {fileBytes} from './billing-fixture.mjs';
+import {zipWorkbook} from './workbook-fixture.mjs';
 import {Queue} from './queue.mjs';
 import {Store} from './store.mjs';
 import {BrowserWorkers} from './browser-workers.mjs';
 import {originalViewerPages} from './report-viewer-proof.mjs';
 import {pageKind} from './harmless-close.mjs';
 const vo = 'https://lasapcnx.netsmartcloud.com';
+const draftWorkbook = zipWorkbook(undefined, {compressed:true});
 let syntheticBrowser;
 after(async()=>{if(syntheticBrowser)await (await syntheticBrowser).close();});
 async function runFixture(t, heading, {popupUrl=`${vo}/AvatarNX-ReportViewer/View.aspx?synthetic`, onPage, xlsx=false,
@@ -220,7 +221,7 @@ async function runFixture(t, heading, {popupUrl=`${vo}/AvatarNX-ReportViewer/Vie
   t.after(async()=>{await ctx.close();await rm(dir,{recursive:true,force:true});});
   await ctx.route('**/*', async route => { const u = new URL(route.request().url());
     if(u.pathname==='/download'){
-      const body=xlsx?fileBytes('xlsx',s.form):csv;
+      const body=xlsx==='truncated'?draftWorkbook.subarray(0,-22):xlsx?draftWorkbook:csv;
       const send=()=>route.fulfill({contentType:xlsx?'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet':'text/csv',headers:{'Content-Disposition':`attachment; filename="synthetic.${xlsx?'xlsx':'csv'}"`},body});
       if(onDownload)return onDownload(u,send);
       return send();
@@ -411,11 +412,11 @@ test('run: edits on the issuing form or its authorized return preserve both the 
   });
 });
 
-test('run: isolated XLSX selects the exact Page Header width and rejects unexpected or replaced controls',async t=>{
-  for(const mode of ['supported','extra selector','replaced width']){
+test('run: isolated XLSX publishes a complete workbook and rejects damaged downloads or unexpected controls',async t=>{
+  for(const mode of ['supported','truncated','extra selector','replaced width']){
     await t.test(mode,async t=>{
       let requests=0,viewer;
-      const r=await runFixture(t,exportedHeading,{xlsx:true,replaceWidth:mode==='replaced width',
+      const r=await runFixture(t,exportedHeading,{xlsx:mode==='truncated'?'truncated':true,replaceWidth:mode==='replaced width',
         extraSelector:mode==='extra selector'?'<select id="Foreign"><option>Page Header</option></select>':'',
         onPage:p=>{viewer=p;},
         onDownload:async (url,send)=>{requests++;assert.equal(url.searchParams.get('width'),'Page Header');await send();}
@@ -425,9 +426,16 @@ test('run: isolated XLSX selects the exact Page Header width and rejects unexpec
       if(mode==='supported'){
         const result=await run;
         assert.equal(result.format,'xlsx');
-        assert.deepEqual(await readFile(path.join(r.dir,result.name)),fileBytes('xlsx',drafts.form));
+        assert.deepEqual(await readFile(path.join(r.dir,result.name)),draftWorkbook);
         assert.equal(requests,1);assert.equal(viewer.isClosed(),true);
         assert.equal(originalViewerPages(r,r.ctx).size,0);
+      }else if(mode==='truncated'){
+        await assert.rejects(run,{code:'INVALID_DOWNLOAD'});
+        const files=await readdir(r.dir);
+        assert.equal(files.length,1);
+        assert.match(files[0],/\.xlsx\.partial$/);
+        assert.deepEqual(await readFile(path.join(r.dir,files[0])),draftWorkbook.subarray(0,-22));
+        assert.equal(requests,1);
       }else{
         await assert.rejects(run,{code:'WORKER_REVIEW_REQUIRED'});
         assert.deepEqual(await readdir(r.dir),[]);assert.equal(requests,0);assert.equal(viewer.isClosed(),false);

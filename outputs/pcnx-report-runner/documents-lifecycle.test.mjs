@@ -6,8 +6,12 @@ import {createHash,randomUUID} from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
 import {chromium} from 'playwright';
-import {Runner,origin,HOME_URL,DOCUMENT_CHART_URL} from './report.mjs';
+import {Runner,origin,HOME_URL,HOME_BLOCKERS,DOCUMENT_CHART_URL} from './report.mjs';
 import {documents,validateDocuments} from './documents.mjs';
+import {originalViewerPages,viewerOrigin,watchReportViewer} from './report-viewer-proof.mjs';
+import {openPrintoutViewer} from './document-printout.mjs';
+import {workerReviewJournal} from './hold-policy.mjs';
+import {Store} from './store.mjs';
 
 let browser;
 test.before(async()=>{browser=await chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true});});
@@ -156,4 +160,51 @@ test('serial release preserves a native verification prompt until attended revie
   assert.equal(p.isClosed(),false);assert.equal(answered,false);assert.equal(f.saves.length,0);
  }finally{await dialog.dismiss();await response;}
  assert.equal(await f.r.recoverSerialTaskHome(()=>true),true);assert.equal(p.isClosed(),true);assert.equal(f.r.page,f.anchor);
+});
+
+test('serial acquire and release retain every original viewer across loss and late registration',async t=>{
+ const url=viewerOrigin+'/AvatarNX-ReportViewer/View.aspx?synthetic=serial';
+ for(const mode of ['closed','omitted','late'])await t.test(mode,async t=>{
+  const f=await fixture(t),store=new Store(':memory:');
+  t.after(()=>store.close());
+  const journal=workerReviewJournal({store,runner:f.r}),id=randomUUID();
+  store.save({id,filters:validateDocuments({action:'lookup',query:'123'}),state:'running',attempts:1,last_started_at:new Date().toISOString()});
+  const checkpoint=journal.beginSerial(id),task=await f.r.acquireTaskPage({documentTask:true}),p=task.page;
+  await p.evaluate(({url,mode})=>{
+   const process=document.createElement('button');process.textContent='Process';document.body.append(process);
+   process.onclick=()=>{if(mode==='late')window.deliver=()=>window.open(url);else window.open(url);};
+  },{url,mode});
+  const guard=watchReportViewer(f.r,p,'patient-documents',HOME_BLOCKERS);
+  const pages=f.ctx.pages.bind(f.ctx);
+  let viewer;
+  if(mode==='late'){
+   const element=await p.getByRole('button',{name:'Process'}).elementHandle();
+   assert.equal(await guard.process(element),true);await element.dispose();
+  }else{
+   viewer=await openPrintoutViewer(p,{timeout:5000,viewerGuard:guard});
+   if(mode==='closed')await viewer.close();
+   else f.ctx.pages=()=>pages().filter(page=>page!==viewer);
+  }
+  assert.equal(await guard.finish({preserve:true}),false);
+  const release=mode==='late'?{preserveSurface:true}:undefined;
+  await assert.rejects(task.release(release),{code:'WORKER_REVIEW_REQUIRED'});
+  assert.equal(journal.finishSerial(checkpoint,f.r.taskReviewOrigin),true);
+  try{
+   if(mode==='late'){
+    assert.equal(journal.liveSerial(),checkpoint);
+    const pending=p.waitForEvent('popup',{timeout:5000});
+    await p.evaluate(()=>window.deliver());
+    viewer=await pending;
+   }else assert.ok(f.r.taskReviewOrigin.pages.includes(viewer));
+   assert.equal(originalViewerPages(f.r,f.ctx).has(viewer),true);
+   const recorded=journal.serialSurface();
+   assert.ok(recorded.checkpoint.pages.includes(viewer));
+   assert.equal(journal.liveSerial(),null);
+   assert.equal(recorded.reviewable,mode!=='omitted');
+   assert.equal(journal.inspect().lost.length,1);
+   assert.equal(await f.r.recoverSerialTaskHome(()=>true),false);
+   assert.equal(p.isClosed(),false);
+   assert.equal(viewer.isClosed(),mode==='closed');
+  }finally{f.ctx.pages=pages;}
+ });
 });

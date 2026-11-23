@@ -1,9 +1,10 @@
-import {readFile,realpath} from 'node:fs/promises';
+import {readFile,realpath,stat} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import path from 'node:path';
-import {ReportError} from './report.mjs';
-import {pagePrintoutMetadata} from './document-printout.mjs';
-import {canon,nameKey,savedChartIdentityMatches} from './documents.mjs';
+import {ReportError,provider} from './report.mjs';
+import {pagePrintoutMetadata,verifyPrintout} from './document-printout.mjs';
+import {canon,nameKey,patientLabelIdentity,savedChartIdentityMatches,sameChartPatient,validPatid,validateDocuments} from './documents.mjs';
+import {jobAttempt} from './catalog-evidence.mjs';
 import {snapshotBulk} from './snapshot-bulk.mjs';
 import {checkSnapshotAge} from './document-preflight.mjs';
 import {checkSnapshotCompact,compactSnapshots} from './snapshot-compact.mjs';
@@ -14,6 +15,8 @@ const uuid=v=>typeof v==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9
 const digest=v=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v);
 const reference=(parent,id)=>uuid(parent)&&typeof id==='string'&&id.startsWith(parent+':')&&/^\d{1,8}$/.test(id.slice(37));
 const invalid=()=>{throw new ReportError('SOURCE_CHANGED','Saved document structure is invalid.',409);};
+const hash=b=>createHash('sha256').update(b).digest('hex');
+export const documentCategories=['Patient Information','Admission/Intake','CalOMS','Financial Eligibility','Clinical Documentation','Discharge','ROI','Historical Forms'];
 function sameIdentity(a,b){
  if(a==null)return;
  if(!obj(a)||!obj(b)||typeof a.patid!=='string'||!/^\d{1,12}$/.test(a.patid)||typeof b.patid!=='string'||!/^\d{1,12}$/.test(b.patid)||canon(a.patid)!==canon(b.patid)||a.name!==undefined&&(typeof a.name!=='string'||!a.name.trim()||typeof b.name!=='string'||nameKey(a.name)!==nameKey(b.name)))throw new ReportError('IDENTITY_MISMATCH','Saved source identity differs from its recorded patient identity.',409);
@@ -33,6 +36,50 @@ export async function documentFile(dir,id,source){
  }catch(e){if(e instanceof ReportError)throw e;throw new ReportError('SOURCE_UNAVAILABLE','Saved document evidence could not be read.',404);}
 }
 
+async function readEvidence(dir,id,j){
+ const file=await documentFile(dir,id,j.result.source_file),max=16*1024*1024,isIndex=j.filters.action==='index';
+ const tooLarge=()=>{throw new ReportError('SOURCE_TOO_LARGE','Document index exceeds the supported evidence size.',422);};
+ if(isIndex){try{if((await stat(file)).size>max)tooLarge();}catch(e){if(e instanceof ReportError)throw e;throw new ReportError('SOURCE_UNAVAILABLE','Saved document evidence could not be read.',404);}}
+ const b=await evidence(file);
+ if(isIndex&&b.length>max)tooLarge();
+ if(hash(b)!==j.result.sha256)throw new ReportError('SOURCE_CHANGED','Saved document evidence failed its hash check.',409);
+ try{return JSON.parse(b);}catch{throw new ReportError('SOURCE_CHANGED','Saved document evidence is not valid JSON.',409);}
+}
+
+function verifyIndex(d,j,id){
+ const {identity}=d??{},r=j.result,f=j.filters;
+ if(!obj(d)||d.action!=='index'||r.action!==undefined&&r.action!=='index'||d.identity_verified!==true||!obj(identity)||identity.verified_in_chart_header!==true||identity.episode_scope!=='All Episodes'||!sameChartPatient(identity,identity)||!Array.isArray(d.entries))throw new ReportError('SNAPSHOT_TYPE_MISMATCH','A verified All Episodes document index is required.',422);
+ const mismatch=()=>{throw new ReportError('IDENTITY_MISMATCH','Saved index patient or episode evidence conflicts with its recorded request.',409);};
+ if(!savedChartIdentityMatches(identity,identity)||r.identity!==undefined&&(!obj(r.identity)||!savedChartIdentityMatches(r.identity,identity))||r.identity_verified!==undefined&&r.identity_verified!==true)mismatch();
+ for(const source of [d,d.source,r])if(source){for(const k of ['header','selected_client','source_patid','selected_client_verified'])if(Object.hasOwn(source,k)&&!savedChartIdentityMatches({...identity,[k]:source[k]},identity))mismatch();}
+ // Validate recorded request fields using the live request contract. Older
+ // snapshots can omit the request fields and retain their recorded identity.
+ let request;
+ if(f.patid!==undefined||f.query!==undefined){try{request=validateDocuments({action:'index',...Object.fromEntries(['patid','query','expected_name'].filter(k=>Object.hasOwn(f,k)).map(k=>[k,f[k]]))});}catch{mismatch();}}
+ const query=request?.query?.trim();
+ const patid=request?.patid??(validPatid(query)?query:undefined);
+ if(patid!==undefined&&canon(patid)!==canon(identity.patid)||query!==undefined&&patid===undefined&&nameKey(query)!==nameKey(identity.name)||f.expected_name!==undefined&&(typeof f.expected_name!=='string'||nameKey(f.expected_name)!==nameKey(identity.name)))mismatch();
+ if(d.snapshot_id!==undefined&&d.snapshot_id!==id||r.snapshot_id!==undefined&&r.snapshot_id!==id||j.id!==id||[d.parent_snapshot_id,r.parent_snapshot_id].some(x=>x!==undefined&&x!==j.parent_snapshot_id)||[d.attempt,r.attempt].some(x=>x!==undefined&&x!==jobAttempt(j)))invalid();
+ if(d.snapshot_id!==undefined&&typeof identity.header!=='string'||(d.attempt!==undefined||r.attempt!==undefined)&&(r.attempt!==d.attempt||r.snapshot_id!==id||d.snapshot_id!==id||typeof identity.selected_client!=='string'))invalid();
+ const t=Date.parse(d.generated_at),start=Date.parse(j.last_started_at),end=Date.parse(j.finished_at);
+ if(d.generated_at!==undefined&&(typeof d.generated_at!=='string'||!Number.isFinite(t))||r.generated_at!==undefined&&r.generated_at!==d.generated_at||Number.isFinite(start)&&(!Number.isFinite(t)||t<start)||Number.isFinite(end)&&Number.isFinite(t)&&t>end)invalid();
+ if(d.sections!==undefined&&(!Array.isArray(d.sections)||d.sections.some(s=>!obj(s))))invalid();
+ const ids=new Set(),groups=new Map();
+ for(const e of d.entries){
+  const cells=e?.source?.cells;
+  if(!obj(e)||!reference(id,e.document_id)||ids.has(e.document_id)||!documentCategories.includes(e.category)||!Array.isArray(cells)||cells.length!==6||cells.some(c=>typeof c!=='string')||!cells[0]||cells[0]!==e.document_type||hash(JSON.stringify([e.category,cells]))!==e.metadata_fingerprint)invalid();
+  ids.add(e.document_id);groups.set(e.metadata_fingerprint,(groups.get(e.metadata_fingerprint)??0)+1);
+ }
+ return {ids,groups};
+}
+
+export async function readSavedIndex(store,dir,id,{exactPath=false}={}){
+ const j=store.job(id),file=path.resolve(dir,id+'.json');
+ if(j?.state!=='complete'||j.filters?.report!=='patient-documents'||j.filters.action!=='index'||typeof j.result?.source_file!=='string'||exactPath&&path.resolve(j.result.source_file)!==file)throw new ReportError('NO_SNAPSHOT','No completed document index matched.',404);
+ const d=await readEvidence(dir,id,j);
+ return {d,j,file,...verifyIndex(d,j,id)};
+}
+
 export async function readDocuments(store,dir,v){
  if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).some(k=>!['snapshot_id','limit','offset','expected_action','category','document_type','status'].includes(k))||!/^[-a-f0-9]{36}$/.test(v.snapshot_id||''))throw new ReportError('INVALID_QUERY','Supply a document snapshot ID and supported paging/filter options.');
  if(v.expected_action!==undefined&&!['lookup','sage_lookup','index','printout','profile','document','documents','loc','chart'].includes(v.expected_action))throw new ReportError('INVALID_QUERY','Unsupported document snapshot type.');
@@ -41,9 +88,7 @@ export async function readDocuments(store,dir,v){
  if(!Number.isInteger(limit)||limit<1||limit>100||!Number.isSafeInteger(offset)||offset<0)throw new ReportError('INVALID_QUERY','Limit must be 1–100 and offset nonnegative.');
  const j=store.job(v.snapshot_id),file=path.join(dir,`${v.snapshot_id}.json`);
  if(!j||j.state!=='complete'||j.filters?.report!=='patient-documents'||typeof j.result?.source_file!=='string')throw new ReportError('NO_SNAPSHOT','No completed patient document snapshot matched.',404);
- const b=await evidence(await documentFile(dir,v.snapshot_id,j.result.source_file));
- if(createHash('sha256').update(b).digest('hex')!==j.result.sha256)throw new ReportError('SOURCE_CHANGED','Saved document evidence failed its hash check.',409);
- let d;try{d=JSON.parse(b);}catch{throw new ReportError('SOURCE_CHANGED','Saved document evidence is not valid JSON.',409);}
+ const d=await readEvidence(dir,v.snapshot_id,j);
  if(!obj(d)||['entries','pages','candidates','sections','components','items'].some(k=>d[k]!==undefined&&(!Array.isArray(d[k])||d[k].some(r=>!obj(r))))||['profile','document','chart_summary','pdf'].some(k=>d[k]!==undefined&&!obj(d[k])))invalid();
  for(const [part,key] of [['profile','episodes'],['document','lines'],['document','fields'],['chart_summary','assessments']])if(d[part]?.[key]!==undefined&&(!Array.isArray(d[part][key])||d[part][key].some(r=>!obj(r))))invalid();
  if(d.profile?.source!==undefined&&!obj(d.profile.source)||d.document?.fields?.some(f=>typeof f.label!=='string')||d.pages?.some(p=>typeof p.text!=='string')||d.document?.lines?.some(l=>typeof l.text!=='string'))invalid();
@@ -54,6 +99,7 @@ export async function readDocuments(store,dir,v){
  if(legacy&&(j.filters.action==='discover'&&d.candidates===undefined||j.filters.action==='index'&&legacyCandidates))throw new ReportError('NO_SNAPSHOT','Legacy evidence contains control discovery or candidates only; no verified patient index or clinical rows are available.',404);
  const action=d.action??(j.filters.action==='discover'?'discover':j.filters.action==='lookup'&&legacyCandidates&&d.identity_verified===false?'lookup':null),needsSelection=action==='lookup'&&d.state==='needs_selection'&&d.identity_verified===false&&d.identity==null&&Array.isArray(d.candidates);
  if(action!==j.filters.action&&!needsSelection||j.result.action!==undefined&&j.result.action!==action||v.expected_action&&action!==v.expected_action&&!(needsSelection&&j.filters.action===v.expected_action))throw new ReportError('SNAPSHOT_TYPE_MISMATCH','This saved snapshot belongs to a different patient tool.',409);
+ if(action==='index')verifyIndex(d,j,v.snapshot_id);
  for(const [field,actions] of [['entries',['index']],['pages',['printout']],['profile',['profile']],['document',['document']],['chart_summary',['loc','discover']],['components',['chart']],['items',['documents']]])if(d[field]!==undefined&&!actions.includes(action))invalid();
  if(action==='sage_lookup'){
   const request=validateSageRequest(d.request),expected=validateSageRequest(Object.fromEntries(['action','last_name','first_name','dob'].filter(k=>j.filters[k]!==undefined).map(k=>[k,j.filters[k]])));
@@ -67,6 +113,12 @@ export async function readDocuments(store,dir,v){
  if(!needsSelection&&j.filters.patid)sameIdentity({patid:j.filters.patid,...(j.filters.expected_name?{name:j.filters.expected_name}:{})},d.identity);
  if(!needsSelection&&j.filters.expected_name)sameIdentity({patid:d.identity?.patid,name:j.filters.expected_name},d.identity);
  for(const part of ['profile','document','chart_summary'])sameIdentity(d[part]?.identity,d.identity);
+ if(action==='printout'){
+  const {identity,request,verification}=d,f=j.filters,r=j.result;
+  const computed=Array.isArray(d.pages)?verifyPrintout(d.pages,f,identity):null;
+  if(!validPatid(f.patid)||canon(f.patid)!==canon(identity.patid)||!savedChartIdentityMatches(identity,identity)||r.identity!==undefined&&!savedChartIdentityMatches(r.identity,identity)||!sameChartPatient(patientLabelIdentity(request?.patient),identity)||request.provider!==provider||request.verified_before_generation!==true)throw new ReportError('IDENTITY_MISMATCH','Saved printout request or patient verification evidence conflicts.',409);
+  if(d.form!==f.form||request.start_date!==f.start_date||request.end_date!==f.end_date||!computed?.identity_ok||!computed?.dates_ok||!computed.parameters_verified||computed.empty_marker||d.document_identity_verified!==true||d.document_dates_verified!==true||['document_identity_verified','document_dates_verified'].some(k=>r[k]!==undefined&&r[k]!==true)||!obj(verification)||Object.keys(computed).some(k=>JSON.stringify(computed[k])!==JSON.stringify(verification[k])))throw new ReportError('DOCUMENT_IDENTITY_REVIEW','Saved printout identity or date verification evidence conflicts.',409);
+ }
  if(action==='document'||action==='documents'){
   const identity={...d.identity,episode_scope:'All Episodes'};
   const supplemental=[...(j.result.identity!=null?[j.result.identity]:[]),...(d.document?.identity!==undefined?[d.document.identity]:[])];

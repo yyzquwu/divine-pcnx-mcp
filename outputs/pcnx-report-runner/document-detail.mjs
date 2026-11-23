@@ -1,18 +1,17 @@
-import {mkdir,open,readFile,stat,unlink} from 'node:fs/promises';
+import {mkdir,open,unlink} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import path from 'node:path';
 import {ReportError} from './report.mjs';
-import {canon,nameKey,savedChartIdentityMatches,verifyChartContext} from './documents.mjs';
+import {savedChartIdentityMatches,verifyChartContext} from './documents.mjs';
 import {capturePagedPreview,verifyCapturedPdfPreview} from './document-viewer.mjs';
 import {captureImages,imageSignature,verifyLiveImages} from './document-images.mjs';
 import {captureEmbeddedPdf,verifyEmbeddedPdf} from './document-pdf.mjs';
 import {verifyWebnow} from './document-webnow.mjs';
-import {documentFile} from './document-store.mjs';
+import {documentCategories as cats,readSavedIndex} from './document-store.mjs';
 
 const hash = s => createHash('sha256').update(s).digest('hex');
 const fail = (code,message,status=409) => {throw new ReportError(code,message,status);};
 const fingerprint = (category,cells) => hash(JSON.stringify([category,cells]));
-const cats = ['Patient Information','Admission/Intake','CalOMS','Financial Eligibility','Clinical Documentation','Discharge','ROI','Historical Forms'];
 const pause = ms => new Promise(resolve=>setTimeout(resolve,ms));
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const previewProofs=new WeakMap();
@@ -40,24 +39,8 @@ const contentState=(text,title)=>{
 
 // Snapshot ordinals are references only: verify private evidence and reject ambiguous source metadata.
 export async function resolveDocument(store,dir,indexSnapshotId,documentId) {
-  const obj=v=>v!==null&&typeof v==='object'&&!Array.isArray(v),patid=v=>typeof v==='string'&&/^\d{1,12}$/.test(v);
   if(typeof indexSnapshotId!=='string'||!uuid.test(indexSnapshotId)||typeof documentId!=='string'||!documentId.startsWith(indexSnapshotId+':')||!/^\d{1,8}$/.test(documentId.slice(indexSnapshotId.length+1))) fail('INVALID_QUERY','Supply an index snapshot and its document reference.',400);
-  const j=store.job(indexSnapshotId),file=path.resolve(dir,indexSnapshotId+'.json');
-  if(!j||j.state!=='complete'||j.filters?.report!=='patient-documents'||j.filters.action!=='index'||typeof j.result?.source_file!=='string') fail('NO_SNAPSHOT','No completed document index matched.',404);
-  let b;try{const saved=await documentFile(dir,indexSnapshotId,j.result.source_file);if((await stat(saved)).size>16*1024*1024)fail('SOURCE_TOO_LARGE','Document index exceeds the supported evidence size.',422);b=await readFile(saved);}catch(e){if(e instanceof ReportError)throw e;fail('SOURCE_UNAVAILABLE','The saved document index could not be read.',404);}
-  if(b.length>16*1024*1024)fail('SOURCE_TOO_LARGE','Document index exceeds the supported evidence size.',422);
-  if(hash(b)!==j.result.sha256) fail('SOURCE_CHANGED','Document index evidence failed its hash check.');
-  let d;try{d=JSON.parse(b);}catch{fail('SOURCE_CHANGED','Document index is not valid saved JSON.');}
-  if(!obj(d)||d.action!=='index'||j.result.action!==undefined&&j.result.action!=='index'||d.identity_verified!==true||!obj(d.identity)||d.identity.verified_in_chart_header!==true||typeof d.identity.name!=='string'||!d.identity.name.trim()||!patid(d.identity.patid)||d.identity.episode_scope!=='All Episodes'||!Array.isArray(d.entries)) fail('SNAPSHOT_TYPE_MISMATCH','A verified All Episodes document index is required.',422);
-  if(j.filters.patid!==undefined&&(!patid(j.filters.patid)||canon(j.filters.patid)!==canon(d.identity.patid)))fail('IDENTITY_MISMATCH','The parent index identity differs from its requested patient.');
-  if(j.filters.expected_name!==undefined&&(typeof j.filters.expected_name!=='string'||!j.filters.expected_name.trim()||nameKey(j.filters.expected_name)!==nameKey(d.identity.name)))fail('IDENTITY_MISMATCH','The parent index identity differs from its requested name.');
-  if(!savedChartIdentityMatches(d.identity,d.identity)||j.result.identity_verified!==undefined&&j.result.identity_verified!==true||j.result.identity!=null&&!savedChartIdentityMatches(j.result.identity,d.identity))fail('IDENTITY_MISMATCH','The parent index contains contradictory patient or episode evidence.');
-  const ids=new Set(),groups=new Map();let entry;
-  for(const e of d.entries){
-    const cells=e?.source?.cells;
-    if(!obj(e)||typeof e.document_id!=='string'||!e.document_id.startsWith(indexSnapshotId+':')||!/^\d{1,8}$/.test(e.document_id.slice(indexSnapshotId.length+1))||ids.has(e.document_id)||!cats.includes(e.category)||!Array.isArray(cells)||cells.length!==6||cells.some(s=>typeof s!=='string')||!cells[0]||e.document_type!==cells[0]||e.metadata_fingerprint!==fingerprint(e.category,cells))fail('SOURCE_CHANGED','Document references or metadata do not match the saved source rows.');
-    ids.add(e.document_id);groups.set(e.metadata_fingerprint,(groups.get(e.metadata_fingerprint)||0)+1);if(e.document_id===documentId)entry=e;
-  }
+  const {d,j,file,groups}=await readSavedIndex(store,dir,indexSnapshotId),entry=d.entries.find(e=>e.document_id===documentId);
   if(!entry) fail('DOCUMENT_NOT_FOUND','The document reference does not identify one index row.',404);
   if(groups.get(entry.metadata_fingerprint)!==1) fail('DOCUMENT_AMBIGUOUS','Multiple source rows share this document metadata. A stable source identifier or verified printout is required.');
   return {identity:d.identity,entry,source:{snapshot_id:indexSnapshotId,source_file:file,sha256:j.result.sha256,generated_at:d.generated_at}};

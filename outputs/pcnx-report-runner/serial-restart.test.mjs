@@ -2,12 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { link, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { catalogEvidenceCode, catalogName, jobAttempt, publishCatalog, stageCatalog } from './catalog-evidence.mjs';
 import { createServer } from './server.mjs';
-import { origin, provider, ReportError, Runner } from './report.mjs';
+import { origin, provider, ReportError, Runner, HOME_BLOCKERS } from './report.mjs';
+import { originalViewerPages, watchReportViewer } from './report-viewer-proof.mjs';
 import { Store } from './store.mjs';
+import { zipWorkbook } from './workbook-fixture.mjs';
 
 const at=()=>new Date().toISOString();
 const doc={report:'patient-documents',action:'lookup',query:'Synthetic Fixture',programs:['ALL'],format:'json'};
@@ -207,6 +210,55 @@ test('an open serial original omitted from context inventory cannot be replaced 
   assert.equal(api.app.store.workerHolds().length,1);
 });
 
+test('a late journaled viewer and subsequent loss require fresh presentation and Home proof',async t=>{
+  const f=await fixture(t),{runner,state,anchor,retain,makePage}=syntheticRunner(),api=await f.launch(runner);
+  Object.setPrototypeOf(runner.ctx,EventEmitter.prototype);
+  Object.setPrototypeOf(anchor,EventEmitter.prototype);
+  let task;
+  api.app.queue.documents=async()=>{
+    task=retain();
+    Object.setPrototypeOf(task,EventEmitter.prototype);
+    watchReportViewer(runner,task,'patient-documents',HOME_BLOCKERS);
+    return {review_required:true};
+  };
+  await api.app.queue.wait(api.app.queue.submit(doc).id);
+  const viewer=makePage();
+  Object.setPrototypeOf(viewer,EventEmitter.prototype);
+  let closed=false;
+  viewer.isClosed=()=>closed;
+  runner.ctx.emit('page',viewer);
+  assert.equal((await api.connect({attended:true},true)).data.code,'WORKER_REVIEW_ACK_REQUIRED');
+  const home=new Set([anchor,task]);
+  runner.attendedHomeProof=async({page,allowedPages})=>{
+    assert.ok(allowedPages.includes(page));
+    return {refresh:async()=>home.has(page),valid:()=>home.has(page),dispose:async()=>{}};
+  };
+  const first=(await api.reviewStatus()).generation;
+  assert.equal((await api.review('open',first)).status,200);
+  assert.equal(state.presented,3);
+  assert.equal((await api.review('acknowledge',first)).data.code,'WORKER_REVIEW_HOME_REQUIRED');
+  state.pages=state.pages.filter(p=>p!==viewer);
+  const omitted=(await api.reviewStatus()).generation;
+  assert.notEqual(omitted,first);
+  assert.equal((await api.review('open',omitted)).data.code,'WORKER_REVIEW_WINDOW_REQUIRED');
+  state.pages.push(viewer);
+  const restored=(await api.reviewStatus()).generation;
+  assert.notEqual(restored,omitted);
+  assert.equal((await api.review('open',restored)).status,200);
+  assert.equal(state.presented,6);
+  await viewer.close();closed=true;viewer.emit('close');
+  const lost=(await api.reviewStatus()).generation;
+  assert.notEqual(lost,restored);
+  assert.equal((await api.review('acknowledge',restored)).data.code,'WORKER_REVIEW_CHANGED');
+  assert.equal((await api.review('acknowledge',lost)).data.code,'WORKER_REVIEW_WINDOW_REQUIRED');
+  assert.equal((await api.review('open',lost)).status,200);
+  assert.equal((await api.review('acknowledge',lost)).status,200);
+  assert.equal(state.presented,8);
+  assert.equal(api.app.store.workerHolds().length,0);
+  assert.equal(originalViewerPages(runner,runner.ctx).size,0);
+  assert.equal([anchor,task].every(p=>!p.isClosed()),true);
+});
+
 test('serial restart without a browser needs attended presentation of restored Home before review can settle',async t=>{
   const f=await fixture(t),before=await f.launch(syntheticRunner().runner),j=job('serial-no-surface',doc);
   before.app.store.save(j);
@@ -323,7 +375,7 @@ test('interrupted attended acknowledgment preserves the legacy serial hold acros
   assert.equal(after.app.store.job(j.id).code,'WORKER_REVIEW_REQUIRED');
 });
 
-const xlsx=Buffer.from('PK[Content_Types].xml xl/workbook.xml '+'.'.repeat(100));
+const xlsx=zipWorkbook();
 const csv=Buffer.from('"Census Report"\r\n"Patient ID","Program","Patient Status","Site Admission Date","Date of Discharge"\r\n"99000001","Synthetic Site","Active","10/2/2026",""\r\n');
 const fileFor=(f,j)=>path.join(f.dir,catalogName(j.filters,j.id));
 async function publish(f,j,bytes,{metaFilters=j.filters}={}){
@@ -390,6 +442,47 @@ test('finalized evidence completes its exact checkpointed job and keeps the sepa
     }
     await api.app.close({forceWorkerReview:true});
   }
+});
+
+test('restart rejects matching but invalid catalog evidence without creating a surface hold',async t=>{
+  for(const held of [false,true])await t.test(held?'existing worker checkpoint':'no outstanding window',async t=>{
+    const f=await fixture(t),seed=f.open(),filters={...report,format:'csv'};
+    const good=job('good-csv',filters),bad=job('bad-csv',filters),broken=job('bad-workbook');
+    const duplicate=Buffer.from(csv.toString().replace('"Date of Discharge"','"Patient Status"'));
+    const incomplete=xlsx.subarray(0,-22);
+    for(const [j,data] of [[good,csv],[bad,duplicate],[broken,incomplete]]){
+      seed.save(j);await publish(f,j,data);
+    }
+    if(held)seed.beginWorkerHold(randomUUID(),bad.id,at(),'pending',{bindAttempt:true});
+    const originals=seed.workerHolds();
+    seed.close();
+    for(let pass=0;pass<2;pass++){
+      const fake=syntheticRunner(),api=await f.launch(fake.runner),{store,queue}=api.app;
+      for(const [j,code,data] of [[bad,'IMPORT_INVALID',duplicate],[broken,'INVALID_DOWNLOAD',incomplete]]){
+        const saved=store.job(j.id);
+        assert.deepEqual([saved.state,saved.code,saved.attempts,saved.result,saved.download_url],['failed',code,1,undefined,undefined]);
+        assert.deepEqual(saved.report_failure,{primary_stage:'validate_report',primary_code:code,attempt:1});
+        assert.deepEqual(await readFile(fileFor(f,j)),data);
+      }
+      assert.deepEqual(store.snapshots().map(s=>s.id),[good.id]);
+      assert.deepEqual(store.workerHolds(),originals);
+      assert.equal(queue.paused,held);
+      assert.deepEqual(fake.state.runs,[]);
+      if(pass){
+        const next=queue.submit(report);
+        if(held){
+          assert.equal(store.job(next.id).state,'queued');
+          const {generation}=await api.reviewStatus();
+          assert.equal((await api.review('open',generation)).status,200);
+          assert.equal((await api.review('acknowledge',generation)).status,200);
+        }
+        assert.equal((await queue.wait(next.id)).state,'complete');
+        assert.deepEqual(fake.state.runs,[next.id]);
+        assert.deepEqual(store.workerHolds(),[]);
+      }
+      await api.app.close({forceWorkerReview:true});
+    }
+  });
 });
 
 test('observed invalid, mismatched and rejected imports leave prior CSV data and other jobs available',async t=>{
