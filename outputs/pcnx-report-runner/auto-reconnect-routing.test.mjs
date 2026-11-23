@@ -531,7 +531,8 @@ test('status reads only observe: they never route and never reset the streak by 
 });
 test('after signing in by hand, one attended Connect on the already authenticated page resets, with no routing', async () => {
   const g = await latched(), x = makeRunner({ guard: g, signed: true });
-  const { app, done } = await serve({ runner: x.r, autoReconnect: g });
+  // Keep the background Home poll from clearing the streak before the attended request.
+  const { app, done } = await serve({ runner: x.r, autoReconnect: g, autoRecoverPollMs: MIN });
   try {
     const r = await post(app, '/api/session/open', { attended: true }, sameOrigin(app));
     assert.equal(r.status, 200); assert.equal(x.st.clicks, 0); assert.equal(x.boot.calls, 0);
