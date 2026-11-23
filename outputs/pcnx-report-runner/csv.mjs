@@ -89,8 +89,16 @@ export const censusProgramLine = /^\s*program\s*:\s*([^\r\n]+?)\s*$/i;
 const censusLevelLine = /^\s*level of care\s*:\s*ASAM\s+\d(?:\.\d)?\s*$/i;
 const censusTotalLine = /^\s*total for (.+?):\s*$/i;
 export const censusWorkbookNeighbors = new RegExp(censusProgramLine.source + '|' + censusLevelLine.source + '|' + censusTotalLine.source, 'i');
-export const catalogColumnCaption = /^\s*[\p{L}][\p{L}\p{M}\p{N} ._()/&#?%'\u2019-]*\s*$/u;
+export const catalogColumnCaption = /^[\p{Zs}\t\r\n]*[\p{L}][\p{L}\p{M}\p{N}\p{Zs}\t\r\n._()/&#?%'\u2019-]*$/u;
 const summaryName = /^[^:\r\n]+$/;
+const rowDate = /^(?:\d{1,2}\/\d{1,2}\/\d{4}|\d{4}-\d{2}-\d{2})(?:$|[ T]\d{1,2}:\d{2})/;
+const fieldLabel = /^(?:[\p{L}][\p{L}\p{Zs}()/#-]*\s*:|(?:printed(?: on| by)?|run date|report date|date range|(?:(?:enter|data entry) )?(?:start|begin|end) date|provider|programs?(?:\(s\))?)$)/iu;
+const dataValue = value => {
+  const text = value?.trim();
+  return text && !fieldLabel.test(text);
+};
+const recordShape = (row, dates) => row.filter(dataValue).length >= 2 &&
+  dates.some(index => rowDate.test(row[index]?.trim() ?? ''));
 const censusSummaryRow = (row, program, clients) =>
   row.filter(cell => cell.trim()).length === 2 && summaryName.test(row[program]?.trim() ?? '') &&
   /^\d+$/.test(row[clients]?.trim() ?? '');
@@ -131,7 +139,7 @@ export function scanCatalogSections(rows, spec, workbook = false) {
   const sections = [], details = [], summaryHeaders = new Set(), groupPrograms = new Map(), censusPrograms = new Set();
   const census = spec.id === 'census';
   let section = { title: false, rows: [] }, canonical, columns, order, id = -1, header = -1, sawTitle = false;
-  let censusTable, summary, group, programColumn, censusRecords = false, unbound = false;
+  let censusTable, summary, group, programColumn, recordFields, censusRecords = false, unbound = false;
   const finish = () => {
     if (section.rows.length || section.table) sections.push(section);
     section = { title: false, rows: [] };
@@ -141,7 +149,8 @@ export function scanCatalogSections(rows, spec, workbook = false) {
       censusPrograms.add(norm(row[summary[0]]));
       continue;
     }
-    if ((unbound || summary) && row.some(cell => sectionRecord.test(cell.trim()))) {
+    if ((unbound || summary) && (row.some(cell => sectionRecord.test(cell.trim())) ||
+      unbound && row.filter(dataValue).length >= 3 && row.some(cell => rowDate.test(cell.trim())))) {
       throw new CatalogSectionMismatch('Catalog data followed an unrecognized table header.');
     }
     if (id >= 0 && recordId.test((row[id] ?? '').trim())) {
@@ -212,6 +221,8 @@ export function scanCatalogSections(rows, spec, workbook = false) {
       if (header < 0) header = i;
       columns = names;
       programColumn = census ? names.indexOf('program') : -1;
+      recordFields = { dates: names.flatMap((name, index) => /\bdate\b/.test(name) ? [index] : []),
+        status: census ? names.indexOf('patient status') : -1 };
       censusTable = census && censusKeys.every(name => names.includes(name)) ?
         { width: names.length, id, program: programColumn, status: names.indexOf('patient status') } : null;
       section.table = row;
@@ -257,6 +268,14 @@ export function scanCatalogSections(rows, spec, workbook = false) {
           }
         }
       }
+    }
+    // A row with detail values under bound columns still needs its own
+    // identifier. A blank CSV cell carries no evidence of a repeated ID.
+    const detachedProgram = census && programColumn > 0 && !row[0]?.trim() && dataValue(row[programColumn]);
+    if (id >= 0 && !rowTitles.length && (recordShape(row, recordFields.dates) || detachedProgram ||
+      census && dataValue(row[programColumn]) && dataValue(row[recordFields.status]) &&
+      !censusTotalLine.test(row[0] ?? ''))) {
+      throw new CatalogSectionMismatch('A report detail row has no verifiable identifier.');
     }
     const populated = row.filter(cell => cell.trim());
     if (!summaryHeaders.has(row) && (populated.length > 1 && populated.every(cell => catalogColumnCaption.test(cell)) ||

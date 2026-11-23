@@ -785,9 +785,11 @@ test('catalog section and window conflicts are refused on recovery and legacy do
   const csvWith=fields=>Buffer.from(body.replace('\r\n','\r\n'+fields));
   const samples=[
     ['csv-valid',csvFilters,csvWith(bounds),1,true],
-    ['csv-extended',csvFilters,csvWith(bounds+'"and 11/1/2026 - 11/7/2026"\r\n')],
-    ['csv-foreign',csvFilters,Buffer.from(body+'"Referral Number","Referral Reason","Disposition","Closed On"\r\n'+
-      '"00456","Transportation","Declined","10/8/2026"\r\n'),2],
+    ...['and','or'].map(join=>['csv-extended-'+join,csvFilters,csvWith(bounds+'"'+join+' 11/1/2026 - 11/7/2026"\r\n')]),
+    ...['Referral Number','Referral\nNumber'].map((caption,i)=>['csv-foreign-'+i,csvFilters,
+      Buffer.from(body+'"'+caption+'","Referral Reason","Disposition","Closed On"\r\n'+
+        '"00456","Transportation","Declined","10/8/2026"\r\n'),2]),
+    ['csv-missing-id',csvFilters,Buffer.from(body+'"","Synthetic Site","Discharged","10/3/2026","10/4/2026"\r\n')],
     ...['serialMidnight','serialNoon','extendedRange','formulaExtendedRange','foreignTable'].map(mode=>
       [mode,bookFilters,catalogFormulaWorkbook(mode),undefined,mode==='serialMidnight'])
   ];

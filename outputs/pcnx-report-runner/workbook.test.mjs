@@ -320,15 +320,16 @@ test('catalog workbook validates each table and every contiguous part of a date 
 });
 
 const csvRows = rows => Buffer.from(rows.map(row => row?.map(value => `"${value}"`).join(',') ?? '').join('\r\n'));
-const workbookRows = rows => {
+const workbookRows = (rows, merges=[]) => {
   const rowXml = rows.map((row, index) => {
     const n = index + 1;
     const cells = row?.map((value, col) => value &&
       `<c r="${String.fromCharCode(65 + col)}${n}" t="inlineStr"><is><t>${value}</t></is></c>`).join('');
     return cells ? `<row r="${n}">${cells}</row>` : '';
   }).join('');
+  const mergeXml = merges.length ? `<mergeCells>${merges.map(ref => `<mergeCell ref="${ref}"/>`).join('')}</mergeCells>` : '';
   return zipWorkbook({ ...workbookParts,
-    [sheetPath]: workbookParts[sheetPath].replace(/<sheetData>.*<\/sheetData>/s, `<sheetData>${rowXml}</sheetData>`) });
+    [sheetPath]: workbookParts[sheetPath].replace(/<sheetData>.*<\/sheetData>/s, `<sheetData>${rowXml}</sheetData>${mergeXml}`) });
 };
 
 test('catalog title and date annotations preserve only explicit boundaries', async () => {
@@ -360,6 +361,51 @@ test('catalog title and date annotations preserve only explicit boundaries', asy
     await verifyCensus('Census Report (All Active Clients During Selected Date Range)');
     await assert.rejects(verifyCensus('Census Report - Fictional Other Agency'),{code:'REPORT_MISMATCH'});
     await assert.rejects(verifyCensus('Census Report 11/23/2026'),{code:'REPORT_MISMATCH'});
+  }
+});
+
+test('catalog retains record-like rows and refuses unknown wrapped table captions', async () => {
+  for (const [format, encode] of [['csv',csvRows],['xlsx',workbookRows]]) {
+    const filters={report:'progress-note-status',start_date:'2026-10-01',end_date:'2026-10-02',programs:['ALL'],format};
+    const columns=['Patient\nID','Patient Name','Date of Service','Status'];
+    const person=['123','Fictional Person','10/1/2026','Final'];
+    const heading=['Progress Note Status Report'], range='10/01/2026 - 10/02/2026';
+    const current = (...body) => inspectCatalogResult(encode([heading,...body]),filters);
+    const valid=await current(['Date Range: '+range],columns,person,['Printed','','11/23/2026 9:15 AM']);
+    if (valid.csv) assert.equal(valid.csv.records,1);
+    for (const extra of [
+      [['Referral\nNumber','Referral Reason','Disposition','Closed On'],['456','Transportation','Declined','10/8/2026']],
+      [['','Fictional Other','10/2/2026','Final']]
+    ]) await assert.rejects(current(columns,person,...extra),{code:'REPORT_MISMATCH'},format);
+    for (const extension of [['or 10/05/2026 - 10/08/2026'],['or','10/05/2026 - 10/08/2026'],
+      ['alternatively: 10/05/2026 - 10/08/2026'],['10/05/2026 - 10/08/2026']]) {
+      await assert.rejects(current(['Date Range'],[range],...extension.map(text=>[text]),columns,person),{code:'REPORT_MISMATCH'},format);
+    }
+  }
+});
+
+test('Census accepts only a proved worksheet merge for record-like rows without an ID', async () => {
+  const site='Synthetic Site A', other='Synthetic Site B';
+  const csvFilters={report:'census',start_date:'2026-10-01',end_date:'2026-10-31',programs:[site],format:'csv'};
+  const header=['Patient ID','Program','Patient Status','Site Admission Date','Date of Discharge'];
+  const meta=[['Census Report'],['Program(s): '+site]];
+  const first=['99000001',site,'Active','10/01/2026',''];
+  const later=(id, program=site)=>[id,program,'Discharged','10/03/2026','10/04/2026'];
+  for (const order of [[0,1,2,3,4],[1,4,0,3,2]]) {
+    const reorder=row=>order.map(i=>row[i]);
+    const records=row=>[...meta,reorder(header),reorder(first),reorder(row)];
+    const csv=rows=>inspectCatalogResult(csvRows(rows),csvFilters);
+    assert.equal((await csv(records(later(first[0])))).csv.records,2);
+    for(const program of [site,other]) await assert.rejects(csv(records(later('',program))),{code:'REPORT_MISMATCH'});
+    const verify=(rows, merges)=>inspectCatalogResult(workbookRows(rows,merges),{...csvFilters,format:'xlsx'});
+    const col=String.fromCharCode(65+order.indexOf(0)), merge=`${col}4:${col}5`;
+    await verify(records(later(first[0])));
+    await verify(records(later('')),[merge]);
+    await assert.rejects(verify(records(later(''))),{code:'REPORT_MISMATCH'});
+    await assert.rejects(verify(records(later('',other)),[merge]),{code:'REPORT_MISMATCH'});
+    await assert.rejects(verify(records(['',other,'','','']),[merge]),{code:'REPORT_MISMATCH'});
+    await assert.rejects(verify(records(later('')),[merge,merge]),{code:'REPORT_MISMATCH'});
+    await assert.rejects(verify(records(later('')),[`${col}4:${col}6`]),{code:'REPORT_MISMATCH'});
   }
 });
 

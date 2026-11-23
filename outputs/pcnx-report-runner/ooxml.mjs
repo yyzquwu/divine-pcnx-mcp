@@ -497,6 +497,34 @@ function richText(e, parents, depth, container) {
 }
 
 const cellCoordinate = /^([a-z]{1,3})(\d{1,7})$/i;
+function columnNumber(letters) {
+  let column = 0;
+  for (const char of letters.toUpperCase()) column = column * 26 + char.charCodeAt(0) - 64;
+  return column;
+}
+
+function mergeRectangle(ref) {
+  const [first, last, extra] = (ref ?? '').split(':');
+  const start = cellCoordinate.exec(first), end = cellCoordinate.exec(last ?? '');
+  if (!start || !end || extra !== undefined) return;
+  const left = columnNumber(start[1]), right = columnNumber(end[1]), top = Number(start[2]), bottom = Number(end[2]);
+  if (left > right || right > maxSheetColumn || top < 1 || top > bottom || bottom > maxSheetRow) return;
+  return { left, right, top, bottom };
+}
+
+function applyCensusMerges(merges, identities, evidence) {
+  for (const { column, first, last, id, targets } of identities) {
+    const covering = merges.filter(box => box.left <= column && column <= box.right && box.top <= last && first <= box.bottom);
+    const [merge] = covering;
+    if (covering.length !== 1 || merge.left !== column || merge.right !== column || merge.top !== first || merge.bottom !== last) continue;
+    for (const target of targets) {
+      target[column - 1] = id;
+      if (typeof id === 'number') evidence.needed.add(id);
+      else evidence.addChars(id.length);
+    }
+  }
+}
+
 const isoDateCell = /^(\d{4}-\d{2}-\d{2})(?:T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:0\d|1[0-4]):[0-5]\d)?)?$/;
 const dayMs = 86400000;
 function formatCalendarDate(date) {
@@ -552,19 +580,31 @@ function retainRow(row, rows, evidence) {
 
 function sheetProof(part, refs, rows, evidence) {
   let sheetData = 0, rowNumber = 0, nextContextRow = 0, dateContext = 0, previousRow, lastRetained = 0;
-  let censusKeyColumn, censusProgramColumn, lastProgram;
+  let censusKeyColumn, censusIdColumn, censusProgramColumn, lastProgram, identity, boundIdColumn, unbound;
+  let sawCensusMerges = false;
+  const merges = [], mergedIdentities = [];
   const keep = (row, number) => {
     if ((evidence.neighbors || evidence.dateFields) && lastRetained && number > lastRetained + 1) rows.push([]);
     lastRetained = number;
     return retainRow(row, rows, evidence);
   };
-  return readPart(part, 'worksheet', sheetType, (e, attrs, parents) => {
+  const valid = readPart(part, 'worksheet', sheetType, (e, attrs, parents) => {
     if (e.uri !== parents[0].uri) return;
     if (parents.length === 1 && e.name === 'sheetData') sheetData++;
+    if (parents.length === 1 && e.name === 'mergeCells' && evidence?.census) {
+      if (sawCensusMerges || sheetData !== 1) return false;
+      sawCensusMerges = true;
+    }
     if (!refs || parents[1]?.uri !== e.uri) return;
     const section = parents[1].name;
     if (parents.length === 2 && section === 'cols' && e.name === 'col') return indexRef(refs, 'cellXfs', attrs.get('style'));
     if (parents.length === 2 && section === 'conditionalFormatting' && e.name === 'cfRule') return indexRef(refs, 'dxfs', attrs.get('dxfId'));
+    if (parents.length === 2 && section === 'mergeCells' && e.name === 'mergeCell' && mergedIdentities.length) {
+      if (merges.length >= maxEvidenceCells) throw new WorkbookLimit();
+      const box = mergeRectangle(attrs.get('ref'));
+      if (!box) return false;
+      merges.push(box);
+    }
     if (section !== 'sheetData') return;
     if (parents.length === 2 && e.name === 'row') {
       if (!indexRef(refs, 'cellXfs', attrs.get('s'))) return false;
@@ -579,14 +619,38 @@ function sheetProof(part, refs, rows, evidence) {
         const followsDate = dateContext === rowNumber && (row.dateFollow || row.formula);
         const tableBoundary = evidence.columnCaption && row.fields === row.captions && (row.fields > 1 || row.title);
         const firstRecord = row.identifier && !previousRow?.row.identifier;
-        if (tableBoundary && evidence.censusId) {
-          censusKeyColumn = row.censusIdColumn ?? (row.fields === 2 && row.censusProgramColumn ? row.censusCountColumn : undefined);
+        if (tableBoundary) {
+          boundIdColumn = row.headerIdColumn;
+          unbound = !boundIdColumn;
+        }
+        if (tableBoundary && evidence.census) {
+          censusIdColumn = boundIdColumn;
+          censusKeyColumn = censusIdColumn ?? (row.fields === 2 && row.censusProgramColumn ? row.censusCountColumn : undefined);
           censusProgramColumn = row.censusProgramColumn;
           lastProgram = undefined;
+          identity = undefined;
+        }
+        // Missing IDs must be visible to the catalog scanner. Only a vertical
+        // merge spanning this contiguous run in the same bound column may
+        // supply the numeric ID from the run's first physical row.
+        const id = censusIdColumn && row.cells.find(([column]) => column === censusIdColumn)?.[1];
+        const programCell = censusProgramColumn && row.cells.find(([column]) => column === censusProgramColumn)?.[1];
+        const adjacent = identity?.last === rowNumber - 1;
+        const missingIdentity = censusIdColumn && !row.censusRecord && !tableBoundary &&
+          (row.fields >= 2 || programCell !== undefined && (adjacent || censusProgramColumn > 1));
+        const detailEvidence = (unbound || boundIdColumn && !row.boundRecord) && row.fields >= 2 && row.dateFollow;
+        const mergeTarget = missingIdentity && id === undefined && programCell !== undefined && adjacent;
+        if (mergeTarget) {
+          if (!identity.targets.length) mergedIdentities.push(identity);
+          identity.last = rowNumber;
+          row.width = Math.max(row.width, censusIdColumn);
+        } else {
+          identity = censusIdColumn && row.censusRecord && id !== undefined && programCell !== undefined
+            ? { column: censusIdColumn, first: rowNumber, last: rowNumber, id, targets: [] } : undefined;
         }
         // Preserve each change in the bound Program column without retaining
         // the full detail grid. A missing or formula value also changes scope.
-        const program = row.censusRecord ? row.cells.find(([column]) => column === censusProgramColumn)?.[1] ?? '' : undefined;
+        const program = row.censusRecord ? programCell ?? '' : undefined;
         const changedProgram = row.censusRecord && program !== lastProgram;
         if (row.censusRecord) lastProgram = program;
         const bareGroup = changedProgram && previousRow?.row.fields === 1 && !previousRow.row.identifier &&
@@ -598,7 +662,11 @@ function sheetProof(part, refs, rows, evidence) {
         nextContextRow = row.continuation ? rowNumber + 1 : 0;
         dateContext = row.dateField || followsDate ? rowNumber + 1 : 0;
         if (evidence.neighbors || evidence.recordId) previousRow = { row, number: rowNumber };
-        if (context || followsDate || tableBoundary || firstRecord || changedProgram || row.match && row.width) return keep(row, rowNumber);
+        if (context || followsDate || tableBoundary || firstRecord || changedProgram || missingIdentity ||
+          detailEvidence || row.match && row.width) {
+          if (keep(row, rowNumber) === false) return false;
+          if (mergeTarget) identity.targets.push(rows.at(-1));
+        }
       };
       return;
     }
@@ -616,8 +684,7 @@ function sheetProof(part, refs, rows, evidence) {
           const referencedRow = Number(ref[2]);
           if (row.row.inferRow && !row.row.column && referencedRow >= rowNumber && referencedRow <= maxSheetRow) rowNumber = referencedRow;
           if (referencedRow !== rowNumber) return false;
-          column = 0;
-          for (const char of ref[1].toUpperCase()) column = column * 26 + char.charCodeAt(0) - 64;
+          column = columnNumber(ref[1]);
         } else column = row.row.column + 1;
         if (column > maxSheetColumn) return false;
         row.row.column = column;
@@ -660,10 +727,11 @@ function sheetProof(part, refs, rows, evidence) {
             r.identifier ||= !!(flags & 32);
             if (flags & 64) r.captions = (r.captions ?? 0) + 1;
             r.title ||= !!(flags & 128);
-            if (flags & 256) r.censusIdColumn = column;
+            if (flags & 256) r.headerIdColumn = column;
             if (flags & 512) r.censusProgramColumn = column;
             if (flags & 1024) r.censusCountColumn = column;
             r.censusRecord ||= column === censusKeyColumn && !!(flags & 32);
+            r.boundRecord ||= column === boundIdColumn && !!(flags & 32);
           }
           r.width = Math.max(r.width, column);
           // A wide detail row may be scanned without being retained. A matching row must fit the evidence bounds.
@@ -686,7 +754,12 @@ function sheetProof(part, refs, rows, evidence) {
       cell.hasValue = true;
       e.text = value => cellText(cell, value);
     } else if (cell.type === 'inlineStr' && richText(e, parents, 4, 'is')) richRun(e, cell);
-  }) && sheetData === 1;
+  });
+  if (valid && sheetData === 1) {
+    applyCensusMerges(merges, mergedIdentities, evidence);
+    return true;
+  }
+  return false;
 }
 
 function sharedStringsProof(part, counts, select, onString) {
@@ -721,13 +794,13 @@ function makeEvidence(collectRows) {
   const neighbors = stateless(collectRows.neighbors);
   const dateFields = stateless(collectRows.dateFields), dateFollow = stateless(collectRows.dateFollow);
   const recordId = stateless(collectRows.recordId), columnCaption = stateless(collectRows.columnCaption);
-  const censusId = stateless(collectRows.censusId);
+  const headerId = stateless(collectRows.headerId), census = collectRows.census === true;
   const textFlags = value => (neighbors?.test(value) ? 7 : continuation?.test(value) ? 3 : +marker.test(value)) |
     (dateFields?.test(value) ? 8 : 0) | (dateFollow?.test(value) ? 16 : 0) | (recordId?.test(value.trim()) ? 32 : 0) |
     (columnCaption?.test(value) ? /\b(?:report|table)\s*$/i.test(value) ? 192 : 64 : 0) |
-    (censusId?.test(value) ? 256 : 0) | (censusId && /^\s*program\s*$/i.test(value) ? 512 : 0) |
-    (censusId && /^\s*clients\s*$/i.test(value) ? 1024 : 0);
-  return { marker, continuation, neighbors, dateFields, recordId, columnCaption, censusId, textFlags, needed: new Set(), strings: new Map(), calendarFormats: new Set(),
+    (headerId?.test(value) ? 256 : 0) | (census && /^\s*program\s*$/i.test(value) ? 512 : 0) |
+    (census && /^\s*clients\s*$/i.test(value) ? 1024 : 0);
+  return { marker, continuation, neighbors, dateFields, recordId, columnCaption, headerId, census, textFlags, needed: new Set(), strings: new Map(), calendarFormats: new Set(),
     baseCalendarStyles: new Set(), calendarStyles: new Set(), cells: 0, chars: 0, sharedFlags: () => 0,
     addChars(n) { if ((this.chars += n) > MiB) throw new WorkbookLimit(); } };
 }
@@ -789,13 +862,13 @@ function packageProof(data, entries, collectRows) {
       // Use a bounded bitset for marker kinds. Keep string text only for cells in retained rows.
       const bits = evidence.dateFields ? 8 : evidence.neighbors ? 4 : evidence.continuation ? 2 : 1, perByte = 8 / bits, mask = (1 << bits) - 1;
       const markers = Buffer.alloc(Math.ceil(part.length / (5 * perByte)));
-      const censusColumns = evidence.censusId && Buffer.alloc(Math.ceil(part.length / 10));
+      const columnMarkers = evidence.headerId && Buffer.alloc(Math.ceil(part.length / 10));
       evidence.sharedFlags = index => (markers[Math.floor(index / perByte)] >> (index % perByte * bits) & mask) |
-        ((censusColumns?.[Math.floor(index / 2)] >> (index % 2 * 4) & 15) << 8);
+        ((columnMarkers?.[Math.floor(index / 2)] >> (index % 2 * 4) & 15) << 8);
       if (!sharedStringsProof(part, counts, () => true, (index, value) => {
         const flags = evidence.textFlags(value);
         if (flags) markers[Math.floor(index / perByte)] |= (flags & mask) << (index % perByte * bits);
-        if (flags >> 8) censusColumns[Math.floor(index / 2)] |= (flags >> 8) << (index % 2 * 4);
+        if (flags >> 8) columnMarkers[Math.floor(index / 2)] |= (flags >> 8) << (index % 2 * 4);
       })) return false;
     } else if (!sharedStringsProof(part, counts)) return false;
   }

@@ -183,22 +183,23 @@ export function catalogWorkbookMarkers(spec) {
   const basis = unpunctuatedBasis(spec);
   const titleRange = spec.id === 'progress-note-status' ?
     String.raw`|^\s*${literal('Progress Note Status Report')}\s+for\b` : '';
+  const identifiers = [...catalogIdentifierLabels(spec), ...(!spec.id_column && !spec.history ? ['PATID #'] : [])];
   return {
     marker: new RegExp(String.raw`^\s*(?:(?:${labels})(?=\s*(?::|$))|(?:${headings})\s*$|${envelopeLabel}${basis ? '|' + basis : ''})`, 'im'),
     continuation: new RegExp(String.raw`^\s*(?:${labels})[\t ]*:?\s*$`, 'im'),
     dateFields: new RegExp(String.raw`(?<![\w/])(?:${dateLabels(spec)})(?=[\t ]*(?::|$))${titleRange}`, 'im'),
     dateFollow: new RegExp(dateFollow.source + '|' + catalogDateSuffix.source, 'i'),
     recordId: catalogSectionRecord(spec),
+    headerId: new RegExp(String.raw`^\s*(?:${identifiers.map(literal).join('|')})\s*$`, 'i'),
     columnCaption: catalogColumnCaption,
-    ...(spec.id === 'census' ? {
-      neighbors: censusWorkbookNeighbors,
-      censusId: new RegExp(String.raw`^\s*(?:${[...catalogIdentifierLabels(spec), 'PATID #'].map(literal).join('|')})\s*$`, 'i')
-    } : {})
+    ...(spec.id === 'census' ? { neighbors: censusWorkbookNeighbors, census: true } : {})
   };
 }
 
 const otherField = /^[\p{L}][\w ()/#-]*:\s*/u;
-const dateFollow = new RegExp(String.raw`^\s*(?:\d{1,4}[./-]\d{1,2}[./-]\d{1,4}\b|\d{1,2}:\d{2}\b|${MONTH_RX}\.?\s+\d{1,2}\b|[-–—]|(?:and|from|to|through|thru|also|additional|extended|continuation)\b)`, 'i');
+const intervalText = String.raw`\d{1,4}[./-]\d{1,2}[./-]\d{1,4}\b|\d{1,2}:\d{2}\b|${MONTH_RX}\.?\s+\d{1,2}\b`;
+const intervalJoin = String.raw`(?:and|or|either|alternatively|from|to|through|thru|also|another|additional|extended|continuation|continued)\b`;
+const dateFollow = new RegExp(String.raw`^\s*(?:${intervalText}|[-–—]|${intervalJoin}|[,;&+]\s*(?:${intervalText}|${intervalJoin}))`, 'i');
 const dateContinuation = text => text === workbookFormulaValue || text === workbookFormulaScope || dateFollow.test(text);
 const printLabel = String.raw`(?:printed(?:\s+(?:on|date))?|run\s+date)\s*:`;
 const catalogDateSuffix = new RegExp(String.raw`^\s*(?:${printLabel}|page\s+\d+\s+of\s+\d+\s*$|inclusive\s*$|\(date of service\)\s*$)`, 'i');
