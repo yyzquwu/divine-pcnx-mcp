@@ -34,6 +34,15 @@ test('note metadata preserves blank fields and reads only their labelled values'
  assert.deepEqual([blank.note_type,blank.service_type],[null,'Counseling']);
  const printed=note(['Narrative mentions Note Type: Other','NOTE TYPE: Group   SERVICE TYPE: Counseling']);
  assert.deepEqual([printed.note_type,printed.service_type],['Group','Counseling']);
+ const wrapped=note(['Note Type:','Individual','Service Type:','Counseling','Program:','Example Center',
+  'Provider Name:','Example Staff','Service Start Time:','09:00 AM','First synthetic narrative.']);
+ assert.deepEqual([wrapped.note_type,wrapped.service_type,wrapped.site,wrapped.provider_name,wrapped.service_start_time],
+  ['Individual','Counseling','Example Center','Example Staff','09:00 AM']);
+ const unbound=note(['Note Type:','This sentence begins the note.','Service Type: Counseling']);
+ assert.equal(unbound.note_type,null);
+ const cross=pagePrintoutMetadata({form:'Progress Note Printout',pdf:{sha256:sha},
+  pages:[{text:'Date of Service: 10/01/2026\nNote Type:'},{text:'Continuation\nService Type: Counseling'}]});
+ assert.equal(cross.documents[0].note_type,null);
 });
 
 test('a complete final signature can close a note before another date on the same page',()=>{

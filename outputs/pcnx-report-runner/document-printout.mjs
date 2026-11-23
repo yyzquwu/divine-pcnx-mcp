@@ -365,14 +365,27 @@ export function describePrintout(pages,form,sha){
  const docs=[];
  for(const [k,{page,cut,day}] of starts.entries()){
   const next=starts[k+1],end=next?next.page+Number(next.cut>0):pages.length;
-  const text=pages.slice(page,end).map((p,i)=>p.text.slice(i?0:cut,page+i===next?.page?next.cut:undefined)).join('\n');
+  const parts=pages.slice(page,end).map((p,i)=>p.text.slice(i?0:cut,page+i===next?.page?next.cut:undefined));
+  const text=parts.join('\n');
   const fields=new Map();
-  for(const line of text.split(/\r\n?|\n/)){
-   const labels=[...line.matchAll(printedNoteLabel)];
-   if(!labels.length||line.slice(0,labels[0].index).trim())continue;
-   for(const [i,m] of labels.entries()){
-    const key=m[1].toLowerCase();
-    if(!fields.has(key))fields.set(key,line.slice(m.index+m[0].length,labels[i+1]?.index).trim());
+  for(const part of parts){
+   const rows=part.split(/\r\n?|\n/);
+   for(const [row,line] of rows.entries()){
+    const labels=[...line.matchAll(printedNoteLabel)];
+    if(!labels.length||line.slice(0,labels[0].index).trim())continue;
+    for(const [i,m] of labels.entries()){
+     const key=m[1].toLowerCase();
+     let val=line.slice(m.index+m[0].length,labels[i+1]?.index).trim();
+     if(!val&&labels.length===1&&noteField.test(line.trim())){
+      const below=rows[row+1]?.trim()??'';
+      const clockField=/^(?:service )?(?:start|end) time$/.test(key),following=rows[row+2]?.trim()??'';
+      const isolatedValue=clockField ? /^\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?$/i.test(below)
+       : !!below&&!pageFurniture(below)&&!formField(below)&&!patientHeading(below,true)&&
+         !/[:=!?]|[.;]$/.test(below)&&(formField(following)||/^(?:Final|Draft) - Electronically Signed:/i.test(following));
+      if(isolatedValue)val=below;
+     }
+     if(!fields.has(key))fields.set(key,val);
+    }
    }
   }
   const value=label=>fields.get(label.toLowerCase())||null;
