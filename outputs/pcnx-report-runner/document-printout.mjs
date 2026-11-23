@@ -83,7 +83,6 @@ const printedAt=new RegExp(String.raw`^Printed:\s*${date}(?:\s+${time})?$`,'iu')
 const numberedSection=/^(?:Problem|Group Session|Episode) (?:\([1-9]\d?\)|\[[1-9]\d?\])$/i;
 const staffCredential=/[ ,]+(?:LMFT|LCSW|LPCC|LPC|RN|LVN|LPN|PsyD|Ph\.?D\.?|M\.D\.)$/;
 const nameParticle=/ (?:(?:d[aeiou]|del|della|la|le|van|von|der|den) )+/g;
-const quotedReference=/^(?:The (?:name|identity) was (?:quoted|mentioned|discussed) above|(?:The )?clinician (?:quoted|mentioned|discussed) that (?:name|identity) in the (?:note|narrative))[.!?]?$/i;
 const pageField=new RegExp(String.raw`^(?:Parameters Selected|Provider(?: Name)?|Program(?: Completing Form)?|DOB|Date of Birth|${clinicalField})\b${fieldSeparator}`,'iu');
 const pageDate=new RegExp(String.raw`^(?:${clinicalField})\b${fieldSeparator}`,'iu');
 const noteField=/^(Note Type|Service Type|Provider Name|Program(?: Completing Form)?|(?:Service )?(?:Start|End) Time|Location|Duration|CPT Code)\s*[:=]\s*(.*)$/i;
@@ -126,16 +125,11 @@ function pageHeadings(page){
   const standalone=patientHeading(line),wrapped=!standalone&&wrappedHeading(line,next);
   const heading=standalone||wrapped,after=i+(wrapped?2:1);
   if(heading){
-   const before=lines[i-1]?.line??'',following=lines[after]?.line??'';
-   // An unqualified patient-shaped line is evidence anywhere on the page.
-   // An explicit prose reference between narrative lines can mark a quotation.
-   if(!(quotedReference.test(following)&&(rescheduledDos.test(before)||/[.!?]$/.test(before)&&!pageFurniture(before)&&!formField(before)))){
-    let introduction=false;
-    for(let j=after;j<lines.length&&formField(lines[j].line);j++){
-     if(pageDate.test(lines[j].line)||/^Note Type\s*[:=]/i.test(lines[j].line)){introduction=true;break;}
-    }
-    headings.push({at,heading,introduction});
+   let introduction=false;
+   for(let j=after;j<lines.length&&formField(lines[j].line);j++){
+    if(pageDate.test(lines[j].line)||/^Note Type\s*[:=]/i.test(lines[j].line)){introduction=true;break;}
    }
+   headings.push({at,heading,introduction});
   }
   if(wrapped)i++;
  }

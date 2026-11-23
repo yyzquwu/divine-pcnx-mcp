@@ -69,6 +69,10 @@ test('header checks: exact dates (standalone M/D/YYYY), labelled basis, both bas
     assert.equal(headerChecks(dates + footer, dv, drafts).ok, true, footer);
   }
   assert.equal(headerChecks(dates + '\nand 01/01/2025 - 11/10/2025', dv, drafts).ok, false);
+  for(const extra of [' Printed: 11/23/2026 and 01/01/2025 - 11/10/2025',
+    '\nSynthetic row\t03/14/1961\nand 01/01/2025 - 11/10/2025','\nPlus\t12/01/2026 - 12/31/2026']){
+    assert.equal(headerChecks(dates + extra,dv,drafts).ok,false,extra);
+  }
   // headerMatches for every other report is unchanged.
   assert.equal(headerMatches('Date Range: 1/1/2026 - 1/31/2026', { report: 'progress-note-status', start_date: '2026-01-01', end_date: '2026-01-31' }), true);
   assert.equal(headerMatches('Date Range: 1/1/2026', { report: 'progress-note-status', start_date: '2026-01-01', end_date: '2026-01-31' }), false);

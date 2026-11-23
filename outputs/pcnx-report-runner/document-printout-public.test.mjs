@@ -45,11 +45,12 @@ const secondSigner='Final - Electronically Signed: 07/10/2026; 11:00 AM Date/Tim
 for(const [name,continuation,review,extra] of [
  ['matching padded heading and ordinary narrative',[
   [patient,'Service Date/Time: 07/09/2026 10:00 AM - 10:50 AM CPT Code: H0005','Client: ALPHA EXAMPLE'],
-  ['PROBLEM (1)','DOS 07/01/2026 was rescheduled per client request.',other,'The name was quoted above.',
+  ['PROBLEM (1)','DOS 07/01/2026 was rescheduled per client request.',`The note quotes the name “${other}”.`,
    'Transferred from sibling chart PATID: 999 last year.']
  ]],
  ['different patient heading',[[other,'Date of Service: 07/09/2026']],{identity:false,dates:true}],
  ['different patient between narrative lines',[['Narrative continues.',other,'Narrative continues.']],{identity:false,dates:true}],
+ ['different patient followed by text about a quotation',[['Narrative continues.',other,'The name was quoted above.']],{identity:false,dates:true}],
  ['different patient with adjacent demographics',[['Clinical Documentation - continued',other+'   DOB: 01/02/1988','Note Type: Individual']],{identity:false,dates:true}],
  ['different patient with a tight chart identifier',[['Clinical Documentation - continued','BRAVO EXAMPLE(000999)','Note Type: Individual']],{identity:false,dates:true}],
  ['matching demographic header with independent dated detail',[['Clinical Documentation - continued','ALPHA EXAMPLE(000123) DOB: 01/02/1988',
@@ -189,7 +190,7 @@ for(const [name,continuation,review,extra] of [
   }
   assert.equal(saved.data.records,3);
   assert.ok(saved.data.rows[1].text.includes(patient));
-  assert.ok(saved.data.rows[2].text.includes('The name was quoted above.'));
+  assert.ok(saved.data.rows[2].text.includes('The note quotes the name'));
   const captured=JSON.parse(await readFile(evidence+'.json','utf8'));
   const save=async change=>{
    const legacy=structuredClone(captured);

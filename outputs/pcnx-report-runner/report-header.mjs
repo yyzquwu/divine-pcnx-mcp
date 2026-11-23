@@ -16,7 +16,7 @@
 // {Month} (several are given names). A patient name, identifier or date of birth therefore cannot appear, whatever the layout.
 import { headerMatches } from './report.mjs';
 import { requiredColumns } from './catalog-plans-drafts.mjs';
-import { catalogColumnCaption, catalogIdentifierLabels, catalogSectionRecord, catalogTitleQualifier, catalogTitles, catalogWorkbookIdentifiers, censusWorkbookNeighbors, scanCatalogSections } from './csv.mjs';
+import { catalogColumnCaption, catalogIdentifierLabels, catalogPageNumber, catalogSectionRecord, catalogTitleQualifier, catalogTitles, catalogWorkbookIdentifiers, censusWorkbookNeighbors, scanCatalogSections } from './csv.mjs';
 import { workbookFormulaScope, workbookFormulaValue } from './ooxml.mjs';
 import { isBlankProgramRequest } from './program-scope.mjs';
 
@@ -124,13 +124,22 @@ function viewerDateValue(text) {
   // The viewer exposes innerText for an entire header container, sometimes including
   // a detail table. Keep wrapped dates and range continuations in the same field.
   const valueLines = [];
+  let afterField = false;
   for (const raw of text.trim().split(/\r\n|[\r\n]/)) {
     const line = raw.trim();
     if (!line) continue;
-    if (valueLines.length && line.includes('\t') && !dateContinuation(line)) break;
     const footer = /(?:^|\s)(?:printed(?:\s+(?:on|date))?|run\s+date)\s*:/i.exec(line);
+    if (footer) {
+      const stamp = printedDate(line.slice(footer.index + footer[0].length).trim());
+      if (stamp && stamp.rest.search(DATE_LIKE) >= 0) return null;
+    }
+    if (valueLines.length && line.includes('\t') && !dateContinuation(line)) afterField = true;
+    if (afterField) {
+      if (continuedInterval.test(line) && line.search(DATE_LIKE) >= 0) return null;
+      continue;
+    }
     valueLines.push(footer ? line.slice(0, footer.index) : line);
-    if (footer) break;
+    if (footer) afterField = true;
   }
   return valueLines.join(' ').trim();
 }
@@ -139,6 +148,7 @@ export function catalogDateParameters(text, spec, v) {
   const parameters = [...text.matchAll(dateParameter)];
   for (const [i, label] of parameters.entries()) {
     const value = viewerDateValue(text.slice(label.index + label[0].length, parameters[i + 1]?.index));
+    if (value === null) return false;
     if (!value && isRange(label[1]) && parameters[i + 1]) continue;
     if (!dateParameterMatches(label[1], value, spec, v, false)) return false;
   }
@@ -179,7 +189,7 @@ export function catalogWorkbookMarkers(spec) {
   const labels = [...parameterLabels(spec).map(literal), dateLabels(spec)].join('|');
   const headings = [...catalogTitles(spec).map(title => literal(title.replace(/ report$/i, '')) +
     String.raw`(?:\s+report)?(?:\s+${catalogTitleQualifier})?`),
-    ...[...catalogWorkbookIdentifiers, ...columnLabels(spec)].map(literal)].join('|');
+    ...[...catalogWorkbookIdentifiers, ...columnLabels(spec)].map(literal), catalogPageNumber.source].join('|');
   const basis = unpunctuatedBasis(spec);
   const titleRange = spec.id === 'progress-note-status' ?
     String.raw`|^\s*${literal('Progress Note Status Report')}\s+for\b` : '';
@@ -198,7 +208,8 @@ export function catalogWorkbookMarkers(spec) {
 
 const otherField = /^[\p{L}][\w ()/#-]*:\s*/u;
 const intervalText = String.raw`\d{1,4}[./-]\d{1,2}[./-]\d{1,4}\b|\d{1,2}:\d{2}\b|${MONTH_RX}\.?\s+\d{1,2}\b`;
-const intervalJoin = String.raw`(?:and|or|either|alternatively|from|to|through|thru|also|another|additional|extended|continuation|continued)\b`;
+const intervalJoin = String.raw`(?:and|or|plus|either|alternatively|from|to|through|thru|also|another|additional|extended|continuation|continued)\b`;
+const continuedInterval = new RegExp(String.raw`^(?:${intervalJoin}|[-–—+&])`, 'i');
 const dateFollow = new RegExp(String.raw`^\s*(?:${intervalText}|[-–—]|${intervalJoin}|[,;&+]\s*(?:${intervalText}|${intervalJoin}))`, 'i');
 const dateContinuation = text => text === workbookFormulaValue || text === workbookFormulaScope || dateFollow.test(text);
 const printLabel = String.raw`(?:printed(?:\s+(?:on|date))?|run\s+date)\s*:`;
