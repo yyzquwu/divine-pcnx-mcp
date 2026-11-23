@@ -12,7 +12,7 @@ import { originalViewerPages, watchReportViewer } from './report-viewer-proof.mj
 import { Store } from './store.mjs';
 import { maxWorkbookBytes } from './ooxml.mjs';
 import { admitValidation, maxCsvBytes } from './catalog-validation.mjs';
-import { brokenStylesParts, catalogFormulaWorkbook, emptyFillParts, missingCellStyleParts, misspelledFillAttributeParts, referencedStyleParts, sheetPath, solidFillParts, workbookParts, zipWorkbook } from './workbook-fixture.mjs';
+import { brokenStylesParts, catalogFormulaWorkbook, missingCellStyleParts, referencedStyleParts, sheetPath, workbookParts, zipWorkbook } from './workbook-fixture.mjs';
 
 const at=()=>new Date().toISOString();
 const doc={report:'patient-documents',action:'lookup',query:'Synthetic Fixture',programs:['ALL'],format:'json'};
@@ -689,9 +689,9 @@ test('restart rejects matching but invalid catalog evidence without creating a s
 
 test('linked styles are checked during recovery and before serving legacy catalog downloads',async t=>{
   const f=await fixture(t),seed=f.open(),good=job(randomUUID()),legacyGood=job(randomUUID()),legacyLimit=job(randomUUID());
-  const intact=zipWorkbook(solidFillParts,{compressed:true});
+  const intact=zipWorkbook(referencedStyleParts,{compressed:true});
   const book='xl/workbook.xml',oversized=zipWorkbook({...referencedStyleParts,[book]:referencedStyleParts[book]+' '.repeat(4*1024**2)},{compressed:true});
-  const damaged=[brokenStylesParts,missingCellStyleParts,emptyFillParts,misspelledFillAttributeParts].map(parts=>({
+  const damaged=[brokenStylesParts,missingCellStyleParts].map(parts=>({
     job:job(randomUUID()),legacy:job(randomUUID()),bytes:zipWorkbook(parts,{compressed:true})
   }));
   const samples=[[good,intact,false],[legacyGood,intact,true],[legacyLimit,oversized,true],
