@@ -375,6 +375,64 @@ test('browser: a logical page reads parameter siblings and verifies its own comp
   assert.deepEqual([scoped.ok, scoped.patient_selector], [false, 'conflict']);
 });
 
+test('browser: declared pages prove dates and selectors independently of the primary heading', async t => {
+  const notes = reportById('progress-note-status');
+  const nv = { ...dv, report: notes.id, start_date: '2026-10-01', end_date: '2026-10-02' };
+  const range = '10/01/2026 - 10/02/2026', other = '01/01/2025 - 02/01/2025';
+  const field = (label, value) => '<table><tr><th scope="row">' + label + '</th><td>' + value + '</td></tr></table>';
+  const pageMarkup = (i, spec, fields, grid = body) => '<section class="page" data-page-number="' + i + '">' +
+    '<header><h2>' + spec.form + '</h2>' + fields + '<div>Page ' + i + ' of 2</div></header>' + grid + '</section>';
+  const page = await browserPage(t, '');
+  const read = async (html, spec = notes) => {
+    await page.setContent(html);
+    return readCatalogHeader(page, spec, { ...nv, report: spec.id }, { timeout: 3000 });
+  };
+  const note = (i, fields, grid) => pageMarkup(i, notes, fields, grid);
+  const first = note(1, field('Date Range:', range));
+  const alternate = field('Reporting Period:', range), conflict = field('Reporting Period:', other);
+  assert.equal((await read(first + note(2, alternate))).ok, true);
+  assert.equal((await read(note(1, alternate) + note(2, alternate))).ok, true);
+  const mismatch = await read(first + note(2, conflict));
+  assert.equal(mismatch.ok, false);
+  assert.match(mismatch.text, /Reporting Period/);
+  assert.deepEqual([mismatch.diagnostic.matches, mismatch.diagnostic.examined, mismatch.diagnostic.checks.end_date], [1, 1, false]);
+  assert.doesNotMatch(JSON.stringify(reportFailure({ header: mismatch.diagnostic })), /01\/01\/2025/);
+  assert.equal((await read(first + note(2, alternate + field('Date Range:', other)))).ok, false);
+  assert.equal((await read(first + note(2, '<p>Printed: 11/23/2026 9:15 AM (PST)</p>'))).ok, false);
+  const grid = '<table><tr><th>Patient ID</th><th>Patient Name</th></tr>' +
+    '<tr><td>0045127</td><td>Reporting Period: ' + range + '</td></tr></table>';
+  assert.equal((await read(first + note(2, '', grid))).ok, false);
+  assert.equal((await read(first + note(2, alternate, grid.replace(range, other)))).ok, true);
+  const unwrapped = html => html.replace(/<section[^>]*>|<\/section>/g, '');
+  assert.equal((await read(unwrapped(first + note(2, alternate)))).ok, true);
+  assert.equal((await read(unwrapped(first + note(2, conflict)))).ok, false);
+  const numberedRegion = (i, fields) => '<article><h2>Progress Note Status Report</h2>' +
+    fields + '<p>Page ' + i + ' of 2</p>' + body + '</article>';
+  assert.equal((await read(first + numberedRegion(2, conflict))).ok, false);
+  const footerNumbered = '<article><header>' + conflict + '</header>' + body + '<footer>Page 2 of 2</footer></article>';
+  assert.equal((await read(first + footerNumbered)).ok, false);
+  assert.equal((await read(first + footerNumbered.replace(other, range))).ok, true);
+  assert.equal((await read(first + '<section data-page-number="2" hidden>' + conflict + '</section>')).ok, true);
+  assert.equal((await read(first + '<nav><span data-page-number="2">Page 2</span></nav>')).ok, true);
+  const capped = await read(first + '<section data-page-number="2">Page 2</section>'.repeat(512));
+  assert.equal(capped.ok, false);
+  assert.equal(capped.diagnostic.scan_limited, true);
+
+  for (const [id, dateLabel] of [['county-aid-code', 'From:'], ['discharge-reason', 'Reporting Period:']]) {
+    const spec = reportById(id);
+    const heading = '<p>Parameters Selected: PATID: N/A, From: ' + range + '</p>';
+    const one = pageMarkup(1, spec, heading);
+    const two = (selector, dates = field(dateLabel, range)) =>
+      pageMarkup(2, spec, (selector === undefined ? '' : field('PATID:', selector)) + dates);
+    for (const [html, expected] of [[two('All'), [true, 'all']], [two(undefined), [true, 'omitted']],
+      [two('00123'), [false, 'conflict']], [two('All', ''), [false, 'all']]]) {
+      const h = await read(one + html, spec);
+      assert.deepEqual([h.ok, h.patient_selector], expected);
+      if (h.diagnostic) assert.doesNotMatch(JSON.stringify(reportFailure({ header: h.diagnostic })), /00123/);
+    }
+  }
+});
+
 test('browser: Document Status left at its default is recorded as form vocabulary, or withheld / not found', async t => {
   const dd = label => `<label id="ds">Document Status</label><div class="p-dropdown"><input role="combobox" aria-labelledby="ds"><span class="p-dropdown-label">${label}</span></div>`;
   assert.deepEqual(await readControlDefaults(await browserPage(t, dd('All')), drafts), { document_status: { state: 'read', kind: 'dropdown', label: 'All' } });

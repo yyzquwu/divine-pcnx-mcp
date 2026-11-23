@@ -127,7 +127,7 @@ const viewerPairLabel = /^(?:(?:select )?(?:providers?|programs?)(?:\(s\))?|docu
 const viewerScopeLabel = /\b(?:report type|parameters selected|date selector|changes for)\b|(?:^|\s)(?:provider|program|document status|total records)(?:\(s\)|s)?\s*:/i;
 const viewerOtherWindow = /\b(?:(?:prior|previous|second|additional|comparison|alternate)\s+(?:date(?:s|\s+range)?|period|range)|(?:admission|discharge)\s+dates)\b/i;
 const viewerContinuation = /^[\s([{]*(?:(?:and|or|plus|either|alternatively|from|to|through|thru|also|another|additional|extend(?:s|ed)?|continuation|continued|until|ending|between)\b|[-–—+&,;])/i;
-const viewerDates = new RegExp(dateParameter.source + String.raw`|\b(from)\s*:`, 'gi');
+const viewerDates = new RegExp(dateParameter.source + String.raw`|\b(from|reporting\s+period)\s*:`, 'gi');
 
 function viewerStamp(text) {
   const day = /^(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),\s+/i.exec(text);
@@ -245,14 +245,15 @@ function viewerDateValue(raw, spec, structural = false) {
 }
 
 function viewerDateParameters(text, spec, v) {
-  let parameters = [...text.matchAll(viewerDates)].map(m => ({ label: m[1] ?? m[2], start: m.index + m[0].length, index: m.index }));
+  let parameters = [...text.matchAll(viewerDates)].map(m => ({ label: normalize(m[1] ?? m[2]), start: m.index + m[0].length, index: m.index }));
   if (!parameters.length) {
     // These legacy headings can print the interval without a separate Date Range label.
     const heading = /\b(?:parameters selected\s*:|changes for\b)/i.exec(text);
     const date = heading && text.slice(heading.index + heading[0].length).search(DATE_LIKE);
     if (date >= 0 && heading) parameters = [{ label: 'Date Range', start: heading.index + heading[0].length + date }];
   }
-  let start = false, end = false, valid = parameters.length > 0;
+  let start = false, end = false, valid = spec.id === 'census' ?
+    parameters.some(({ label }) => /^provider site admission dates$/i.test(label)) : parameters.length > 0;
   for (const [i, field] of parameters.entries()) {
     const value = text.slice(field.start, parameters[i + 1]?.index).trim();
     if (!value && isRange(field.label) && parameters[i + 1]) continue;
@@ -711,16 +712,18 @@ const viewerParent = spec => spec.header_parent || ['discharge-reason', 'county-
 const viewerHeading = spec => spec.heading ?? (spec.id === 'financial-eligibility-change' ? 'Changes\\s+for\\s+' :
   spec.id === 'census' ? 'Provider\\s+Site\\s+Admission\\s+Dates\\s*:' :
     viewerParent(spec) ? 'Parameters\\s+Selected\\s*:' : 'Date\\s*Range\\s*:');
+const viewerPageSelector = '.page,[data-page-number]';
+const viewerBannerSelector = 'header,[role=banner]';
 
 // Inspect one snapshot of the visible matches. Cache work by DOM container,
 // then deduplicate equal scope text only after inspecting the elements.
 function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern, captionPattern, pairPattern, datePattern, recordPattern,
-  heading, continuationPattern, dateFragment, maxText, maxScope, maxHeadings, maxRows }) {
+  heading, continuationPattern, dateFragment, numberedPageSelector, headerSelector, maxText, maxScope, maxHeadings, maxRows }) {
   const count = elements.length, scopes = new Map(), hosts = new WeakMap(), pageTables = new WeakMap(), boundaries = new WeakMap();
   if (count > maxHeadings) return { count, examined: 0, limited: true, matches: [] };
   const rowSelector = 'tr,[role=row]', tableSelector = 'table,[role=table],[role=grid]';
-  const headerSelector = 'header,[role=banner]', numberedPageSelector = '.page,[data-page-number]';
   const pageSelector = 'section,article,[role=region],' + numberedPageSelector;
+  const pageCandidates = pageSelector + ',' + headerSelector;
   const pageNumber = /(?:^|\n)[ \t]*(?:page\s*:?\s*(\d{1,7})(?:[ \t]+of[ \t]+\d{1,7})?|(\d{1,7})[ \t]+of[ \t]+\d{1,7})[ \t]*(?=\n|$)/i;
   const pageMarkers = new RegExp(pageNumber.source, 'gi');
   const column = new RegExp(columnPattern, 'i'), record = new RegExp(recordPattern, 'u'), anchor = new RegExp(heading, 'i');
@@ -896,7 +899,7 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
     for (let n = el[step]; n && text.length <= maxScope; n = n[step]) {
       if (remaining-- <= 0) break;
       if (!n.getClientRects().length) continue;
-      if (n.matches(pageSelector)) break;
+      if (n.matches(pageSelector) || declared.has(n)) break;
       const boundary = firstDetail(n);
       if (boundary && back) break;
       const chunk = boundary ? (boundary === n ? '' : before(n, boundary)) : read(n);
@@ -907,10 +910,15 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
     }
     return text;
   }
-  function logicalHost(el, row) {
+  function logicalHost(el, row, preferDeclared = true) {
     const table = row?.closest(tableSelector);
     const group = pageGroup(table, row);
     if (group) return { host: group, flow: false };
+    if (preferDeclared) {
+      for (let node = el.closest(pageCandidates); node; node = node.parentElement?.closest(pageCandidates)) {
+        if (declared.has(node)) return { host: node, flow: declared.get(node) };
+      }
+    }
     const header = el.closest(headerSelector), page = el.closest(pageSelector);
     if (header && page &&
       (header.contains(page) && (page.matches(numberedPageSelector) || pageNumber.test(read(page))) ||
@@ -931,6 +939,40 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
     return { host, flow: true };
   }
   let examined = 0, remaining = maxRows, ambiguous = null;
+  const declared = new Map();
+  // Read declared pages even when they have no match for the primary label.
+  // A numbered semantic header can own its surrounding region and siblings.
+  for (const node of document.querySelectorAll(pageCandidates)) {
+    if (remaining-- <= 0) break;
+    if (!node.getClientRects().length || getComputedStyle(node).visibility !== 'visible' ||
+      node.closest('nav,[role=navigation]')) continue;
+    if (node.matches(numberedPageSelector)) {
+      declared.set(node, false);
+    } else if (!node.closest(numberedPageSelector)) {
+      const banner = node.matches(headerSelector);
+      if (!banner && (node.querySelector(pageSelector) || node.querySelectorAll(headerSelector).length > 1)) continue;
+      const boundary = firstDetail(node);
+      const scope = limitScope(boundary ? before(node, boundary) : read(node));
+      const tail = !banner && boundary ? node.lastElementChild : null;
+      const numberedFooter = tail?.getClientRects().length && getComputedStyle(tail).visibility === 'visible' &&
+        precedes(boundary, tail) && !tail.matches(tableSelector) &&
+        !tail.querySelector(rowSelector) && pageNumber.test(limitScope(read(tail)));
+      if (!pageNumber.test(scope) && !numberedFooter) continue;
+      const host = banner ? logicalHost(node, null, false).host : node;
+      declared.set(host, host === node && banner ? 'forward' : false);
+    }
+    if (declared.size > maxHeadings) return { count, examined: 0, limited: true, matches: [] };
+  }
+  function scopeFor(host, flow) {
+    if (hosts.has(host)) return hosts.get(host);
+    const boundary = firstDetail(host);
+    let scope = boundary ? before(host, boundary) : read(host);
+    if (flow === true) scope = adjacent(host, scope, true);
+    if (flow && !boundary) scope = adjacent(host, scope);
+    const entry = { boundary, scope: limitScope(scope) };
+    hosts.set(host, entry);
+    return entry;
+  }
   function addScope(match) {
     const { scope } = match;
     if (scopes.has(scope)) return;
@@ -963,18 +1005,9 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
     }
     const { host, flow } = logicalHost(el, row);
     if (remaining <= 0) return { count, examined, limited: true, ambiguous, matches: [...scopes.values()] };
-    if (!hosts.has(host)) {
-      const boundary = firstDetail(host);
-      let scope = boundary ? before(host, boundary) : read(host);
-      if (flow) {
-        scope = adjacent(host, scope, true);
-        if (!boundary) scope = adjacent(host, scope);
-      }
-      if (remaining < 0) return { count, examined, limited: true, ambiguous, matches: [...scopes.values()] };
-      hosts.set(host, { boundary, scope: limitScope(scope) });
-    }
+    const { boundary, scope } = scopeFor(host, flow);
+    if (remaining < 0) return { count, examined, limited: true, ambiguous, matches: [...scopes.values()] };
     examined++;
-    const { boundary, scope } = hosts.get(host);
     if (boundary && (boundary.contains(el) || precedes(boundary, el))) {
       // A banner after the detail boundary might introduce a page inside
       // this same grid. Require a separable header scope for that layout.
@@ -986,6 +1019,12 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
     }
     if (!scopes.has(scope)) addScope({ own, parent: useParent ? limit(scope) : null, scope });
   }
+  for (const [host, flow] of declared) {
+    if (remaining <= 0) return { count, examined, limited: true, ambiguous, matches: [...scopes.values()] };
+    const { scope } = scopeFor(host, flow);
+    if (!scopes.has(scope)) addScope({ own: limit(scope), parent: useParent ? limit(scope) : null, scope });
+  }
+  if (remaining < 0) return { count, examined, limited: true, ambiguous, matches: [...scopes.values()] };
   return { count, examined, limited: false, ambiguous, matches: [...scopes.values()] };
 }
 
@@ -1007,16 +1046,21 @@ export async function readCatalogHeader(content, spec, v, { emptyText = 'No Data
   const heading = viewerHeading(spec), useParent = viewerParent(spec);
   const found = content.getByText(new RegExp(heading, 'i'));
   const all = typeof found.filter === 'function' ? found.filter({ visible: true }) : found;
-  await all.first().waitFor({ state: 'visible', timeout });
   const checkPatientScope = hasCatalogPatientScope(spec.id);
+  const structural = typeof all.evaluateAll === 'function';
+  const alternate = checkPatientScope ? /\b(?:reporting\s+period|from)\s*:/i : /\breporting\s+period\s*:/i;
+  const ready = structural && typeof all.or === 'function' ?
+    all.or(content.locator(viewerPageSelector + ',' + viewerBannerSelector + ',section,article,[role=region]')
+      .getByText(alternate).filter({ visible: true })) : all;
+  await ready.first().waitFor({ state: 'visible', timeout });
   const pairPattern = viewerPairLabel.source + (checkPatientScope ? '|^(?:' + catalogPatientLabels.map(literal).join('|') +
     ')\\s*:?$|' + patientReportMetadataField.source : '');
   const dom = { useParent, columns: [...columnLabels(spec)], titles: [spec.form, spec.title, ...(spec.csv_titles ?? [])].filter(Boolean).map(key),
     columnPattern: viewerColumn.source, captionPattern: catalogColumnCaption.source, pairPattern, datePattern: viewerDates.source,
     recordPattern: viewerRecord.source, heading, continuationPattern: viewerContinuation.source, dateFragment: DATE_LIKE.source,
+    numberedPageSelector: viewerPageSelector, headerSelector: viewerBannerSelector,
     maxText: MAX_TEXT, maxScope: VIEWER_DOM_TEXT,
     maxHeadings: MAX_VIEWER_HEADINGS, maxRows: MAX_VIEWER_ROWS };
-  const structural = typeof all.evaluateAll === 'function';
   const scan = structural ? await all.evaluateAll(viewerDomHeaders, dom) : await viewerTextHeaders(all, useParent);
   const { count, examined, limited, ambiguous, matches } = scan;
   const empty = await content.getByText(emptyText, { exact: true }).count() > 0;
