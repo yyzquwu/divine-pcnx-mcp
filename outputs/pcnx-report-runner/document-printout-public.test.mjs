@@ -86,6 +86,8 @@ for(const [name,continuation,review,extra] of [
   'CPT Code 90837','Los Angeles, CA 90044','Referral ID 4512','CalOMS ID 55120']],null,{continuationText:'Blood Pressure 120'}],
  ['ordinary numbered record fields and labelled prose',[['Note ID: 123456','Treatment Plan ID: 9','Crisis Intervention (30)',
   'Jane Example, CADC-CAS (12345)','Client: reported an income of 1500.']],null,{continuationText:'reported an income'}],
+ ['timed dosing notes and numbered laboratory records',[['Narrative continues.','0800 Methadone dosed',
+  'Medication given 0800','Specimen ID: 123456','Bed ID: 104','PO BOX 1234']],null,{continuationText:'0800 Methadone dosed'}],
  ['different patient heading across clinical fields',[['Clinical Documentation',other,'Note Type: Individual','Date of Service: 07/09/2026']],{identity:false,dates:true}],
  ['two printed parameter ranges',[],{identity:true,dates:false},{inlineRange:' and 7/10/2026 - 7/11/2026'}],
  ['a wrapped printed parameter extension',[],{identity:true,dates:false},{wrappedRange:['and','7/10/2026 - 7/11/2026']}],

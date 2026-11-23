@@ -34,6 +34,9 @@ test('note metadata preserves blank fields and reads only their labelled values'
  assert.deepEqual([blank.note_type,blank.service_type],[null,'Counseling']);
  const printed=note(['Narrative mentions Note Type: Other','NOTE TYPE: Group   SERVICE TYPE: Counseling']);
  assert.deepEqual([printed.note_type,printed.service_type],['Group','Counseling']);
+ assert.equal(note(['Episode: 1\tNote Type: Group']).note_type,'Group');
+ assert.equal(note(['Client Name: Example, Alpha    Note Type: Individual']).note_type,'Individual');
+ assert.equal(note(['1. NOTE TYPE: Group']).note_type,'Group');
  const wrapped=note(['Note Type:','Individual','Service Type:','Counseling','Program:','Example Center',
   'Provider Name:','Example Staff','Service Start Time:','09:00 AM','First synthetic narrative.']);
  assert.deepEqual([wrapped.note_type,wrapped.service_type,wrapped.site,wrapped.provider_name,wrapped.service_start_time],

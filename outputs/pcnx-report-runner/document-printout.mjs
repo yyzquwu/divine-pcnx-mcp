@@ -100,7 +100,10 @@ const structuredHeadingTail=/^\p{Lu}[\p{L}\p{M} .\/-]{0,42}\s*[:=]/u;
 const headingLead=new RegExp(String.raw`^(?:(?:Name|Re|Chart|Patient)\s*[:=]\s*|${pageNumberToken}\s+)`,'i');
 const headingField=/^(?:Counselor|Medi-Cal|Unit|Level of Care)\s*[:=]/i;
 const postalNumber=/(?:\s+(?:AL|AK|AZ|AR|CA|CO|CT|DE|DC|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY)|,\s+California)\s+\d{5}(?:\s*[.,])?$/;
-const nonChartIdRole=/^(?:Referral|CalOMS)$/i;
+const nonChartIdRole=/^(?:Referral|CalOMS|Specimen|Lab(?:oratory)?|Visit|Order|Medicaid|Employee|Bed|Room|Batch)$/i;
+const administrativeNumber=/^(?:P\.?\s*O\.?\s+Box|(?:Room|NPI|Auth(?:orization)?) (?:Number|No\.?)|Program Code)$/i;
+const hhmm=/^(?:[01]\d|2[0-3])[0-5]\d$/;
+const timedAction=/\b(?:arrived|given|collected|checked in|next session|starts?|left group|dosed|administered)\b/i;
 const numberedField=/^(?:(?:[\p{L} -]+ )?Dose|Blood Pressure|CPT(?: Code)?|Sober Date|Date of Last Use|Session Length|Time (?:In|Out)|(?:Group )?Room|(?:Bed|Unit|Case|Authorization|License|Session) Number|(?:Postal|Zip|Site) Code|Highway|(?:[\p{L} -]+ )?(?:Fax|Extension)|Tel|Medi-Cal CIN|Total Score|Form Version|Probation Officer(?: [\p{L} -]+)?)$/iu;
 const narrativeName=/\b(?:has been|have been|was|were|diagnosed|attended|discussed|reported|reviewed|developed|said|spoke|stated)\b|\b(?:since|during|from|at|in|on|of|until)$/iu;
 const monthName=/\b(?:January|February|March|April|May|June|July|August|September|October|November|December)$/i;
@@ -109,7 +112,7 @@ const pageField=new RegExp(String.raw`^(?:Parameters Selected|Provider(?: Name)?
 const pageDate=new RegExp(String.raw`^(?:${clinicalField})\b${fieldSeparator}`,'iu');
 const noteLabels=String.raw`Note Type|Service Type|Provider Name|Program(?: Completing Form)?|(?:Service )?(?:Start|End) Time|Location|Duration|CPT Code`;
 const noteField=new RegExp(`^(${noteLabels})\\s*[:=]\\s*(.*)$`,'i');
-const printedNoteLabel=new RegExp(String.raw`(?:^|[ \t]+)(${noteLabels}|${clinicalField}|Patient Name(?: \(PATID\))?|DOB|(?:Final|Draft) - Electronically Signed)[ \t]*[:=]`,'gi');
+const printedNoteLabel=new RegExp(String.raw`(?:^|[ \t]+)(${noteLabels}|${clinicalField}|(?:Patient|Client) Name(?: \(PATID\))?|Episode(?: Number)?|DOB|(?:Final|Draft) - Electronically Signed)[ \t]*[:=]`,'gi');
 const demographicSeparator=String.raw`(?:\s*[:=]\s*|\s+)`;
 const demographicValue=String.raw`(?:(?:DOB|Date of Birth)${demographicSeparator}\(?${date}\)?|Age${demographicSeparator}\(?\d{1,3}\)?|(?:Phone|Telephone)${demographicSeparator}\(?\d{3}\)?[ -]*\d{3}[ -]\d{4}|(?:Sex|Gender)${demographicSeparator}(?:Female|Male|F|M|X|Unknown))`;
 const patientDemographic=new RegExp(String.raw`^\(?(?:(?:DOB|Date of Birth|Age|Phone|Telephone|Sex|Gender)\s*[:=]|${demographicValue}(?=$|[\s,;|)]))`,'i');
@@ -131,7 +134,7 @@ function chartTuple(line,headingPosition=false){
  const tuple=labelled??native??bare??first;
  if(!tuple)return null;
  const name=first?first.at(-1):tuple[1],id=first?first.slice(1,-1).find(Boolean):bare?bare[3]:tuple.slice(2,-1).find(Boolean),rest=first?'':tuple.at(-1);
- if(first&&id.length<3)return null;
+ if(first&&(id.length<3||first[0].startsWith(id)&&hhmm.test(id)&&!name.includes(',')&&!displayName.test(name)&&timedAction.test(name)))return null;
  let tail=rest.replace(/^[\s.,;|]+/,'');
  const annotated=headingAnnotation.test(tail);
  let episode=false;
@@ -161,10 +164,12 @@ function patientHeading(line,headingPosition=false){
  if(!labelled&&!subjectField&&/^[1-9]\d{0,2}$/.test(id)&&(countLabel.test(name)||countedNarrative.test(name)))return null;
  if(bare){
   const address=!marker&&(words.length>=3||name.includes(','))&&postalNumber.test(line);
-  if(!validPatid(id)||numberedField.test(name)||address)return null;
+  if(!validPatid(id)||numberedField.test(name)||administrativeNumber.test(name)||address||
+    !marker&&!context&&hhmm.test(id)&&!name.includes(',')&&!displayName.test(name)&&timedAction.test(name))return null;
   // A chart-form number can appear on a line within the body. An ordinary
   // unpadded number needs a heading position and a name-shaped value.
-  const chartNumber=marker||/^0\d{3,}$/.test(id)||/^\p{Lu}[\p{Lu}\p{M}'’-]+ \p{Lu}[\p{Lu}\p{M}'’-]+$/u.test(person)&&id.length>=3;
+  const namedId=person.includes(',')&&displayName.test(person)||/^\p{Lu}[\p{Lu}\p{M}'’-]+ \p{Lu}[\p{Lu}\p{M}'’-]+$/u.test(person);
+  const chartNumber=marker||/^0\d{3,}$/.test(id)||namedId&&id.length>=3;
   const narrative=narrativeName.test(name)&&(words.length>=3||!displayName.test(person));
   if(!subjectField&&(!chartNumber&&(!headingPosition||narrative||/^\d{4}$/.test(id)&&monthName.test(name))||
    !context&&(words.length<2||!marker&&id.length<3)))return null;
@@ -392,7 +397,7 @@ export function describePrintout(pages,form,sha){
    const rows=part.split(/\r\n?|\n/);
    for(const [row,line] of rows.entries()){
     const labels=[...line.matchAll(printedNoteLabel)];
-    if(!labels.length||line.slice(0,labels[0].index).trim())continue;
+    if(!labels.length||!/^(?:\d{1,3}[.)])?$/.test(line.slice(0,labels[0].index).trim()))continue;
     for(const [i,m] of labels.entries()){
      const key=m[1].toLowerCase();
      let val=line.slice(m.index+m[0].length,labels[i+1]?.index).trim();
