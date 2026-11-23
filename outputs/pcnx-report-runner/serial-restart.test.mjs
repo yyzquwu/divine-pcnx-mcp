@@ -12,7 +12,7 @@ import { originalViewerPages, watchReportViewer } from './report-viewer-proof.mj
 import { Store } from './store.mjs';
 import { maxWorkbookBytes } from './ooxml.mjs';
 import { admitValidation, maxCsvBytes } from './catalog-validation.mjs';
-import { brokenStylesParts, catalogFormulaWorkbook, missingCellStyleParts, referencedStyleParts, sheetPath, workbookParts, zipWorkbook } from './workbook-fixture.mjs';
+import { brokenStylesParts, catalogFormulaWorkbook, emptyFillParts, missingCellStyleParts, misspelledFillAttributeParts, referencedStyleParts, sheetPath, solidFillParts, workbookParts, zipWorkbook } from './workbook-fixture.mjs';
 
 const at=()=>new Date().toISOString();
 const doc={report:'patient-documents',action:'lookup',query:'Synthetic Fixture',programs:['ALL'],format:'json'};
@@ -305,6 +305,36 @@ test('serial restart without a browser needs attended presentation of restored H
   assert.equal((await after.review('acknowledge',generation)).status,200);
   assert.deepEqual([state.presented,state.connects,state.runs.length],[1,0,0]);
   assert.equal(after.app.store.job(j.id).attempts,1);
+});
+
+test('completed downloads match their stored capture even when another edition has the same filters and length',async t=>{
+  const f=await fixture(t),seed=f.open(),first=job(randomUUID(),{...report,format:'csv'}),second=job(randomUUID(),first.filters);
+  const other=Buffer.from(csv.toString().replace('99000001','99000002'));
+  assert.equal(other.length,csv.length);
+  for(const [j,bytes] of [[first,csv],[second,other]]){
+    await publish(f,j,bytes);
+    seed.save(j);
+  }
+  seed.close();
+  const file=fileFor(f,first);
+  for(let pass=0;pass<2;pass++){
+    const {app}=await f.launch(syntheticRunner().runner);
+    const get=j=>fetch(app.base+'/api/jobs/'+j.id+'/download',{headers:{'X-PCNX-Token':app.token}});
+    try{
+      assert.equal(app.store.job(first.id).state,'complete');
+      await writeFile(file,other);
+      const refused=await get(first);
+      assert.equal(refused.status,409);
+      assert.equal(refused.headers.get('content-disposition'),null);
+      assert.equal((await refused.json()).code,'SOURCE_CHANGED');
+      await writeFile(file,csv);
+      for(const [j,bytes] of [[first,csv],[second,other]]){
+        const res=await get(j);
+        assert.equal(res.status,200);
+        assert.deepEqual(Buffer.from(await res.arrayBuffer()),bytes);
+      }
+    }finally{await app.close({forceWorkerReview:true});}
+  }
 });
 
 test('a genuine serial restart restores a headed Home fixture without replaying the retained task',{skip:process.platform!=='win32',timeout:60000},async t=>{
@@ -659,9 +689,9 @@ test('restart rejects matching but invalid catalog evidence without creating a s
 
 test('linked styles are checked during recovery and before serving legacy catalog downloads',async t=>{
   const f=await fixture(t),seed=f.open(),good=job(randomUUID()),legacyGood=job(randomUUID()),legacyLimit=job(randomUUID());
-  const intact=zipWorkbook(referencedStyleParts,{compressed:true});
+  const intact=zipWorkbook(solidFillParts,{compressed:true});
   const book='xl/workbook.xml',oversized=zipWorkbook({...referencedStyleParts,[book]:referencedStyleParts[book]+' '.repeat(4*1024**2)},{compressed:true});
-  const damaged=[brokenStylesParts,missingCellStyleParts].map(parts=>({
+  const damaged=[brokenStylesParts,missingCellStyleParts,emptyFillParts,misspelledFillAttributeParts].map(parts=>({
     job:job(randomUUID()),legacy:job(randomUUID()),bytes:zipWorkbook(parts,{compressed:true})
   }));
   const samples=[[good,intact,false],[legacyGood,intact,true],[legacyLimit,oversized,true],

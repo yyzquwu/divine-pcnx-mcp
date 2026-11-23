@@ -1205,7 +1205,7 @@ export class Runner {
       stage='validate_report';
       mark('report_download_ms','Validating downloaded report');
       const field = spec.date_field ? scopeField(spec, v) : spec.id === 'medication-history' ? 'Medication Review Date' : spec.id === 'diagnosis-history' ? (v.date_basis === 'diagnosis-date' ? 'Diagnosis Date' : 'Dx Form Submission Date') : spec.id === 'financial-eligibility-change' ? 'Date of Change' : spec.id === 'county-aid-code' ? '271 Posted Date' : spec.id === 'census' ? 'Site Admission Date' : spec.id === 'discharge-reason' ? 'Date of Discharge' : spec.id === 'authorization-status' ? ({ 'authorization-end': 'End Date', 'authorization-start': 'Begin Date' })[v.date_basis] : 'Date of Service';
-      const {data,bytes,csv,scopeVerified,dateScope:scope} = await inspectCatalogFile(await dl.path(),v0,spec,{
+      const {data,bytes,sha256,csv,scopeVerified,dateScope:scope} = await inspectCatalogFile(await dl.path(),v0,spec,{
         programs:all?live:v.programs,defaults:formDefaults,scopeRequired:viewerGuard.requiresResultScope(),dateField:field
       });
       if(!scopeVerified){
@@ -1222,7 +1222,7 @@ export class Runner {
         if (csv?.omitted_fields?.length) warnings.push('Crystal CSV omits Diagnosing Practitioner. It is null, not shifted into Submitted By; original source bytes are retained.');
         Object.assign(result,{source_layout:csv?.source_layout,omitted_fields:csv?.omitted_fields});
       }
-      Object.assign(result, { date_scope: scope, warnings, ...(criteria ? { reporting_criteria: spec.reporting_criteria } : {}) });
+      Object.assign(result, { sha256, date_scope: scope, warnings, ...(criteria ? { reporting_criteria: spec.reporting_criteria } : {}) });
       if (reportById(v.report).form_id === null) result.observed_form_id = spec.form_id; // 0.18.45: pin it in catalog-plans-drafts.mjs once confirmed.
       if (formDefaults) { result.form_defaults = formDefaults; warnings.push('Some PCNX filters were left at their form defaults (form_defaults); the rows cover only what those defaults select.'); }
       if (spec.form_override) result.search_title = spec.form;

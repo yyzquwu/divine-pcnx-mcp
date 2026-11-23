@@ -7,7 +7,7 @@ import path from 'node:path';
 import { Runner, ReportError, validate, provider, programs, origin, inspectCatalogFile } from './report.mjs';
 import { Vault, config as readConfig } from './vault.mjs';
 import { publicReports, reportById } from './catalog.mjs';
-import { catalogResultScope } from './catalog-evidence.mjs';
+import { catalogResultScope, completedCatalogMatches } from './catalog-evidence.mjs';
 import { publicBillingExports, billingReportIds } from './billing-expected.mjs';
 import { Store } from './store.mjs';
 import { Queue, alertHold, signInWaitMessage } from './queue.mjs';
@@ -411,7 +411,14 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
         });
         try{
           if (res.destroyed) ctl.abort();
-          await inspectCatalogFile(file,job.filters,undefined,catalogResultScope(job.result),{send,signal:ctl.signal});
+          await inspectCatalogFile(file,job.filters,undefined,catalogResultScope(job.result),{
+            signal:ctl.signal,
+            send:async checked=>{
+              if(!await completedCatalogMatches(file,job,store.batch(job.id),checked.sha256))
+                throw new ReportError('SOURCE_CHANGED','The saved attachment no longer matches this job.',409);
+              return send(checked);
+            }
+          });
         }finally{res.off('close',abort);}
       } else {
         headers((await stat(file)).size);

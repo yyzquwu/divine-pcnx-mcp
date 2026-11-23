@@ -1,4 +1,5 @@
 import { parentPort, workerData } from 'node:worker_threads';
+import { createHash } from 'node:crypto';
 import { inspectExport, ReportError } from './report.mjs';
 import { inspectWorkbook } from './ooxml.mjs';
 import { dateScope } from './csv.mjs';
@@ -25,6 +26,7 @@ try {
 
   const result = {bytes:data.length,csv};
   if (catalog) {
+    result.sha256 = createHash('sha256').update(data).digest('hex');
     const {filters,scope,scopeRequired,dateField} = catalog;
     const proof = inspectCatalogParameters(csv ? [csv.rows] : rows,spec,filters,scope);
     if (!proof.matches) {

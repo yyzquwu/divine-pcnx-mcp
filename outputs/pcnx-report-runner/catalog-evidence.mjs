@@ -34,6 +34,21 @@ export async function readCatalogMetadata(file) {
   return JSON.parse(await readBoundedFile(`${file}.json`,2*1024*1024,{limited:refuse,changed:refuse}));
 }
 
+export async function completedCatalogMatches(file,job,batch,digest){
+  if(!/^[a-f0-9]{64}$/.test(digest))return false;
+  if([job.result,batch].some(record=>record&&Object.hasOwn(record,'sha256')&&record.sha256!==digest))return false;
+  let meta;
+  try{meta=await readCatalogMetadata(file);}
+  catch(error){return error.code==='ENOENT';} // Older completed exports can lack a sidecar.
+  if(!meta||typeof meta!=='object'||Array.isArray(meta))return false;
+  if(Object.hasOwn(meta,'sha256')&&meta.sha256!==digest)return false;
+  if(!Object.hasOwn(meta,'catalog_capture'))return true;
+  const capture=meta.catalog_capture;
+  return capture?.id===job.id&&capture.attempt===jobAttempt(job)&&
+    isDeepStrictEqual(capture.filters,job.filters)&&capture.result?.name===path.basename(file)&&
+    capture.sha256===digest;
+}
+
 // Staging filenames are reserved before a download can write to them. A same-ID
 // collision can never replace a published file, even if it arrives after the check.
 export async function stageCatalog(file,save){
@@ -85,7 +100,7 @@ export async function readCatalogEvidence(file,j,provider,inspectFile){
     !Number.isFinite(generated)||generated>Date.now()+60000||generated<started)return null;
   let checkedReceipt=false;
   const checked=await inspectFile(data=>{
-    if(r.bytes!==data.length||c.sha256!==sha256(data))return null;
+    if(r.bytes!==data.length||c.sha256!==sha256(data)||Object.hasOwn(r,'sha256')&&r.sha256!==c.sha256)return null;
     checkedReceipt=true;
     return catalogResultScope(r);
   }).catch(error=>{
@@ -98,5 +113,5 @@ export async function readCatalogEvidence(file,j,provider,inspectFile){
   // which operation populated a previously blank viewer.
   if(c.proof!==catalogCaptureProof)return null;
   if(csv&&(r.records!==csv.records||meta.records!==csv.records||r.empty!==csv.empty))return null;
-  return {data,meta,result:r};
+  return {data,meta,result:{...r,sha256:c.sha256}};
 }
