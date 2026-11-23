@@ -131,3 +131,32 @@ w.write(sys.argv[1])`,file],opts);
  assert.deepEqual(primary.map(p=>p.coverage),expected);
  assert.deepEqual((await read(file,'--inspect')).map(p=>p.coverage),expected);
 });
+
+test('both PDF backends prove translated complete grids and standard text beside styled rules',async t=>{
+ const dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-pdf-grid-'));
+ t.after(()=>clean(dir));
+ const file=path.join(dir,'synthetic.pdf');
+ await run(py,['-c',`import sys
+from reportlab.pdfgen.canvas import Canvas
+c=Canvas(sys.argv[1])
+def grid(variant):
+ c.saveState(); c.translate(90,700)
+ c.setLineWidth(.5); c.setLineCap(1); c.setLineJoin(1)
+ for y in (0,20,40): c.line(0,y,140,y)
+ for x in (0,70,140):
+  if variant != 'open' or x != 140: c.line(x,0,x,40)
+ for x,y,label in [(7,25,'Program'),(77,25,'Outpatient'),(7,5,'Location'),(77,5,'Office')]:
+  if variant == 'empty' and label == 'Office': continue
+  c.drawString(69 if variant == 'overlap' and label == 'Office' else x,y,label)
+ c.restoreState(); c.showPage()
+for variant in ('complete','open','empty','overlap'): grid(variant)
+c.setFont('Helvetica-Bold',12); c.drawString(72,720,'SYNTHETIC TITLE')
+c.setFont('Times-Roman',12); c.drawString(72,704,'Narrative for Jos\\u00e9.')
+c.setLineWidth(2); c.setStrokeColorRGB(0,0,1); c.line(36,690,550,690); c.showPage()
+c.drawString(72,720,'Synthetic narrative.'); c.line(65,689,65,751); c.showPage()
+c.save()`,file],opts);
+ const expected=['text','uninspectable','uninspectable','uninspectable','text','uninspectable'];
+ const primary=JSON.parse((await run(pdfPython(),[script,file,'--inspect'],opts)).stdout.trim().slice('PCNX_PDF_JSON='.length));
+ assert.deepEqual(primary.map(p=>p.coverage),expected);
+ assert.deepEqual((await read(file,'--inspect')).map(p=>p.coverage),expected);
+});
