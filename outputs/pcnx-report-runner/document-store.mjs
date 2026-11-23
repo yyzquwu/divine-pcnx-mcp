@@ -2,7 +2,7 @@ import {readFile,realpath,stat} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import path from 'node:path';
 import {ReportError,provider} from './report.mjs';
-import {legacyPrintoutDates,pagePrintoutMetadata,verifyPrintout} from './document-printout.mjs';
+import {describePrintout,legacyPrintoutDates,pagePrintoutMetadata,verifyPrintout} from './document-printout.mjs';
 import {canon,nameKey,patientLabelIdentity,savedChartIdentityMatches,sameChartPatient,validPatid,validateDocuments} from './documents.mjs';
 import {jobAttempt} from './catalog-evidence.mjs';
 import {snapshotBulk} from './snapshot-bulk.mjs';
@@ -129,6 +129,16 @@ export async function readDocuments(store,dir,v){
   const datesAgree=()=>agrees('document_dates')||Array.isArray(verification.document_dates)&&JSON.stringify(legacyPrintoutDates(d.pages,computed.date_field))===JSON.stringify(verification.document_dates);
   if(d.form!==f.form||request.start_date!==f.start_date||request.end_date!==f.end_date||!computed?.identity_ok||!computed?.dates_ok||!computed.parameters_verified||computed.empty_marker||d.document_identity_verified!==true||d.document_dates_verified!==true||['document_identity_verified','document_dates_verified'].some(k=>r[k]!==undefined&&r[k]!==true)||!obj(verification)||Object.keys(computed).some(k=>k!=='document_dates'&&!agrees(k))||!datesAgree())throw new ReportError('DOCUMENT_IDENTITY_REVIEW','Saved printout identity or date verification evidence conflicts.',409);
   d.verification={...verification,document_dates:computed.document_dates};
+  if(Array.isArray(d.documents)){
+   const byFirstPage=new Map(describePrintout(d.pages,d.form,d.pdf?.sha256).map(doc=>[doc.first_page,doc]));
+   for(const doc of d.documents){
+    if(!obj(doc))invalid();
+    const source=byFirstPage.get(doc.first_page);
+    for(const field of ['document_date','service_date','date_basis']){
+     if(doc[field]!=null&&doc[field]!==source?.[field])throw new ReportError('DOCUMENT_IDENTITY_REVIEW','Saved document dates conflict with the original printout page.',409);
+    }
+   }
+  }
  }
  if(action==='document'||action==='documents'){
   const identity={...d.identity,episode_scope:'All Episodes'};

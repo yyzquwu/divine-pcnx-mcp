@@ -300,6 +300,11 @@ test('printout job only accepts matching form and PDF identity and dates',async 
     const job={id,state:'complete',filters:validateDocuments({action:'printout',...v}),result:{source_file:file,snapshot_id:id,identity,document_identity_verified:true,document_dates_verified:true}};
     const save=async data=>{const b=JSON.stringify(data);await writeFile(file,b);job.result.sha256=hash(b);store.save(job);};
     await save(d);assert.equal((await readDocuments(store,dir,{snapshot_id:id})).rows.length,1);
+    for(const field of ['document_date','service_date']){
+     const changed=structuredClone(d);
+     changed.documents[0][field]='2025-07-08';
+     await save(changed);await assert.rejects(readDocuments(store,dir,{snapshot_id:id}),{code:'DOCUMENT_IDENTITY_REVIEW'});
+    }
     if(d.verification.document_dates.length>1){
      const legacy=structuredClone(d);
      legacy.verification.document_dates=['2026-07-08'];
