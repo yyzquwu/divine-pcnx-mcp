@@ -8,6 +8,8 @@ While an earlier read runs, a newly waiting exclusive job allows ready reads to 
 
 Saved-data queries, verified cache hits and file validation can finish without opening a browser. Fresh parallel chart and catalog jobs use reviewable Chrome windows. An unexpected form, verification prompt or popup can require a person to inspect the original window. The main session can run headlessly where its configured sign-in and recovery flow allows it.
 
+Catalog CSV and Excel validation runs in background threads. CSV files up to 1 MiB have separate capacity so they can finish while a large export is being validated. A full download queue returns HTTP 503 with a retry interval. The CSV validation limit is 64 MiB. Importing a large CSV into the snapshot database still uses the service thread and can delay unrelated requests until the write finishes.
+
 A visible embedded page can contain a verification prompt or unfinished work that the surrounding Home page does not show. The connector preserves that surface for review. It also checks a document tab immediately before closing it, including forms that appeared after the read began.
 
 Document lookups verify the new task tab before writing the first search. On a chart or printout, each populated editable text field must still match a field and value the job verified. Catalog and printout cleanup checks the original Process popup, its opener, its viewer frames and their current controls. A sign-in popup, unfamiliar layout or unresolved warning stays open for attended review. The control page continues to check for review requests while an export waits.
