@@ -80,3 +80,54 @@ test('a broken PyMuPDF dependency is not silently treated as an absent PyMuPDF p
  const broken=fallback.replace("name=n)","name='broken_native_dependency')");
  await assert.rejects(run(py,['-c',broken,script,'unused.pdf'],opts),e=>/ModuleNotFoundError/.test(e.stderr)&&!e.stdout.includes('PCNX_PDF_JSON='));
 });
+
+test('both PDF backends admit covered report decorations and hold unproved paint',async t=>{
+ const dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-pdf-decoration-'));
+ t.after(()=>clean(dir));
+ const file=path.join(dir,'synthetic.pdf');
+ await run(py,['-c',`import io,sys
+from reportlab.pdfgen.canvas import Canvas
+from pypdf import PdfWriter
+from pypdf.generic import NameObject as N, DictionaryObject as D, DecodedStreamObject, ArrayObject, NumberObject
+
+buf=io.BytesIO(); c=Canvas(buf)
+def body():
+ c.drawString(72,720,'PROGRESS NOTE PRINTOUT')
+ c.drawString(72,688,'Synthetic clinical narrative.')
+def box(y, gray):
+ c.setFillGray(gray); c.rect(70,y,480,14,stroke=0,fill=1); c.setFillGray(0)
+def link(width):
+ c.linkURL('https://example.invalid/',(72,710,240,740),thickness=width)
+
+body(); c.line(72,718,241,718); c.line(72,670,540,670); c.rect(70,650,472,95); c.showPage()
+box(716,.9); box(684,1); body(); c.showPage()
+c.setFillGray(1); c.rect(0,0,*c._pagesize,stroke=0,fill=1); c.setFillGray(0); body(); c.showPage()
+body(); link(0); c.showPage()
+body(); box(716,1); c.showPage()
+body(); c.line(72,688,540,688); c.showPage()
+body(); path=c.beginPath(); path.moveTo(72,650); path.curveTo(72,635,73,620,100,650); c.drawPath(path); c.showPage()
+body(); c.rect(72,650,6,9); c.showPage()
+body(); link(1); c.showPage()
+body(); c.line(72,670,540,670); c.line(72,668,540,668); c.showPage()
+body(); c.setFillAlpha(0); c.drawString(72,650,'Hidden synthetic row'); c.showPage()
+body(); c.setFillGray(1); c.drawString(72,650,'White synthetic row'); c.showPage()
+body(); link(0); c.showPage()
+body(); c.showPage(); c.save(); buf.seek(0)
+
+w=PdfWriter(clone_from=buf)
+appearance=DecodedStreamObject()
+appearance.set_data(b'0 0 0 rg 0 0 20 20 re f')
+appearance.update({N('/Subtype'):N('/Form'), N('/BBox'):ArrayObject([NumberObject(i) for i in (0,0,20,20)])})
+ref=w._add_object(appearance)
+w.pages[-2].annotations[0].get_object()[N('/AP')]=D({N('/N'):ref})
+appearance[N('/Group')]=D({N('/S'):N('/Transparency'),N('/CS'):N('/DeviceGray')})
+masked=w.pages[-1]
+masked['/Resources'][N('/ExtGState')]=D({N('/Mask'):D({N('/SMask'):D({N('/S'):N('/Luminosity'),N('/G'):ref})})})
+part=DecodedStreamObject(); part.set_data(b'q /Mask gs '+masked.get_contents().get_data()+b' Q')
+masked.replace_contents(part)
+w.write(sys.argv[1])`,file],opts);
+ const expected=[...Array(4).fill('text'),...Array(10).fill('uninspectable')];
+ const primary=JSON.parse((await run(pdfPython(),[script,file,'--inspect'],opts)).stdout.trim().slice('PCNX_PDF_JSON='.length));
+ assert.deepEqual(primary.map(p=>p.coverage),expected);
+ assert.deepEqual((await read(file,'--inspect')).map(p=>p.coverage),expected);
+});

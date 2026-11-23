@@ -1,4 +1,4 @@
-import io,json,sys
+import io,json,re,sys
 src = sys.argv[1]
 check = '--inspect' in sys.argv[2:]
 if check:
@@ -10,22 +10,156 @@ else:
  data = sys.stdin.buffer.read() if src == '-' else None
 
 
-def fallback_opaque(stream, resources, has_text, depth=0):
+paint = {b'S', b's', b'f', b'F', b'f*', b'B', b'B*', b'b', b'b*', b'sh'}
+show = {b'Tj', b'TJ', b"'", b'"'}
+helvetica = (278,278,355,556,556,889,667,191,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,278,278,584,584,584,556,
+             1015,667,667,722,722,667,611,778,722,278,500,667,556,833,722,778,667,778,722,667,611,722,667,944,667,667,611,278,278,278,469,556,
+             333,556,556,500,556,556,278,556,556,222,222,500,222,833,556,556,556,556,333,500,278,556,500,722,500,500,500,334,260,334,584)
+font_keys = {'BaseFont', 'Encoding', 'Name', 'Subtype', 'Type'}
+link_keys = {'A', 'Border', 'BS', 'Contents', 'Dest', 'F', 'H', 'M', 'NM', 'P', 'QuadPoints', 'Rect', 'StructParent', 'Subtype', 'Type'}
+link_actions = {'URI': {'S', 'Type', 'URI'}, 'GoTo': {'D', 'S', 'Type'}}
+state_keys = {'BM', 'CA', 'SMask', 'Type', 'ca'}
+literal = rb'\((?:[^()\\]|\\[()\\])*\)|<[0-9A-Fa-f ]*>'
+space = rb'[\x00\t\n\f\r ]'
+operand = re.compile(rb'[+-]?(?:\d{1,8}(?:\.\d{0,8})?|\.\d{1,8})\Z')
+token = re.compile(space+rb'+|%[^\r\n]*|\['+space+rb'*(?:'+literal+rb')'+space+rb'*\]|'+literal+rb'|/\w+|[+\-.0-9]+|[A-Za-z][A-Za-z*]*')
+
+
+def contains(a, b):
+ return a[0] <= b[0] and a[1] <= b[1] and a[2] >= b[2] and a[3] >= b[3]
+
+
+def touches(a, b):
+ return max(a[0], b[0]) <= min(a[2], b[2]) and max(a[1], b[1]) <= min(a[3], b[3])
+
+
+def decorations(raw, bounds, fonts):
+ # Prove a restricted, untransformed paint program. Any other operators, fonts,
+ # paths, transparency, clipping or paint order require review on a decorated page.
+ if len(raw) > 1024 * 1024: return False
+ args, stack, path, rows, marks = [], [], [], [], []
+ width, stroke, fill, size, leading = 1, 0, 0, 0, 0
+ bt, pos, end = False, None, 0
+ for i, match in enumerate(token.finditer(raw)):
+  if end != match.start() or i >= 12000: return False
+  end, op = match.end(), match[0]
+  if not op.strip(b'\x00\t\n\f\r ') or op.startswith(b'%'): continue
+  if op[:1] in b'/([<+-0123456789.':
+   args.append(float(op) if operand.fullmatch(op) else op)
+   if len(args) > 6: return False
+   continue
+  a, args = args, []
+  n = len(a)
+  nums = all(isinstance(v, float) for v in a)
+  if op == b'q' and not n and not bt and not path and len(stack) < 24:
+   stack.append((width, stroke, fill, size, leading))
+  elif op == b'Q' and not n and not bt and not path and stack:
+   width, stroke, fill, size, leading = stack.pop()
+  elif op == b'cm' and not bt and not path and a == [1,0,0,1,0,0]: pass
+  elif op == b'BT' and not n and not bt and not path: bt, pos = True, None
+  elif op == b'ET' and not n and bt: bt = False
+  elif op == b'Tf' and bt and n == 2 and a[0] in fonts and isinstance(a[1], float) and 4 <= a[1] <= 36: size = a[1]
+  elif op == b'TL' and bt and n == 1 and nums and 0 <= a[0] <= 72: leading = a[0]
+  elif op == b'Tm' and bt and n == 6 and nums and a[:4] == [1,0,0,1]: pos = a[4:]
+  elif op == b'T*' and bt and not n and pos is not None: pos[1] -= leading
+  elif op in (b'Tj', b'TJ') and bt and pos is not None and size and n == 1 and isinstance(a[0], bytes) and fill <= .25:
+   value = a[0][1:-1].strip() if op == b'TJ' and a[0].startswith(b'[') else a[0] if op == b'Tj' else b''
+   if not re.fullmatch(literal, value): return False
+   try: s = bytes.fromhex(value[1:-1].decode()) if value.startswith(b'<') else re.sub(rb'\\([()\\])', rb'\1', value[1:-1])
+   except ValueError: return False
+   if not s.strip() or any(c < 32 or c > 126 for c in s): return False
+   x,y = pos
+   advance = sum(helvetica[c-32] for c in s)*size/1000
+   # Keep a conservative font envelope. Uppercase titles without Q have no
+   # descending ink, so a separate underline below their baseline can pass.
+   descent = .035 if re.fullmatch(rb'[A-PR-Z ]+', s) else .28
+   box = (x-.12*size, y-descent*size, x+advance+.12*size, y+.93*size)
+   if not contains(bounds, box): return False
+   rows.append((i, x, y, box))
+   pos = None  # A second show needs an explicit text matrix.
+  elif op == b'T*' and bt and not n: pass  # Trailing T* before ET (ReportLab).
+  elif op in (b'G', b'g', b'RG', b'rg') and not bt and nums and n == (1 if len(op) == 1 else 3) and min(a) == max(a) and 0 <= a[0] <= 1:
+   if op.isupper(): stroke = a[0]
+   else: fill = a[0]
+  elif op == b'w' and not bt and n == 1 and nums and 0 < a[0] <= 1.5: width = a[0]
+  elif op == b'n' and not bt and not n and not path: pass
+  elif op in (b'm', b're') and not bt and not path and nums and n == (2 if op == b'm' else 4): path = [a]
+  elif op == b'l' and not bt and len(path) == 1 and len(path[0]) == 2 and n == 2 and nums: path.append(a)
+  elif op == b'h' and not bt and not n and len(path) == 1 and len(path[0]) == 4: pass
+  elif op in (b'S', b'f', b'f*', b'F') and not bt and not n and path:
+   line = len(path) == 2
+   if line:
+    (x,y),(right,top) = path
+    x,right = sorted((x,right))
+    if y != top or op != b'S': return False
+   else:
+    if len(path[0]) != 4: return False
+    x,y,w,h = path[0]
+    if h < 10: return False
+    right,top = x+w,y+h
+   rect = (x,y,right,top)
+   if op != b'S' and max(abs(v-b) for v,b in zip(rect,bounds)) <= .01: rect = bounds
+   if right-x < 36 or not contains(bounds, rect) or (stroke > .35 if op == b'S' else fill < .85): return False
+   marks.append((i, 'line' if line else 'border' if op == b'S' else 'fill', rect, width/2))
+   path = []
+  else: return False
+ if end != len(raw) or args or stack or bt or path or not rows or not marks: return False
+
+ used, occupied = set(), []
+ for seq, kind, rect, half in marks:
+  x,y,r,t = rect
+  if kind == 'fill' and rect == bounds:
+   if seq == marks[0][0] and seq < rows[0][0]: continue
+   return False
+  if kind == 'fill':
+   if any(touches(rect, box) for order,_,_,box in rows if order < seq): return False
+   anchors = [order for order,left,base,box in rows if seq < order and x <= left <= x+6 and y < base < t
+              and r-left >= .9*(box[2]-left)]
+   solid = rect
+  else:
+   strips = [(x-half,y-half,r+half,y+half)]
+   if kind == 'border':
+    strips.extend([(x-half,t-half,r+half,t+half),(x-half,y,x+half,t),(r-half,y,r+half,t)])
+   if any(touches(edge, box) for edge in strips for _,_,_,box in rows): return False
+   if kind == 'line':
+    anchors = [order for order,left,base,box in rows if abs(x-left) <= 6 and box[2] <= r+6 and abs(y-base) <= 28]
+    solid = (x-half,y-3,r+half,y+3)
+   else:
+    anchors = [order for order,_,_,box in rows if contains(rect, box)]
+    solid = rect
+  if not anchors or any(touches(solid, prior) for group,prior in occupied if group == kind): return False
+  anchor = min(anchors, key=lambda a: abs(a-seq))
+  if (kind, anchor) in used: return False
+  used.add((kind, anchor)); occupied.append((kind, solid))
+ return True
+
+
+def fallback_opaque(stream, resources, has_text, depth=0, state=(False,False,0)):
  from pypdf.generic import ContentStream
  if depth >= 24:
   return True
+ stack = []
+ fill, stroke, mode = state
  for args, op in stream.operations:
   if op == b'Do':
    xobj = resources['/XObject'][args[0]]
-   if xobj.get('/Subtype') != '/Form' or fallback_opaque(
-       ContentStream(xobj, stream.pdf), xobj['/Resources'] if '/Resources' in xobj else resources, has_text, depth+1):
+   if xobj.get('/Subtype') != '/Form' or xobj.get('/Group') or fallback_opaque(
+       ContentStream(xobj, stream.pdf), xobj['/Resources'] if '/Resources' in xobj else resources, has_text, depth+1, (fill,stroke,mode)):
     return True
-  elif op in {b'INLINE IMAGE', b'S', b's', b'f', b'F', b'f*', b'B', b'B*', b'b', b'b*', b'sh'} or op == b'Tr' and args[0] in (3, 7):
+  elif op == b'INLINE IMAGE' or op in paint:
    return True
   elif op == b'Tf' and resources['/Font'][args[0]].get('/Subtype') == '/Type3':
    return True
-  elif not has_text and op in {b'Tj', b'TJ', b"'", b'"'}:
-   return True
+  elif op == b'gs':
+   gs = resources['/ExtGState'][args[0]]
+   if (any(k[1:] not in state_keys for k in gs) or gs.get('/SMask', '/None') != '/None'
+       or gs.get('/ca', 1) != 1 or gs.get('/CA', 1) != 1 or gs.get('/BM', '/Normal') != '/Normal'): return True
+  elif op == b'q': stack.append((fill, stroke, mode))
+  elif op == b'Q' and stack: fill, stroke, mode = stack.pop()
+  elif op == b'Tr': mode = args[0]
+  elif op in (b'g',b'rg',b'k'): fill = all(a == (0 if op == b'k' else 1) for a in args)
+  elif op in (b'G',b'RG',b'K'): stroke = all(a == (0 if op == b'K' else 1) for a in args)
+  elif op in show and (not has_text or mode not in (0,1,2) or (mode == 1 or fill) and (mode == 0 or stroke)): return True
  return False
 
 
@@ -36,16 +170,74 @@ except ModuleNotFoundError as e:
  from pypdf import PdfReader
  d = PdfReader(io.BytesIO(data) if data is not None else src).pages
  read = lambda p: p.extract_text() or ''
+ def invisible(a):
+  if '/A' in a:
+   action = a['/A']
+   allowed = link_actions.get(action.get('/S','')[1:])
+   if not allowed or any(k[1:] not in allowed for k in action): return False
+  return (a.get('/Subtype') == '/Link' and all(k[1:] in link_keys for k in a)
+          and ('/Border' in a or '/BS' in a)
+          and ('/Border' not in a or a['/Border'] == [0,0,0])
+          and ('/BS' not in a or a['/BS'].get('/W') == 0 and a['/BS'].get('/S', '/S') == '/S'))
  def opaque(p, has_text):
   stream = p.get_contents()
-  return (bool(p.annotations)
-          or stream is not None and fallback_opaque(stream, p['/Resources'] if '/Resources' in p else {}, has_text))
+  if any(not invisible(a.get_object()) for a in p.annotations or []) or p.get('/Group'): return True
+  resources = p['/Resources'] if '/Resources' in p else {}
+  if stream is None: return False
+  raw = stream.get_data()
+  if not fallback_opaque(stream, resources, has_text): return False
+  if not has_text or p.rotation or p.user_unit != 1 or p.mediabox != p.cropbox: return True
+  fonts = {n.encode() for n,obj in (resources['/Font'] if '/Font' in resources else {}).items()
+           if (a := obj.get_object()).get('/BaseFont') == '/Helvetica' and a.get('/Subtype') == '/Type1'
+           and all(k[1:] in font_keys for k in a) and a.get('/Encoding') in (None, '/WinAnsiEncoding', '/StandardEncoding')}
+  return not decorations(raw, tuple(map(float, p.mediabox)), fonts)
 else:
  f.TOOLS.mupdf_display_errors(False);f.TOOLS.mupdf_display_warnings(False)
  d,read = (f.open(stream=data,filetype='pdf') if data is not None else f.open(src)),lambda p: p.get_text()
+ if check:
+  m = f.mupdf
+  native_pdf = m.pdf_document_from_fz_document(d.this)
+ def keys(obj):
+  return {m.pdf_to_name(m.pdf_dict_get_key(obj,i)) for i in range(m.pdf_dict_len(obj))}
+ def unsafe_states(p):
+  page = m.pdf_lookup_page_obj(native_pdf, p.number)
+  resources = [m.pdf_dict_get_inheritable(page, m.pdf_new_name('Resources'))]
+  for x,*_ in p.get_xobjects():
+   form = m.pdf_load_object(native_pdf,x)
+   if not m.pdf_is_null(m.pdf_dict_gets(form,'Group')): return True
+   resources.append(m.pdf_dict_gets(form,'Resources'))
+  for res in resources:
+   states = m.pdf_dict_gets(res,'ExtGState')
+   for i in range(m.pdf_dict_len(states)):
+    state = m.pdf_dict_get_val(states,i)
+    if not m.pdf_is_dict(state) or not keys(state) <= state_keys: return True
+    for key,default in (('SMask','None'),('BM','Normal')):
+     value = m.pdf_dict_gets(state,key)
+     if not m.pdf_is_null(value) and m.pdf_to_name(value) != default: return True
+  return False
+ def invisible(x):
+  get = lambda k: d.xref_get_key(x,k)
+  fields = set(d.xref_get_keys(x))
+  if 'A' in fields:
+   action = m.pdf_dict_gets(m.pdf_load_object(native_pdf,x),'A')
+   allowed = link_actions.get(m.pdf_to_name(m.pdf_dict_gets(action,'S')))
+   if not allowed or not keys(action) <= allowed: return False
+  return (get('Subtype') == ('name','/Link') and fields <= link_keys and fields.intersection(('Border','BS'))
+          and ('Border' not in fields or get('Border') == ('array','[0 0 0]'))
+          and ('BS' not in fields or get('BS/W') == ('int','0') and get('BS/S') in (('null','null'),('name','/S'))))
  def opaque(p, has_text):
-  return (bool(p.annot_xrefs()) or any(font[2] == 'Type3' for font in p.get_fonts()) or any(
-      not has_text or kind not in ('fill-text', 'stroke-text') for kind, _ in p.get_bboxlog()))
+  fonts = p.get_fonts(full=True)
+  if (any(not invisible(x) for x,_,_ in p.annot_xrefs()) or any(font[2] == 'Type3' for font in fonts)
+      or d.xref_get_key(p.xref,'Group')[0] != 'null' or unsafe_states(p)): return True
+  kinds = {kind for kind,_ in p.get_bboxlog()}
+  if (kinds and not has_text or kinds - {'fill-text','stroke-text','fill-path','stroke-path'}): return True
+  if not kinds.intersection(('fill-path','stroke-path')):
+   return has_text and any(s['opacity'] != 1 or s['color'] and all(c == 1 for c in s['color']) for s in p.get_texttrace())
+  if p.rotation or p.mediabox != p.cropbox or d.xref_get_key(p.xref,'UserUnit') not in (('null','null'),('int','1')): return True
+  names = {('/'+name).encode() for x,_,typ,font,name,_,owner in fonts if owner == 0 and font == 'Helvetica' and typ == 'Type1'
+           and set(d.xref_get_keys(x)) <= font_keys and d.xref_get_key(x,'Encoding') in
+           (('null','null'),('name','/WinAnsiEncoding'),('name','/StandardEncoding'))}
+  return not decorations(p.read_contents(), tuple(p.mediabox), names)
 
 
 def page_data(i, p):
