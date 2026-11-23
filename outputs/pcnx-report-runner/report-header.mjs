@@ -118,6 +118,8 @@ const viewerPrintedBy = /(?:^|[\s,])(?:printed|generated|run)[ \t]+by(?:[ \t]*:[
 const viewerActor = /^[\p{L}][\p{L}\p{M}\p{N} .'’_@-]{0,79}$/u;
 const viewerActorOn = /\s+on\s+(?=\d|[a-z]+(?:,|\s+\d))/i;
 const viewerClock = /\b\d{1,2}:\d{2}/;
+const zoneAbbreviation = String.raw`(?:(?:UTC|GMT)(?:[+-](?:(?:0\d|1[0-3]):[0-5]\d|14:00))?|[PMCE][DS]T)`;
+const viewerPrintZone = new RegExp(String.raw`\s+(?:${zoneAbbreviation}|\((?:${zoneAbbreviation}|(?:Pacific|Mountain|Central|Eastern) (?:Standard|Daylight) Time)\))$`, 'i');
 const viewerPageSuffix = /(?:^|\s)page\s+(\d{1,7})\s+of\s+(\d{1,7})\s*$/i;
 const viewerAddress = /^\d{1,7} +[\p{L}\p{N}][\p{L}\p{M}\p{N} .'-]* +(?:ave(?:nue)?|st(?:reet)?|blvd|boulevard|rd|road|dr|drive|way|ln|lane|ct|court)\.?, +[\p{L}\p{M} .'-]+, +(?:[a-z]{2}|California) +\d{5}(?:-\d{4})?$/iu;
 const viewerRecord = /^(?:[\p{L}\p{M}.'’-]+(?: [\p{L}\p{M}.'’-]+)*,\s+[\p{L}\p{M}.'’ -]+[ \t]*\(\d+\)(?=\s|$)|\d+(?:-\d+)?[ \t]+[\p{L}\p{M}.'’ -]+,\s*[\p{L}\p{M}])/u;
@@ -149,7 +151,7 @@ function viewerPrintValue(text, label) {
     if (!viewerActor.test(actor[1]) || actor[1].search(DATE_LIKE) >= 0 || viewerOtherWindow.test(actor[1])) return false;
     value = value.slice(0, actor.index);
   }
-  const zone = /\s+\((?:UTC|GMT|[PMCE][DS]T)\)$/i.exec(value);
+  const zone = viewerPrintZone.exec(value);
   if (zone) {
     if (!viewerClock.test(value)) return false;
     value = value.slice(0, zone.index);
@@ -311,7 +313,7 @@ const namedPatientParameter = new RegExp(String.raw`(?:^|[,;]\s*)(${patientParam
 const patientParameterStart = new RegExp(String.raw`^${patientParameterFieldName}\s*[:=]`, 'iu');
 const patientParameterRange = /\b(?:from|date range|reporting period)\s*:\s*/i;
 const patientReportPrintMetadata = /^(?:date (?:printed|generated)|(?:print|run|report) date(?:\/time)?|run time|(?:printed|generated|run)(?: on| date| by)?|page|total(?: records)?|date)$/i;
-const unpunctuatedPatientField = String.raw`(${catalogPatientLabels.map(literal).join('|')})(?=[\s,;=]|$)(?!\s*:)\s*=?\s*`;
+const unpunctuatedPatientField = String.raw`(${catalogPatientLabels.map(literal).join('|')})(?=[\s,;=]|$)(?!\s*#?\s*:)\s*=?\s*`;
 const patientSelectorDelimiter = new RegExp(String.raw`(^${envelopeLabel}\s*|[,;]\s*)${unpunctuatedPatientField}`, 'gi');
 const unpunctuatedPatientSelector = new RegExp('^' + unpunctuatedPatientField, 'i');
 const patientSelectorStart = new RegExp(String.raw`^(?:${catalogPatientLabels.map(literal).join('|')})[ ]*(?::|=|\t)`, 'i');
@@ -1015,6 +1017,10 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
       else if (!ambiguous && row && (isPageBanner(row) || isPageBanner(row.previousElementSibling) ||
         visibleCells(row).length === 1 && anchor.test(own)))
         ambiguous = { own, scope: limit(read(row)), parent: useParent ? limit(read(el.parentElement)) : null };
+      else if (!row && !boundary.contains(el)) {
+        const local = limitScope(adjacent(el, read(el)));
+        addScope({ own, parent: useParent ? limit(local) : null, scope: local });
+      }
       continue;
     }
     if (!scopes.has(scope)) addScope({ own, parent: useParent ? limit(scope) : null, scope });
