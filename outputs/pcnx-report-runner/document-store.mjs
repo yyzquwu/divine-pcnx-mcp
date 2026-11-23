@@ -10,7 +10,7 @@ import {checkSnapshotAge} from './document-preflight.mjs';
 import {checkSnapshotCompact,compactSnapshots} from './snapshot-compact.mjs';
 import {validateSageRequest,sageIdentityMatch,sageDob,sageCriteria} from './sage-client-search.mjs';
 import {readBoundedFile} from './bounded-file.mjs';
-import {fingerprintPrintout,maxPrintoutMetadataBytes} from './printout-io.mjs';
+import {inspectPrintout,readPrintout,maxPrintoutMetadataBytes} from './printout-io.mjs';
 const evidence=async file=>{try{return await readFile(file);}catch{throw new ReportError('SOURCE_UNAVAILABLE','Saved source evidence could not be read.',404);}};
 const obj=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
 const uuid=v=>typeof v==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(v);
@@ -18,6 +18,8 @@ const digest=v=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v);
 const reference=(parent,id)=>uuid(parent)&&typeof id==='string'&&id.startsWith(parent+':')&&/^\d{1,8}$/.test(id.slice(37));
 const invalid=()=>{throw new ReportError('SOURCE_CHANGED','Saved document structure is invalid.',409);};
 const hash=b=>createHash('sha256').update(b).digest('hex');
+const maxSavedPrintoutInspections=4,maxSavedPrintoutProofs=32,savedPrintoutProofs=new WeakMap();
+let activeSavedPrintoutInspections=0;
 export const documentCategories=['Patient Information','Admission/Intake','CalOMS','Financial Eligibility','Clinical Documentation','Discharge','ROI','Historical Forms'];
 function sameIdentity(a,b){
  if(a==null)return;
@@ -92,6 +94,32 @@ export async function readSavedIndex(store,dir,id,{exactPath=false}={}){
  return {d,j,file,...verifyIndex(d,j,id)};
 }
 
+async function savedPrintoutPages(store,dir,id,d,result){
+ const file=path.join(dir,`${id}.pdf`),changed=()=>new ReportError('SOURCE_CHANGED','Original PDF failed its path, size or hash check.',409);
+ if(typeof d.pdf.source_file!=='string'||path.resolve(d.pdf.source_file)!==path.resolve(file))throw changed();
+ const {data,bytes,sha256}=await readPrintout(file,{
+  limited:()=>new ReportError('SOURCE_TOO_LARGE','Saved printout PDF exceeds the supported evidence size. The original is retained.',422),changed
+ }).catch(e=>{throw e instanceof ReportError?e:new ReportError('SOURCE_UNAVAILABLE','Saved source evidence could not be read.',404);});
+ if(sha256!==d.pdf.sha256||d.pdf.bytes!==undefined&&bytes!==d.pdf.bytes||
+  result.pdf&&(result.pdf.sha256!==sha256||result.pdf.bytes!==undefined&&result.pdf.bytes!==bytes))throw changed();
+ const review=message=>new ReportError('DOCUMENT_IDENTITY_REVIEW',message+' The original PDF is retained privately.',409);
+ const textDigest=text=>hash(JSON.stringify(text));
+ let proofs=savedPrintoutProofs.get(store);
+ if(!proofs){proofs=new Map();savedPrintoutProofs.set(store,proofs);}
+ let proof=proofs.get(sha256);
+ if(!proof){
+  const pages=await inspectPrintout(data,()=>new ReportError('PDF_TEXT_UNAVAILABLE','Saved PDF page text and graphical coverage could not be inspected. The original is retained privately.',409));
+  if(pages.some(p=>p.coverage==='uninspectable'))throw review('A saved PDF page contains content whose identity and dates require visual review.');
+  // Retain only digest and coverage evidence for this store's lifetime. Each read rechecks the PDF bytes above.
+  proof=pages.map(({text,coverage})=>({textSha256:textDigest(text),coverage}));
+  if(proofs.size>=maxSavedPrintoutProofs)proofs.delete(proofs.keys().next().value);
+  proofs.set(sha256,proof);
+ }
+ if(proof.length!==d.pages.length||d.pages.some(({text,coverage},i)=>textDigest(text)!==proof[i].textSha256||coverage!==undefined&&coverage!==proof[i].coverage))
+  throw review('Saved page text, count or coverage conflicts with the original PDF.');
+ return d.pages.map(({page,text},i)=>({page,text,coverage:proof[i].coverage}));
+}
+
 export async function readDocuments(store,dir,v){
  if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).some(k=>!['snapshot_id','limit','offset','expected_action','category','document_type','status'].includes(k))||!/^[-a-f0-9]{36}$/.test(v.snapshot_id||''))throw new ReportError('INVALID_QUERY','Supply a document snapshot ID and supported paging/filter options.');
  if(v.expected_action!==undefined&&!['lookup','sage_lookup','index','printout','profile','document','documents','loc','chart'].includes(v.expected_action))throw new ReportError('INVALID_QUERY','Unsupported document snapshot type.');
@@ -112,7 +140,7 @@ export async function readDocuments(store,dir,v){
  const action=d.action??(j.filters.action==='discover'?'discover':j.filters.action==='lookup'&&legacyCandidates&&d.identity_verified===false?'lookup':null),needsSelection=action==='lookup'&&d.state==='needs_selection'&&d.identity_verified===false&&d.identity==null&&Array.isArray(d.candidates);
  if(action!==j.filters.action&&!needsSelection||j.result.action!==undefined&&j.result.action!==action||v.expected_action&&action!==v.expected_action&&!(needsSelection&&j.filters.action===v.expected_action))throw new ReportError('SNAPSHOT_TYPE_MISMATCH','This saved snapshot belongs to a different patient tool.',409);
  if(action==='index')verifyIndex(d,j,v.snapshot_id);
- for(const [field,actions] of [['entries',['index']],['pages',['printout']],['profile',['profile']],['document',['document']],['chart_summary',['loc','discover']],['components',['chart']],['items',['documents']]])if(d[field]!==undefined&&!actions.includes(action))invalid();
+ for(const [field,actions] of [['entries',['index']],['pages',['printout']],['pdf',['printout']],['profile',['profile']],['document',['document']],['chart_summary',['loc','discover']],['components',['chart']],['items',['documents']]])if(d[field]!==undefined&&!actions.includes(action))invalid();
  if(action==='sage_lookup'){
   const request=validateSageRequest(d.request),expected=validateSageRequest(Object.fromEntries(['action','last_name','first_name','dob'].filter(k=>j.filters[k]!==undefined).map(k=>[k,j.filters[k]])));
   if(d.criteria!==undefined&&JSON.stringify(d.criteria)!==JSON.stringify(sageCriteria(request)))invalid();
@@ -125,26 +153,31 @@ export async function readDocuments(store,dir,v){
  if(!needsSelection&&j.filters.patid)sameIdentity({patid:j.filters.patid,...(j.filters.expected_name?{name:j.filters.expected_name}:{})},d.identity);
  if(!needsSelection&&j.filters.expected_name)sameIdentity({patid:d.identity?.patid,name:j.filters.expected_name},d.identity);
  for(const part of ['profile','document','chart_summary'])sameIdentity(d[part]?.identity,d.identity);
+ let printoutDocuments;
  if(action==='printout'){
   const {identity,request,verification}=d,f=j.filters,r=j.result;
-  if(!Array.isArray(d.pages)||d.pages.length>200||d.pages.some((p,i)=>!obj(p)||p.page!==i+1||typeof p.text!=='string'))invalid();
-  const computed=verifyPrintout(d.pages,f,identity);
+  if(!d.pdf||!Array.isArray(d.pages)||!d.pages.length||d.pages.length>200||d.pages.some((p,i)=>!obj(p)||p.page!==i+1||typeof p.text!=='string'))invalid();
   if(!validPatid(f.patid)||canon(f.patid)!==canon(identity.patid)||!savedChartIdentityMatches(identity,identity)||r.identity!==undefined&&!savedChartIdentityMatches(r.identity,identity)||!sameChartPatient(patientLabelIdentity(request?.patient),identity)||request.provider!==provider||request.verified_before_generation!==true)throw new ReportError('IDENTITY_MISMATCH','Saved printout request or patient verification evidence conflicts.',409);
+  if(activeSavedPrintoutInspections>=maxSavedPrintoutInspections)throw new ReportError('PDF_VALIDATION_UNAVAILABLE','Saved PDF inspection is busy. Retry the read.',503);
+  activeSavedPrintoutInspections++;
+  try{d.pages=await savedPrintoutPages(store,dir,v.snapshot_id,d,r);}finally{activeSavedPrintoutInspections--;}
+  const computed=verifyPrintout(d.pages,f,identity);
   const agrees=k=>JSON.stringify(computed[k])===JSON.stringify(verification[k]);
   // A legacy receipt may list only the exact title-case date labels. Every
   // extracted date still has to pass the current range check before reuse.
   const datesAgree=()=>agrees('document_dates')||Array.isArray(verification.document_dates)&&JSON.stringify(legacyPrintoutDates(d.pages,computed.date_field))===JSON.stringify(verification.document_dates);
   if(d.form!==f.form||request.start_date!==f.start_date||request.end_date!==f.end_date||!computed?.identity_ok||!computed?.dates_ok||!computed.parameters_verified||computed.empty_marker||d.document_identity_verified!==true||d.document_dates_verified!==true||['document_identity_verified','document_dates_verified'].some(k=>r[k]!==undefined&&r[k]!==true)||!obj(verification)||Object.keys(computed).some(k=>k!=='document_dates'&&!agrees(k))||!datesAgree())throw new ReportError('DOCUMENT_IDENTITY_REVIEW','Saved printout identity or date verification evidence conflicts.',409);
   d.verification={...verification,document_dates:computed.document_dates};
+  printoutDocuments=describePrintout(d.pages,d.form,d.pdf.sha256);
+  const conflict=()=>{throw new ReportError('DOCUMENT_IDENTITY_REVIEW','Saved note boundaries or metadata conflict with the original printout pages.',409);};
+  if(!printoutDocuments)conflict();
   if(Array.isArray(d.documents)){
-   const source=describePrintout(d.pages,d.form,d.pdf?.sha256);
-   const conflict=()=>{throw new ReportError('DOCUMENT_IDENTITY_REVIEW','Saved document page spans, dates or signature metadata conflict with the original printout pages.',409);};
-   if(d.documents.length!==source.length)conflict();
+   if(d.documents.length!==printoutDocuments.length)conflict();
    for(const [i,doc] of d.documents.entries()){
     if(!obj(doc))invalid();
-    const page=source[i];
+    const page=printoutDocuments[i];
     if(doc.first_page!==page.first_page||doc.last_page!==page.last_page)conflict();
-    for(const field of ['document_date','service_date','date_basis','status','finalized_date','finalized_time','finalized_by']){
+    for(const field of ['document_ref','document_date','service_date','date_basis','status','finalized_date','finalized_time','finalized_by','site','service_type','note_type','service_start_time','service_end_time','provider_name']){
      if(doc[field]!=null&&doc[field]!==page[field])conflict();
      doc[field]=page[field];
     }
@@ -195,16 +228,6 @@ export async function readDocuments(store,dir,v){
  const filters=Object.fromEntries(['category','document_type','status'].filter(k=>v[k]!==undefined).map(k=>[k,v[k].trim()]));
  if(Object.keys(filters).length&&!d.entries)throw new ReportError('INVALID_QUERY','Document metadata filters require a saved document index.');
  if(d.entries)rows=rows.filter(r=>Object.entries(filters).every(([k,value])=>String(r[k]??'').toLowerCase()===value.toLowerCase()));
- if(action==='printout'&&!d.pdf)invalid();
- if(d.pdf){
-  const pdf=path.join(dir,`${v.snapshot_id}.pdf`),changed=()=>new ReportError('SOURCE_CHANGED','Original PDF failed its path/hash check.',409);
-  if(typeof d.pdf.source_file!=='string'||path.resolve(d.pdf.source_file)!==path.resolve(pdf))throw changed();
-  const proof=await fingerprintPrintout(pdf,{
-   limited:()=>new ReportError('SOURCE_TOO_LARGE','Saved printout PDF exceeds the supported evidence size. The original is retained.',422),
-   changed
-  }).catch(e=>{throw e instanceof ReportError?e:new ReportError('SOURCE_UNAVAILABLE','Saved source evidence could not be read.',404);});
-  if(proof.sha256!==d.pdf.sha256)throw changed();
- }
  if(!Array.isArray(rows))throw new ReportError('NO_SNAPSHOT','This snapshot contains control discovery only.',404);
  const pageRows=rows.slice(offset,offset+limit);
  const {controls,entries,pages,candidates,components,items,...source}=d;
@@ -220,7 +243,7 @@ export async function readDocuments(store,dir,v){
   const selected=new Set(pageRows.map(r=>r.page));source.document.source_extraction={...x,page_metadata:x.page_metadata.filter(m=>selected.has(m.page)),page_metadata_scope:'pages_present_in_returned_lines',page_metadata_total:total};
  }
  if(source.chart_summary){const {assessments,source_table,source_tables,table_layout,...summary}=source.chart_summary;source.chart_summary=summary;}
- if(d.pages){delete source.documents;delete source.derived_documents;Object.assign(source,pagePrintoutMetadata(d,{limit,offset}));}
+ if(d.pages){delete source.documents;delete source.derived_documents;Object.assign(source,pagePrintoutMetadata(d,{limit,offset},printoutDocuments));}
  return {snapshot_id:j.id,source:{...source,source_file:file,sha256:j.result.sha256},record_unit:d.items?'requested document previews':d.components?'captured chart components':d.pages?'pages':d.entries?'document index rows':d.profile?'visible episode options':d.document?.rendered_images?'rendered preview images':d.document?'visible document text lines':d.chart_summary?'recorded ASAM assessment rows':'patient candidates',...(Object.keys(filters).length?{filters}:{}),records:d.chart_summary?.assessment_state==='unavailable'?null:rows.length,limit,offset,next_offset:offset+limit<rows.length?offset+limit:null,rows:pageRows};
 }
 

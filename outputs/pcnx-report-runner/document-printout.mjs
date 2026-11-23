@@ -1,16 +1,12 @@
 import {mkdir,writeFile,mkdtemp,copyFile,unlink,rmdir} from 'node:fs/promises';
 import {constants} from 'node:fs';
-import {execFile} from 'node:child_process';
-import {promisify} from 'node:util';
-import {fileURLToPath} from 'node:url';
 import path from 'node:path';
 import {explicitPatientIdsMatch,guard,nameKey,patientIdFields,patientLabelIdentity,patientNameFields,printoutFieldAt,sameChartPatient,savedChartIdentityMatches} from './documents.mjs';
 import {ReportError,provider,dateText,openExportDialog,HOME_BLOCKERS} from './report.mjs';
 export {openExportDialog} from './report.mjs';
-import {pdfPython} from './document-pdf.mjs';
 import {setInquiryDates} from './inquiry.mjs';
 import {viewerOrigin,viewerUrl,watchReportViewer} from './report-viewer-proof.mjs';
-import {fingerprintPrintout} from './printout-io.mjs';
+import {inspectPrintout,readPrintout} from './printout-io.mjs';
 
 const iso=s=>{const [m,d,y]=s.split('/');return `${y}-${m.padStart(2,'0')}-${d.padStart(2,'0')}`;};
 const date=String.raw`\d{1,2}/\d{1,2}/\d{4}`;
@@ -50,10 +46,13 @@ function seconds(s){
  const [h,m,n=0]=s.match(/\d+/g).map(Number),period=meridiem(s);
  return ((period?h%12+(period==='PM'?12:0):h)*60+m)*60+n;
 }
+function dateContinues(next,after){
+ return continuedDate.test(next.trim())||continuedDate.test((next+' '+after).trim());
+}
 function clinicalDateValue(tail){
  const [line,next='',after='']=tail.trimStart().split(/\r?\n\s*/,3),end=dateBoundary(line);
  const parsed=line.slice(0,end).trim().match(dateValue);
- if(!parsed||continuedDate.test(next.trim())||continuedDate.test((next+' '+after).trim())||
+ if(!parsed||dateContinues(next,after)||
     !visitDetailsAgree(line.slice(end).trimStart()))return null;
  const [,day,start,finish,weekday,lastDay]=parsed;
  if(lastDay&&iso(lastDay)!==iso(day))return null;
@@ -61,11 +60,11 @@ function clinicalDateValue(tail){
  if(finish&&(!!meridiem(start)!==!!meridiem(finish)||seconds(finish)<seconds(start)))return null;
  return day;
 }
-function clinicalDates(text,field){
+function clinicalDateFields(text,field){
  const labels=field==='Date of Service'?serviceFields:medicationField;
  const label=new RegExp(String.raw`\b(?:${labels})\b${fieldSeparator}`,'giu');
  return [...text.matchAll(label)].filter(m=>printoutFieldAt(text,m.index)&&!rescheduledDos.test(text.slice(m.index)))
-  .map(m=>clinicalDateValue(text.slice(m.index+m[0].length)));
+  .map(m=>({at:m.index,day:clinicalDateValue(text.slice(m.index+m[0].length))}));
 }
 export function legacyPrintoutDates(pages,field){
  const dates=pages.map(p=>p.text).join('\n').split(field+':').slice(1).map(value=>value.match(legacyDateValue)?.[1]);
@@ -75,6 +74,7 @@ const matchingPatient=(text,identity)=>sameChartPatient(patientLabelIdentity(tex
 const identityContinuation=/^\s*(?:[([]\s*(?:\d|PATID\b|MRN\b|ID\b)|ID\s*[:=#]|(?:DOB|Age|Phone|Telephone):)/i;
 const nativeHeading=/^(?:[/|]\s*)?[\p{L}][\p{L}\p{M}.,'’ -]{1,100}\s+(?:\(\s*\d+\s*\)|\[\s*\d+\s*\])$/u;
 const wrappedHeadingId=/^(?:[([]\s*)?\d+\s*[)\]]$/;
+const wrappedHeading=(line,next)=>wrappedHeadingId.test(next)&&nativeHeading.test(line+' '+next);
 const shortNameLabel=/^(?:Patient|Client)\s*[:=]$/i;
 const displayName=/^\p{Lu}[\p{L}\p{M}.'’-]*(?:[ ,]+\p{Lu}[\p{L}\p{M}.'’-]*)*$/u;
 const adjacentDob=new RegExp(String.raw`^DOB:\s*(?:${date})?$`,'i');
@@ -83,21 +83,34 @@ const printedAt=new RegExp(String.raw`^Printed:\s*${date}(?:\s+${time})?$`,'iu')
 const numberedSection=/^(?:PROBLEM|GROUP SESSION) \([1-9]\d?\)$/;
 const pageField=new RegExp(String.raw`^(?:Parameters Selected|Provider(?: Name)?|Program(?: Completing Form)?|DOB|Date of Birth|${clinicalField})\b${fieldSeparator}`,'iu');
 const pageDate=new RegExp(String.raw`^(?:${clinicalField})\b${fieldSeparator}`,'iu');
+const noteField=/^(?:Note Type|Service Type|Provider Name|Program(?: Completing Form)?|(?:Service )?(?:Start|End) Time|Location|Duration|CPT Code)\s*[:=]/i;
+const patientDemographic=/^(?:DOB|Date of Birth|Age|Phone|Telephone)\s*[:=]/i;
+const otherHeaderId=/^(?:Encounter|Episode|Payer Member|Insurance|Program) ID\s*[:=#]/i;
+const pageSection=/^Clinical Documentation(?:\s+[-–]\s+continued)?$/i;
+const pageFurniture=line=>line===provider||pageChrome.test(line)||pageSection.test(line)||printedAt.test(line);
+const formField=line=>!rescheduledDos.test(line)&&(pageField.test(line)||noteField.test(line)||patientDemographic.test(line)||otherHeaderId.test(line)||patientIdFields(line,true)[0]?.index===0);
+const pageLines=page=>[...page.matchAll(/[^\r\n]+/g)].map(m=>({at:m.index,line:m[0].trim().replace(/[^\S\r\n]+/g,' ')})).filter(l=>l.line);
 function pageHeadings(page){
  const headings=[];
- // Later tuples have heading meaning when they introduce a clinical date.
- const lines=page.split(/\r?\n/).map(s=>s.trim().replace(/[^\S\r\n]+/g,' ')).filter(Boolean);
+ const lines=pageLines(page);
  let leading=true;
  for(let i=0;i<lines.length;i++){
-  const line=lines[i];
-  if(!rescheduledDos.test(line)&&(line===provider||pageChrome.test(line)||printedAt.test(line)||pageField.test(line)||patientIdFields(line,true)[0]?.index===0))continue;
+  const {at,line}=lines[i];
+  if(pageFurniture(line)||formField(line))continue;
   const name=patientNameFields(line)[0];
   if(name?.index===0&&(!shortNameLabel.test(name[0])||nativeHeading.test(line.slice(name[0].length).trim())))continue;
-  const next=lines[i+1]??'';
-  const wrapped=!nativeHeading.test(line)&&wrappedHeadingId.test(next)&&nativeHeading.test(line+' '+next);
-  const heading=wrapped?line+' '+next:line,following=lines[i+(wrapped?2:1)]??'';
-  const introducesDate=pageDate.test(following)&&!rescheduledDos.test(following);
-  if((leading||introducesDate)&&nativeHeading.test(heading)&&(!numberedSection.test(heading)||introducesDate))headings.push(heading);
+  const next=lines[i+1]?.line??'';
+  const wrapped=!nativeHeading.test(line)&&wrappedHeading(line,next);
+  const heading=wrapped?line+' '+next:line;
+  if(nativeHeading.test(heading)){
+   let j=i+(wrapped?2:1),introduction=false;
+   // A native heading may precede a block of printed clinical fields.
+   for(;j<lines.length&&formField(lines[j].line);j++){
+    if(pageDate.test(lines[j].line)||/^Note Type\s*[:=]/i.test(lines[j].line)){introduction=true;break;}
+   }
+   if((leading&&!numberedSection.test(heading))||introduction)headings.push({at,heading,introduction});
+   else if(!numberedSection.test(heading))leading=false;
+  }
   else if(!numberedSection.test(heading))leading=false;
   if(wrapped)i++;
  }
@@ -122,11 +135,11 @@ function printedPatients(page){
   // Bare Client/Patient labels also introduce quoted speech in note bodies.
   if(shortNameLabel.test(m[0])&&patient&&!displayName.test(first.split(/[([]/,1)[0].trim())&&
    !nativeHeading.test(first)&&!patientIdFields(patient).length)return [];
-  return [{patient,nameOnly:!m[0].includes('(')}];
+  return [{at:m.index,patient,nameOnly:!m[0].includes('(')}];
  });
 }
 export function verifyPrintout(pages,v,identity){
- const text=pages.map(p=>p.text).join('\n'),rx=new RegExp(String.raw`Parameters Selected:\s*Patient:\s*([^\r\n]+?(?:\r?\n[ \t]*[([][^\r\n]+?)?),\s*Date Range:\s*(${date})\s*-\s*(${date})(?![\d/])`,'gi'),params=[...text.matchAll(rx)];
+ const text=pages.map(p=>p.text).join('\n'),rx=new RegExp(String.raw`Parameters Selected:\s*Patient:\s*([^\r\n]+?(?:\r?\n[ \t]*[([][^\r\n]+?)?),\s*Date Range:\s*(${date})\s*-\s*(${date})(?![\d/])([^\r\n]*)`,'gi'),params=[...text.matchAll(rx)];
  const completeParams=params.length>0&&params.length===[...text.matchAll(/Parameters Selected:/gi)].length;
  const parameterPatient=completeParams&&params.every(m=>matchingPatient(m[1],identity));
  const printed=pages.flatMap(p=>printedPatients(p.text)).map(({patient,nameOnly})=>({
@@ -138,30 +151,103 @@ export function verifyPrintout(pages,v,identity){
   const next=Math.min(patientNameFields(value)[0]?.index??value.length,patientIdFields(value)[0]?.index??value.length);
   return value.slice(0,next).trim();
  });
- const pageIdentity=pages.every(({text})=>explicitPatientIdsMatch(text,identity.patid)&&pageHeadings(text).every(heading=>matchingPatient(heading,identity)));
+ const pageIdentity=pages.every(({text})=>explicitPatientIdsMatch(text,identity.patid)&&pageHeadings(text).every(({heading})=>matchingPatient(heading,identity)));
  const inspectable=pages.every(({text,coverage})=>text.trim()?coverage===undefined||coverage==='text':coverage==='blank');
  const identity_ok=inspectable&&parameterPatient&&printed.some(p=>p.matches)&&printed.every(p=>p.matches||p.supplemental)&&pageIdentity&&providers.length>0&&providers.every(s=>s===provider)&&['Progress Note Printout','Patient Medications Printout'].includes(v.form)&&text.split(/\r?\n/).some(line=>line.trim()===v.form.toUpperCase());
- const ranges_ok=completeParams&&params.every(m=>iso(m[2])===v.start_date&&iso(m[3])===v.end_date);
- const field=dateField(v.form),dates=pages.flatMap(p=>clinicalDates(p.text,field)).map(value=>value&&iso(value));
+ const ranges_ok=completeParams&&params.every(m=>{
+  const [next='',after='']=text.slice(m.index+m[0].length).trimStart().split(/\r?\n\s*/,2);
+  return !m[4].trim()&&!dateContinues(next,after)&&!/^Date Range\s*:/i.test(next)&&iso(m[2])===v.start_date&&iso(m[3])===v.end_date;
+ });
+ const field=dateField(v.form),dates=pages.flatMap(p=>clinicalDateFields(p.text,field)).map(({day})=>day&&iso(day));
  const dates_ok=inspectable&&ranges_ok&&dates.length>0&&dates.every(d=>d!==null&&Number.isFinite(Date.parse(d))&&new Date(d).toISOString().slice(0,10)===d&&d>=v.start_date&&d<=v.end_date);
  return {identity_ok,dates_ok,date_field:field,document_dates:[...new Set(dates.filter(Boolean))],parameters_verified:parameterPatient&&ranges_ok,empty_marker:/No Data Found for Selected Parameters/i.test(text)};
 }
+const lineStart=(text,at)=>text.lastIndexOf('\n',at-1)+1;
+const notePreamble=line=>pageFurniture(line)||formField(line)||
+ /^(?:Patient|Client) Name\b/i.test(line)||nativeHeading.test(line)&&!numberedSection.test(line);
+function preamble(text,datesOnly=false){
+ const lines=pageLines(text);
+ for(let i=0;i<lines.length;i++){
+  const {line}=lines[i],next=lines[i+1]?.line??'';
+  if(notePreamble(line)&&(!datesOnly||!noteField.test(line)))continue;
+  if(!wrappedHeading(line,next)||numberedSection.test(line+' '+next))return false;
+  i++;
+ }
+ return true;
+}
+function noteStarts(pages,field){
+ const starts=[];
+ for(const [page,{text}] of pages.entries()){
+  const dates=clinicalDateFields(text,field);
+  if(!dates.length)continue;
+  const headers=[
+   ...pageHeadings(text).filter(h=>h.introduction).map(h=>h.at),
+   ...printedPatients(text).filter(h=>patientLabelIdentity(h.patient)&&!text.slice(lineStart(text,h.at),h.at).trim()).map(h=>lineStart(text,h.at))
+  ].sort((a,b)=>a-b);
+  let prior,headerIndex=0,latestHeader;
+  for(const {at,day} of dates){
+   if(!day)return null;
+   const line=lineStart(text,at),afterPrior=prior?text.indexOf('\n',prior.at)+1:0;
+   // Work in extracted text order. The last complete patient header in the
+   // new note's preamble can establish a boundary within a physical page.
+   while(headerIndex<headers.length&&headers[headerIndex]<=at)latestHeader=headers[headerIndex++];
+   const header=latestHeader>=afterPrior&&(!prior||latestHeader>prior.at)&&preamble(text.slice(latestHeader,line))?latestHeader:undefined;
+   let cut=0;
+   if(!prior){
+    if(starts.length&&!preamble(text.slice(0,line))){
+     if(header===undefined)return null;
+     cut=header;
+    }
+    if(starts.length&&iso(day)===iso(starts.at(-1).day)&&header===undefined)return null;
+   }else if(header!==undefined&&line>prior.line){
+    cut=header;
+   }else{
+    const onlyFields=line===prior.line||preamble(text.slice(afterPrior,line));
+    if(onlyFields&&iso(day)===iso(prior.day)){
+     prior={at,line,day};
+     continue;
+    }
+    // A page containing only header fields may list distinct date-only
+    // records. Without a new heading, any note content makes the split unsafe.
+    if(!onlyFields||line===prior.line||!preamble(text,true))return null;
+    cut=line;
+   }
+   if(cut&&cut===header&&noteField.test(pageLines(text.slice(afterPrior,cut)).at(-1)?.line??''))return null;
+   starts.push({page,cut,day});
+   prior={at,line,day};
+  }
+ }
+ return starts;
+}
+const signature=new RegExp(String.raw`^[ \t]*(Final|Draft) - Electronically Signed:\s*(${date})(?:;\s*([^\r\n]+?)\s*Date/Time:\s*([^\r\n]+))?`,'gim');
 export function describePrintout(pages,form,sha){
- const field=dateField(form),starts=pages.map((p,i)=>({i,ds:clinicalDates(p.text,field).find(Boolean)})).filter(p=>p.ds);
- return starts.map(({i,ds},k)=>{const end=starts[k+1]?.i??pages.length,text=pages.slice(i,end).map(p=>p.text).join('\n'),value=label=>text.match(new RegExp(`${label}:\\s*([^\\n]+)`))?.[1]?.trim()||null,sig=text.match(/Final - Electronically Signed:\s*(\d{2}\/\d{2}\/\d{4});\s*([^\n]+)\s*Date\/Time:\s*([^\n]+)/);
-  return {document_ref:`${sha}:p${i+1}-${end}`,source_record_id:null,document_type:form,first_page:i+1,last_page:end,service_date:field==='Date of Service'&&ds?iso(ds):null,document_date:ds?iso(ds):null,date_basis:field,site:value(form==='Progress Note Printout'?'Program':'Program Completing Form'),episode:null,service_type:value('Service Type'),note_type:value('Note Type'),service_start_time:value('Service Start Time'),service_end_time:value('Service End Time'),provider_name:value('Provider Name'),status:sig?'Final':/Draft - Electronically Signed:\s*\d{2}\//.test(text)?'Draft':null,finalized_date:sig?iso(sig[1]):null,finalized_time:sig?.[2].trim()||null,finalized_by:sig?.[3].trim()||null};
- });
+ const field=dateField(form),starts=noteStarts(pages,field);
+ if(!starts)return null;
+ const docs=[];
+ for(const [k,{page,cut,day}] of starts.entries()){
+  const next=starts[k+1],end=next?next.page+Number(next.cut>0):pages.length;
+  const text=pages.slice(page,end).map((p,i)=>p.text.slice(i?0:cut,page+i===next?.page?next.cut:undefined)).join('\n');
+  const value=label=>text.match(new RegExp(`${label}:\\s*([^\\n]+)`))?.[1]?.trim()||null;
+  const [sig,...otherSignatures]=text.matchAll(signature),final=sig?.[1].toLowerCase()==='final';
+  if(otherSignatures.some(m=>m.slice(1).some((s,i)=>s?.trim()!==sig[i+1]?.trim())))return null;
+  if(final&&(!sig[3]||!sig[4]))return null;
+  if(next&&iso(next.day)===iso(day)&&!sig)return null;
+  docs.push({document_ref:`${sha}:p${page+1}-${end}${cut?'@'+cut:''}`,source_record_id:null,document_type:form,first_page:page+1,last_page:end,service_date:field==='Date of Service'?iso(day):null,document_date:iso(day),date_basis:field,site:value(form==='Progress Note Printout'?'Program':'Program Completing Form'),episode:null,service_type:value('Service Type'),note_type:value('Note Type'),service_start_time:value('Service Start Time'),service_end_time:value('Service End Time'),provider_name:value('Provider Name'),status:final?'Final':sig?'Draft':null,finalized_date:final?iso(sig[2]):null,finalized_time:final?sig[3].trim():null,finalized_by:final?sig[4].trim():null});
+ }
+ return docs;
 }
 // Page reads include only the documents covering those PDF pages, including continuations.
-export function pagePrintoutMetadata(d,{limit=50,offset=0}={}){
+export function pagePrintoutMetadata(d,{limit=50,offset=0}={},sourceDocuments){
  if(!Number.isSafeInteger(limit)||limit<1||limit>100||!Number.isSafeInteger(offset)||offset<0)throw new ReportError('INVALID_QUERY','Limit must be 1–100 and offset nonnegative.');
  if(!Array.isArray(d?.pages)||d.documents!==undefined&&!Array.isArray(d.documents))throw new ReportError('SOURCE_CHANGED','Saved printout page metadata is invalid.',409);
  const derived=d.documents===undefined;
  if(derived&&(!['Progress Note Printout','Patient Medications Printout'].includes(d.form)||!/^([a-f0-9]{64})$/.test(d.pdf?.sha256||'')))throw new ReportError('SOURCE_CHANGED','Legacy printout provenance is incomplete.',409);
- const docs=derived?describePrintout(d.pages,d.form,d.pdf.sha256):d.documents;
+ const source=sourceDocuments??(derived?describePrintout(d.pages,d.form,d.pdf.sha256):undefined),docs=derived?source:d.documents;
+ if(!docs)throw new ReportError('DOCUMENT_IDENTITY_REVIEW','Saved printout note boundaries require review.',409);
  let end=0;
- for(const m of docs){
-  if(!m||!Number.isInteger(m.first_page)||!Number.isInteger(m.last_page)||m.first_page<=end||m.last_page<m.first_page||m.last_page>d.pages.length)throw new ReportError('SOURCE_CHANGED','Saved printout metadata has invalid or overlapping page references.',409);
+ for(const [i,m] of docs.entries()){
+  const split=m?.first_page===end&&source?.[i]?.first_page===end&&source[i-1]?.last_page===end;
+  if(!m||!Number.isInteger(m.first_page)||!Number.isInteger(m.last_page)||!split&&m.first_page<=end||m.last_page<m.first_page||m.last_page>d.pages.length)throw new ReportError('SOURCE_CHANGED','Saved printout metadata has invalid page references.',409);
   end=m.last_page;
  }
  const first=offset<d.pages.length?offset+1:null,last=first===null?null:Math.min(d.pages.length,offset+limit);
@@ -232,28 +318,30 @@ export async function printout(r,v,id,dir,identity,update,rememberInput,{acceptC
    await copyFile(copy,file,constants.COPYFILE_EXCL);
   }finally{await unlink(copy).catch(()=>{});await rmdir(stage).catch(()=>{});}
   received=true;
-  const fingerprint=await fingerprintPrintout(file,{
+  const {data:pdfBytes,...fingerprint}=await readPrintout(file,{
    limited:()=>new ReportError('PDF_VALIDATION_UNAVAILABLE','Printout exceeds the supported PDF size. The original is retained privately.',503),
    changed:()=>new ReportError('INVALID_DOWNLOAD','Printout was not a supported PDF.',502)
-  },{validate:true});
-  const python=pdfPython();
-  let pages;
-  try{const {stdout}=await promisify(execFile)(python,[fileURLToPath(new URL('./pdf_text.py',import.meta.url)),file,'--inspect'],{windowsHide:true,timeout:30000,maxBuffer:24*1024*1024});pages=JSON.parse(stdout.split('\n').find(s=>s.startsWith('PCNX_PDF_JSON='))?.slice(14)||'null');}catch{}
-  if(!Array.isArray(pages)||!pages.length||pages.length>200||pages.some((p,i)=>p?.page!==i+1||typeof p.text!=='string'||!['text','blank','uninspectable'].includes(p.coverage))){
+  });
+  const pages=await inspectPrintout(pdfBytes,()=>{
    viewerGuard.retain('printout_text_unavailable');
-   throw new ReportError('PDF_TEXT_UNAVAILABLE','PDF text extraction failed; original retained.',502);
-  }
+   return new ReportError('PDF_TEXT_UNAVAILABLE','PDF page text and graphical coverage could not be inspected. The original is retained privately.',502);
+  });
   const verification=verifyPrintout(pages,v,identity);
+  const verified=verification.identity_ok&&verification.dates_ok&&verification.parameters_verified&&!verification.empty_marker;
+  const documents=verified?describePrintout(pages,v.form,fingerprint.sha256):null;
   const reviewFile=path.join(dir,`${id}.printout-review.json`);
-  if(!verification.identity_ok||!verification.dates_ok||!verification.parameters_verified||verification.empty_marker){
-   viewerGuard.retain(pages.some(p=>p.coverage==='uninspectable')?'printout_page_uninspectable':'catalog_result_mismatch');
+  if(!documents){
+   const uninspectable=pages.some(p=>p.coverage==='uninspectable');
+   viewerGuard.retain(verified?'printout_note_boundaries_unverified':uninspectable?'printout_page_uninspectable':'catalog_result_mismatch');
    await writeFile(reviewFile,JSON.stringify({code:'DOCUMENT_IDENTITY_REVIEW',document_identity_verified:verification.identity_ok,document_dates_verified:verification.dates_ok}),{flag:'wx'}).catch(()=>{});
-   throw Object.assign(new ReportError('DOCUMENT_IDENTITY_REVIEW','PDF identity/date labels require review; the original is retained privately and has not been accepted as a verified document.',422),
+   throw Object.assign(new ReportError('DOCUMENT_IDENTITY_REVIEW',verified?'PDF note boundaries or signatures require review; the original is retained privately.':uninspectable
+    ?'A PDF page contains content whose identity and dates require visual review. The original is retained privately.'
+    :'PDF identity/date labels require review; the original is retained privately and has not been accepted as a verified document.',422),
     {worker_review_required:true,preserve_viewer:true});
   }
   if(!viewerGuard.acceptResultScope())throw review();
   const data={action:'printout',form:v.form,identity,request:{patient,provider,start_date:v.start_date,end_date:v.end_date,verified_before_generation:true},pdf:{source_file:file,...fingerprint,source_origin:viewerOrigin},document_identity_verified:verification.identity_ok,document_dates_verified:verification.dates_ok,verification,pages,generated_at:new Date().toISOString(),coverage:{longitudinal_completeness:false,limitations:['A patient/date-specific printout does not establish all chart or medication history.','Clinical date and identity checks are retained separately from report parameter checks.']}};
-  data.documents=describePrintout(pages,v.form,data.pdf.sha256);
+  data.documents=documents;
   await writeFile(reviewFile,JSON.stringify(data,null,2),{flag:'wx'});
   verifiedPrintout=data;
   return data;

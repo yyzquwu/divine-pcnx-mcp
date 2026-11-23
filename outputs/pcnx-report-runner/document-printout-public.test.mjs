@@ -1,7 +1,7 @@
 import './test-routing-exemption.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {access,mkdtemp,readFile,rm,stat,truncate,writeFile} from 'node:fs/promises';
+import {access,mkdir,mkdtemp,readFile,rm,stat,truncate,writeFile} from 'node:fs/promises';
 import {createHash,randomUUID} from 'node:crypto';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
@@ -9,7 +9,9 @@ import {catalogBrowser} from './catalog-browser.fixture.mjs';
 import {origin,provider,Runner} from './report.mjs';
 import {viewerOrigin} from './report-viewer-proof.mjs';
 import {createServer} from './server.mjs';
-import {maxPrintoutBytes} from './printout-io.mjs';
+import {inspectPrintout,maxPrintoutBytes} from './printout-io.mjs';
+import {verifyPrintout} from './document-printout.mjs';
+import {validateDocuments} from './documents.mjs';
 
 const patient='ALPHA EXAMPLE (000123)',other='BRAVO EXAMPLE (000999)';
 const filters={action:'printout',patid:'000123',form:'Progress Note Printout',start_date:'2026-07-08',end_date:'2026-07-09'};
@@ -32,16 +34,30 @@ const first=[filters.form.toUpperCase(),
  'Date of Service: 07/08/2026 - 07/08/2026',
  'Final - Electronically Signed: 07/11/2026; 09:30 AM Date/Time: SYNTHETIC SIGNER','Invented entry'];
 const paragraphs=lines=>lines.map(line=>`<p>${line}</p>`).join('');
+// The SVG uses only paths to paint synthetic digits 999 alongside an extractable page number.
+const outline='<svg width="90" height="30"><path d="M0 0h20v30h-5V16H0Z M30 0h20v30h-5V16H30Z M60 0h20v30h-5V16H60Z"/></svg>';
+const numbered='Page 2 of 2';
+const pageBreak=content=>`<div style="break-before:page">${content}</div>`;
+const hash=b=>createHash('sha256').update(b).digest('hex');
 
-for(const [name,continuation,review] of [
+const secondNote=['Patient Name (PATID): '+patient,'Note Type: Second invented note','Date of Service: 07/09/2026','Beginning of second note.'];
+const secondSigner='Final - Electronically Signed: 07/10/2026; 11:00 AM Date/Time: SECOND SYNTHETIC SIGNER';
+for(const [name,continuation,review,extra] of [
  ['matching padded heading and ordinary narrative',[
   [patient,'Service Date/Time: 07/09/2026 10:00 AM - 10:50 AM CPT Code: H0005','Client: ALPHA EXAMPLE'],
   ['PROBLEM (1)','DOS 07/01/2026 was rescheduled per client request.',other,'The name was quoted above.',
    'Transferred from sibling chart PATID: 999 last year.']
  ]],
  ['different patient heading',[[other,'Date of Service: 07/09/2026']],{identity:false,dates:true}],
+ ['different patient heading across clinical fields',[['Clinical Documentation',other,'Note Type: Individual','Date of Service: 07/09/2026']],{identity:false,dates:true}],
+ ['two printed parameter ranges',[],{identity:true,dates:false},{inlineRange:' and 7/10/2026 - 7/11/2026'}],
+ ['a wrapped printed parameter extension',[],{identity:true,dates:false},{wrappedRange:['and','7/10/2026 - 7/11/2026']}],
+ ['an ambiguous later date on the same page',[],{identity:true,dates:true},{append:secondNote.slice(2)}],
+ ['two signed notes starting on one page',[[numbered,'Second note continued.',secondSigner]],null,{append:secondNote}],
  ['service interval through an outside date',[['Date of Service: 07/09/2026 through 07/10/2026']],{identity:true,dates:false}],
- ['an image-only clinical page',[[other,'Date of Service: 07/10/2026']],{identity:false,dates:false,scan:true}]
+ ['an image-only clinical page',[[other,'Date of Service: 07/10/2026']],{identity:false,dates:false,scan:true}],
+ ['a raster clinical page with an extractable number',[[other,'Date of Service: 07/10/2026']],{identity:false,dates:false,scan:true,numbered:true}],
+ ['outlined glyphs with an extractable number',[[numbered,outline]],{identity:false,dates:false}]
 ])test('public multipage printout rejects or reads '+name,{timeout:120000},async t=>{
  const dir=await mkdtemp(path.join(tmpdir(),'pcnx-printout-public-'));
  let app,browser,ctx;
@@ -54,14 +70,17 @@ for(const [name,continuation,review] of [
  });
  browser=await catalogBrowser();
  const render=await browser.newPage();
- await render.setContent(paragraphs(first)+continuation.map(lines=>`<div style="break-before:page">${paragraphs(lines)}</div>`).join(''));
- if(review?.scan)await render.evaluate(lines=>{
+ const opening=[...first,...(extra?.append??[])];
+ if(extra?.inlineRange)opening[1]+=extra.inlineRange;
+ if(extra?.wrappedRange)opening.splice(2,0,...extra.wrappedRange);
+ await render.setContent(paragraphs(opening)+continuation.map(lines=>pageBreak(paragraphs(lines))).join(''));
+ if(review?.scan)await render.evaluate(({lines,pageNumber})=>{
   const canvas=document.createElement('canvas'),drawing=canvas.getContext('2d');
   canvas.width=600;canvas.height=120;
   drawing.font='20px Arial';
   lines.forEach((text,i)=>drawing.fillText(text,10,30+i*35));
-  document.querySelector('div').replaceChildren(canvas);
- },continuation[0]);
+  document.querySelector('div').replaceChildren(canvas,...(pageNumber?[document.createTextNode(pageNumber)]:[]));
+ },{lines:continuation[0],pageNumber:review.numbered?numbered:null});
  const pdf=await render.pdf();
  await render.close();
 
@@ -114,6 +133,33 @@ for(const [name,continuation,review] of [
   assert.equal(job.result.document_dates_verified,true);
   assert.equal(app.queue.paused,false);
   assert.equal(saved.status,200);
+  if(extra?.append){
+   const metadata=doc=>[doc.first_page,doc.last_page,doc.service_date,doc.note_type,doc.finalized_by];
+   const firstNote=[1,1,'2026-07-08',null,'SYNTHETIC SIGNER'];
+   const second=[1,2,'2026-07-09','Second invented note','SECOND SYNTHETIC SIGNER'];
+   const read=offset=>post('/api/patient/documents/read',{snapshot_id:job.id,offset,limit:1,expected_action:'printout'});
+   const [pageOne,pageTwo]=await Promise.all([read(0),read(1)]);
+   assert.deepEqual([pageOne.status,pageTwo.status],[200,200]);
+   assert.deepEqual(pageOne.data.source.documents.map(metadata),[firstNote,second]);
+   assert.deepEqual(pageTwo.data.source.documents.map(metadata),[second]);
+   assert.match(pageTwo.data.rows[0].text,/Second note continued\./);
+   const captured=JSON.parse(await readFile(evidence+'.json','utf8')),originalDocs=captured.documents;
+   const save=async documents=>{
+    captured.documents=documents;
+    const bytes=JSON.stringify(captured);
+    await writeFile(evidence+'.json',bytes);
+    app.store.save({...job,result:{...job.result,sha256:hash(bytes)}});
+   };
+   await save([{...originalDocs[0],last_page:2}]);
+   const obsolete=await read(1);
+   assert.deepEqual([obsolete.status,obsolete.data.code],[409,'DOCUMENT_IDENTITY_REVIEW']);
+   await save(undefined);
+   const derived=await read(1);
+   assert.equal(derived.status,200);
+   assert.equal(derived.data.source.document_metadata_scope.derived,true);
+   assert.deepEqual(derived.data.source.documents.map(metadata),[second]);
+   return;
+  }
   assert.equal(saved.data.records,3);
   assert.ok(saved.data.rows[1].text.includes(patient));
   assert.ok(saved.data.rows[2].text.includes('The name was quoted above.'));
@@ -151,5 +197,89 @@ for(const [name,continuation,review] of [
   const oversized=await post('/api/patient/documents/read',{snapshot_id:job.id,expected_action:'printout'});
   assert.deepEqual([oversized.status,oversized.data.code],[422,'SOURCE_TOO_LARGE']);
   assert.equal((await stat(evidence+'.pdf')).size,maxPrintoutBytes+1);
+ }
+});
+
+test('public saved printout reads recheck digest-bound page coverage before and after restart',async t=>{
+ const dir=await mkdtemp(path.join(tmpdir(),'pcnx-printout-public-'));
+ let browser,app,runs=0;
+ t.after(async()=>{await browser?.close();await app?.close();await rm(dir,{recursive:true,force:true});});
+ const ownershipKernel={lease:async()=>({owner:{instance:randomUUID()},valid:()=>true,release:async()=>{}})};
+ const boot=()=>createServer({port:0,stateDir:dir,downloads:dir,ownershipKernel,browserWorkers:1,alertWebhook:'',
+  runner:{status:async()=>({state:'ready'}),run:async()=>{runs++;},close:async()=>{}},workflowBridge:{close:async()=>{}}});
+ const read=async(id,offset=0)=>{
+  const response=await fetch(app.base+'/api/patient/documents/read',{method:'POST',
+   headers:{'X-PCNX-Token':app.token,'Content-Type':'application/json'},body:JSON.stringify({snapshot_id:id,expected_action:'printout',offset,limit:1})});
+  return [response.status,await response.json()];
+ };
+ browser=await catalogBrowser();
+ const render=await browser.newPage(),pdfs={};
+ for(const [kind,content] of Object.entries({text:paragraphs([numbered]),blank:'',outline:paragraphs([numbered,outline]),scan:paragraphs([numbered])+'<canvas width="300" height="60"></canvas>'})){
+  await render.setContent(paragraphs(first)+pageBreak(content||'<br>'));
+  if(kind==='scan')await render.evaluate(text=>document.querySelector('canvas').getContext('2d').fillText(text,10,20),other);
+  pdfs[kind]=await render.pdf();
+ }
+ await browser.close();browser=undefined;
+ app=await boot();
+ const privateDir=path.join(dir,'private','documents');await mkdir(privateDir,{recursive:true});
+ const identity={patid:'123',source_patid:'000123',name:'ALPHA EXAMPLE',header:patient,episode_scope:'All Episodes',verified_in_chart_header:true};
+ const ids={},files={},extracted={};
+ for(const [kind,pdf] of Object.entries(pdfs)){
+  const inspected=await inspectPrintout(pdf,()=>new Error('Synthetic fixture could not be inspected'));
+  assert.equal(inspected.length,2);
+  assert.equal(inspected[1].coverage,kind==='scan'||kind==='outline'?'uninspectable':kind==='blank'?'blank':'text');
+  extracted[kind]=inspected;
+ }
+ for(const kind of [...Object.keys(pdfs),'coverage','page_count','text_mismatch','bytes','changed']){
+  const id=ids[kind]=randomUUID(),file=path.join(privateDir,id+'.json'),original=files[kind]=path.join(privateDir,id+'.pdf');
+  const pdf=pdfs[kind]??pdfs.text,inspected=extracted[kind]??extracted.text;
+  const pages=inspected.map(({page,text})=>({page,text}));
+  if(kind!=='blank')assert.equal(pages[1].text.trim(),numbered);
+  const verification=verifyPrintout(inspected.map(p=>({...p,coverage:p.text.trim()?'text':'blank'})),filters,identity);
+  assert.ok(verification.identity_ok&&verification.dates_ok);
+  if(kind==='coverage')pages[1].coverage='blank';
+  if(kind==='page_count')pages.pop();
+  if(kind==='text_mismatch')pages[1].text+='\nExtra text';
+  const meta={source_file:original,sha256:hash(pdf),bytes:pdf.length+Number(kind==='bytes')};
+  const evidence=JSON.stringify({action:'printout',form:filters.form,identity,
+   request:{patient,provider,start_date:filters.start_date,end_date:filters.end_date,verified_before_generation:true},
+   pdf:meta,pages,verification,document_identity_verified:true,document_dates_verified:true});
+  await writeFile(original,kind==='changed'?pdfs.outline:pdf);
+  await writeFile(file,evidence);
+  app.store.save({id,state:'complete',filters:validateDocuments(filters),result:{action:'printout',source_file:file,sha256:hash(evidence),identity,pdf:meta}});
+ }
+ for(let start=0;start<3;start++){
+  for(const [kind,id] of Object.entries(ids)){
+   const [status,res]=await read(id,1);
+   if(kind==='text'||kind==='blank'){
+    assert.equal(status,200,kind);
+    assert.equal(res.rows[0].coverage,kind);
+    assert.equal(res.source.document_identity_verified,true);
+    assert.equal(res.source.document_dates_verified,true);
+   }else{
+    assert.deepEqual([status,res.code],[409,kind==='changed'||kind==='bytes'?'SOURCE_CHANGED':'DOCUMENT_IDENTITY_REVIEW'],kind);
+    assert.equal(res.rows,undefined);
+   }
+   assert.deepEqual(await readFile(files[kind]),kind==='changed'?pdfs.outline:pdfs[kind]||pdfs.text);
+  }
+  assert.equal(runs,0);
+  if(start<2){await app.close();app=await boot();}
+ }
+ const [firstPageStatus,firstPage]=await read(ids.outline,0);
+ assert.deepEqual([firstPageStatus,firstPage.code],[409,'DOCUMENT_IDENTITY_REVIEW']);
+ // Replace the file in the extractor process after the service has read and hashed it.
+ const replacement=path.join(dir,'replacement.pdf');
+ await writeFile(replacement,pdfs.text);
+ await writeFile(path.join(dir,'sitecustomize.py'),`from shutil import copyfile\ncopyfile(${JSON.stringify(replacement)}, ${JSON.stringify(files.scan)})\n`);
+ const pythonPath=process.env.PYTHONPATH;
+ try{
+  process.env.PYTHONPATH=dir;
+  const [status,res]=await read(ids.scan,1);
+  assert.deepEqual([status,res.code],[409,'DOCUMENT_IDENTITY_REVIEW']);
+  assert.match(res.message,/visual review/);
+  assert.deepEqual(await readFile(files.scan),pdfs.text);
+ }finally{
+  if(pythonPath===undefined)delete process.env.PYTHONPATH;else process.env.PYTHONPATH=pythonPath;
+  await writeFile(files.scan,pdfs.scan);
  }
 });
