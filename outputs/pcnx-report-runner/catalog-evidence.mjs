@@ -34,19 +34,25 @@ export async function readCatalogMetadata(file) {
   return JSON.parse(await readBoundedFile(`${file}.json`,2*1024*1024,{limited:refuse,changed:refuse}));
 }
 
-export async function completedCatalogMatches(file,job,batch,digest){
-  if(!/^[a-f0-9]{64}$/.test(digest))return false;
-  if([job.result,batch].some(record=>record&&Object.hasOwn(record,'sha256')&&record.sha256!==digest))return false;
-  let meta;
-  try{meta=await readCatalogMetadata(file);}
-  catch(error){return error.code==='ENOENT';} // Older completed exports can lack a sidecar.
+export function catalogMetadataMatches(meta,job,digest){
   if(!meta||typeof meta!=='object'||Array.isArray(meta))return false;
-  if(Object.hasOwn(meta,'sha256')&&meta.sha256!==digest)return false;
+  if([job.result,meta].some(record=>Object.hasOwn(record,'sha256')&&record.sha256!==digest))return false;
   if(!Object.hasOwn(meta,'catalog_capture'))return true;
   const capture=meta.catalog_capture;
   return capture?.id===job.id&&capture.attempt===jobAttempt(job)&&
-    isDeepStrictEqual(capture.filters,job.filters)&&capture.result?.name===path.basename(file)&&
+    isDeepStrictEqual(capture.filters,job.filters)&&capture.result?.name===job.result.name&&
     capture.sha256===digest;
+}
+
+export async function completedCatalogMatches(file,job,batch,digest){
+  if(!/^[a-f0-9]{64}$/.test(digest)||batch&&Object.hasOwn(batch,'sha256')&&batch.sha256!==digest)return false;
+  let meta;
+  try{meta=await readCatalogMetadata(file);}
+  catch(error){
+    if(error.code!=='ENOENT')return false;
+    meta={}; // Some older completed exports have no sidecar; still check the job and batch digests.
+  }
+  return catalogMetadataMatches(meta,job,digest);
 }
 
 // Staging filenames are reserved before a download can write to them. A same-ID

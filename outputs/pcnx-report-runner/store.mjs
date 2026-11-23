@@ -10,7 +10,7 @@ import { csvUnavailable, maxCsvBytes } from './catalog-validation.mjs';
 import { histId, histPid, entries, quality } from './history.mjs';
 import {chartRequestId} from './document-preflight.mjs';
 import {derivedValue, fallbackSql} from './derived-columns.mjs';
-import {jobAttempt,catalogEvidenceCode,catalogEvidenceMessage,catalogResultScope,readCatalogMetadata} from './catalog-evidence.mjs';
+import {jobAttempt,catalogEvidenceCode,catalogEvidenceMessage,catalogMetadataMatches,catalogResultScope,readCatalogMetadata} from './catalog-evidence.mjs';
 
 export const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
 export const key = f => JSON.stringify(Object.fromEntries(Object.keys(f).sort().map(k=>[k,k==='programs'?[...f[k]].sort():f[k]])));
@@ -211,7 +211,7 @@ export class Store {
     const [bytes, meta] = evidence?[evidence.data,evidence.meta]:await Promise.all([readCatalogBytes(f,'csv'),readCatalogMetadata(f)]);
     if(bytes.length>maxCsvBytes)throw csvUnavailable();
     const sha256=createHash('sha256').update(bytes).digest('hex');
-    if(meta.catalog_capture&&meta.catalog_capture.sha256!==sha256)err('IMPORT_INVALID','Saved catalog evidence changed after publication.',502);
+    if(!catalogMetadataMatches(meta,j,sha256))err('IMPORT_INVALID','Saved catalog evidence does not match this job and attempt.',502);
     const spec = reportById(j.filters.report);
     let csv;
     try {

@@ -440,6 +440,37 @@ test('interrupted attended acknowledgment preserves the legacy serial hold acros
 const xlsx=zipWorkbook();
 const csv=Buffer.from('"Census Report"\r\n"Patient ID","Program","Patient Status","Site Admission Date","Date of Discharge"\r\n"99000001","Synthetic Site","Active","10/2/2026",""\r\n');
 const fileFor=(f,j)=>path.join(f.dir,catalogName(j.filters,j.id));
+
+test('catalog ingestion binds the capture pair to the job and attempt before adding archive rows',async t=>{
+  const f=await fixture(t),store=f.open(),filters={...report,format:'csv'};
+  try{
+    const owner=job(randomUUID(),filters),other=job(randomUUID(),filters);
+    const file=await publish(f,owner,csv),meta=JSON.parse(await readFile(file+'.json','utf8'));
+    const capture=meta.catalog_capture;
+    owner.result={...capture.result,sha256:capture.sha256};
+    const later=Buffer.from(csv.toString().replace('99000001','99000002'));
+    const foreign=JSON.parse(await readFile((await publish(f,other,later))+'.json','utf8'));
+    for(const [data,receipt] of [
+      [later,foreign],
+      [csv,{...meta,catalog_capture:{...capture,id:other.id}}],
+      [csv,{...meta,catalog_capture:{...capture,attempt:jobAttempt({...owner,attempts:2})}}]
+    ]){
+      await writeFile(file,data);
+      await writeFile(file+'.json',JSON.stringify(receipt));
+      await assert.rejects(store.ingest(owner,f.dir),{code:'IMPORT_INVALID'});
+      for(const table of ['batches','rows','archive_outbox']){
+        assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM '+table).get().n,0);
+      }
+      assert.equal(owner.state,'running');
+    }
+    await writeFile(file,csv);
+    await writeFile(file+'.json',JSON.stringify(meta));
+    await store.ingest(owner,f.dir);
+    assert.equal(store.job(owner.id).state,'complete');
+    assert.equal(store.batch(owner.id).sha256,capture.sha256);
+    assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM archive_outbox').get().n,1);
+  }finally{store.close();}
+});
 // Seed the recovery boundary with bytes already verified at capture time.
 async function publish(f,j,bytes,{metaFilters=j.filters,proof=catalogCaptureProof,records=1}={}){
   const file=fileFor(f,j);
