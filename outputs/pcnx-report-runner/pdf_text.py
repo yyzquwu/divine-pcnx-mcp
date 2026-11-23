@@ -23,6 +23,11 @@ advances = {'Helvetica': helvetica,
  'Times-Roman': (250,333,408,500,500,833,778,180,333,333,500,564,250,333,250,278,500,500,500,500,500,500,500,500,500,500,278,278,564,564,564,444,
                  921,722,667,667,722,611,556,722,722,333,389,722,611,889,722,722,556,722,667,556,611,722,722,944,722,722,611,333,278,333,469,500,
                  333,444,500,444,500,444,333,500,500,278,278,500,278,778,500,500,500,500,333,389,278,500,500,722,500,500,444,480,200,480,541)}
+latin_faces = frozenset(advances)
+advances.update({'Helvetica-Oblique': helvetica, 'Helvetica-BoldOblique': advances['Helvetica-Bold'], 'Courier': (600,)*95,
+ 'Times-Bold': (250,333,555,500,500,1000,833,278,333,333,500,570,250,333,250,278,500,500,500,500,500,500,500,500,500,500,333,333,570,570,570,500,
+                930,722,667,722,722,667,611,778,778,389,500,778,667,944,722,778,611,778,722,556,667,722,722,1000,722,722,667,333,278,333,581,500,
+                333,500,556,444,556,444,333,500,556,278,333,556,278,833,556,500,556,556,444,389,333,556,500,722,500,500,444,394,220,394,520)})
 font_keys = {'BaseFont', 'Encoding', 'Name', 'Subtype', 'Type'}
 link_keys = {'A', 'Border', 'BS', 'Contents', 'Dest', 'F', 'H', 'M', 'NM', 'P', 'QuadPoints', 'Rect', 'StructParent', 'Subtype', 'Type'}
 link_actions = {'URI': {'S', 'Type', 'URI'}, 'GoTo': {'D', 'S', 'Type'}}
@@ -30,8 +35,10 @@ state_keys = {'BM', 'CA', 'SMask', 'Type', 'ca'}
 escape = rb'\\([()\\]|[0-3][0-7]{2})'
 literal = rb'\((?:[^()\\]|'+escape+rb')*\)|<[0-9A-Fa-f ]*>'
 space = rb'[\x00\t\n\f\r ]'
-operand = re.compile(rb'[+-]?(?:\d{1,8}(?:\.\d{0,8})?|\.\d{1,8})\Z')
-token = re.compile(space+rb'+|%[^\r\n]*|\['+space+rb'*(?:'+literal+rb')'+space+rb'*\]|'+literal+rb'|/\w+|[+\-.0-9]+|[A-Za-z][A-Za-z*]*')
+number = rb'[+-]?(?:\d{1,8}(?:\.\d{0,8})?|\.\d{1,8})'
+operand = re.compile(number)
+dash_pair = number+space+rb'+'+number
+token = re.compile(space+rb'+|%[^\r\n]*|\['+space+rb'*(?:'+literal+rb'|'+dash_pair+rb')?'+space+rb'*\]|'+literal+rb'|/\w+|[+\-.0-9]+|[A-Za-z][A-Za-z*]*')
 
 
 def contains(a, b):
@@ -48,7 +55,8 @@ def literal_byte(match):
 
 
 def grid_lines(marks, rows):
- # Require a closed rectangular lattice with a proved text run in every cell.
+ # Require a closed lattice. One blank body cell is allowed when the header
+ # and at least one full body row still anchor the table.
  # A vertical stroke or an incomplete network cannot qualify on its own.
  lines = {i:r for i,k,r,_ in marks if k in ('line','vertical')}
  pending, accepted = set(lines), set()
@@ -67,13 +75,15 @@ def grid_lines(marks, rows):
   if (len(xs) < 3 or len(ys) < 3 or any(b-a < 12 for axis in (xs,ys) for a,b in zip(axis,axis[1:]))
       or len(component) != len(xs)+len(ys)): return None
   expected = {(x,ys[0],x,ys[-1]) for x in xs} | {(xs[0],y,xs[-1],y) for y in ys}
-  if actual != expected or (len(xs)-1)*(len(ys)-1) > len(rows): return None
+  cells = (len(xs)-1)*(len(ys)-1)
+  if actual != expected or cells > len(rows)+1: return None
   occupied = set()
   for _,left,base,box in rows:
    col, row = bisect_right(xs,left)-1, bisect_right(ys,base)-1
    if 0 <= col < len(xs)-1 and 0 <= row < len(ys)-1 and contains((xs[col],ys[row],xs[col+1],ys[row+1]),box):
     occupied.add((col,row))
-  if len(occupied) != (len(xs)-1)*(len(ys)-1): return None
+  if len(occupied) != cells and (len(ys) < 4 or len(occupied) != cells-1 or
+                               any((col,len(ys)-2) not in occupied for col in range(len(xs)-1))): return None
   accepted.update(component)
  return accepted
 
@@ -93,6 +103,7 @@ def decorations(raw, bounds, fonts):
  # paths, transparency, clipping or paint order require review on a decorated page.
  if len(raw) > 1024 * 1024 or max(map(abs,bounds)) > 8192: return False
  args, stack, path, rows, marks = [], [], [], [], []
+ dashed, dashed_marks = False, set()
  width, stroke, fill, size, leading, tx, ty = 1, 0, 0, 0, 0, 0, 0
  font, shifts = None, 0
  bt, pos, end = False, None, 0
@@ -108,9 +119,9 @@ def decorations(raw, bounds, fonts):
   n = len(a)
   nums = all(isinstance(v, float) for v in a)
   if op == b'q' and not n and not bt and not path and len(stack) < 24:
-   stack.append((width, stroke, fill, size, leading, tx, ty, font, shifts))
+   stack.append((width, stroke, fill, size, leading, tx, ty, font, shifts, dashed))
   elif op == b'Q' and not n and not bt and not path and stack:
-   width, stroke, fill, size, leading, tx, ty, font, shifts = stack.pop()
+   width, stroke, fill, size, leading, tx, ty, font, shifts, dashed = stack.pop()
   elif op == b'cm' and not bt and not path and n == 6 and nums and a[:4] == [1,0,0,1]:
    tx,ty = tx+a[4],ty+a[5]
    shifts += bool(a[4] or a[5])
@@ -122,12 +133,13 @@ def decorations(raw, bounds, fonts):
   elif op == b'TL' and bt and n == 1 and nums and 0 <= a[0] <= 72: leading = a[0]
   elif op == b'Tm' and bt and n == 6 and nums and a[:4] == [1,0,0,1]: pos = a[4:]
   elif op == b'T*' and bt and not n and pos is not None: pos[1] -= leading
-  elif op in (b'Tj', b'TJ') and bt and pos is not None and size and n == 1 and isinstance(a[0], bytes) and fill <= .25:
+  elif op in (b'Tj', b'TJ') and bt and pos is not None and size and n == 1 and isinstance(a[0], bytes) and fill <= .35:
    value = a[0][1:-1].strip() if op == b'TJ' and a[0].startswith(b'[') else a[0] if op == b'Tj' else b''
    if not re.fullmatch(literal, value): return False
    try: s = bytes.fromhex(value[1:-1].decode()) if value.startswith(b'<') else re.sub(escape, literal_byte, value[1:-1])
    except ValueError: return False
    face, latin = font
+   latin = latin and face in latin_faces
    if not s.strip() or any(not (32 <= c <= 126 or latin and 192 <= c <= 255 and c not in (215,247)) for c in s): return False
    x,y = pos[0]+tx,pos[1]+ty
    widths = advances[face]
@@ -155,6 +167,10 @@ def decorations(raw, bounds, fonts):
    else: return False
   # Line width is graphics state at stroke time, including after m/l/re.
   elif op == b'w' and not bt and n == 1 and nums and 0 < a[0] <= 2: width = a[0]
+  elif op == b'd' and not bt and not path and n == 2 and isinstance(a[0],bytes) and a[0].startswith(b'[') and a[1] == 0:
+   pattern = a[0][1:-1].strip(b'\x00\t\n\f\r ')
+   if pattern and (not re.fullmatch(dash_pair,pattern) or not all(2 <= float(v) <= 12 for v in re.split(space+rb'+',pattern))): return False
+   dashed = bool(pattern)
   elif op in (b'J', b'j') and not bt and not path and a in ([0],[1]): pass
   elif op == b'n' and not bt and not n and not path: pass
   elif op in (b'm', b're') and not bt and not path and nums and n == (2 if op == b'm' else 4): path = [a]
@@ -177,13 +193,16 @@ def decorations(raw, bounds, fonts):
    vertical = line and x == right
    if (top-y < 24 if vertical else right-x < 36) or not contains(bounds, rect) or (stroke >= .85 if op == b'S' else fill < .85): return False
    kind = 'vertical' if vertical else 'line' if line else 'border' if op == b'S' else 'fill'
+   if dashed and op == b'S':
+    if kind != 'line' or dashed_marks: return False
+    dashed_marks.add(i)  # The full stroke envelope covers every repeated dash.
    marks.append((i,kind,rect,width/2))
    path = []
   else: return False
  if end != len(raw) or args or stack or bt or path or not rows or not marks: return False
 
  grid = grid_lines(marks,rows)
- if grid is None: return False
+ if grid is None or grid & dashed_marks: return False
  boxes = [box for _,_,_,box in rows]
  body = tuple(f(b[i] for b in boxes) for i,f in enumerate((min,min,max,max)))
  multiple_rows = len({base for _,_,base,_ in rows}) > 1
@@ -212,7 +231,7 @@ def decorations(raw, bounds, fonts):
    else:
     anchors = [order for order,_,_,box in rows if contains(rect, box)]
     solid = rect
-  if not anchors and not (multiple_rows and margin_rule(kind,rect,body,bounds)): return False
+  if not anchors and not (seq not in dashed_marks and multiple_rows and margin_rule(kind,rect,body,bounds)): return False
   if any(touches(solid, prior) for group,prior in occupied if group == kind): return False
   anchor = min(anchors, key=lambda a: abs(a-seq)) if anchors else None
   if (kind, anchor) in used: return False

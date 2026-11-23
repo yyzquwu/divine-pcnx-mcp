@@ -190,3 +190,29 @@ c.save()`,file],opts);
  assert.deepEqual(primary.map(p=>p.coverage),expected);
  assert.deepEqual((await read(file,'--inspect')).map(p=>p.coverage),expected);
 });
+
+test('both PDF backends prove a blank body cell and an anchored dash with full ink clearance',async t=>{
+ const dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-pdf-blank-cell-'));
+ t.after(()=>clean(dir));
+ const file=path.join(dir,'synthetic.pdf');
+ await run(py,['-c',`import sys
+from reportlab.pdfgen.canvas import Canvas
+c=Canvas(sys.argv[1])
+for blank in ({(1,0)}, {(1,2)}, {(0,0),(1,0)}):
+ c.saveState(); c.translate(90,650); c.setFont('Courier',10); c.setLineWidth(.5)
+ for y in range(0,61,20): c.line(0,y,140,y)
+ for x in (0,70,140): c.line(x,0,x,60)
+ for row,names in enumerate((('Location','Office'),('Program','Outpatient'),('Field','Value'))):
+  for col,label in enumerate(names):
+   if (col,row) not in blank: c.drawString(col*70+6,row*20+5,label)
+ c.restoreState(); c.showPage()
+for y,pattern in ((712,[3,2]),(706,[3,2]),(712,[3,2,4,2]),(60,[3,2])):
+ c.setFillGray(.33); c.setFont('Helvetica-BoldOblique',10); c.drawString(54,720,'SYNTHETIC REPORT')
+ c.setFont('Times-Bold',10); c.drawString(54,702,'Date of Service: 07/08/2026')
+ c.setDash(pattern); c.setLineWidth(.5); c.line(54,y,550,y); c.showPage()
+c.save()`,file],opts);
+ const expected=['text','uninspectable','uninspectable','text','uninspectable','uninspectable','uninspectable'];
+ const primary=JSON.parse((await run(pdfPython(),[script,file,'--inspect'],opts)).stdout.trim().slice('PCNX_PDF_JSON='.length));
+ assert.deepEqual(primary.map(p=>p.coverage),expected);
+ assert.deepEqual((await read(file,'--inspect')).map(p=>p.coverage),expected);
+});
