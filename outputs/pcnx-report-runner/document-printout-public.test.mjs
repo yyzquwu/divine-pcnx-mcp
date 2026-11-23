@@ -49,6 +49,10 @@ for(const [name,continuation,review,extra] of [
    'Transferred from sibling chart PATID: 999 last year.']
  ]],
  ['different patient heading',[[other,'Date of Service: 07/09/2026']],{identity:false,dates:true}],
+ ['different patient between narrative lines',[['Narrative continues.',other,'Narrative continues.']],{identity:false,dates:true}],
+ ['an unlabelled site-shaped tuple',[['Synthetic Program (4401)']],{identity:false,dates:true}],
+ ['qualified staff and site with ordinary numbered prose',[['EXAMPLE, JANE LMFT (12345)','Program: Synthetic Program (4401)',
+  'Client attended group and completed worksheet (3)']],null,{inlineRange:' Printed: 11/23/2026 9:15 AM',continuationText:'completed worksheet (3)'}],
  ['different patient heading across clinical fields',[['Clinical Documentation',other,'Note Type: Individual','Date of Service: 07/09/2026']],{identity:false,dates:true}],
  ['two printed parameter ranges',[],{identity:true,dates:false},{inlineRange:' and 7/10/2026 - 7/11/2026'}],
  ['a wrapped printed parameter extension',[],{identity:true,dates:false},{wrappedRange:['and','7/10/2026 - 7/11/2026']}],
@@ -133,6 +137,13 @@ for(const [name,continuation,review,extra] of [
   assert.equal(job.result.document_dates_verified,true);
   assert.equal(app.queue.paused,false);
   assert.equal(saved.status,200);
+  if(extra?.continuationText){
+   const selected=await post('/api/patient/documents/read',{snapshot_id:job.id,expected_action:'printout',offset:1,limit:1});
+   assert.equal(selected.status,200);
+   assert.ok(selected.data.rows[0].text.includes(extra.continuationText));
+   assert.deepEqual(selected.data.source.documents.map(d=>[d.first_page,d.last_page,d.service_date,d.finalized_by]),[[1,2,'2026-07-08','SYNTHETIC SIGNER']]);
+   return;
+  }
   if(extra?.append){
    const metadata=doc=>[doc.first_page,doc.last_page,doc.service_date,doc.note_type,doc.finalized_by];
    const firstNote=[1,1,'2026-07-08',null,'SYNTHETIC SIGNER'];

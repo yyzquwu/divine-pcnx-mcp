@@ -27,6 +27,20 @@ test('legacy printouts derive page linkage without returning every document',()=
  const m=pagePrintoutMetadata(d,{offset:1,limit:1});assert.equal(m.documents_total,2);assert.equal(m.documents.length,1);assert.equal(m.documents[0].document_ref,`${sha}:p1-2`);assert.equal(m.documents[0].service_date,'2026-10-01');assert.equal(m.document_metadata_scope.derived,true);assert.equal(d.documents,undefined);
 });
 
+test('a complete final signature can close a note before another date on the same page',()=>{
+ const form='Progress Note Printout',pdf={sha256:sha};
+ const pages=[{text:['Date of Service: 10/01/2026','First entry.',
+  'Final - Electronically Signed: 10/01/2026; 10:15 AM Date/Time: FIRST SYNTHETIC SIGNER',
+  'Date of Service: 10/02/2026','Second entry.'].join('\n')}];
+ const result=pagePrintoutMetadata({form,pdf,pages},{offset:0,limit:1});
+ assert.deepEqual(result.documents.map(m=>[m.service_date,m.finalized_by]),[
+  ['2026-10-01','FIRST SYNTHETIC SIGNER'],['2026-10-02',null]
+ ]);
+ const ambiguous=[{text:['Date of Service: 10/01/2026','Client attended group and completed worksheet (3)',
+  'Date of Service: 10/02/2026'].join('\n')}];
+ assert.throws(()=>pagePrintoutMetadata({form,pdf,pages:ambiguous}),{code:'DOCUMENT_IDENTITY_REVIEW'});
+});
+
 test('metadata never duplicates narratives and oversized values are explicitly bounded',()=>{
  const d=source();d.documents[0].text='A narrative that must not repeat.';d.documents[0].raw={body:'Private source text'};d.documents[0].site='x'.repeat(1000);
  const m=pagePrintoutMetadata(d,{offset:0,limit:1});assert.equal(m.documents[0].text,undefined);assert.equal(m.documents[0].raw,undefined);assert.equal(m.documents[0].site.length,500);assert.deepEqual(m.documents[0].truncated_fields,['site']);assert.equal(m.document_metadata_scope.metadata_values_truncated,true);assert.equal(d.documents[0].site.length,1000);
