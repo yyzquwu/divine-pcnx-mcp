@@ -114,6 +114,9 @@ async function browserPage(t, html) {
 // Invented report viewer layouts: the basis and the dates in different header lines, then a body with invented rows.
 const body = '<table><tr><td>PATID</td><td>Last Name</td><td>Next Review Date</td></tr><tr><td>0045127</td><td>Zyxwvut</td><td>10/15/2026</td></tr></table>';
 const split = '<div id="h"><div><span>Report Type:</span> <span>Review</span> <span>Program(s):</span></div></div><div id="d"><div><span>Begin Date:</span> <span>10/01/2026</span> <span>End Date:</span> <span>10/31/2026</span></div></div>' + body;
+const draftDateRows = '<tr><td>Enter Start Date:</td><td>01/01/2026</td></tr><tr><td>Enter End Date:</td><td>11/10/2026</td></tr>';
+const draftTitleRow = '<tr><th colspan="2">Documents in Draft</th></tr>';
+const draftProviderRow = '<tr><th scope="row">Provider</th><td>Fictional Organization</td></tr>';
 
 test('browser: split header lines pass only when combined; .first()-only text would not; failure diagnostic is masked', async t => {
   const page = await browserPage(t, split);
@@ -137,16 +140,31 @@ test('browser: split header lines pass only when combined; .first()-only text wo
   assert.equal((await readCatalogHeader(doc, drafts, { ...dv, start_date: '2026-01-02' }, { timeout: 2000 })).ok, false);
 
   // Both label/value rows and the column/detail rows can share one table.
-  const draftRows = '<tr><td>Enter Start Date:</td><td>01/01/2026</td></tr><tr><td>Enter End Date:</td><td>11/10/2026</td></tr>';
   const detailRows = '<tr><th>Unknown heading A</th><th>Unknown heading B</th></tr>' +
     '<tr><td>Fictional detail</td><td>End Date: 11/09/2026</td></tr>';
-  const draftTable = async rows => {
-    await doc.setContent('<table>' + rows + detailRows + '</table>');
+  const draftTable = async (rows, detail = detailRows) => {
+    await doc.setContent('<table>' + rows + detail + '</table>');
     return (await readCatalogHeader(doc, drafts, dv, { timeout: 2000 })).ok;
   };
-  assert.equal(await draftTable(draftRows), true);
-  assert.equal(await draftTable(draftRows.replace('11/10/2026', '')), false);
-  assert.equal(await draftTable(draftRows + '<tr><td>Additional</td><td>01/01/2025 – 02/01/2025</td></tr>'), false);
+  for (const banner of ['', draftTitleRow.replaceAll('th', 'td'), draftTitleRow, draftProviderRow,
+    draftProviderRow.replace('<th scope="row">', '<td>').replace('</th>', '</td>'),
+    draftProviderRow.replace('<tr>', '<tr><td></td>'),
+    '<tr><th>' + drafts.form + '</th></tr>' + draftProviderRow]) {
+    assert.equal(await draftTable(banner + draftDateRows), true, banner);
+  }
+  assert.equal(await draftTable(draftTitleRow + draftProviderRow + draftDateRows.replace('11/10/2026', '')), false);
+  assert.equal(await draftTable(draftTitleRow + draftDateRows + draftProviderRow +
+    '<tr><th scope="row">Additional</th><td>01/01/2025 – 02/01/2025</td></tr>'), false);
+  const reordered = '<tr><td>Provider</td><td>Patient ID</td></tr><tr><td>Fictional</td><td>End Date: 11/10/2026</td></tr>';
+  const spanningColumn = '<tr><th scope="col" colspan="2">Unknown heading</th></tr>' +
+    '<tr><td>Fictional</td><td>End Date: 11/10/2026</td></tr>';
+  const providerColumn = reordered.replace('<td>Provider</td><td>Patient ID</td>', '<th>Provider</th><th>Unknown heading</th>');
+  assert.equal(await draftTable(draftTitleRow + draftDateRows.replace('11/10/2026', ''), reordered), false);
+  assert.equal(await draftTable(draftTitleRow + draftDateRows.replace('11/10/2026', ''), spanningColumn), false);
+  assert.equal(await draftTable(draftTitleRow + draftDateRows.replace('11/10/2026', ''), providerColumn), false);
+  assert.equal(await draftTable(draftTitleRow + draftDateRows, reordered.replace('11/10/2026', '11/09/2026')), true);
+  assert.equal(headerChecks('Parameters Selected:\nProvider\t01/01/2026 - 11/10/2026', dv, drafts).ok, false);
+  assert.equal(headerChecks('Date Range: 01/01/2026 - 11/10/2026\nProvider\tFictional Organization\n12:00 PM', dv, drafts).ok, false);
 
   // The same viewer entry point handles the complete catalog, including the
   // legacy parameter lines and every selectable date basis.
@@ -301,7 +319,9 @@ async function runFixture(t, heading, {popupUrl=`${vo}/AvatarNX-ReportViewer/Vie
 }
 const bodyRows = '<table><tr><td>Zyxwvut, Qorbal (0045127)</td><td>03/14/1961</td></tr></table>';
 test('run: Documents in Draft exports on the live form shape, records the Document Status default, and a header mismatch carries the masked diagnostic', async t => {
-  const r = await runFixture(t, '<div><div>Enter Start Date: 01/01/2026</div><div>Enter End Date: 11/10/2026 Print Date: 11/23/2026</div>' + bodyRows + '</div>');
+  const r = await runFixture(t, '<table>' + draftTitleRow + draftProviderRow + draftDateRows +
+    '<tr><td colspan="2">Print Date: 11/23/2026</td></tr><tr><th scope="col">Patient ID</th><th scope="col">Form</th></tr>' +
+    '<tr><th scope="row">0045127</th><td>End Date: 11/09/2026</td></tr></table>');
   const result = await r.run(dv, 'j-ok', () => {});
   assert.equal(result.records, 1);
   assert.deepEqual(result.form_defaults, { document_status: { state: 'read', kind: 'dropdown', label: 'All' } });

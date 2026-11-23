@@ -114,6 +114,7 @@ const viewerPrint = /(?:^|[\s,])(?:date printed|print date(?:\/time)?|report dat
 const viewerClock = /\b\d{1,2}:\d{2}/;
 const viewerRecord = /^(?:[\p{L}\p{M}.'’-]+(?: [\p{L}\p{M}.'’-]+)*,\s+[\p{L}\p{M}.'’ -]+[ \t]*\(\d+\)(?=\s|$)|\d+(?:-\d+)?[ \t]+[\p{L}\p{M}.'’ -]+,\s*[\p{L}\p{M}])/u;
 const viewerColumn = /^(?:(?:patient|client) (?:name|id|identifier)(?: \((?:pat)?id\))?|patid(?:[- ]ep| #)?|episode|form(?: name| status)?|(?:entry|note|site admission|discharge) date|last name)$/i;
+const viewerPairLabel = /^(?:(?:select )?(?:providers?|programs?)(?:\(s\))?|document status|report type|date selector|total records)\s*:?$/i;
 const viewerScopeLabel = /\b(?:report type|parameters selected|date selector|changes for)\b|(?:^|\s)(?:provider|program|document status|total records)(?:\(s\)|s)?\s*:/i;
 const viewerContinuation = /^[\s([{]*(?:(?:and|or|plus|either|alternatively|from|to|through|thru|also|another|additional|extend(?:s|ed)?|continuation|continued|until|ending|between)\b|[-–—+&,;])/i;
 const viewerDates = new RegExp(dateParameter.source + String.raw`|\b(from)\s*:`, 'gi');
@@ -127,7 +128,7 @@ function viewerStamp(text) {
 
 function viewerDateValue(raw, spec) {
   const rows = lines(raw.slice(0, MAX_TEXT)), kept = [], columns = columnLabels(spec);
-  let detail = false, invalid = raw.length > MAX_TEXT || rows.length > MAX_PARENT_LINES;
+  let detail = false, afterPair = false, invalid = raw.length > MAX_TEXT || rows.length > MAX_PARENT_LINES;
   for (const row of rows.slice(0, MAX_PARENT_LINES)) {
     let line = row.trim();
     if (!line) continue;
@@ -142,20 +143,27 @@ function viewerDateValue(raw, spec) {
 
     const dates = [...line.matchAll(DATE_LIKE)];
     const cells = line.split('\t').map(key).filter(Boolean);
-    const caption = dates.length === 0 && cells.length > 0 && cells.every(c => catalogColumnCaption.test(c)) &&
+    const pair = cells.length === 2 && viewerPairLabel.test(cells[0]) && !columns.has(cells[1]) && !viewerColumn.test(cells[1]);
+    const caption = !pair && dates.length === 0 && cells.length > 0 && cells.every(c => catalogColumnCaption.test(c)) &&
       (columns.has(cells[0]) || cells.some(c => viewerColumn.test(c)));
-    const labelled = [...line.matchAll(viewerDates)].length > 0 || viewerScopeLabel.test(line);
+    const dateField = [...line.matchAll(viewerDates)].length > 0;
+    const labelled = pair || dateField || viewerScopeLabel.test(line);
     const continuation = viewerContinuation.test(line) || cells.slice(1).some(c => viewerContinuation.test(c) &&
       (c.search(DATE_LIKE) >= 0 || dates[0]?.index === 0));
     const tabRow = cells.length > 1 && dates.length <= 1 && !/:\s*$/.test(cells[0]);
     const record = !labelled && !continuation && dates.length <= 1 && (viewerRecord.test(line) || tabRow);
+    const bareClock = /^\d{1,2}:\d{2}/.test(line);
     if (caption || record) { detail = true; continue; }
     // Text after a detail boundary cannot add positive proof. Explicit scope
     // and intervals there remain ambiguous when the DOM is unavailable.
     if (detail) {
-      if (labelled || dates.length > 1 || continuation && dates.length || /^\d{1,2}:\d{2}/.test(line)) invalid = true;
+      if (labelled || dates.length > 1 || continuation && dates.length || bareClock) invalid = true;
       continue;
     }
+    // A split provider/program row does not supply a date, even in a
+    // legacy Parameters Selected heading with an unlabelled interval.
+    afterPair = pair || (afterPair && !dateField);
+    if ((pair && dates.length) || (afterPair && bareClock)) { invalid = true; continue; }
 
     const last = dates.at(-1);
     if (last) {
@@ -561,9 +569,11 @@ const viewerHeading = spec => spec.heading ?? (spec.id === 'financial-eligibilit
 
 // A table may carry both the parameters and the details. Only rows above the
 // first detail row are eligible, even if a data cell matches the heading.
-function viewerDomHeader(el, { useParent, columns, columnPattern, recordPattern, continuationPattern, heading, maxText }) {
+function viewerDomHeader(el, { useParent, columns, titles, columnPattern, captionPattern, pairPattern, datePattern, recordPattern, continuationPattern, heading, maxText }) {
   const rowSelector = 'tr,[role=row]', tableSelector = 'table,[role=table],[role=grid]';
   const column = new RegExp(columnPattern, 'i'), record = new RegExp(recordPattern, 'u'), anchor = new RegExp(heading, 'i');
+  const pair = new RegExp(pairPattern, 'i'), date = new RegExp(datePattern, 'i');
+  const caption = new RegExp(captionPattern, 'u');
   const continuation = new RegExp(continuationPattern, 'i');
   const limit = s => s.slice(0, maxText + 1);
   const read = node => node?.innerText ?? '';
@@ -577,12 +587,24 @@ function viewerDomHeader(el, { useParent, columns, columnPattern, recordPattern,
     ((useParent || split) ? el.parentElement : el) ?? el;
   const isDetail = r => {
     if (!r.getClientRects().length) return false;
-    const cells = [...r.children].filter(c => c.matches('td,th,[role=cell],[role=gridcell],[role=columnheader]'));
-    const first = read(cells[0]).replace(/\s+/g, ' ').trim();
+    const cells = [...r.children].filter(c =>
+      c.matches('td,th,[role=cell],[role=gridcell],[role=columnheader],[role=rowheader]') && c.getClientRects().length && read(c).trim());
+    const labels = cells.map(c => read(c).replace(/\s+/g, ' ').trim().toLowerCase());
+    const [first, second] = labels;
+    if (!first) return false;
     const text = read(r);
-    return !!first && (columns.includes(first.toLowerCase()) || column.test(first) ||
-      (!anchor.test(text) && cells.some(c => c.matches('th,[role=columnheader]'))) ||
-      (cells.length > 1 && (record.test(text) || /^\d+(?:-\d+)?$/.test(first))));
+    const isColumn = label => columns.includes(label) || column.test(label);
+    if (cells.length > 1 && (record.test(text) || /^\d+(?:-\d+)?$/.test(first))) return true;
+    const columnHeader = cells.some(c => c.matches('th[scope=col],[role=columnheader]'));
+    // A standalone title or spanning banner can be implemented with th.
+    // A scope=col header or a known detail caption still marks the grid.
+    if (cells.length === 1 && (titles.includes(first) ||
+      (!columnHeader && !isColumn(first) && (cells[0].colSpan > 1 || +cells[0].getAttribute('aria-colspan') > 1)))) return false;
+    if (!columnHeader && cells.length === 2 && pair.test(first) && !isColumn(second) &&
+      !cells[1].matches('th:not([role=cell],[role=gridcell]),[role=rowheader]')) return false;
+    if (isColumn(first) || columnHeader || labels.some(isColumn) && labels.every(label => caption.test(label))) return true;
+    return !anchor.test(text) && !date.test(first) &&
+      cells.some(c => c.matches('th:not([scope=row],[scope=rowgroup],[role=rowheader])'));
   };
   const precedes = (a, b) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
   const boundary = [...host.querySelectorAll(rowSelector)].find(isDetail);
@@ -614,8 +636,9 @@ export async function readCatalogHeader(content, spec, v, { emptyText = 'No Data
   const all = typeof found.filter === 'function' ? found.filter({ visible: true }) : found;
   await all.first().waitFor({ state: 'visible', timeout });
   const count = await all.count(), matches = [];
-  const dom = { useParent, columns: [...columnLabels(spec)], columnPattern: viewerColumn.source, recordPattern: viewerRecord.source,
-    continuationPattern: viewerContinuation.source, heading, maxText: MAX_TEXT };
+  const dom = { useParent, columns: [...columnLabels(spec)], titles: [spec.form, spec.title, ...(spec.csv_titles ?? [])].filter(Boolean).map(key),
+    columnPattern: viewerColumn.source, captionPattern: catalogColumnCaption.source, pairPattern: viewerPairLabel.source, datePattern: viewerDates.source,
+    recordPattern: viewerRecord.source, continuationPattern: viewerContinuation.source, heading, maxText: MAX_TEXT };
   for (let i = 0; i < Math.min(count, MAX_MATCHES); i++) {
     const el = all.nth(i);
     if (typeof el.evaluate === 'function') {
