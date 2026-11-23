@@ -635,6 +635,7 @@ test('concurrent workbook downloads bound admission and complete after the heavy
   try {
     const first=await Promise.race(requests);
     assert.equal(first.status,503);
+    assert.equal(first.headers.get('retry-after'),'2');
     assert.equal(first.headers.get('content-disposition'),null);
     assert.equal((await first.json()).code,'CATALOG_VALIDATION_BUSY');
   } finally {
