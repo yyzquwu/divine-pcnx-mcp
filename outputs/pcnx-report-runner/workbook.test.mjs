@@ -3,8 +3,9 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { Worker } from 'node:worker_threads';
 import { inspectExport, inspectExportAsync, readExport } from './report.mjs';
-import { brokenStylesParts, sheetPath, styledWorkbookParts, stylesPath, workbookParts, zipWorkbook } from './workbook-fixture.mjs';
+import { brokenStylesParts, missingCellStyleParts, referencedStyleParts, sheetPath, styledWorkbookParts, stylesPath, workbookParts, zipWorkbook } from './workbook-fixture.mjs';
 
 const invalid = { code: 'INVALID_DOWNLOAD', status: 502 };
 const eocd = bytes => bytes.length - 22;
@@ -15,6 +16,12 @@ const change = (bytes, edit) => {
   edit(copy);
   return copy;
 };
+const workerRows = bytes => new Promise((resolve, reject) => {
+  const worker = new Worker(new URL('./ooxml.mjs', import.meta.url), { workerData: { catalogWorkbook: bytes, catalogWorkbookRows: true } });
+  worker.once('message', resolve);
+  worker.once('error', reject);
+  worker.once('exit', code => reject(new Error(`Workbook worker exited without a result (${code})`)));
+});
 
 test('a validation deadline stops the worker without marking a readable workbook corrupt', async t => {
   const bytes = zipWorkbook();
@@ -126,6 +133,76 @@ test('catalog inspects linked styles, shared strings and transitive XML or binar
     assert.throws(() => inspectExport(bad), invalid, reason);
     await assert.rejects(inspectExportAsync(bad), invalid, reason);
   }
+});
+
+test('catalog checks actual worksheet and stylesheet references against the workbook-linked index tables', async () => {
+  const sheet = referencedStyleParts[sheetPath], styles = referencedStyleParts[stylesPath];
+  const legacy = { ...workbookParts, [sheetPath]: sheet.replace('s="1"', 's="0"') };
+  const legacyStyles = { ...referencedStyleParts, [stylesPath]: styles.replace(/ count="\d+"/g, '') };
+  for (const parts of [referencedStyleParts, legacy, legacyStyles]) {
+    const bytes = zipWorkbook(parts, { compressed: true, zip64: true });
+    assert.deepEqual(await inspectExportAsync(bytes), { bytes: bytes.length, csv: null });
+  }
+  const cases = {
+    'missing cell style': missingCellStyleParts,
+    'metadata count cannot synthesize a style': { ...missingCellStyleParts, [stylesPath]: missingCellStyleParts[stylesPath].replace('<cellXfs count="1">', '<cellXfs count="2">') },
+    'missing linked styles despite an unlinked part': { ...workbookParts, [sheetPath]: sheet, [stylesPath]: styles },
+    'missing row style': { ...referencedStyleParts, [sheetPath]: sheet.replace('<row r="1"', '<row r="1" s="2" customFormat="1"') },
+    'missing column style': { ...referencedStyleParts, [sheetPath]: sheet.replace('<sheetData>', '<cols><col min="1" max="1" style="2"/></cols><sheetData>') },
+    'missing font from cell style': { ...referencedStyleParts, [stylesPath]: styles.replace('numFmtId="2" fontId="0"', 'numFmtId="2" fontId="1"') },
+    'unregistered custom number format': { ...referencedStyleParts, [stylesPath]: styles.replace('numFmtId="2"', 'numFmtId="164"') },
+    'missing linked shared string table': { ...workbookParts, [sheetPath]: sheet.replace(/<c .*<\/c>/, '<c r="A1" t="s"><v>0</v></c>') },
+  };
+  for (const [reason, parts] of Object.entries(cases)) {
+    const bytes = zipWorkbook(parts, { compressed: true });
+    assert.throws(() => inspectExport(bytes), invalid, reason);
+    await assert.rejects(inspectExportAsync(bytes), invalid, reason);
+  }
+});
+
+test('the worker extracts bounded literal worksheet cells across writers and ignores formula caches and phonetic text', async () => {
+  const types = '[Content_Types].xml', rels = 'xl/_rels/workbook.xml.rels', sst = 'xl/strings.xml';
+  const main = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+  const otherSheet = 'xl/worksheets/sheet2.xml';
+  const base = {
+    ...styledWorkbookParts,
+    [types]: styledWorkbookParts[types].replace('</Types>', `<Override PartName="/${sst}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/><Override PartName="/${otherSheet}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`),
+    [rels]: styledWorkbookParts[rels].replace('</Relationships>', '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="strings.xml"/><Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>'),
+    'xl/workbook.xml': workbookParts['xl/workbook.xml'].replace('<sheets>', '<sheets><sheet name="First sheet" sheetId="2" r:id="rId4"/>'),
+    [sst]: `<sst xmlns="${main}" uniqueCount="5"><si><r><t>Pro</t></r><rPh sb="0" eb="1"><t>Phonetic</t></rPh><r><t>vider &amp; Site</t></r></si></sst>`,
+    [sheetPath]: `<worksheet xmlns="${main}"><sheetData>
+      <row r="1"><c r="B1" t="inlineStr"><is><r><t><![CDATA[A< B]]></t></r><r><t>_x0020_Other</t></r></is></c><c r="A1" t="s"><v>0</v></c></row>
+      <row r="2"><c r="A2" t="str"><v>Start Date &#58; 1/1/2026</v></c><c><v>120</v></c><c r="C2"><f>1+2</f><v>3</v></c><c r="AH2"><v>99</v></c></row>
+      <row r="40"><c r="AF40" t="inlineStr"><is><r><t>_x004</t></r><r><t>1_</t></r></is></c></row>
+      <row r="41"><c r="A41" t="inlineStr"><is><t>Outside Header</t></is></c></row>
+      </sheetData><extLst><ext uri="synthetic"><c r="A1" t="s"><v>99</v></c></ext></extLst></worksheet>`,
+    [otherSheet]: `<worksheet xmlns="${main}"><sheetData><row><c t="inlineStr"><is><t>First</t></is></c></row></sheetData></worksheet>`,
+  };
+  assert.deepEqual(await workerRows(zipWorkbook(base, { compressed: true, descriptor: true, zip64: 'archive' })), {
+    valid: true, rows: [[['First']], [['Provider & Site', 'A< B Other'], ['Start Date : 1/1/2026', '120', '99'], ['_x0041_']]],
+  });
+  for (const replacement of ['1', '-1', '1.5']) {
+    const bytes = zipWorkbook({ ...base, [sheetPath]: base[sheetPath].replace('<v>0</v>', `<v>${replacement}</v>`) });
+    assert.deepEqual(await workerRows(bytes), { valid: false });
+    await assert.rejects(inspectExportAsync(bytes), invalid);
+  }
+  const amplified = { ...base,
+    [sst]: `<sst xmlns="${main}"><si><t>${'x'.repeat(32767)}</t></si></sst>`,
+    [sheetPath]: `<worksheet xmlns="${main}"><sheetData>${Array.from({ length: 33 }, (_, i) =>
+      `<row r="${i + 1}"><c t="s"><v>0</v></c></row>`).join('')}</sheetData></worksheet>`,
+  };
+  for (const parts of [amplified, { ...base, [sst]: base[sst].replace('vider &amp; Site', 'x'.repeat(32768)) }]) {
+    const bytes = zipWorkbook(parts, { compressed: true });
+    assert.deepEqual(await workerRows(bytes), { valid: false, resourceLimited: true });
+    assert.equal((await inspectExportAsync(bytes)).bytes, bytes.length);
+    await assert.rejects(inspectExportAsync(bytes, 'xlsx', undefined, true), { code: 'WORKBOOK_VALIDATION_UNAVAILABLE', status: 503 });
+  }
+});
+
+test('readable workbook package exceeding the independent metadata bound yields 503', async () => {
+  const bytes = zipWorkbook({ ...workbookParts, 'xl/workbook.xml': workbookParts['xl/workbook.xml'] + ' '.repeat(4 * 1024 ** 2) }, { compressed: true });
+  assert.deepEqual(await workerRows(bytes), { valid: false, resourceLimited: true });
+  await assert.rejects(inspectExportAsync(bytes), { code: 'WORKBOOK_VALIDATION_UNAVAILABLE', status: 503 });
 });
 
 test('catalog requires a readable workbook linked to a declared, well-formed worksheet', async t => {

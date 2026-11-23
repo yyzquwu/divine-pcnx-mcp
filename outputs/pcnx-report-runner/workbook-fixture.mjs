@@ -29,6 +29,13 @@ export const styledWorkbookParts = {
   [stylesPath]: `<styleSheet xmlns="${main}"><fonts count="1"><font/></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`,
 };
 export const brokenStylesParts = { ...styledWorkbookParts, [stylesPath]: styledWorkbookParts[stylesPath].replace('</styleSheet>', '') };
+export const referencedStyleParts = {
+  ...styledWorkbookParts,
+  [sheetPath]: styledWorkbookParts[sheetPath].replace('<c r="A1"', '<c r="A1" s="1"'),
+  [stylesPath]: styledWorkbookParts[stylesPath].replace('<cellXfs count="1">', '<cellXfs count="2">')
+    .replace('</cellXfs>', '<xf numFmtId="2" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs>'),
+};
+export const missingCellStyleParts = { ...referencedStyleParts, [stylesPath]: styledWorkbookParts[stylesPath] };
 
 export function zipWorkbook(parts = workbookParts, { compressed = false, descriptor = false, comment = '', zip64 = false } = {}) {
   const locals = [], central = [];

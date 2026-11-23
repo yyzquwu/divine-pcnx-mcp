@@ -11,6 +11,7 @@ const partKey = name => name.toLowerCase();
 const metadata = new Set([partKey(contentTypes), workbook, packageRels, workbookRels]);
 const worksheetPath = /^xl\/worksheets\/[^/]+\.xml$/i;
 const u32Max = 0xffffffff, u16Max = 0xffff;
+class WorkbookLimit extends Error {}
 function bounded64(data, at) {
   const value = Number(data.readBigUInt64LE(at));
   if (!Number.isSafeInteger(value)) throw new Error('ZIP64 value exceeds the package bounds');
@@ -40,8 +41,12 @@ function directory(data, strict = false) {
   const record = strict ? zip64End(data, end, fields) : { at: end, fields };
   if (!record) return;
   const { at: limit, fields: [count, size, start] } = record;
-  if (!count || count > 10000 || start + size > limit) return;
+  if (!count || start + size > limit || strict && count > size / 46) return;
   if (strict && (start + size !== limit || data.readUInt32LE(end + 4) || data.readUInt16LE(end + 8) !== fields[0])) return;
+  if (count > 10000) {
+    if (strict) throw new WorkbookLimit();
+    return;
+  }
   const entries = [];
   let at = start;
   for (let k = 0; k < count; k++) {
@@ -91,13 +96,13 @@ export function ooxmlContainer(data) {
 }
 
 function zipParts(data) {
-  if (data.length > maxWorkbookBytes) return;
+  if (data.length > maxWorkbookBytes) throw new WorkbookLimit();
   const zip = directory(data, true);
   if (!zip) return;
   const { entries, start } = zip;
   entries.sort((a, b) => a.local - b.local);
   const names = new Set();
-  let expanded = 0, next = 0;
+  let expanded = 0, next = 0, oversized = false;
   for (const [i, entry] of entries.entries()) {
     const { name, nameBytes, local, at, packed, size } = entry, key = partKey(name);
     if (local !== next || names.has(key) || /[\\\x00-\x1f\uFFFD]/.test(name) ||
@@ -108,7 +113,8 @@ function zipParts(data) {
     const crc = data.readUInt32LE(at + 16);
     expanded += size;
     if (flags & ~0x080e || ![0, 8].includes(method) || method === 0 && (packed !== size || flags & 6) ||
-        data.readUInt16LE(at + 34) || expanded > maxExpandedBytes || size > (metadata.has(key) ? 4 * MiB : maxPartBytes)) return;
+        data.readUInt16LE(at + 34)) return;
+    oversized ||= expanded > maxExpandedBytes || size > (metadata.has(key) ? 4 * MiB : maxPartBytes);
     if (data.readUInt16LE(local + 6) !== flags || data.readUInt16LE(local + 8) !== method) return;
     const n = data.readUInt16LE(local + 26), extra = data.readUInt16LE(local + 28), offset = local + 30 + n + extra, end = offset + packed;
     if (end > next || n !== nameBytes.length || !data.subarray(local + 30, local + 30 + n).equals(nameBytes)) return;
@@ -125,6 +131,7 @@ function zipParts(data) {
     } else if (end !== next) return;
     Object.assign(entry, { offset, end, method, size, crc });
   }
+  if (oversized) throw new WorkbookLimit();
   return entries;
 }
 
@@ -190,7 +197,8 @@ function visitXml(part, visit) {
     if (xml[at] !== '<') {
       const next = xml.indexOf('<', at), text = xml.slice(at, next < 0 ? xml.length : next);
       if (!stack.length && /[^ \t\r\n]/.test(text) || text.includes(']]>')) return false;
-      if (text.includes('&')) decodeEntities(text);
+      const value = text.includes('&') ? decodeEntities(text) : text;
+      if (stack.at(-1)?.text?.(value) === false) return false;
       at += text.length;
       continue;
     }
@@ -206,6 +214,7 @@ function visitXml(part, visit) {
           if (at !== 0 || !decl || declared && declared !== encoding && !(declared === 'utf-16' && encoding.startsWith('utf-16'))) return false;
         }
       }
+      if (cdata && stack.at(-1).text?.(xml.slice(from, end)) === false) return false;
       at = end + (pi ? 2 : 3);
       continue;
     }
@@ -216,9 +225,11 @@ function visitXml(part, visit) {
     close.lastIndex = tag.lastIndex;
     if (ending) {
       const suffix = close.exec(xml);
-      if (!suffix || suffix[1] || stack.pop()?.qname !== qname) return false;
+      const element = stack.pop();
+      if (!suffix || suffix[1] || element?.qname !== qname || element.end?.() === false) return false;
     } else {
-      if (!stack.length && root || stack.length >= 256) return false;
+      if (!stack.length && root) return false;
+      if (stack.length >= 256) throw new WorkbookLimit();
       const attrs = new Map(), ns = new Map(), parent = stack.at(-1);
       attr.lastIndex = tag.lastIndex;
       for (let field; (field = attr.exec(xml)); ) {
@@ -248,6 +259,7 @@ function visitXml(part, visit) {
       root = true;
       if (visit(element, attrs, stack) === false) return false;
       if (!suffix[1]) stack.push(element);
+      else if (element.end?.() === false) return false;
     }
     at = close.lastIndex;
   }
@@ -293,9 +305,9 @@ function relationships(part, source, visit) {
 const relsPath = name => posix.join(posix.dirname(name), '_rels', posix.basename(name) + '.rels');
 const sheetKinds = ['worksheet', 'chartsheet', 'dialogsheet'];
 
-function workbookProof(part, links) {
+function workbookProof(part, links, worksheets) {
   const seen = new Set(), ids = new Set(), names = new Set();
-  let sheetLists = 0, worksheets = 0;
+  let sheetLists = 0;
   return readPart(part, 'workbook', uri => main.has(uri), (e, attrs, parents) => {
     if (parents.length === 1 && e.name === 'sheets' && e.uri === parents[0].uri) sheetLists++;
     if (parents.length !== 2 || parents[1].name !== 'sheets' || parents[1].uri !== parents[0].uri ||
@@ -305,15 +317,151 @@ function workbookProof(part, links) {
     if (!name || seen.has(name) || !/^[1-9]\d*$/.test(sheetId ?? '') || ids.has(sheetId) || !sheetName || names.has(sheetName)) return false;
     if (!sheetKinds.some(kind => relType(type, kind))) return false;
     seen.add(name); ids.add(sheetId); names.add(sheetName);
-    if (relType(type, 'worksheet')) worksheets++;
-  }) && sheetLists === 1 && worksheets > 0;
+    if (relType(type, 'worksheet')) worksheets.set(name, []);
+  }) && sheetLists === 1 && worksheets.size > 0;
 }
 
-function sheetProof(part) {
+const sheetType = uri => main.has(uri);
+const unsigned = text => {
+  const value = text.trim();
+  return /^\+?\d+$/.test(value) && Number(value) <= u32Max ? Number(value) : -1;
+};
+function indexRef(refs, key, text) {
+  if (text === undefined) return true;
+  const i = unsigned(text);
+  if (i < 0) return false;
+  refs[key] = Math.max(refs[key] ?? -1, i);
+  return true;
+}
+
+const styleItems = new Map(Object.entries({ fonts: 'font', fills: 'fill', borders: 'border', cellStyleXfs: 'xf',
+  cellXfs: 'xf', cellStyles: 'cellStyle', dxfs: 'dxf', numFmts: 'numFmt' }));
+function stylesProof(part, counts, refs) {
+  const formats = new Set(), custom = new Set();
+  return readPart(part, 'styleSheet', sheetType, (e, attrs, parents) => {
+    if (e.uri !== parents[0].uri) return;
+    if (parents.length === 1 && styleItems.has(e.name)) {
+      if (Object.hasOwn(counts, e.name)) return false;
+      counts[e.name] = 0;
+    }
+    const table = parents[1]?.name;
+    if (parents.length !== 2 || parents[1].uri !== e.uri || styleItems.get(table) !== e.name) return;
+    counts[table]++;
+    if (table === 'cellStyles') return indexRef(refs, 'cellStyleXfs', attrs.get('xfId'));
+    if (table === 'numFmts') {
+      const id = unsigned(attrs.get('numFmtId') ?? '');
+      if (id < 0 || formats.has(id)) return false;
+      formats.add(id);
+      if (formats.size > 100000) throw new WorkbookLimit();
+      return;
+    }
+    if (e.name !== 'xf') return;
+    const id = unsigned(attrs.get('numFmtId') ?? '0');
+    if (id < 0) return false;
+    if (id >= 164) custom.add(id);
+    if (formats.size + custom.size > 100000) throw new WorkbookLimit();
+    return indexRef(refs, 'fonts', attrs.get('fontId')) && indexRef(refs, 'fills', attrs.get('fillId')) &&
+      indexRef(refs, 'borders', attrs.get('borderId')) && indexRef(refs, 'cellStyleXfs', attrs.get('xfId'));
+  }) && [...custom].every(id => formats.has(id));
+}
+
+const maxHeaderRows = 40, maxHeaderCellChars = 32767;
+const literalText = value => value.replace(/\r\n?/g, '\n').replace(/_x([\da-f]{4})_/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+function cellText(target, value) {
+  if (target.text.length + value.length > maxHeaderCellChars) throw new WorkbookLimit();
+  target.text += value;
+}
+
+function richRun(e, target) {
+  const run = { text: '' };
+  e.text = value => cellText(run, value);
+  e.end = () => cellText(target, literalText(run.text));
+}
+
+function richText(e, parents, depth, container) {
+  if (e.name !== 't' || parents[depth]?.name !== container || parents[depth].uri !== e.uri) return false;
+  return parents.length === depth + 1 || parents.length === depth + 2 && parents[depth + 1].name === 'r' && parents[depth + 1].uri === e.uri;
+}
+
+function sheetProof(part, refs, rows, evidence) {
   let sheetData = 0;
-  return readPart(part, 'worksheet', uri => main.has(uri), (e, _, parents) => {
-    if (parents.length === 1 && e.uri === parents[0].uri && e.name === 'sheetData') sheetData++;
+  let rowNumber = 0;
+  return readPart(part, 'worksheet', sheetType, (e, attrs, parents) => {
+    if (e.uri !== parents[0].uri) return;
+    if (parents.length === 1 && e.name === 'sheetData') sheetData++;
+    if (!refs || parents[1]?.uri !== e.uri) return;
+    const section = parents[1].name;
+    if (parents.length === 2 && section === 'cols' && e.name === 'col') return indexRef(refs, 'cellXfs', attrs.get('style'));
+    if (parents.length === 2 && section === 'conditionalFormatting' && e.name === 'cfRule') return indexRef(refs, 'dxfs', attrs.get('dxfId'));
+    if (section !== 'sheetData') return;
+    if (parents.length === 2 && e.name === 'row') {
+      if (!indexRef(refs, 'cellXfs', attrs.get('s'))) return false;
+      if (!evidence) return;
+      const explicit = attrs.get('r');
+      rowNumber = explicit === undefined ? rowNumber + 1 : unsigned(explicit);
+      e.row = { column: 0, inferRow: explicit === undefined, cells: [] };
+      e.end = () => {
+        if (e.row.cells.length) rows.push(e.row.cells.sort((a, b) => a.column - b.column).map(cell => cell.value));
+      };
+      return;
+    }
+    const row = parents[2];
+    if (row?.name !== 'row' || row.uri !== e.uri) return;
+    if (parents.length === 3 && e.name === 'c') {
+      if (!indexRef(refs, 'cellXfs', attrs.get('s'))) return false;
+      const type = attrs.get('t'), shared = type === 's';
+      let column = 0, collect = false;
+      if (evidence && (rowNumber <= maxHeaderRows || row.row.inferRow && !row.row.column)) {
+        const ref = /^([a-z]{1,3})(\d{1,7})$/i.exec(attrs.get('r') ?? '');
+        if (row.row.inferRow && ref && !row.row.column) rowNumber = Number(ref[2]);
+        column = row.row.column = ref ? [...ref[1].toUpperCase()].reduce((n, char) => n * 26 + char.charCodeAt(0) - 64, 0) : row.row.column + 1;
+        collect = rowNumber > 0 && rowNumber <= maxHeaderRows;
+      }
+      if (!shared && !collect) return;
+      const cell = e.cell = { type, shared, collect, text: '', column };
+      e.end = () => {
+        let value = cell.text;
+        if (shared && cell.hasValue) {
+          if (!indexRef(refs, 'sharedStrings', value)) return false;
+          value = unsigned(value);
+        } else if (!shared && type !== 'inlineStr') value = literalText(value);
+        if (cell.collect && !cell.formula && value !== '') {
+          if (++evidence.cells > 8192) throw new WorkbookLimit();
+          if (shared) evidence.needed.add(value);
+          else evidence.addChars(value.length);
+          row.row.cells.push({ column, value });
+        }
+      };
+      return;
+    }
+    const cell = parents[3]?.cell;
+    if (!cell) return;
+    if (parents.length === 4 && e.name === 'f') cell.formula = true;
+    if (parents.length === 4 && e.name === 'v' && cell.type !== 'inlineStr') {
+      if (cell.hasValue) return false;
+      cell.hasValue = true;
+      e.text = value => cellText(cell, value);
+    } else if (cell.type === 'inlineStr' && richText(e, parents, 4, 'is')) richRun(e, cell);
   }) && sheetData === 1;
+}
+
+function sharedStringsProof(part, counts, evidence) {
+  counts.sharedStrings = 0;
+  return readPart(part, 'sst', sheetType, (e, _, parents) => {
+    if (e.uri !== parents[0].uri) return;
+    if (parents.length === 1 && e.name === 'si') {
+      const index = counts.sharedStrings++;
+      if (evidence?.needed.has(index)) {
+        const string = e.string = { text: '' };
+        e.end = () => {
+          evidence.addChars(string.text.length);
+          evidence.strings.set(index, string.text);
+        };
+      }
+    } else if (parents[1]?.string && richText(e, parents, 1, 'si')) {
+      richRun(e, parents[1].string);
+    }
+  });
 }
 
 function linkedPartProof(part, name, type) {
@@ -324,11 +472,12 @@ function linkedPartProof(part, name, type) {
   return true;
 }
 
-function packageProof(data, entries) {
+function packageProof(data, entries, collectRows) {
   const parts = new Map(entries.map(entry => [partKey(entry.name), entry])), checked = new Set();
   const read = (name, limit = maxPartBytes) => {
     const entry = parts.get(name);
-    if (!entry || entry.size > limit) return;
+    if (!entry) return;
+    if (entry.size > limit) throw new WorkbookLimit();
     checked.add(name);
     return extract(data, entry);
   };
@@ -352,16 +501,42 @@ function packageProof(data, entries) {
     return schedule(type, name);
   }) || !book) return false;
 
+  const worksheets = new Map(), links = new Map(), counts = {}, refs = {};
+  let styles, sharedStrings;
+  if (!readLinks(relsPath(book), book, (id, type, name) => {
+    if (relType(type, 'styles')) {
+      if (styles) return false;
+      styles = name;
+    }
+    if (relType(type, 'sharedStrings')) {
+      if (sharedStrings) return false;
+      sharedStrings = name;
+    }
+    links.set(id, { type, name });
+    return schedule(type, name);
+  }, 4 * MiB)) return false;
+  const bookPart = read(book, 4 * MiB);
+  if (!bookPart || !workbookProof(bookPart, links, worksheets)) return false;
+
+  const evidence = collectRows ? { needed: new Set(), strings: new Map(), cells: 0, chars: 0,
+    addChars(n) { if ((this.chars += n) > MiB) throw new WorkbookLimit(); } } : undefined;
   // Set iteration visits newly linked parts once, including links from charts and drawings.
   for (const name of reachable) {
-    const isBook = name === book, part = read(name, isBook ? 4 * MiB : undefined);
-    if (!part) return false;
-    const rels = relsPath(name), links = isBook ? new Map() : null;
-    if ((isBook || parts.has(rels)) && !readLinks(rels, name, (id, type, target) => {
-      links?.set(id, { type, name: target });
-      return schedule(type, target);
-    }, isBook ? 4 * MiB : undefined)) return false;
-    if (!(isBook ? workbookProof(part, links) : linkedPartProof(part, name, typeOf(name)))) return false;
+    if (name === book) continue;
+    const rels = relsPath(name);
+    if (parts.has(rels) && !readLinks(rels, name, (_, type, target) => schedule(type, target))) return false;
+    if (name === sharedStrings) continue;
+    const part = read(name), rows = worksheets.get(name);
+    if (!part || !(name === styles ? stylesProof(part, counts, refs) : rows ? sheetProof(part, refs, rows, evidence)
+      : linkedPartProof(part, name, typeOf(name)))) return false;
+  }
+  if (sharedStrings) {
+    const part = read(sharedStrings);
+    if (!part || !sharedStringsProof(part, counts, evidence)) return false;
+  }
+  for (const [kind, index] of Object.entries(refs)) {
+    const implicit = kind === 'sharedStrings' || kind === 'dxfs' ? 0 : 1;
+    if (index >= (counts[kind] ?? implicit)) return false;
   }
 
   for (const [name] of parts) {
@@ -369,17 +544,30 @@ function packageProof(data, entries) {
     const part = read(name);
     if (!part || worksheetPath.test(name) && !sheetProof(part)) return false;
   }
-  return true;
+  if (!evidence) return { valid: true };
+  let chars = 0;
+  const rows = [...worksheets.values()].map(sheet => sheet.map(row => row.map(cell => {
+    const value = typeof cell === 'number' ? evidence.strings.get(cell) : cell;
+    if ((chars += value.length) > MiB) throw new WorkbookLimit();
+    return value;
+  }).filter(value => value !== '')).filter(row => row.length));
+  return { valid: true, rows };
+}
+
+export function inspectWorkbook(data, collectRows = false) {
+  try {
+    const entries = zipParts(data);
+    return entries && packageProof(data, entries, collectRows) || { valid: false };
+  } catch (error) {
+    return error instanceof WorkbookLimit ? { valid: false, resourceLimited: true } : { valid: false };
+  }
 }
 
 export function validWorkbook(data) {
-  try {
-    const entries = zipParts(data);
-    return !!entries && packageProof(data, entries);
-  } catch { return false; }
+  return inspectWorkbook(data).valid;
 }
 
 if (workerData?.catalogWorkbook && parentPort) {
   const { buffer, byteOffset, byteLength } = workerData.catalogWorkbook;
-  parentPort.postMessage(validWorkbook(Buffer.from(buffer, byteOffset, byteLength)));
+  parentPort.postMessage(inspectWorkbook(Buffer.from(buffer, byteOffset, byteLength), workerData.catalogWorkbookRows === true));
 }
