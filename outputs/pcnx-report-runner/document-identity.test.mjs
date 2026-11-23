@@ -229,6 +229,28 @@ test('printout parameter suffixes distinguish printed metadata from range extens
  for(const suffix of ['and 7/10/2026 - 7/11/2026','(Medication Review Date)','inclusive 7/10/2026',
   'Printed: 11/23/2026 9:15 AM and 7/10/2026 - 7/11/2026'])assert.equal(check(suffix),false,suffix);
 });
+test('bare numbers need chart or heading evidence, and report annotations preserve the subject',()=>{
+ const first=[v.form.toUpperCase(),params,'Provider: '+provider,'Patient Name (PATID): '+patient,
+  'Date of Service: 07/08/2026'].join('\n');
+ const check=(...lines)=>verifyPrintout([{text:first},{text:lines.join('\n')}],v,identity).identity_ok;
+ const body='Narrative continues.',nextDate='Date of Service: 07/09/2026';
+ for(const line of ['has been sober since 2019.','Sober date March 2019','diagnosed in 2015.','Date of last use 2024',
+  'Methadone Dose 120','Blood Pressure 120','CPT Code 90837','Los Angeles, CA 90044','Long Beach CA 90813',
+  'Referral ID 4512','CalOMS ID 55120','Group Room 101','Bed Number 104','Pharmacy Fax 3235551212']){
+  assert.equal(check(line,nextDate),true,line);
+  assert.equal(check(body,line,body),true,line);
+ }
+ for(const line of ['OTHER, BETA 000999','Beta Other 000999','BRAVO EXAMPLE 999','BRAVO IN 90044',
+  'Beta Other #000999','Beta Other / 000999'])
+  assert.equal(check(body,line,body),false,line);
+ assert.equal(check('Beta Other 999',body),false);
+ assert.equal(check(body,'Beta Other 999',nextDate),false);
+ for(const suffix of [' - Group Note',' Episode 2',' Outpatient',' Individual Session',' continued',' cont.',
+  ' Female 36',' Admit: 01/01/2026']){
+  assert.equal(check(body,'BRAVO EXAMPLE (000999)'+suffix,body),false,suffix);
+  assert.equal(check(body,patient+suffix,body),true,suffix);
+ }
+});
 test('printed parameter ranges include contiguous intervals and stop at independent details',()=>{
  const check=(...rows)=>verifyPrintout([{text:[v.form.toUpperCase(),params,...rows,'Provider: '+provider,
   'Patient Name (PATID): '+patient,'Date of Service: 07/08/2026'].join('\n')}],v,identity).dates_ok;
