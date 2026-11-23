@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { Worker } from 'node:worker_threads';
 import { inspectExport, inspectExportAsync, readExport } from './report.mjs';
-import { brokenStylesParts, missingCellStyleParts, referencedStyleParts, sheetPath, styledWorkbookParts, stylesPath, workbookParts, zipWorkbook } from './workbook-fixture.mjs';
+import { brokenStylesParts, invalidFillParts, missingCellStyleParts, referencedStyleParts, sheetPath, solidFillParts, styledWorkbookParts, stylesPath, workbookParts, zipWorkbook } from './workbook-fixture.mjs';
 
 const invalid = { code: 'INVALID_DOWNLOAD', status: 502 };
 const eocd = bytes => bytes.length - 22;
@@ -16,8 +16,8 @@ const change = (bytes, edit) => {
   edit(copy);
   return copy;
 };
-const workerRows = bytes => new Promise((resolve, reject) => {
-  const worker = new Worker(new URL('./ooxml.mjs', import.meta.url), { workerData: { catalogWorkbook: bytes, catalogWorkbookRows: true } });
+const workerRows = (bytes, markers = true) => new Promise((resolve, reject) => {
+  const worker = new Worker(new URL('./ooxml.mjs', import.meta.url), { workerData: { catalogWorkbook: bytes, catalogWorkbookRows: markers } });
   worker.once('message', resolve);
   worker.once('error', reject);
   worker.once('exit', code => reject(new Error(`Workbook worker exited without a result (${code})`)));
@@ -145,7 +145,7 @@ test('catalog checks actual worksheet and stylesheet references against the work
   }
   const cases = {
     'missing cell style': missingCellStyleParts,
-    'missing cell style beyond the extraction window': { ...missingCellStyleParts,
+    'missing cell style at a late row': { ...missingCellStyleParts,
       [sheetPath]: sheet.replace('<row r="1"', '<row r="41"').replace('r="A1"', 'r="A41"') },
     'metadata count cannot synthesize a style': { ...missingCellStyleParts, [stylesPath]: missingCellStyleParts[stylesPath].replace('<cellXfs count="1">', '<cellXfs count="2">') },
     'missing linked styles despite an unlinked part': { ...workbookParts, [sheetPath]: sheet, [stylesPath]: styles },
@@ -159,6 +159,26 @@ test('catalog checks actual worksheet and stylesheet references against the work
     const bytes = zipWorkbook(parts, { compressed: true });
     assert.throws(() => inspectExport(bytes), invalid, reason);
     await assert.rejects(inspectExportAsync(bytes), invalid, reason);
+  }
+});
+
+test('catalog rejects an invalid referenced fill while accepting solid, default, and gradient fills', async () => {
+  const gradient = solidFillParts[stylesPath].replace(/<patternFill patternType="solid">.*?<\/patternFill>/,
+    '<gradientFill type="path"><stop position="0"><color theme="1"/></stop><stop position="1"><color rgb="0000FF00"/></stop></gradientFill>');
+  for (const parts of [solidFillParts, { ...solidFillParts, [stylesPath]: gradient },
+    { ...solidFillParts, [stylesPath]: solidFillParts[stylesPath].replace(' patternType="solid"', '') }]) {
+    const bytes = zipWorkbook(parts, { compressed: true });
+    assert.equal((await inspectExportAsync(bytes)).bytes, bytes.length);
+  }
+  for (const parts of [invalidFillParts,
+    { ...solidFillParts, [stylesPath]: gradient.replace('type="path"', 'type="paths"') },
+    { ...solidFillParts, [stylesPath]: gradient.replace('position="1"', 'position="2"') },
+    { ...solidFillParts, [stylesPath]: gradient.replace('position="1"', 'position="0.0"') },
+    { ...solidFillParts, [stylesPath]: gradient.replace('<color theme="1"/>', '') },
+    { ...solidFillParts, [stylesPath]: gradient.replace('</styleSheet>', '<dxfs><dxf><fill><patternFill patternType="solix"/></fill></dxf></dxfs></styleSheet>') }]) {
+    const bytes = zipWorkbook(parts, { compressed: true });
+    assert.throws(() => inspectExport(bytes), invalid);
+    await assert.rejects(inspectExportAsync(bytes), invalid);
   }
 });
 
@@ -176,12 +196,13 @@ test('the worker extracts bounded literal worksheet cells across writers and ign
       <row r="1"><c r="B1" t="inlineStr"><is><r><t><![CDATA[A< B]]></t></r><r><t>_x0020_Other</t></r></is></c><c r="A1" t="s"><v>0</v></c></row>
       <row r="2"><c r="A2" t="str"><v>Start Date &#58; 1/1/2026</v></c><c><v>120</v></c><c r="C2"><f>1+2</f><v>3</v></c><c r="AH2"><v>99</v></c></row>
       <row r="40"><c r="AF40" t="inlineStr"><is><r><t>_x004</t></r><r><t>1_</t></r></is></c></row>
-      <row r="41"><c r="A41" t="inlineStr"><is><t>Outside Header</t></is></c></row>
+      <row r="41"><c r="A41" t="inlineStr"><is><t>Later Header</t></is></c></row>
       </sheetData><extLst><ext uri="synthetic"><c r="A1" t="s"><v>99</v></c></ext></extLst></worksheet>`,
     [otherSheet]: `<worksheet xmlns="${main}"><sheetData><row><c t="inlineStr"><is><t>First</t></is></c></row></sheetData></worksheet>`,
   };
   assert.deepEqual(await workerRows(zipWorkbook(base, { compressed: true, descriptor: true, zip64: 'archive' })), {
-    valid: true, rows: [[['First']], [['Provider & Site', 'A< B Other'], ['Start Date : 1/1/2026', '120', '99'], ['_x0041_']]],
+    valid: true, rows: [[['First']], [['Provider & Site', 'A< B Other'],
+      ['Start Date : 1/1/2026', '120', ...Array(31).fill(''), '99'], [...Array(31).fill(''), '_x0041_'], ['Later Header']]],
   });
   for (const replacement of ['1', '-1', '1.5']) {
     const bytes = zipWorkbook({ ...base, [sheetPath]: base[sheetPath].replace('<v>0</v>', `<v>${replacement}</v>`) });
@@ -200,6 +221,47 @@ test('the worker extracts bounded literal worksheet cells across writers and ign
     assert.equal((await inspectExportAsync(bytes)).bytes, bytes.length);
     await assert.rejects(inspectExportAsync(bytes, 'xlsx', undefined, true), { code: 'WORKBOOK_VALIDATION_UNAVAILABLE', status: 503 });
   }
+});
+
+test('scope markers retain sparse cells and native dates across sheets and beyond a large detail grid', async () => {
+  const types = '[Content_Types].xml', rels = 'xl/_rels/workbook.xml.rels', shared = 'xl/sharedStrings.xml';
+  const otherSheet = 'xl/worksheets/sheet2.xml', book = 'xl/workbook.xml';
+  const main = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+  const excel = 'application/vnd.openxmlformats-officedocument.spreadsheetml';
+  const office = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  const date = new Date('2025-01-01T00:00Z'), day = 86400000;
+  const detail = '<row><c t="s"><v>1</v></c><c><v>17</v></c></row>'.repeat(20000);
+  const late = (serial, style) => `<row r="20041"><c r="B20041" t="s"><v>0</v></c><c r="D20041" s="${style}"><v>${serial}</v></c><c r="F20041" t="d"><v>2026-11-10T00:00:00</v></c></row>`;
+  const base = {
+    ...referencedStyleParts,
+    [types]: referencedStyleParts[types].replace('</Types>', `<Override PartName="/${shared}" ContentType="${excel}.sharedStrings+xml"/><Override PartName="/${otherSheet}" ContentType="${excel}.worksheet+xml"/></Types>`),
+    [rels]: referencedStyleParts[rels].replace('</Relationships>', `<Relationship Id="rId3" Type="${office}/sharedStrings" Target="sharedStrings.xml"/><Relationship Id="rId4" Type="${office}/worksheet" Target="worksheets/sheet2.xml"/></Relationships>`),
+    [book]: workbookParts[book].replace('<sheets>', '<sheets><sheet name="Other" sheetId="2" r:id="rId4"/>'),
+    [stylesPath]: referencedStyleParts[stylesPath].replace('numFmtId="2"', 'numFmtId="164"')
+      .replace('<fonts', '<numFmts count="1"><numFmt numFmtId="164" formatCode="yyyy-mm-dd hh:mm"/></numFmts><fonts'),
+    [shared]: `<sst xmlns="${main}"><si><r><t>Start</t></r><r><t> Date:</t></r></si><si><t>Synthetic detail value</t></si></sst>`,
+    [otherSheet]: `<worksheet xmlns="${main}"><sheetData><row r="41"><c r="A41" t="str"><v>Start Date:</v></c></row></sheetData></worksheet>`,
+  };
+  const markers = /^Start Date:/gi;
+  for (const date1904 of [false, true]) {
+    const serial = (date - (date1904 ? Date.UTC(1904, 0, 1) : Date.UTC(1899, 11, 30))) / day;
+    const parts = { ...base,
+      [book]: base[book].replace('<sheets>', `<workbookPr date1904="${+date1904}"/><sheets>`),
+      [sheetPath]: `<worksheet xmlns="${main}"><sheetData>${detail}${late(serial, 1)}</sheetData></worksheet>`,
+    };
+    assert.deepEqual(await workerRows(zipWorkbook(parts, { compressed: true }), markers), {
+      valid: true, rows: [[['Start Date:']], [['', 'Start Date:', '', '1/1/2025', '', '11/10/2026']]],
+    });
+  }
+  for (const format of ['dd yyyy h:mm', '[&gt;100000]yyyy-mm-dd;0']) {
+    const parts = { ...base,
+      [stylesPath]: base[stylesPath].replace('yyyy-mm-dd hh:mm', format),
+      [sheetPath]: `<worksheet xmlns="${main}"><sheetData>${late(45658, 1)}</sheetData></worksheet>`,
+    };
+    assert.equal((await workerRows(zipWorkbook(parts), markers)).rows[1][0][3], '45658');
+  }
+  const wideRow = { ...base, [sheetPath]: `<worksheet xmlns="${main}"><sheetData><row r="41"><c r="A41" t="s"><v>0</v></c><c r="XFD41"><v>17</v></c></row></sheetData></worksheet>` };
+  assert.deepEqual(await workerRows(zipWorkbook(wideRow), markers), { valid: false, resourceLimited: true });
 });
 
 test('readable workbook package exceeding the independent metadata bound yields 503', async () => {

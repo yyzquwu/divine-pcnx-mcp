@@ -305,11 +305,18 @@ function relationships(part, source, visit) {
 const relsPath = name => posix.join(posix.dirname(name), '_rels', posix.basename(name) + '.rels');
 const sheetKinds = ['worksheet', 'chartsheet', 'dialogsheet'];
 
-function workbookProof(part, links, worksheets) {
+function workbookProof(part, links, worksheets, evidence) {
   const seen = new Set(), ids = new Set(), names = new Set();
-  let sheetLists = 0;
+  let sheetLists = 0, bookProperties = 0;
   return readPart(part, 'workbook', uri => main.has(uri), (e, attrs, parents) => {
-    if (parents.length === 1 && e.name === 'sheets' && e.uri === parents[0].uri) sheetLists++;
+    if (parents.length === 1 && e.uri === parents[0].uri) {
+      if (e.name === 'sheets') sheetLists++;
+      if (e.name === 'workbookPr') {
+        const epoch = attrs.get('date1904')?.trim();
+        if (++bookProperties > 1 || !xmlBoolean(epoch)) return false;
+        if (evidence) evidence.date1904 = epoch === '1' || epoch === 'true';
+      }
+    }
     if (parents.length !== 2 || parents[1].name !== 'sheets' || parents[1].uri !== parents[0].uri ||
         e.name !== 'sheet' || e.uri !== parents[0].uri) return;
     const id = [...attrs].find(([name]) => name.endsWith(':id') && office.includes(e.namespace(name.slice(0, -3))))?.[1];
@@ -336,7 +343,72 @@ function indexRef(refs, key, text) {
 
 const styleItems = new Map(Object.entries({ fonts: 'font', fills: 'fill', borders: 'border', cellStyleXfs: 'xf',
   cellXfs: 'xf', cellStyles: 'cellStyle', dxfs: 'dxf', numFmts: 'numFmt' }));
-function stylesProof(part, counts, refs) {
+const words = list => new Set(list.split(' '));
+const styleEnums = {
+  patternFill: ['patternType', words('none solid mediumGray darkGray lightGray darkHorizontal darkVertical darkDown darkUp darkGrid darkTrellis lightHorizontal lightVertical lightDown lightUp lightGrid lightTrellis gray125 gray0625')],
+  gradientFill: ['type', words('linear path')],
+  borderSide: ['style', words('none thin medium dashed dotted thick double hair mediumDashed dashDot mediumDashDot dashDotDot mediumDashDotDot slantDashDot')],
+  scheme: ['val', words('none major minor')],
+  vertAlign: ['val', words('baseline superscript subscript')],
+  u: ['val', words('none single double singleAccounting doubleAccounting')],
+};
+const borderSides = words('left right start end top bottom diagonal vertical horizontal');
+const horizontalAlignments = words('general left center right fill justify centerContinuous distributed');
+const verticalAlignments = words('top center bottom justify distributed');
+const styleColors = words('color fgColor bgColor');
+const validEnum = (set, value) => value === undefined || set.has(value);
+const booleans = words('0 1 true false');
+const xmlBoolean = value => validEnum(booleans, value?.trim());
+const decimal = value => /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(value?.trim() ?? '') && Number.isFinite(Number(value));
+const fraction = value => decimal(value) && Number(value) >= 0 && Number(value) <= 1;
+
+// Validate the finite style choices consumed by spreadsheet readers, including differential fills.
+// Ignore extension subtrees, which may carry a writer's separate compatibility vocabulary.
+function styleVocabulary(e, attrs, parents) {
+  const parent = parents.at(-1), grandparent = parents.at(-2);
+  let rule;
+  if (parent.name === 'fill' && ['fills', 'dxf'].includes(grandparent?.name)) {
+    if (parent.fillKind || !['patternFill', 'gradientFill'].includes(e.name)) return false;
+    parent.fillKind = e.name;
+    rule = styleEnums[e.name];
+    if (e.name === 'gradientFill' && ['degree', 'left', 'right', 'top', 'bottom'].some(name => attrs.has(name) && !decimal(attrs.get(name)))) return false;
+  } else if (parent.name === 'patternFill' && grandparent?.name === 'fill') {
+    if (!['fgColor', 'bgColor'].includes(e.name) || (parent.colors ??= new Set()).has(e.name)) return false;
+    parent.colors.add(e.name);
+  } else if (parent.name === 'gradientFill' && grandparent?.name === 'fill') {
+    const position = attrs.get('position'), stops = parent.stops ??= new Set();
+    if (e.name !== 'stop' || !fraction(position) || stops.has(Number(position))) return false;
+    stops.add(Number(position));
+    e.end = () => e.hasColor === true;
+  } else if (parent.name === 'stop' && grandparent?.name === 'gradientFill') {
+    if (e.name !== 'color' || parent.hasColor) return false;
+    parent.hasColor = true;
+  } else if (parent.name === 'border' && borderSides.has(e.name)) {
+    rule = styleEnums.borderSide;
+  } else if (parent.name === 'font' && ['fonts', 'dxf'].includes(grandparent?.name)) {
+    if (['scheme', 'vertAlign', 'u'].includes(e.name)) rule = styleEnums[e.name];
+  } else if (e.name === 'alignment' && ['xf', 'dxf'].includes(parent.name)) {
+    return validEnum(horizontalAlignments, attrs.get('horizontal')) && validEnum(verticalAlignments, attrs.get('vertical'));
+  }
+  if (styleColors.has(e.name) && ['font', 'patternFill', 'stop', ...borderSides].includes(parent.name)) {
+    const rgb = attrs.get('rgb'), indexed = attrs.get('indexed'), theme = attrs.get('theme'), tint = attrs.get('tint');
+    if (rgb !== undefined && !/^[\da-f]{8}$/i.test(rgb) || indexed !== undefined && unsigned(indexed) < 0 ||
+        theme !== undefined && unsigned(theme) < 0 || tint !== undefined && (!decimal(tint) || Math.abs(Number(tint)) > 1) ||
+        !xmlBoolean(attrs.get('auto'))) return false;
+  }
+  return !rule || validEnum(rule[1], attrs.get(rule[0]));
+}
+
+// The full day must be represented by the format. A time, duration, or partial date is insufficient.
+function calendarFormat(code) {
+  const first = code.replace(/"[^"]*"|[\\_*]./g, '').split(';', 1)[0];
+  if (/\[\s*[<>=]/.test(first)) return false;
+  const fields = first.toLowerCase().replace(/\[[^\]]*\]|am\/pm|a\/p/g, '').match(/([ymdhs])\1*/g) ?? [];
+  return fields.some(field => field === 'yy' || field === 'yyyy') && fields.some(field => field === 'd' || field === 'dd') &&
+    fields.some((field, index) => field.startsWith('m') && !fields[index - 1]?.startsWith('h') && !fields[index + 1]?.startsWith('s'));
+}
+const builtInCalendarFormats = new Set([14, 15, 22]);
+function stylesProof(part, counts, refs, evidence) {
   const formats = new Set(), custom = new Set();
   return readPart(part, 'styleSheet', sheetType, (e, attrs, parents) => {
     if (e.uri !== parents[0].uri) return;
@@ -345,19 +417,31 @@ function stylesProof(part, counts, refs) {
       counts[e.name] = 0;
     }
     const table = parents[1]?.name;
+    if (styleItems.has(table) && parents.every(p => p.uri === e.uri && p.name !== 'extLst') &&
+        styleVocabulary(e, attrs, parents) === false) return false;
     if (parents.length !== 2 || parents[1].uri !== e.uri || styleItems.get(table) !== e.name) return;
     counts[table]++;
     if (table === 'cellStyles') return indexRef(refs, 'cellStyleXfs', attrs.get('xfId'));
     if (table === 'numFmts') {
       const id = unsigned(attrs.get('numFmtId') ?? '');
-      if (id < 0 || formats.has(id)) return false;
+      const code = attrs.get('formatCode');
+      if (id < 0 || formats.has(id) || code === undefined) return false;
       formats.add(id);
+      if (evidence && calendarFormat(code)) evidence.calendarFormats.add(id);
       if (formats.size > 100000) throw new WorkbookLimit();
       return;
     }
     if (e.name !== 'xf') return;
-    const id = unsigned(attrs.get('numFmtId') ?? '0');
-    if (id < 0) return false;
+    const format = attrs.get('numFmtId'), id = unsigned(format ?? '0'), apply = attrs.get('applyNumberFormat')?.trim();
+    if (id < 0 || !xmlBoolean(apply)) return false;
+    if (evidence) {
+      const direct = evidence.calendarFormats.has(id) || !formats.has(id) && builtInCalendarFormats.has(id);
+      if (table === 'cellStyleXfs' && direct) evidence.baseCalendarStyles.add(counts.cellStyleXfs - 1);
+      if (table === 'cellXfs') {
+        const base = evidence.baseCalendarStyles.has(unsigned(attrs.get('xfId') ?? '0'));
+        if (format === undefined || apply === '0' || apply === 'false' ? base : direct) evidence.calendarStyles.add(counts.cellXfs - 1);
+      }
+    }
     if (id >= 164) custom.add(id);
     if (formats.size + custom.size > 100000) throw new WorkbookLimit();
     return indexRef(refs, 'fonts', attrs.get('fontId')) && indexRef(refs, 'fills', attrs.get('fillId')) &&
@@ -365,10 +449,11 @@ function stylesProof(part, counts, refs) {
   }) && [...custom].every(id => formats.has(id));
 }
 
-const maxHeaderRows = 40, maxHeaderCellChars = 32767;
+const maxEvidenceCells = 8192, maxCellChars = 32767;
+const maxSheetColumn = 16384, maxSheetRow = 1048576;
 const literalText = value => value.replace(/\r\n?/g, '\n').replace(/_x([\da-f]{4})_/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
 function cellText(target, value) {
-  if (target.text.length + value.length > maxHeaderCellChars) throw new WorkbookLimit();
+  if (target.text.length + value.length > maxCellChars) throw new WorkbookLimit();
   target.text += value;
 }
 
@@ -383,9 +468,46 @@ function richText(e, parents, depth, container) {
   return parents.length === depth + 1 || parents.length === depth + 2 && parents[depth + 1].name === 'r' && parents[depth + 1].uri === e.uri;
 }
 
+const cellCoordinate = /^([a-z]{1,3})(\d{1,7})$/i;
+const isoDateCell = /^(\d{4}-\d{2}-\d{2})(?:T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:0\d|1[0-4]):[0-5]\d)?)?$/;
+const dayMs = 86400000;
+function formatCalendarDate(date) {
+  const year = date.getUTCFullYear();
+  return year >= 1 && year <= 9999
+    ? `${date.getUTCMonth() + 1}/${date.getUTCDate()}/${String(year).padStart(4, '0')}` : undefined;
+}
+
+function dateCell(value, type, style, evidence) {
+  if (type === 'd') {
+    const iso = isoDateCell.exec(value)?.[1];
+    const date = new Date(iso + 'T00:00:00Z');
+    if (iso && Number.isFinite(+date) && date.toISOString().startsWith(iso)) return formatCalendarDate(date);
+    return;
+  } else if ((type === undefined || type === 'n') && evidence.calendarStyles.has(style) && decimal(value)) {
+    const day = Math.floor(Number(value));
+    if (day >= (evidence.date1904 ? 0 : 1) && day <= 2958465 && (evidence.date1904 || day !== 60)) {
+      const epoch = evidence.date1904 ? Date.UTC(1904, 0, 1) : Date.UTC(1899, 11, day < 60 ? 31 : 30);
+      return formatCalendarDate(new Date(epoch + day * dayMs)) ?? value;
+    }
+  }
+  return value;
+}
+
+function retainRow(row, rows, evidence) {
+  if (!row.match || !row.cells.length) return;
+  if ((evidence.cells += row.width) > maxEvidenceCells) throw new WorkbookLimit();
+  const values = Array(row.width).fill('');
+  for (const [column, value] of row.cells) {
+    if (values[column - 1] !== '') return false;
+    values[column - 1] = value;
+    if (typeof value === 'number') evidence.needed.add(value);
+    else evidence.addChars(value.length);
+  }
+  rows.push(values);
+}
+
 function sheetProof(part, refs, rows, evidence) {
-  let sheetData = 0;
-  let rowNumber = 0;
+  let sheetData = 0, rowNumber = 0;
   return readPart(part, 'worksheet', sheetType, (e, attrs, parents) => {
     if (e.uri !== parents[0].uri) return;
     if (parents.length === 1 && e.name === 'sheetData') sheetData++;
@@ -398,38 +520,54 @@ function sheetProof(part, refs, rows, evidence) {
       if (!indexRef(refs, 'cellXfs', attrs.get('s'))) return false;
       if (!evidence) return;
       const explicit = attrs.get('r');
+      const previous = rowNumber;
       rowNumber = explicit === undefined ? rowNumber + 1 : unsigned(explicit);
-      e.row = { column: 0, inferRow: explicit === undefined, cells: [] };
-      e.end = () => {
-        if (e.row.cells.length) rows.push(e.row.cells.sort((a, b) => a.column - b.column).map(cell => cell.value));
-      };
+      if (rowNumber <= previous || rowNumber > maxSheetRow) return false;
+      e.row = { column: 0, width: 0, chars: 0, inferRow: explicit === undefined, cells: [], match: !evidence.marker };
+      e.end = () => retainRow(e.row, rows, evidence);
       return;
     }
     const row = parents[2];
     if (row?.name !== 'row' || row.uri !== e.uri) return;
     if (parents.length === 3 && e.name === 'c') {
-      if (!indexRef(refs, 'cellXfs', attrs.get('s'))) return false;
+      const style = attrs.get('s');
+      if (!indexRef(refs, 'cellXfs', style)) return false;
       const type = attrs.get('t'), shared = type === 's';
-      let column = 0, collect = false;
-      if (evidence && (rowNumber <= maxHeaderRows || row.row.inferRow && !row.row.column)) {
-        const ref = /^([a-z]{1,3})(\d{1,7})$/i.exec(attrs.get('r') ?? '');
-        if (row.row.inferRow && ref && !row.row.column) rowNumber = Number(ref[2]);
-        column = row.row.column = ref ? [...ref[1].toUpperCase()].reduce((n, char) => n * 26 + char.charCodeAt(0) - 64, 0) : row.row.column + 1;
-        collect = rowNumber > 0 && rowNumber <= maxHeaderRows;
+      let column;
+      if (evidence) {
+        const coordinate = attrs.get('r'), ref = cellCoordinate.exec(coordinate ?? '');
+        if (coordinate !== undefined && !ref) return false;
+        if (ref) {
+          const referencedRow = Number(ref[2]);
+          if (row.row.inferRow && !row.row.column && referencedRow >= rowNumber && referencedRow <= maxSheetRow) rowNumber = referencedRow;
+          if (referencedRow !== rowNumber) return false;
+          column = 0;
+          for (const char of ref[1].toUpperCase()) column = column * 26 + char.charCodeAt(0) - 64;
+        } else column = row.row.column + 1;
+        if (column > maxSheetColumn) return false;
+        row.row.column = column;
       }
-      if (!shared && !collect) return;
-      const cell = e.cell = { type, shared, collect, text: '', column };
+      if (!shared && !evidence) return;
+      const cell = e.cell = { type, text: '' };
       e.end = () => {
         let value = cell.text;
         if (shared && cell.hasValue) {
           if (!indexRef(refs, 'sharedStrings', value)) return false;
           value = unsigned(value);
         } else if (!shared && type !== 'inlineStr') value = literalText(value);
-        if (cell.collect && !cell.formula && value !== '') {
-          if (++evidence.cells > 8192) throw new WorkbookLimit();
-          if (shared) evidence.needed.add(value);
-          else evidence.addChars(value.length);
-          row.row.cells.push({ column, value });
+        if (evidence && !cell.formula && value !== '') {
+          const r = row.row;
+          if (!r.match) r.match = shared ? evidence.isSharedMarker(value) : evidence.marker.test(value);
+          if (!shared) {
+            value = dateCell(value, type, style === undefined ? 0 : unsigned(style), evidence);
+            if (value === undefined) return false;
+            r.chars += value.length;
+          }
+          r.width = Math.max(r.width, column);
+          // A wide detail row may be scanned without being retained. A matching row must fit the evidence bounds.
+          if (r.width > maxEvidenceCells || r.chars > MiB || r.cells.length >= maxEvidenceCells) {
+            if (r.match) throw new WorkbookLimit();
+          } else r.cells.push([column, value]);
         }
       };
       return;
@@ -445,18 +583,15 @@ function sheetProof(part, refs, rows, evidence) {
   }) && sheetData === 1;
 }
 
-function sharedStringsProof(part, counts, evidence) {
+function sharedStringsProof(part, counts, select, onString) {
   counts.sharedStrings = 0;
   return readPart(part, 'sst', sheetType, (e, _, parents) => {
     if (e.uri !== parents[0].uri) return;
     if (parents.length === 1 && e.name === 'si') {
       const index = counts.sharedStrings++;
-      if (evidence?.needed.has(index)) {
+      if (select?.(index)) {
         const string = e.string = { text: '' };
-        e.end = () => {
-          evidence.addChars(string.text.length);
-          evidence.strings.set(index, string.text);
-        };
+        e.end = () => onString(index, string.text);
       }
     } else if (parents[1]?.string && richText(e, parents, 1, 'si')) {
       richRun(e, parents[1].string);
@@ -470,6 +605,13 @@ function linkedPartProof(part, name, type) {
   if (rule) return readPart(part, rule[1], uri => rule[2].has(uri), () => {});
   if (/(?:[+/]xml)(?:$|;)/.test(type) || /\.(?:xml|vml)$/.test(name)) return visitXml(part, () => {});
   return true;
+}
+
+function makeEvidence(collectRows) {
+  if (!collectRows) return;
+  const marker = collectRows instanceof RegExp ? new RegExp(collectRows.source, collectRows.flags.replace(/[gy]/g, '')) : undefined;
+  return { marker, needed: new Set(), strings: new Map(), calendarFormats: new Set(), baseCalendarStyles: new Set(), calendarStyles: new Set(),
+    cells: 0, chars: 0, isSharedMarker: () => false, addChars(n) { if ((this.chars += n) > MiB) throw new WorkbookLimit(); } };
 }
 
 function packageProof(data, entries, collectRows) {
@@ -515,24 +657,41 @@ function packageProof(data, entries, collectRows) {
     links.set(id, { type, name });
     return schedule(type, name);
   }, 4 * MiB)) return false;
-  const bookPart = read(book, 4 * MiB);
-  if (!bookPart || !workbookProof(bookPart, links, worksheets)) return false;
+  const evidence = makeEvidence(collectRows), bookPart = read(book, 4 * MiB);
+  if (!bookPart || !workbookProof(bookPart, links, worksheets, evidence)) return false;
 
-  const evidence = collectRows ? { needed: new Set(), strings: new Map(), cells: 0, chars: 0,
-    addChars(n) { if ((this.chars += n) > MiB) throw new WorkbookLimit(); } } : undefined;
+  if (styles) {
+    const part = read(styles);
+    if (!part || !stylesProof(part, counts, refs, evidence)) return false;
+  }
+  if (sharedStrings) {
+    const part = read(sharedStrings);
+    if (!part) return false;
+    if (evidence?.marker) {
+      // One bit per possible <si/> entry. Keep the string text only for cells in retained rows.
+      const markers = Buffer.alloc(Math.ceil(part.length / 40));
+      evidence.isSharedMarker = index => !!(markers[index >> 3] & (1 << (index & 7)));
+      if (!sharedStringsProof(part, counts, () => true, (index, value) => {
+        if (evidence.marker.test(value)) markers[index >> 3] |= 1 << (index & 7);
+      })) return false;
+    } else if (!sharedStringsProof(part, counts)) return false;
+  }
+
   // Set iteration visits newly linked parts once, including links from charts and drawings.
   for (const name of reachable) {
     if (name === book) continue;
     const rels = relsPath(name);
     if (parts.has(rels) && !readLinks(rels, name, (_, type, target) => schedule(type, target))) return false;
-    if (name === sharedStrings) continue;
+    if (name === sharedStrings || name === styles) continue;
     const part = read(name), rows = worksheets.get(name);
-    if (!part || !(name === styles ? stylesProof(part, counts, refs) : rows ? sheetProof(part, refs, rows, evidence)
-      : linkedPartProof(part, name, typeOf(name)))) return false;
+    if (!part || !(rows ? sheetProof(part, refs, rows, evidence) : linkedPartProof(part, name, typeOf(name)))) return false;
   }
-  if (sharedStrings) {
+  if (sharedStrings && evidence?.needed.size) {
     const part = read(sharedStrings);
-    if (!part || !sharedStringsProof(part, counts, evidence)) return false;
+    if (!part || !sharedStringsProof(part, counts, index => evidence.needed.has(index), (index, value) => {
+      evidence.addChars(value.length);
+      evidence.strings.set(index, value);
+    })) return false;
   }
   for (const [kind, index] of Object.entries(refs)) {
     const implicit = kind === 'sharedStrings' || kind === 'dxfs' ? 0 : 1;
@@ -550,7 +709,7 @@ function packageProof(data, entries, collectRows) {
     const value = typeof cell === 'number' ? evidence.strings.get(cell) : cell;
     if ((chars += value.length) > MiB) throw new WorkbookLimit();
     return value;
-  }).filter(value => value !== '')).filter(row => row.length));
+  })).filter(row => row.some(value => value !== '')));
   return { valid: true, rows };
 }
 
@@ -569,5 +728,5 @@ export function validWorkbook(data) {
 
 if (workerData?.catalogWorkbook && parentPort) {
   const { buffer, byteOffset, byteLength } = workerData.catalogWorkbook;
-  parentPort.postMessage(inspectWorkbook(Buffer.from(buffer, byteOffset, byteLength), workerData.catalogWorkbookRows === true));
+  parentPort.postMessage(inspectWorkbook(Buffer.from(buffer, byteOffset, byteLength), workerData.catalogWorkbookRows));
 }

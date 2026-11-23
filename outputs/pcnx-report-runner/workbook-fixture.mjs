@@ -36,6 +36,13 @@ export const referencedStyleParts = {
     .replace('</cellXfs>', '<xf numFmtId="2" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs>'),
 };
 export const missingCellStyleParts = { ...referencedStyleParts, [stylesPath]: styledWorkbookParts[stylesPath] };
+export const solidFillParts = {
+  ...referencedStyleParts,
+  [stylesPath]: referencedStyleParts[stylesPath].replace('<fills count="2">', '<fills count="3">')
+    .replace('</fills>', '<fill><patternFill patternType="solid"><fgColor rgb="00FFC000"/></patternFill></fill></fills>')
+    .replace('numFmtId="2" fontId="0" fillId="0"', 'numFmtId="2" fontId="0" fillId="2"'),
+};
+export const invalidFillParts = { ...solidFillParts, [stylesPath]: solidFillParts[stylesPath].replace('patternType="solid"', 'patternType="solix"') };
 
 export function zipWorkbook(parts = workbookParts, { compressed = false, descriptor = false, comment = '', zip64 = false } = {}) {
   const locals = [], central = [];
