@@ -1,8 +1,11 @@
 import { createHash } from 'node:crypto';
 import { lstatSync } from 'node:fs';
-import { link, open, readFile, unlink } from 'node:fs/promises';
+import { link, open, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { readBoundedFile } from './bounded-file.mjs';
+import { maxCsvBytes, validationUnavailable } from './catalog-validation.mjs';
+import { maxWorkbookBytes } from './ooxml.mjs';
 
 export const jobAttempt = j => j ? JSON.stringify([j.attempts??null,j.last_started_at??null,j.surface_requeues??0]) : '';
 export const catalogEvidenceCode = 'CATALOG_EVIDENCE_REVIEW_REQUIRED';
@@ -26,6 +29,10 @@ const entry = file => {
   catch(e){return e.code==='ENOENT'?null:false;}
 };
 export const hasCatalogEvidence = file => entries(file).some(f=>entry(f)!==null);
+export async function readCatalogMetadata(file) {
+  const refuse = () => Object.assign(new Error(catalogEvidenceMessage),{code:catalogEvidenceCode});
+  return JSON.parse(await readBoundedFile(`${file}.json`,2*1024*1024,{limited:refuse,changed:refuse}));
+}
 
 // Staging filenames are reserved before a download can write to them. A same-ID
 // collision can never replace a published file, even if it arrives after the check.
@@ -40,8 +47,10 @@ export async function stageCatalog(file,save){
   await (await open(partial,'wx',0o600)).close();
   await save(partial);
   const handle=await open(partial,'r+');
-  try{const data=await handle.readFile();await handle.sync();return data;}
+  try{await handle.sync();}
   finally{await handle.close();}
+  const format=path.extname(file).slice(1), refuse=()=>validationUnavailable(format);
+  return readBoundedFile(partial,format==='csv'?maxCsvBytes:maxWorkbookBytes,{limited:refuse,changed:refuse});
 }
 
 export async function publishCatalog(file,data,meta,{id,attempt,filters,result,proof,admit}){
@@ -61,21 +70,30 @@ export async function publishCatalog(file,data,meta,{id,attempt,filters,result,p
   await unlink(metaPartial);
 }
 
-export async function readCatalogEvidence(file,j,provider,{inspect,read}){
+export async function readCatalogEvidence(file,j,provider,inspectFile){
   const [artifact,sidecar,partial,metaPartial]=entries(file).map(entry);
   const same=(st,final)=>st===null||st?.isFile?.()&&st.dev===final.dev&&st.ino===final.ino;
   if(!artifact?.isFile?.()||!sidecar?.isFile?.()||!same(partial,artifact)||!same(metaPartial,sidecar))return null;
-  const [data,meta]=await Promise.all([read(file,j.filters.format).catch(()=>null),readFile(`${file}.json`,'utf8').then(JSON.parse)]);
-  if(!data)return null;
+  const meta=await readCatalogMetadata(file);
   const {report,start_date,end_date,format}=j.filters,c=meta?.catalog_capture,r=c?.result;
   const generated=Date.parse(meta?.generated_at),started=Date.parse(j.last_started_at);
   if(![catalogCaptureProof,previousCaptureProof].includes(c?.proof)||c.id!==j.id||c.attempt!==jobAttempt(j)||!isDeepStrictEqual(c.filters,j.filters)||!r||
     meta.report!==report||meta.start_date!==start_date||meta.end_date!==end_date||meta.format!==format||meta.provider!==provider||
-    r.name!==path.basename(file)||r.format!==format||r.bytes!==data.length||typeof r.empty!=='boolean'||
-    !Object.entries(r).every(([k,v])=>isDeepStrictEqual(v,meta[k]))||c.sha256!==sha256(data)||
+    r.name!==path.basename(file)||r.format!==format||typeof r.empty!=='boolean'||
+    !Object.entries(r).every(([k,v])=>isDeepStrictEqual(v,meta[k]))||
     !Number.isSafeInteger(j.attempts)||j.attempts<1||!Number.isFinite(started)||
     !Number.isFinite(generated)||generated>Date.now()+60000||generated<started)return null;
-  const {csv}=await inspect(data,catalogResultScope(r));
+  let checkedReceipt=false;
+  const checked=await inspectFile(data=>{
+    if(r.bytes!==data.length||c.sha256!==sha256(data))return null;
+    checkedReceipt=true;
+    return catalogResultScope(r);
+  }).catch(error=>{
+    if(checkedReceipt||error.status===503)throw error;
+    return null;
+  });
+  if(!checked)return null;
+  const {csv,data}=checked;
   // Earlier receipts can identify a definite rejection but cannot certify
   // which operation populated a previously blank viewer.
   if(c.proof!==catalogCaptureProof)return null;

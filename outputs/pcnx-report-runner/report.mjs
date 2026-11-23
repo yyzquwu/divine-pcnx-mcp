@@ -1,16 +1,17 @@
 import { createRequire } from 'node:module';
 import { createHash } from 'node:crypto';
-import { readFile, mkdir, lstat, open } from 'node:fs/promises';
+import { mkdir, lstat } from 'node:fs/promises';
 import path from 'node:path';
-import { Worker } from 'node:worker_threads';
 import { prepareAuth, autoSignIn, bootstrapTaskSession, settleOpeningOverlay } from './auth.mjs';
 import { localVault } from './vault.mjs';
 import { reportById, reports } from './catalog.mjs';
 import {catalogName,hasCatalogEvidence,stageCatalog,publishCatalog,catalogCaptureProof,catalogEvidenceCode,catalogEvidenceMessage,catalogRejected} from './catalog-evidence.mjs';
 import { todayPacific } from './catalog-plans-drafts.mjs';
 import { pinFormId, scopeField } from './report-plans-drafts.mjs';
-import { inspectCsv, dateScope } from './csv.mjs';
+import { inspectCsv, CsvLimit } from './csv.mjs';
 import { maxWorkbookBytes, inspectWorkbook } from './ooxml.mjs';
+import { admitValidation, downloadAdmission, runValidator, maxCsvBytes, smallCsvBytes, csvUnavailable, workbookUnavailable, validationUnavailable, isValidationUnavailable } from './catalog-validation.mjs';
+import { readBoundedFile } from './bounded-file.mjs';
 import {captureSession,installSessionStorage,sessionState,sessionStorage} from './session.mjs';
 import {reportCode,reportFailure,reportSurface} from './report-diagnostics.mjs';
 import {reportDateConfirmation,waitReportPopup} from './report-date-confirmation.mjs';
@@ -19,7 +20,7 @@ import {loginTransition} from './login-transition.mjs';
 import {returnOwnedPrintout} from './printout-return.mjs';
 import {reloadLockedHome,lockedHome} from './idle-session.mjs';
 import {gatedBootstrap,routingAttempt,guardFor,isRefusal,noteRoutingFailure,routingFailure} from './auto-reconnect.mjs';
-import {readCatalogHeader,readControlDefaults,dateShapes,catalogDateParameters,catalogWorkbookMarkers,inspectCatalogParameters} from './report-header.mjs'; // workstream J
+import {readCatalogHeader,readControlDefaults,dateShapes,catalogDateParameters} from './report-header.mjs'; // workstream J
 import {withTitleOverride} from './report-title-overrides.mjs'; // workstream J
 import {runStarted,viewerWaitState} from './report-viewer-wait.mjs'; // workstream J: blank-viewer diagnosis
 import {originalViewerPages,viewerUrl,wasReportViewer,watchReportViewer} from './report-viewer-proof.mjs';
@@ -159,61 +160,59 @@ export function inspectExport(data, format = 'xlsx', spec) {
   const size = data.length;
   if (size < 100) fail('INVALID_DOWNLOAD', 'PCNX returned an empty or incomplete file.', 502);
   if (format === 'csv') {
-    try { return {bytes:size,csv:inspectCsv(data,spec)}; } catch (e) { fail('INVALID_DOWNLOAD', spec?.history ? e.message : 'PCNX did not return a recognizable CSV report.', 502); }
+    if (size > maxCsvBytes) throw csvUnavailable();
+    try { return {bytes:size,csv:inspectCsv(data,spec)}; }
+    catch (e) {
+      if (e instanceof CsvLimit) throw csvUnavailable();
+      fail('INVALID_DOWNLOAD', spec?.history ? e.message : 'PCNX did not return a recognizable CSV report.', 502);
+    }
   }
   const workbook=inspectWorkbook(data);
-  if(workbook.resourceLimited)throw workbookValidationUnavailable();
+  if(workbook.resourceLimited)throw workbookUnavailable();
   if(!workbook.valid)invalidWorkbook();
   return {bytes:size,csv:null};
 }
 const invalidWorkbook=()=>fail('INVALID_DOWNLOAD', 'The download did not contain a complete, readable Excel workbook.', 502);
-export const workbookValidationUnavailable=()=>new ReportError('WORKBOOK_VALIDATION_UNAVAILABLE','Workbook verification did not finish within its resource limits.',503);
-export async function readCatalogBytes(file,format){
-  if(format!=='xlsx')return readFile(file);
-  if(!(await lstat(file)).isFile())invalidWorkbook();
-  const handle=await open(file,'r');
-  try{
-    const info=await handle.stat(),{size}=info;
-    if(!info.isFile())invalidWorkbook();
-    if(size>maxWorkbookBytes)throw workbookValidationUnavailable();
-    const data=Buffer.allocUnsafe(size);
-    for(let at=0;at<size;){
-      const {bytesRead}=await handle.read(data,at,size-at,at);
-      if(!bytesRead)invalidWorkbook();
-      at+=bytesRead;
-    }
-    if((await handle.stat()).size!==size)invalidWorkbook();
-    return data;
-  }finally{await handle.close();}
+const catalogLimit = format => format === 'csv' ? maxCsvBytes : maxWorkbookBytes;
+export function readCatalogBytes(file,format,maxBytes=catalogLimit(format)){
+  return readBoundedFile(file,maxBytes,{
+    limited:()=>validationUnavailable(format),
+    changed:()=>format === 'csv' ? new ReportError('INVALID_DOWNLOAD','The CSV could not be read as a complete source file.',502)
+      : new ReportError('INVALID_DOWNLOAD','The download did not contain a complete, readable Excel workbook.',502)
+  });
+}
+function withCatalogFile(file,format,verify,{send,signal}={}){
+  return lstat(file).then(({size})=>{
+    if (size > catalogLimit(format)) throw validationUnavailable(format);
+    const maxBytes = format === 'csv' && size <= smallCsvBytes ? smallCsvBytes : catalogLimit(format);
+    const validate = () => admitValidation(format,size,async()=>{
+      const data = await readCatalogBytes(file,format,maxBytes);
+      if (signal?.aborted) throw new ReportError('REQUEST_ABORTED','The download request was closed.',499);
+      return verify(data);
+    },{signal});
+    return send ? downloadAdmission(format,size,async()=>send(await validate())) : validate();
+  });
 }
 export async function inspectExportAsync(data,format='xlsx',spec,catalogWorkbookRows=false){
-  if(format==='csv'||data.length<100)return inspectExport(data,format,spec);
-  if(data.length>maxWorkbookBytes)throw workbookValidationUnavailable();
-  // ZIP size and expansion are bounded by the parser. Bound the validator's JS heap and lifetime too.
-  const worker=new Worker(new URL('./ooxml.mjs',import.meta.url),{
-    workerData:{catalogWorkbook:data,catalogWorkbookRows},execArgv:[],resourceLimits:{maxOldGenerationSizeMb:512}
-  });
-  const unavailable=workbookValidationUnavailable;
-  let timer,expired=false;
-  const workbook=await new Promise((resolve,reject)=>{
-    timer=setTimeout(()=>{expired=true;worker.terminate().catch(reject);},120000);
-    worker.once('message',value=>{if(!expired)resolve(value);});
-    worker.once('error',err=>reject(err.code==='ERR_WORKER_OUT_OF_MEMORY'?unavailable():err));
-    worker.once('exit',()=>reject(unavailable()));
-  }).finally(()=>clearTimeout(timer));
-  if(workbook.resourceLimited)throw unavailable();
-  if(!workbook.valid)invalidWorkbook();
-  if(catalogWorkbookRows&&!Array.isArray(workbook.rows))throw unavailable();
-  return {bytes:data.length,csv:null, ...(catalogWorkbookRows?{workbookRows:workbook.rows}:{})};
+  if(data.length>catalogLimit(format))throw validationUnavailable(format);
+  return admitValidation(format,data.length,()=>runValidator(data,{format,spec,workbookRows:catalogWorkbookRows}));
 }
-export async function readExport(file,format='xlsx',spec){return inspectExportAsync(await readCatalogBytes(file,format),format,spec);}
-export async function inspectCatalogResult(data, v, spec=reportById(v.report), {programs=v.programs,defaults,scopeRequired=false}={}){
-  const {bytes,csv,workbookRows}=await inspectExportAsync(data,v.format,spec,v.format==='xlsx'&&catalogWorkbookMarkers(spec));
-  const scope=inspectCatalogParameters(csv?[csv.rows]:workbookRows,spec,v,{provider,programs,defaults});
-  if(!scope.matches)
-    throw Object.assign(new ReportError('REPORT_MISMATCH','The source report parameters did not match the requested scope.',502),
-      {worker_review_required:true,review_reason:'catalog_result_mismatch'});
-  return {bytes,csv,scopeVerified:!scopeRequired||scope.complete};
+export function readExport(file,format='xlsx',spec){
+  return withCatalogFile(file,format,data=>runValidator(data,{format,spec},{transfer:true}));
+}
+function catalogOptions(v,spec,{programs=v.programs,defaults,scopeRequired=false,dateField}={}){
+  return {format:v.format,spec,catalog:{filters:v,scope:{provider,programs,defaults},scopeRequired,dateField}};
+}
+export async function inspectCatalogResult(data,v,spec=reportById(v.report),scope){
+  if(data.length>catalogLimit(v.format))throw validationUnavailable(v.format);
+  return admitValidation(v.format,data.length,()=>runValidator(data,catalogOptions(v,spec,scope)));
+}
+export function inspectCatalogFile(file,v,spec=reportById(v.report),scope,{beforeInspect,send,signal}={}){
+  return withCatalogFile(file,v.format,async data=>{
+    const expected = beforeInspect ? await beforeInspect(data) : scope;
+    if (expected === null) return null;
+    return runValidator(data,catalogOptions(v,spec,expected),{transfer:true,returnData:true});
+  },{send,signal});
 }
 export async function verifyFile(file,format='xlsx',spec){return (await readExport(file,format,spec)).bytes;}
 // Called only after the verified file and its source metadata have been saved.
@@ -1205,16 +1204,14 @@ export class Runner {
       admit();
       stage='validate_report';
       mark('report_download_ms','Validating downloaded report');
-      const data=await readCatalogBytes(await dl.path(),v.format);
-      const {bytes,csv,scopeVerified} = await inspectCatalogResult(data,v0,spec,{
-        programs:all?live:v.programs,defaults:formDefaults,scopeRequired:viewerGuard.requiresResultScope()
+      const field = spec.date_field ? scopeField(spec, v) : spec.id === 'medication-history' ? 'Medication Review Date' : spec.id === 'diagnosis-history' ? (v.date_basis === 'diagnosis-date' ? 'Diagnosis Date' : 'Dx Form Submission Date') : spec.id === 'financial-eligibility-change' ? 'Date of Change' : spec.id === 'county-aid-code' ? '271 Posted Date' : spec.id === 'census' ? 'Site Admission Date' : spec.id === 'discharge-reason' ? 'Date of Discharge' : spec.id === 'authorization-status' ? ({ 'authorization-end': 'End Date', 'authorization-start': 'Begin Date' })[v.date_basis] : 'Date of Service';
+      const {data,bytes,csv,scopeVerified,dateScope:scope} = await inspectCatalogFile(await dl.path(),v0,spec,{
+        programs:all?live:v.programs,defaults:formDefaults,scopeRequired:viewerGuard.requiresResultScope(),dateField:field
       });
       if(!scopeVerified){
         throw Object.assign(viewerReview(),{review_reason:'catalog_result_scope_unverified'});
       }
       if(!viewerGuard.acceptResultScope())throw viewerReview();
-      const field = spec.date_field ? scopeField(spec, v) : spec.id === 'medication-history' ? 'Medication Review Date' : spec.id === 'diagnosis-history' ? (v.date_basis === 'diagnosis-date' ? 'Diagnosis Date' : 'Dx Form Submission Date') : spec.id === 'financial-eligibility-change' ? 'Date of Change' : spec.id === 'county-aid-code' ? '271 Posted Date' : spec.id === 'census' ? 'Site Admission Date' : spec.id === 'discharge-reason' ? 'Date of Discharge' : spec.id === 'authorization-status' ? ({ 'authorization-end': 'End Date', 'authorization-start': 'Begin Date' })[v.date_basis] : 'Date of Service';
-      const scope = csv ? dateScope(csv, field, v) : null;
       const warnings = scope && (scope.before_start || scope.after_end || scope.missing_or_unreadable || scope.unavailable) ? ['PCNX returned dates outside the requested range or dates that could not be checked. All source records are preserved; review date_scope before reconciliation.'] : [];
       result = { name, bytes, empty: csv ? csv.empty : empty, ...(csv ? { records: csv.records, header_row: csv.header < 0 ? null : csv.header + 1, charset: csv.charset, ...(spec.status ? { source_batch_status: csv.source_batch_status, empty_marker: csv.empty_marker } : {}) } : {}), format: v.format, date_basis: spec.date_bases?.[v.date_basis] || spec.date_basis, ...(spec.status ? { batch_status: spec.status } : {}), programs: spec.agency_wide ? ['ALL'] : all ? live : v.programs };
       if (spec.id === 'county-aid-code') warnings.push('Eligibility Period, not request dates or 271 Posted Date, defines coverage. Missing responses do not establish ineligibility.');
@@ -1240,11 +1237,11 @@ export class Runner {
       return result;
     } catch (e) {
       if(stage==='validate_report'&&!e.worker_review_required&&e.code!=='INTERRUPTED'&&!catalogRejected(e.code)&&hasCatalogEvidence(file))e=evidenceReview();
-      if(e.code==='WORKBOOK_VALIDATION_UNAVAILABLE'){
-        Object.assign(e,{worker_review_required:true,review_reason:'workbook_validation_unavailable'});
+      if(isValidationUnavailable(e.code)){
+        Object.assign(e,{worker_review_required:true,review_reason:e.code.toLowerCase()});
         viewerGuard?.retain(e.review_reason);
       }
-      if(catalogRejected(e.code)||e.code===catalogEvidenceCode||e.code==='WORKBOOK_VALIDATION_UNAVAILABLE')captureFailure=e;
+      if(catalogRejected(e.code)||e.code===catalogEvidenceCode||isValidationUnavailable(e.code))captureFailure=e;
       primary={primary_stage:stage,interrupted_stage:interruptedStage,confirmation_reason:confirmationReason,
         review_reason:e.review_reason??viewerGuard?.refusal(),primary_code:reportCode(e instanceof ReportError?e.code:e.name==='TimeoutError'?'PCNX_TIMEOUT':'PCNX_ERROR'),...(e.mismatch?{mismatch:e.mismatch}:{}),...(e.header?{header:e.header}:{})};
       if(e.worker_review_required){

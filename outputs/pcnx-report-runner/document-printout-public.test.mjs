@@ -1,7 +1,7 @@
 import './test-routing-exemption.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {access,mkdtemp,readFile,rm} from 'node:fs/promises';
+import {access,mkdtemp,readFile,rm,stat,truncate} from 'node:fs/promises';
 import {randomUUID} from 'node:crypto';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
@@ -9,6 +9,7 @@ import {catalogBrowser} from './catalog-browser.fixture.mjs';
 import {origin,provider,Runner} from './report.mjs';
 import {viewerOrigin} from './report-viewer-proof.mjs';
 import {createServer} from './server.mjs';
+import {maxPrintoutBytes} from './printout-io.mjs';
 
 const patient='ALPHA EXAMPLE (000123)',other='BRAVO EXAMPLE (000999)';
 const filters={action:'printout',patid:'000123',form:'Progress Note Printout',start_date:'2026-07-08',end_date:'2026-07-09'};
@@ -105,5 +106,9 @@ for(const [name,continuation,review] of [
   assert.equal(saved.data.records,3);
   assert.ok(saved.data.rows[1].text.includes(patient));
   assert.ok(saved.data.rows[2].text.includes('The name was quoted above.'));
+  await truncate(evidence+'.pdf',maxPrintoutBytes+1);
+  const oversized=await post('/api/patient/documents/read',{snapshot_id:job.id,expected_action:'printout'});
+  assert.deepEqual([oversized.status,oversized.data.code],[422,'SOURCE_TOO_LARGE']);
+  assert.equal((await stat(evidence+'.pdf')).size,maxPrintoutBytes+1);
  }
 });

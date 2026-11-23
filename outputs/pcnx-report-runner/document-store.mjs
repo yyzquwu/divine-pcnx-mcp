@@ -9,6 +9,8 @@ import {snapshotBulk} from './snapshot-bulk.mjs';
 import {checkSnapshotAge} from './document-preflight.mjs';
 import {checkSnapshotCompact,compactSnapshots} from './snapshot-compact.mjs';
 import {validateSageRequest,sageIdentityMatch,sageDob,sageCriteria} from './sage-client-search.mjs';
+import {readBoundedFile} from './bounded-file.mjs';
+import {fingerprintPrintout,maxPrintoutMetadataBytes} from './printout-io.mjs';
 const evidence=async file=>{try{return await readFile(file);}catch{throw new ReportError('SOURCE_UNAVAILABLE','Saved source evidence could not be read.',404);}};
 const obj=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
 const uuid=v=>typeof v==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(v);
@@ -39,9 +41,13 @@ export async function documentFile(dir,id,source){
 async function readEvidence(dir,id,j){
  const file=await documentFile(dir,id,j.result.source_file),max=16*1024*1024,isIndex=j.filters.action==='index';
  const tooLarge=()=>{throw new ReportError('SOURCE_TOO_LARGE','Document index exceeds the supported evidence size.',422);};
- if(isIndex){try{if((await stat(file)).size>max)tooLarge();}catch(e){if(e instanceof ReportError)throw e;throw new ReportError('SOURCE_UNAVAILABLE','Saved document evidence could not be read.',404);}}
- const b=await evidence(file);
- if(isIndex&&b.length>max)tooLarge();
+ const isPrintout=j.filters.action==='printout';
+ const cap=isIndex?max:isPrintout?maxPrintoutMetadataBytes:null;
+ const sourceUnavailable=()=>new ReportError('SOURCE_UNAVAILABLE','Saved document evidence could not be read.',404);
+ const b=cap?await readBoundedFile(file,cap,{
+  limited:isIndex?tooLarge:()=>new ReportError('SOURCE_TOO_LARGE','Saved printout metadata exceeds the supported evidence size. The original is retained.',422),
+  changed:sourceUnavailable
+ }).catch(e=>{throw e instanceof ReportError?e:sourceUnavailable();}):await evidence(file);
  if(hash(b)!==j.result.sha256)throw new ReportError('SOURCE_CHANGED','Saved document evidence failed its hash check.',409);
  try{return JSON.parse(b);}catch{throw new ReportError('SOURCE_CHANGED','Saved document evidence is not valid JSON.',409);}
 }
@@ -185,7 +191,15 @@ export async function readDocuments(store,dir,v){
  if(Object.keys(filters).length&&!d.entries)throw new ReportError('INVALID_QUERY','Document metadata filters require a saved document index.');
  if(d.entries)rows=rows.filter(r=>Object.entries(filters).every(([k,value])=>String(r[k]??'').toLowerCase()===value.toLowerCase()));
  if(action==='printout'&&!d.pdf)invalid();
- if(d.pdf){const pdf=path.join(dir,`${v.snapshot_id}.pdf`);if(typeof d.pdf.source_file!=='string'||path.resolve(d.pdf.source_file)!==path.resolve(pdf)||createHash('sha256').update(await evidence(pdf)).digest('hex')!==d.pdf.sha256)throw new ReportError('SOURCE_CHANGED','Original PDF failed its path/hash check.',409);}
+ if(d.pdf){
+  const pdf=path.join(dir,`${v.snapshot_id}.pdf`),changed=()=>new ReportError('SOURCE_CHANGED','Original PDF failed its path/hash check.',409);
+  if(typeof d.pdf.source_file!=='string'||path.resolve(d.pdf.source_file)!==path.resolve(pdf))throw changed();
+  const proof=await fingerprintPrintout(pdf,{
+   limited:()=>new ReportError('SOURCE_TOO_LARGE','Saved printout PDF exceeds the supported evidence size. The original is retained.',422),
+   changed
+  }).catch(e=>{throw e instanceof ReportError?e:new ReportError('SOURCE_UNAVAILABLE','Saved source evidence could not be read.',404);});
+  if(proof.sha256!==d.pdf.sha256)throw changed();
+ }
  if(!Array.isArray(rows))throw new ReportError('NO_SNAPSHOT','This snapshot contains control discovery only.',404);
  const pageRows=rows.slice(offset,offset+limit);
  const {controls,entries,pages,candidates,components,items,...source}=d;

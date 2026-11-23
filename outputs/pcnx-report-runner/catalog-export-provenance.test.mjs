@@ -5,6 +5,7 @@ import {readFile,readdir} from 'node:fs/promises';
 import path from 'node:path';
 import {catalogBrowser,fixture,csv,filters} from './catalog-browser.fixture.mjs';
 import {catalogCaptureProof} from './catalog-evidence.mjs';
+import {admitValidation,downloadAdmission} from './catalog-validation.mjs';
 import {inspectCatalogResult,origin,provider} from './report.mjs';
 import {reportById} from './catalog.mjs';
 import {originalViewerPages,reportViewerCurrent} from './report-viewer-proof.mjs';
@@ -70,6 +71,32 @@ test('catalog retains matching repeated sections and detail text that resembles 
   assert.equal(store.snapshots()[0].records,2);
   assert.equal(outbox(store),1);
   assert.equal(await readFile(path.join(r.dir,job.result.name),'utf8'),source);
+});
+
+test('a queued workbook download keeps its turn when more captures arrive', async()=>{
+  const gate=Promise.withResolvers(), order=[];
+  const first=admitValidation('xlsx',500,()=>gate.promise);
+  const download=downloadAdmission('xlsx',500,()=>admitValidation('xlsx',500,()=>order.push('download')));
+  const capture=admitValidation('xlsx',500,()=>order.push('capture'));
+  gate.resolve();
+  await Promise.all([first,download,capture]);
+  assert.deepEqual(order,['download','capture']);
+});
+
+test('a small catalog capture can finish while a workbook validator holds the heavy lane', {timeout:30000}, async t=>{
+  const {r}=await runFixture(t),{q}=queue(t,r);
+  let release,heavyFinished=false;
+  const gate=new Promise(resolve=>{release=resolve;});
+  const heavy=admitValidation('xlsx',500,()=>gate).then(()=>{heavyFinished=true;});
+  try {
+    const job=await q.wait(q.submit(filters).id,{timeoutMs:15000});
+    assert.equal(job.state,'complete',JSON.stringify(job.report_failure));
+    assert.equal(job.result.records,1);
+    assert.equal(heavyFinished,false);
+  } finally {
+    release();
+    await heavy;
+  }
 });
 
 test('catalog holds conflicting inline fields and later report sections before publication', {timeout:90000}, async t=>{

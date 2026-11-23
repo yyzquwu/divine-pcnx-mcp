@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { appendFileSync } from 'node:fs';
 import path from 'node:path';
-import { ReportError, inspectCatalogResult, provider, readCatalogBytes } from './report.mjs';
+import { ReportError, inspectCatalogFile, provider } from './report.mjs';
+import { isValidationUnavailable } from './catalog-validation.mjs';
 import {reportById} from './catalog.mjs';
 import {jobTiming} from './job-timing.mjs';
 import {boundExport} from './export-policy.mjs';
@@ -96,9 +97,8 @@ export class Queue {
   async recoverCatalog(entries){
     for(const {j,file} of entries){
       try{
-        const evidence=await readCatalogEvidence(file,j,provider,{
-          inspect:(bytes,scope)=>inspectCatalogResult(bytes,j.filters,undefined,scope),read:readCatalogBytes
-        });
+        const evidence=await readCatalogEvidence(file,j,provider,beforeInspect=>
+          inspectCatalogFile(file,j.filters,undefined,undefined,{beforeInspect}));
         if(evidence){
           const recovered={...j,result:evidence.result,download_url:`/api/jobs/${j.id}/download`};
           delete recovered.code;
@@ -109,6 +109,10 @@ export class Queue {
           continue;
         }
       }catch(e){
+        if(isValidationUnavailable(e.code)){
+          this.failCatalogReview(j,e);
+          continue;
+        }
         // The reader only validates contents after matching the finalized files,
         // their hash, the request and its attempt. A rejected report has a known
         // outcome. Any independently restored surface hold continues to apply.
@@ -130,9 +134,10 @@ export class Queue {
       this.pauseReason=null;
     }
   }
-  failCatalogReview(j){
+  failCatalogReview(j,limit){
     delete j.result;
     delete j.download_url;
+    if(limit)j.report_failure=reportFailure({primary_stage:'validate_report',primary_code:limit.code,attempt:j.attempts});
     this.workerReview.reviewCatalog(Object.assign(j,{state:'failed',code:catalogEvidenceCode,message:catalogEvidenceMessage,finished_at:new Date().toISOString()}));
   }
   get closing(){return this._closing;}
@@ -354,14 +359,14 @@ export class Queue {
           // Once a billing Process may have been accepted, a sign-in interruption ends the job: completing sign-in never re-runs the form.
           // Before any Process, a billing sign-in need is the ordinary sign-in hold below (auto-recovery, resume after Home).
           if(retainedSerial){
-            const identityRefused=e.code==='DOCUMENT_IDENTITY_REVIEW'&&e.preserve_viewer;
-            Object.assign(j,{state:'failed',code:identityRefused?e.code:'WORKER_REVIEW_REQUIRED',
-              message:identityRefused?e.message:serialReviewMessage,finished_at:new Date().toISOString()});
-            if(identityRefused)j.cleanup_warning=serialReviewMessage;
+            const primaryRefused=['DOCUMENT_IDENTITY_REVIEW','PDF_VALIDATION_UNAVAILABLE'].includes(e.code)&&e.preserve_viewer;
+            Object.assign(j,{state:'failed',code:primaryRefused?e.code:'WORKER_REVIEW_REQUIRED',
+              message:primaryRefused?e.message:serialReviewMessage,finished_at:new Date().toISOString()});
+            if(primaryRefused)j.cleanup_warning=serialReviewMessage;
           }
           else if(e.code===catalogEvidenceCode||file&&!rejected&&hasCatalogEvidence(file)){
             if(e.worker_review_required)this.startHold('report_review',{code:'WORKER_REVIEW_REQUIRED',job:j});
-            this.failCatalogReview(j);
+            this.failCatalogReview(j,isValidationUnavailable(e.code)?e:undefined);
             break;
           }
           else if (e.code === 'SIGN_IN_REQUIRED' && BILLING_REPORTS.has(j.filters.report) && mayHaveProcessed(j)) { Object.assign(j,{ state: 'failed', code: 'INTERRUPTED', message: e.message, finished_at: new Date().toISOString() }); this.startHold('report_review',{code:'SIGN_IN_REQUIRED',job:j}); }
@@ -381,7 +386,7 @@ export class Queue {
             Object.assign(j,{state:'queued',message:'Waiting: the main PCNX window shows a dialog, form or page this request did not open. Nothing was clicked or dismissed; the request runs after the window is back at clean Home.'});
             if(!this.startHold('report_review',{code:e.code,job:j,autoRelease:true}))j.message='Waiting for review of the main PCNX window. Its queue hold could not be saved; keep this service open until the window is reviewed.';
           }
-          else if(['REPORT_DATE_REVIEW_REQUIRED','WORKER_REVIEW_REQUIRED','WORKER_CLEANUP_FAILED'].includes(e.code)||e.worker_review_required&&(parallel||rejected||e.code==='WORKBOOK_VALIDATION_UNAVAILABLE')||(BILLING_REPORTS.has(j.filters.report)&&e.review_required)){Object.assign(j,{state:'failed',code:e.code,message:e.message,finished_at:new Date().toISOString()});
+          else if(['REPORT_DATE_REVIEW_REQUIRED','WORKER_REVIEW_REQUIRED','WORKER_CLEANUP_FAILED'].includes(e.code)||e.worker_review_required&&(parallel||rejected||isValidationUnavailable(e.code))||(BILLING_REPORTS.has(j.filters.report)&&e.review_required)){Object.assign(j,{state:'failed',code:e.code,message:e.message,finished_at:new Date().toISOString()});
             // 0.18.45: a surface inside this job's own worker context is settled after release (closed as harmless, out of the pool, or global).
             if(parallel&&!BILLING_REPORTS.has(j.filters.report)&&this.policy.isolate_worker_holds&&typeof this.workers?.markOut==='function'&&(worker||this.workers.heldKey(j.id)!==null))deferHold=true;
             else if(!this.startHold('report_review',{code:rejected?'WORKER_REVIEW_REQUIRED':e.code,job:j}))j.message='The report requires review. Its queue hold could not be saved; keep this service open until the owned window is reviewed.';}

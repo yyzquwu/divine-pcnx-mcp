@@ -1,15 +1,15 @@
 import { DatabaseSync } from 'node:sqlite';
-import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
-import { inspectCsv } from './csv.mjs';
+import { inspectCsv, CsvLimit } from './csv.mjs';
 import { reportById } from './catalog.mjs';
 import { rowColumns, requiredColumns, endDateReports } from './catalog-plans-drafts.mjs';
-import { ReportError, provider, headerMatches } from './report.mjs';
+import { ReportError, provider, headerMatches, readCatalogBytes } from './report.mjs';
+import { csvUnavailable, maxCsvBytes } from './catalog-validation.mjs';
 import { histId, histPid, entries, quality } from './history.mjs';
 import {chartRequestId} from './document-preflight.mjs';
 import {derivedValue, fallbackSql} from './derived-columns.mjs';
-import {jobAttempt,catalogEvidenceCode,catalogEvidenceMessage} from './catalog-evidence.mjs';
+import {jobAttempt,catalogEvidenceCode,catalogEvidenceMessage,readCatalogMetadata} from './catalog-evidence.mjs';
 
 export const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
 export const key = f => JSON.stringify(Object.fromEntries(Object.keys(f).sort().map(k=>[k,k==='programs'?[...f[k]].sort():f[k]])));
@@ -207,10 +207,13 @@ export class Store {
   async ingest(j, dir, evidence) {
     const f = path.join(dir, j.result.name);
     if (path.basename(j.result.name) !== j.result.name) err('INVALID_DOWNLOAD', 'Invalid report filename.');
-    const [bytes, meta] = evidence?[evidence.data,evidence.meta]:await Promise.all([readFile(f), readFile(`${f}.json`, 'utf8').then(JSON.parse)]);
+    const [bytes, meta] = evidence?[evidence.data,evidence.meta]:await Promise.all([readCatalogBytes(f,'csv'),readCatalogMetadata(f)]);
+    if(bytes.length>maxCsvBytes)throw csvUnavailable();
     const sha256=createHash('sha256').update(bytes).digest('hex');
     if(meta.catalog_capture&&meta.catalog_capture.sha256!==sha256)err('IMPORT_INVALID','Saved catalog evidence changed after publication.',502);
-    const spec = reportById(j.filters.report), csv = inspectCsv(bytes, spec);
+    const spec = reportById(j.filters.report);
+    let csv;
+    try{csv=inspectCsv(bytes,spec);}catch(e){if(e instanceof CsvLimit)throw csvUnavailable();throw e;}
     const h = csv.header < 0 ? [] : csv.rows[csv.header].map(norm);
     if (h.length !== new Set(h).size || h.some(x => !x)) err('IMPORT_INVALID', 'Duplicate or blank report columns.', 502);
     if (meta.report !== j.filters.report || meta.provider !== provider || meta.start_date !== j.filters.start_date || meta.end_date !== j.filters.end_date || meta.records !== csv.records || j.result.records !== csv.records || !Number.isFinite(Date.parse(meta.generated_at)) || Date.parse(meta.generated_at) > Date.now()+60000) err('IMPORT_INVALID', 'Export metadata does not match the downloaded report.', 502);

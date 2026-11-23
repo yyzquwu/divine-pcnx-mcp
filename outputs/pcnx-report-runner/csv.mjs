@@ -1,22 +1,32 @@
 import { inspectHistory } from './history.mjs';
+export class CsvLimit extends Error {}
 // Crystal CSV contains metadata and quoted multiline fields. Never split it by line.
-export function parseCsv(text) {
-  const rows = []; let row = [], value = '', quoted = false, closed = false;
-  text = text.replace(/^\uFEFF/, '');
-  for (let i = 0; i < text.length; i++) {
+export function parseCsv(text, bounded = false) {
+  const rows = []; let row = [], escaped = '', quoted = false, end = -1, cells = 0;
+  let start = text.charCodeAt(0) === 0xfeff ? 1 : 0;
+  const field = i => {
+    if (bounded && ++cells > 6_000_000) throw new CsvLimit();
+    row.push(escaped + text.slice(start, end < 0 ? i : end));
+    start = i + 1; end = -1; escaped = '';
+  };
+  const record = () => {
+    if (bounded && rows.length >= 1_500_000) throw new CsvLimit();
+    // Short rows otherwise retain the unused capacity grown by Array.push.
+    rows.push(bounded ? row.slice() : row); row = [];
+  };
+  for (let i = start; i < text.length; i++) {
     const c = text[i];
     if (quoted) {
-      if (c === '"' && text[i + 1] === '"') { value += '"'; i++; }
-      else if (c === '"') { quoted = false; closed = true; }
-      else value += c;
+      if (c === '"' && text[i + 1] === '"') { escaped += text.slice(start,i) + '"'; start = i + 2; i++; }
+      else if (c === '"') { quoted = false; end = i; }
     } else if (c === ',' || c === '\r' || c === '\n') {
-      row.push(value); value = ''; closed = false;
-      if (c !== ',') { rows.push(row); row = []; if (c === '\r' && text[i + 1] === '\n') i++; }
-    } else if (c === '"' && !value && !closed) quoted = true;
-    else { if (closed || c === '"') throw new Error('Malformed CSV.'); value += c; }
+      field(i);
+      if (c !== ',') { record(); if (c === '\r' && text[i + 1] === '\n') start = ++i + 1; }
+    } else if (c === '"' && i === start && end < 0) { quoted = true; start++; }
+    else if (end >= 0 || c === '"') throw new Error('Malformed CSV.');
   }
   if (quoted) throw new Error('Unterminated CSV field.');
-  if (value || closed || row.length) { row.push(value); rows.push(row); }
+  if (start < text.length || end >= 0 || row.length) { field(text.length); record(); }
   return rows;
 }
 export function decodeCsv(data) {
@@ -37,9 +47,9 @@ export function catalogRecordIdentifier(spec) {
 export function inspectCsv(data, spec) {
   const text = decodeCsv(data);
   if (/<!doctype\s+html|<html\b|<body\b/i.test(text)) throw new Error('HTML is not a CSV report.');
-  const rows = parseCsv(text);
+  const rows = parseCsv(text, true);
   if (spec?.history) return {...inspectHistory(rows,spec),charset:data[0]===0xff&&data[1]===0xfe?'utf-16le':'utf-8'};
-  const flat = norm(rows.flat().join(' '));
+  const flat = rows.map(r => r.join(' ')).join(' ').replace(/\s{2,}|[^\S ]/g, ' ').trim().toLowerCase();
   const title = spec?.id === 'census' ? 'Census Report' : spec?.form;
   if (title && spec?.id !== 'county-aid-code' && !(spec?.csv_titles ?? [title]).some(x => flat.includes(norm(x)))) throw new Error('Wrong report.');
   const batchStatus = flat.match(/batch status:\s*(open|closed|submitted)\b/)?.[1];

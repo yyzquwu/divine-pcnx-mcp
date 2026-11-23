@@ -4,7 +4,7 @@ import { readFile, writeFile, stat } from 'node:fs/promises';
 import { createReadStream, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { Runner, ReportError, validate, provider, programs, origin, inspectCatalogResult, readCatalogBytes } from './report.mjs';
+import { Runner, ReportError, validate, provider, programs, origin, inspectCatalogFile } from './report.mjs';
 import { Vault, config as readConfig } from './vault.mjs';
 import { publicReports, reportById } from './catalog.mjs';
 import { catalogResultScope } from './catalog-evidence.mjs';
@@ -38,12 +38,6 @@ import {ensureUsage,withCallers,usageReport,statusExtras} from './usage.mjs';
 const root = path.dirname(fileURLToPath(import.meta.url));
 // package.json is the single version source; the MCP worker reads the same file.
 const version = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')).version;
-
-async function catalogDownload(file, {filters,result}) {
-  const data=await readCatalogBytes(file,filters.format);
-  const {csv}=await inspectCatalogResult(data,filters,undefined,catalogResultScope(result));
-  return {data,charset:csv?.charset};
-}
 
 export async function createServer({ port = 4127, stateDir = path.resolve(root, '../../work/pcnx-runner'), downloads = path.join(root, 'downloads'), runner, inquiry, workflowBridge, token = randomBytes(32).toString('hex'), alertWebhook = process.env.PCNX_ALERT_WEBHOOK, workflowAnswerMs = WORKFLOW_RESUME_ANSWER_MS, onStop, autoRecoverDelays = [60000, 300000, 900000], autoRecoverPollMs = 15000, autoRecoverHourly = 6, ownershipKernel = new BillingKernel(), browserWorkers = process.env.PCNX_BROWSER_WORKERS || 4, shutdownGraceMs = 30000, shutdownAbortMs = 15000, autoReconnect } = {}) {
   const capacity=workerCount(browserWorkers);
@@ -401,13 +395,28 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
         : requested === null || requested === job.result.name ? { name: job.result.name, format: job.result.format, charset: job.result.charset } : undefined;
       if (!entry) throw new ReportError(requested === null && job.result.files?.length ? 'FILE_NAME_REQUIRED' : 'NOT_FOUND', requested === null && job.result.files?.length ? 'This job has several files. Add ?name= with a file name from its result.' : 'No such file in this job.', requested === null && job.result.files?.length ? 400 : 404);
       const file = path.join(downloads, entry.name);
-      const catalog = reportById(job.filters.report) && !billingReportIds.includes(job.filters.report)
-        ? await catalogDownload(file,job) : null;
-      const size = catalog?.data.length ?? (await stat(file)).size;
-      if (job.result.warnings?.length && !Array.isArray(job.result.files)) res.setHeader('X-PCNX-Date-Scope-Review', 'required');
-      res.writeHead(200, { 'Content-Type': entry.format === 'csv' ? `text/csv; charset=${catalog?.charset || entry.charset || 'utf-8'}` : fileTypes[entry.format] ?? fileTypes.xlsx, 'Content-Length': size, 'Content-Disposition': `attachment; filename="${entry.name}"`, 'X-PCNX-Job': job.id });
-      if (catalog) res.end(catalog.data);
-      else createReadStream(file).on('error', () => res.destroy()).pipe(res);
+      const headers = (size,charset) => {
+        if (job.result.warnings?.length && !Array.isArray(job.result.files)) res.setHeader('X-PCNX-Date-Scope-Review', 'required');
+        res.writeHead(200, { 'Content-Type': entry.format === 'csv' ? `text/csv; charset=${charset || entry.charset || 'utf-8'}` : fileTypes[entry.format] ?? fileTypes.xlsx, 'Content-Length': size, 'Content-Disposition': `attachment; filename="${entry.name}"`, 'X-PCNX-Job': job.id });
+      };
+      if (reportById(job.filters.report) && !billingReportIds.includes(job.filters.report)) {
+        const ctl=new AbortController(),abort=()=>ctl.abort();
+        res.once('close',abort);
+        const send = ({data,csv}) => new Promise(resolve=>{
+          if (res.destroyed) { resolve(); return; }
+          headers(data.length,csv?.charset);
+          res.once('close',resolve);
+          res.setTimeout(15000,()=>res.destroy());
+          res.end(data,()=>{res.off('close',resolve);resolve();});
+        });
+        try{
+          if (res.destroyed) ctl.abort();
+          await inspectCatalogFile(file,job.filters,undefined,catalogResultScope(job.result),{send,signal:ctl.signal});
+        }finally{res.off('close',abort);}
+      } else {
+        headers((await stat(file)).size);
+        createReadStream(file).on('error', () => res.destroy()).pipe(res);
+      }
     };
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');

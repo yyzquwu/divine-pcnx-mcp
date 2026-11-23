@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { link, mkdtemp, mkdir, readFile, rm, truncate, writeFile } from 'node:fs/promises';
+import { link, mkdtemp, mkdir, readFile, rm, stat, truncate, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
@@ -11,6 +11,7 @@ import { origin, provider, ReportError, Runner, HOME_BLOCKERS } from './report.m
 import { originalViewerPages, watchReportViewer } from './report-viewer-proof.mjs';
 import { Store } from './store.mjs';
 import { maxWorkbookBytes } from './ooxml.mjs';
+import { admitValidation, maxCsvBytes } from './catalog-validation.mjs';
 import { brokenStylesParts, catalogFormulaWorkbook, missingCellStyleParts, referencedStyleParts, sheetPath, workbookParts, zipWorkbook } from './workbook-fixture.mjs';
 
 const at=()=>new Date().toISOString();
@@ -561,6 +562,58 @@ test('oversized workbook stays under review on restart and returns 503 before do
   assert.equal(response.status,503);
   assert.equal(response.headers.get('content-disposition'),null);
   assert.equal((await response.json()).code,'WORKBOOK_VALIDATION_UNAVAILABLE');
+});
+
+test('oversized legacy CSV is retained and refused during ingestion, restart, and download',async t=>{
+  const f=await fixture(t),seed=f.open(),filters={...report,format:'csv'};
+  const interrupted=job(randomUUID(),filters),completed=job(randomUUID(),filters);
+  seed.save(interrupted);
+  const interruptedFile=await publish(f,interrupted,csv);
+  const completedFile=await publish(f,completed,csv,{proof:null});
+  for(const file of [interruptedFile,completedFile])await truncate(file,maxCsvBytes+1);
+  const result={name:path.basename(completedFile),format:'csv'};
+  await assert.rejects(seed.ingest({...completed,result},f.dir),{code:'CSV_VALIDATION_UNAVAILABLE',status:503});
+  seed.save({...completed,state:'complete',result});
+  seed.close();
+
+  const fake=syntheticRunner(),{app}=await f.launch(fake.runner);
+  const saved=app.store.job(interrupted.id);
+  assert.deepEqual(fake.state.runs,[]);
+  assert.equal(saved.code,catalogEvidenceCode);
+  assert.equal(saved.report_failure.primary_code,'CSV_VALIDATION_UNAVAILABLE');
+  const response=await fetch(app.base+`/api/jobs/${completed.id}/download`,{headers:{'X-PCNX-Token':app.token}});
+  assert.equal(response.status,503);
+  assert.equal(response.headers.get('content-disposition'),null);
+  assert.equal((await response.json()).code,'CSV_VALIDATION_UNAVAILABLE');
+  for(const file of [interruptedFile,completedFile])assert.equal((await stat(file)).size,maxCsvBytes+1);
+});
+
+test('concurrent workbook downloads bound admission and complete after the heavy lane clears',async t=>{
+  const f=await fixture(t),seed=f.open(),completed=job(randomUUID());
+  const file=await publish(f,completed,xlsx,{proof:null});
+  seed.save({...completed,state:'complete',result:{name:path.basename(file),format:'xlsx'}});
+  seed.close();
+  const {app}=await f.launch(syntheticRunner().runner);
+  let release;
+  const gate=new Promise(resolve=>{release=resolve;});
+  const heavy=admitValidation('xlsx',xlsx.length,()=>gate);
+  const request=()=>fetch(app.base+`/api/jobs/${completed.id}/download`,{
+    headers:{'X-PCNX-Token':app.token},signal:AbortSignal.timeout(5000)
+  });
+  const requests=[request(),request(),request()];
+  try {
+    const first=await Promise.race(requests);
+    assert.equal(first.status,503);
+    assert.equal(first.headers.get('content-disposition'),null);
+    assert.equal((await first.json()).code,'CATALOG_VALIDATION_BUSY');
+  } finally {
+    release();
+    await heavy;
+    await Promise.allSettled(requests);
+  }
+  const downloads=(await Promise.all(requests)).filter(response=>response.status===200);
+  assert.equal(downloads.length,2);
+  for(const response of downloads)assert.deepEqual(Buffer.from(await response.arrayBuffer()),xlsx);
 });
 
 test('restart rejects matching but invalid catalog evidence without creating a surface hold',async t=>{
