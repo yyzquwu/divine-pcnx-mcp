@@ -121,6 +121,8 @@ function pageFooter([caption, page]) {
   return pageCaptions.has(norm(caption).replace(/\.$/, '')) && numbers && +numbers[1] > 0 && +numbers[1] <= +numbers[2];
 }
 
+const comparableProgramLabels = (a, b) => a === b || a === 'divi ' + b || b === 'divi ' + a;
+
 // The active Census schema binds the group's label to the next record and a
 // continuation's Program cell to the immediately preceding record.
 function censusGroupProgram(rows, at, { width, id, program, status }, workbook) {
@@ -138,9 +140,9 @@ function censusGroupProgram(rows, at, { width, id, program, status }, workbook) 
   const level = match && next?.[0] && censusLevelLine.test(next[0]) && next.slice(1).every(cell => !cell.trim());
   const first = level ? rows[at + 2] : next;
   if (atColumn === 0 && (match ? row.length <= width : row.length < width) &&
-    record(first) && norm(first[program]) === label) return { label, heading: true };
+    record(first) && comparableProgramLabels(norm(first[program]), label)) return { label, observed: norm(first[program]), heading: true };
   if (match && valueColumn === undefined && atColumn === program && (workbook || row.length === width) && record(previous) && record(next) &&
-    norm(previous[program]) === label) return { label, heading: false };
+    comparableProgramLabels(norm(previous[program]), label)) return { label, observed: norm(previous[program]), heading: false };
 }
 
 // Catalog metadata and detail tables share one row stream. A repeated heading
@@ -150,7 +152,13 @@ export function scanCatalogSections(rows, spec, workbook = false) {
   const ids = new Set((workbook ? workbookIds(spec) : catalogIdentifierLabels(spec)).map(norm));
   const recordId = catalogRecordIdentifier(spec);
   const sectionRecord = catalogSectionRecord(spec);
-  const sections = [], details = [], summaryHeaders = new Set(), groupPrograms = new Map(), censusPrograms = new Set();
+  const sections = [], details = [], summaryHeaders = new Set(), groupPrograms = new Map(), censusPrograms = new Set(), censusGroupBindings = new Map();
+  const bindPrograms = (label, observed) => {
+    if (label === observed) return;
+    if (!comparableProgramLabels(label, observed)) throw new CatalogSectionMismatch('A Census row differs from its program group.');
+    if (!censusGroupBindings.has(label)) censusGroupBindings.set(label, new Set());
+    censusGroupBindings.get(label).add(observed);
+  };
   const census = spec.id === 'census';
   let section = { title: false, rows: [] }, canonical, columns, order, id = -1, header = -1, sawTitle = false;
   let censusTable, summary, group, programColumn, recordFields, censusRecords = false, unbound = false;
@@ -179,7 +187,7 @@ export function scanCatalogSections(rows, spec, workbook = false) {
       if (census) {
         const program = norm(row[programColumn] ?? '');
         censusPrograms.add(program);
-        if (group && program !== group) throw new CatalogSectionMismatch('A Census record differs from its program group.');
+        if (group) bindPrograms(group, program);
         if (censusTable && program && row[censusTable.status]?.trim()) censusRecords = true;
       }
       continue;
@@ -263,9 +271,8 @@ export function scanCatalogSections(rows, spec, workbook = false) {
       if (censusTable && !section.title) {
         const description = censusGroupProgram(rows, i, censusTable, workbook);
         if (description) {
-          if (!description.heading && group && description.label !== group) {
-            throw new CatalogSectionMismatch('A Census continuation differs from its program group.');
-          }
+          bindPrograms(description.label, description.observed);
+          if (!description.heading && group) bindPrograms(group, description.label);
           groupPrograms.set(row, description.label);
           group = description.heading ? description.label : undefined;
         } else {
@@ -277,7 +284,7 @@ export function scanCatalogSections(rows, spec, workbook = false) {
           const total = censusTotalLine.exec(row[0] ?? '');
           if (total && fields === 2 && row.slice(1).some(cell => /^\d+$/.test(cell.trim()))) {
             const label = norm(total[1]);
-            if (group && group !== label) throw new CatalogSectionMismatch('A Census subtotal differs from its program group.');
+            if (group) bindPrograms(group, label);
             group = undefined;
             censusPrograms.add(label);
           }
@@ -314,7 +321,7 @@ export function scanCatalogSections(rows, spec, workbook = false) {
     section.rows.push(rowTitles.some(title => title.field) ? metadata : row);
   }
   finish();
-  return { sections, details, header, sawTitle, canonical, layout: { summaryHeaders, groupPrograms, censusRecords, censusPrograms } };
+  return { sections, details, header, sawTitle, canonical, layout: { summaryHeaders, groupPrograms, censusRecords, censusPrograms, censusGroupBindings } };
 }
 
 const importColumns = {

@@ -229,7 +229,8 @@ export class Store {
     const h = csv.header < 0 ? [] : csv.rows[csv.header].map(norm);
     if (meta.report !== j.filters.report || meta.provider !== provider || meta.start_date !== j.filters.start_date || meta.end_date !== j.filters.end_date || meta.records !== csv.records || j.result.records !== csv.records || !Number.isFinite(Date.parse(meta.generated_at)) || Date.parse(meta.generated_at) > Date.now()+60000) err('IMPORT_INVALID', 'Export metadata does not match the downloaded report.', 502);
     const { programs = j.filters.programs, defaults } = catalogResultScope(j.result);
-    if (!inspectCatalogParameters(csv, spec, {...j.filters, format:'csv'}, {provider, programs, defaults}).matches) {
+    const scope = inspectCatalogParameters(csv, spec, {...j.filters, format:'csv'}, {provider, programs, defaults});
+    if (!scope.matches) {
       err('REPORT_MISMATCH', 'The saved report parameters did not match the requested scope.', 502);
     }
     const fe = j.filters.report === 'financial-eligibility-change';
@@ -247,8 +248,9 @@ export class Store {
       const ins = this.db.prepare('INSERT INTO rows VALUES (?,?,?,?,?,?,?,?)');
       // 0.18.45: reports with rowColumns derive status/loc/end_date from the first populated listed column (catalog-plans-drafts.mjs).
       const dc = rowColumns[j.filters.report], first = (r, names) => names.find(n => norm(r[n])) ?? null;
+      const site = r => scope.censusSites?.get(norm(r.Program).toLowerCase()) ?? derivedValue(j.filters.report, 'site', r, norm(r.Program));
       if (dc) data.forEach((r,i) => { const s = first(r, dc.status), l = first(r, dc.loc), e = first(r, dc.end_date(j.filters)); ins.run(j.id, i, pid(csv.dataRows[i]), norm(r.Program), s ? norm(r[s]) : '', l ? norm(r[l]) : '', e ? iso(r[e]) : null, JSON.stringify(r)); });
-      else data.forEach((r,i) => ins.run(j.id, i, pid(csv.dataRows[i]), derivedValue(j.filters.report, 'site', r, norm(r.Program)), derivedValue(j.filters.report, 'status', r, norm(r['Patient Status'] ?? r['Request Status'] ?? r['Eligibilty Info'] ?? r['Eligibility Info'] ?? r['Audit Value'])), norm(r['Level of Care Admitted'] ?? r['Authorization Level Of Care']), iso(r['End Date']), JSON.stringify(r)));
+      else data.forEach((r,i) => ins.run(j.id, i, pid(csv.dataRows[i]), site(r), derivedValue(j.filters.report, 'status', r, norm(r['Patient Status'] ?? r['Request Status'] ?? r['Eligibilty Info'] ?? r['Eligibility Info'] ?? r['Audit Value'])), norm(r['Level of Care Admitted'] ?? r['Authorization Level Of Care']), iso(r['End Date']), JSON.stringify(r)));
       if (spec.history) {
         const put=this.db.prepare('INSERT INTO history_entries VALUES (?,?,?,?,?,?,?)');
         data.forEach((r,i)=>entries(spec.id,r,i).forEach(e=>put.run(j.id,i,e.slot,e.patid,e.site,e.status,JSON.stringify(e))));

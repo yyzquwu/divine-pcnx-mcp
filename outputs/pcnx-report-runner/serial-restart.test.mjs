@@ -921,8 +921,9 @@ test('Census enforces its named program at capture, recovery and saved download'
   const scoped=csv.toString().replace('\r\n','\r\n"'+dates+'","Provider: '+provider+'","Program(s): '+site+'"\r\n')
     .replace('"99000001"','"Program: '+site+'"\r\n"99000001"').replace('Synthetic Site',site);
   const wrong=scoped+'"99000002","'+other+'","Discharged","10/3/2026","10/4/2026"\r\n';
+  const withoutPrefix=site.slice('DIVI '.length);
   const right=scoped+'"Program","Date of Discharge","Patient ID","Site Admission Date","Patient Status"\r\n'+
-    '"'+site+'","10/4/2026","99000002","10/3/2026","Discharged"\r\n';
+    '"'+withoutPrefix+'","10/4/2026","99000002","10/3/2026","Discharged"\r\n';
   let seed=f.open(),captured;
   try {
     for(const [data,ok] of [[right,true],[wrong,false]]){
@@ -963,8 +964,9 @@ test('Census enforces its named program at capture, recovery and saved download'
       assert.equal(app.store.job(pending.id).code,'REPORT_MISMATCH');
       assert.equal((await get(pending.id)).status,409);
       assert.deepEqual(app.store.snapshots().map(snapshot=>snapshot.id),[captured.id]);
-      assert.deepEqual(app.store.query('census',{patid:'99000002',snapshot_id:captured.id}).rows,[{
-        'Patient ID':'99000002',Program:site,'Patient Status':'Discharged',
+      assert.equal(app.store.query('census',{site,snapshot_id:captured.id}).rows.length,2);
+      assert.deepEqual(app.store.query('census',{site,patid:'99000002',snapshot_id:captured.id}).rows,[{
+        'Patient ID':'99000002',Program:withoutPrefix,'Patient Status':'Discharged',
         'Site Admission Date':'10/3/2026','Date of Discharge':'10/4/2026'
       }]);
       assert.equal(app.store.db.prepare('SELECT COUNT(*) n FROM archive_outbox').get().n,1);
@@ -985,7 +987,9 @@ test('catalog section validation agrees in direct ingestion, restart recovery an
     ['schema',second.replace('Date of Discharge','Unknown Column'),'IMPORT_INVALID'],
     ['duplicate',second.replace('Date of Discharge','patient status'),'IMPORT_INVALID'],
     ['provider',second.replace(provider,'Fictional Other Provider'),'REPORT_MISMATCH'],
-    ['date',second.replace('"Provider"','"Date Range: 10/01/2026 - 10/31/2026 and 01/01/2025 - 02/01/2025"\r\n"Provider"'),'REPORT_MISMATCH']
+    ['date',second.replace('"Provider"','"Date Range: 10/01/2026 - 10/31/2026 and 01/01/2025 - 02/01/2025"\r\n"Provider"'),'REPORT_MISMATCH'],
+    ['date after blank',second.replace('"Provider"','"Date Range"\r\n"10/01/2026 - 10/31/2026"\r\n""\r\n"and 01/01/2025 - 02/01/2025"\r\n"Provider"'),'REPORT_MISMATCH'],
+    ['prior period',second.replace('"Provider"','"Date Range: 10/01/2026 - 10/31/2026"\r\n"Prior period 01/01/2025 - 02/01/2025"\r\n"Provider"'),'REPORT_MISMATCH']
   ];
   const samples=[];
   for(const [name,section,code] of cases){

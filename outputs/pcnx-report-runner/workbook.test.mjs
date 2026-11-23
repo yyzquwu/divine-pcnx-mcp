@@ -343,7 +343,7 @@ test('catalog title and date annotations preserve only explicit boundaries', asy
     const record=['123','Fictional Person','10/1/2026','Final'];
     const verify=(...heading)=>inspectCatalogResult(encode([...heading,columns,record]),filters);
     const stamped='Printed: 11/23/2026 9:15 AM';
-    for(const suffix of [stamped,'(Date of Service)','Page 1 of 3','inclusive']){
+    for(const suffix of [stamped,'Print Date: 11/23/2026','(Date of Service)','Page 1 of 3','inclusive']){
       await verify([title],['Date Range: '+range+' '+suffix]);
       await assert.rejects(verify([title],['Date Range: '+range+' '+wider+' '+suffix]),{code:'REPORT_MISMATCH'});
     }
@@ -352,6 +352,20 @@ test('catalog title and date annotations preserve only explicit boundaries', asy
     await assert.rejects(verify([title+' for '+range],[wider]),{code:'REPORT_MISMATCH'});
     await assert.rejects(verify([title],['Date Range: '+range,stamped,wider]),{code:'REPORT_MISMATCH'});
     await assert.rejects(verify([title],['Date Range: '+range,stamped],[wider]),{code:'REPORT_MISMATCH'});
+    await verify([title],['Date Range'],[range],[''],[stamped]);
+    await verify([title],['Date Range: '+range],['Report Date: 11/23/2026']);
+    for (const additional of [
+      [[''],[wider]],
+      [['Prior period 10/05/2026 - 10/08/2026']],
+      [['Prior period','10/05/2026','through','10/08/2026']],
+      [['Prior period'],[''],['10/05/2026'],['through 10/08/2026']],
+      [['Print Date: 11/23/2026'],['Comparison period: 10/05/2026 until 10/08/2026']],
+      [['Print Date: 11/23/2026'],['Comparison period: '+range+' or 10/08/2026']],
+      [['Print Date: 11/23/2026'],['Fallback 10/05/2026','through 10/08/2026']],
+      [['Print Date: 11/23/2026'],['10/05/2026'],['through'],['10/08/2026']],
+    ]) {
+      await assert.rejects(verify([title],['Date Range'],[range],...additional),{code:'REPORT_MISMATCH'},format);
+    }
     await assert.rejects(verify([title],['Discharge Reason Report - Another Agency'],['Date Range: '+range]),{code:'REPORT_MISMATCH'});
     await assert.rejects(verify([title],['Date Range: '+range+' Printed: 2/31/2026']),{code:'REPORT_MISMATCH'});
     const census={...filters,report:'census'};
@@ -408,6 +422,37 @@ test('Census accepts only a proved worksheet merge for record-like rows without 
     await assert.rejects(verify(records(['',other,'','','']),[merge]),{code:'REPORT_MISMATCH'});
     await assert.rejects(verify(records(later('')),[merge,merge]),{code:'REPORT_MISMATCH'});
     await assert.rejects(verify(records(later('')),[`${col}4:${col}6`]),{code:'REPORT_MISMATCH'});
+  }
+});
+
+test('Census proofs bind exact program labels, unique prefix omissions and worksheet Program merges', async () => {
+  const site='DIVI Synthetic Site A', other='DIVI Synthetic Site B', prefixless='Synthetic Site A';
+  const filters={report:'census',start_date:'2026-10-01',end_date:'2026-10-31',programs:[site]};
+  const heading=['Census Report'], columns=['Patient ID','Program','Patient Status','Site Admission Date','Date of Discharge'];
+  const first=['123',site,'Active','10/2/2026',''];
+  const second=label=>['456',label,'Discharged','10/3/2026','10/4/2026'];
+  for (const [format, encode] of [['csv',csvRows],['xlsx',workbookRows]]) {
+    const verify = (rows, programs=[site,other], merges) =>
+      inspectCatalogResult(encode([heading,columns,...rows],merges),{...filters,format},undefined,{programs});
+    const good=await verify([['  program:  ',site],first,second(prefixless)]);
+    if (good.csv) assert.equal(good.csv.records,2);
+    await verify([['Program: '+site],second(prefixless)]);
+    const metadata = value => inspectCatalogResult(encode([heading,['Program(s): '+value],columns,first]),
+      {...filters,format},undefined,{programs:[site,other]});
+    await metadata(prefixless);
+    await assert.rejects(metadata(prefixless+' (1234)'),{code:'REPORT_MISMATCH'},format);
+    await assert.rejects(metadata(other),{code:'REPORT_MISMATCH'},format);
+    for (const value of ['',other,site+' (1234)','Synthetic Site',prefixless+'.']) {
+      await assert.rejects(verify([first,second(value)]),{code:'REPORT_MISMATCH'},format);
+    }
+    await assert.rejects(verify([first,second(prefixless)],[site,other,prefixless]),{code:'REPORT_MISMATCH'},format);
+    await assert.rejects(verify([['Program: '+site],second(prefixless)],[site,other,prefixless]),{code:'REPORT_MISMATCH'},format);
+    if (format === 'xlsx') {
+      await verify([first,second('')],undefined,['B3:B4']);
+      await assert.rejects(verify([first,second(''),['789',other,'Active','10/10/2026','']],undefined,['B3:B4']),{code:'REPORT_MISMATCH'});
+      await assert.rejects(verify([first,undefined,second('')],undefined,['B3:B5']),{code:'REPORT_MISMATCH'});
+      await assert.rejects(verify([first,second('')],undefined,['B3:C4']),{code:'REPORT_MISMATCH'});
+    }
   }
 });
 
