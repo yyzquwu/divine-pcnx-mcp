@@ -206,10 +206,13 @@ async function readSavedDocument(store,dir,v,j,limit,offset,cachedProof){
     if(!obj(doc))invalid();
     const page=printoutDocuments[i];
     if(doc.first_page!==page.first_page||doc.last_page!==page.last_page)conflict();
-    for(const field of ['document_ref','document_date','service_date','date_basis','status','finalized_date','finalized_time','finalized_by','site','service_type','note_type','service_start_time','service_end_time','provider_name']){
+    for(const field of ['document_ref','document_date','service_date','date_basis','status','finalized_date','finalized_time','finalized_by']){
      if(doc[field]!=null&&doc[field]!==page[field])conflict();
      doc[field]=page[field];
     }
+    // Older parsers could include the next label in a descriptive value.
+    // Return these fields from the verified note span on every read.
+    for(const field of ['site','service_type','note_type','service_start_time','service_end_time','provider_name'])doc[field]=page[field];
    }
   }
  }

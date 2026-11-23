@@ -110,7 +110,7 @@ const monthName=/\b(?:January|February|March|April|May|June|July|August|Septembe
 const nameParticle=/ (?:(?:d[aeiou]|del|della|la|le|van|von|der|den) )+/g;
 const pageField=new RegExp(String.raw`^(?:Parameters Selected|Provider(?: Name)?|Program(?: Completing Form)?|DOB|Date of Birth|${clinicalField})\b${fieldSeparator}`,'iu');
 const pageDate=new RegExp(String.raw`^(?:${clinicalField})\b${fieldSeparator}`,'iu');
-const noteLabels=String.raw`Note Type|Service Type|Provider Name|Program(?: Completing Form)?|(?:Service )?(?:Start|End) Time|Location|Duration|CPT Code`;
+const noteLabels=String.raw`Note Type|Service Type|(?:Rendering )?Provider Name|Program(?: Completing Form)?|(?:Service )?(?:Start|End) Time|Location|Duration|CPT Code`;
 const noteField=new RegExp(`^(${noteLabels})\\s*[:=]\\s*(.*)$`,'i');
 const printedNoteLabel=new RegExp(String.raw`(?:^|[ \t]+)(${noteLabels}|${clinicalField}|(?:Patient|Client) Name(?: \(PATID\))?|Episode(?: Number)?|DOB|(?:Final|Draft) - Electronically Signed)[ \t]*[:=]`,'gi');
 const demographicSeparator=String.raw`(?:\s*[:=]\s*|\s+)`;
@@ -399,7 +399,7 @@ export function describePrintout(pages,form,sha){
     const labels=[...line.matchAll(printedNoteLabel)];
     if(!labels.length||!/^(?:\d{1,3}[.)])?$/.test(line.slice(0,labels[0].index).trim()))continue;
     for(const [i,m] of labels.entries()){
-     const key=m[1].toLowerCase();
+     const key=m[1].toLowerCase().replace(/^rendering provider name$/,'provider name');
      let val=line.slice(m.index+m[0].length,labels[i+1]?.index).trim();
      if(!val&&labels.length===1&&noteField.test(line.trim())){
       const below=rows[row+1]?.trim()??'';

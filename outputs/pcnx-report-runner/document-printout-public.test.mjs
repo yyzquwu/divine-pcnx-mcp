@@ -228,6 +228,10 @@ for(const [name,continuation,review,extra] of [
    await save([{...originalDocs[0],last_page:2}]);
    const obsolete=await read(1);
    assert.deepEqual([obsolete.status,obsolete.data.code],[409,'DOCUMENT_IDENTITY_REVIEW']);
+   await save([originalDocs[0],{...originalDocs[1],note_type:'Second invented note   Service Type: Counseling'}]);
+   const reparsed=await read(1);
+   assert.equal(reparsed.status,200);
+   assert.deepEqual(reparsed.data.source.documents.map(metadata),[second]);
    if(extra.crossesBreak){
     await save([originalDocs[0],{...originalDocs[1],first_page:2,note_type:null}]);
     const lostPreamble=await read(1);
