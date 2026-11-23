@@ -273,6 +273,25 @@ test('numbered record fields and wrapped prose are distinct from structured char
  assert.equal(check(body,'Client: ALPHA EXAMPLE 000123',body),true);
  assert.equal(check(body,'Seeking Safety (12)',body),false);
 });
+test('continuation headings verify the chart tuple beside independent episode fields',()=>{
+ const first=[v.form.toUpperCase(),params,'Provider: '+provider,'Patient Name (PATID): '+patient,
+  'Date of Service: 07/08/2026'].join('\n');
+ const check=(...rows)=>verifyPrintout([{text:first},{text:['Clinical Documentation - continued',...rows,
+  'The fictional note continued.'].join('\n')}],v,identity).identity_ok;
+ for(const suffix of [' Episode Number: 2',' (Episode No. 2) Page 2 of 2',' Episode #2',' Episode ID: 2',' Episode Number: (2)',
+  ' Episode Number: 2 DOB: 01/02/1988','\nEpisode Number: 2']){
+  assert.equal(check(patient+suffix),true,suffix);
+  assert.equal(check('BRAVO EXAMPLE (000999)'+suffix),false,suffix);
+  assert.equal(check('ALPHA EXAMPLE (000999)'+suffix),false,suffix);
+  assert.equal(check('BRAVO EXAMPLE (000123)'+suffix),false,suffix);
+ }
+ for(const suffix of [' Episode Number: 2 or 3',' Episode: 2 or 3',' Episode Number: 2 BRAVO EXAMPLE (000999)',
+  ' Section Reference: 7',' Episode Number: 2 Patient ID: 999'])assert.equal(check(patient+suffix),false,suffix);
+ assert.equal(check('ALPHA EXAMPLE 000123 Episode Number: 2'),true);
+ assert.equal(check('BRAVO EXAMPLE 000999 Episode Number: 2'),false);
+ assert.equal(check('Episode Number: 2','Program: BRAVO EXAMPLE (000999)',
+  'The note discusses BRAVO EXAMPLE (000999) in a quotation.'),true);
+});
 test('printed parameter ranges include contiguous intervals and stop at independent details',()=>{
  const check=(...rows)=>verifyPrintout([{text:[v.form.toUpperCase(),params,...rows,'Provider: '+provider,
   'Patient Name (PATID): '+patient,'Date of Service: 07/08/2026'].join('\n')}],v,identity).dates_ok;

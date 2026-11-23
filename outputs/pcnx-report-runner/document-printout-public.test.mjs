@@ -53,6 +53,14 @@ for(const [name,continuation,review,extra] of [
  ['different patient between narrative lines',[['Narrative continues.',other,'Narrative continues.']],{identity:false,dates:true}],
  ['different patient followed by text about a quotation',[['Narrative continues.',other,'The name was quoted above.']],{identity:false,dates:true}],
  ['different patient with adjacent demographics',[['Clinical Documentation - continued',other+'   DOB: 01/02/1988','Note Type: Individual']],{identity:false,dates:true}],
+ ['matching continuation heading with episode number',[['Clinical Documentation - continued',patient+'   Episode Number: 2',
+  'Narrative continued on page two.']],null,{continuationText:'Narrative continued on page two.',legacyIdentity:true}],
+ ['different patient continuation heading with episode number',[['Clinical Documentation - continued',other+'   Episode Number: 2',
+  'Narrative continued on page two.']],{identity:false,dates:true},{legacyIdentity:true}],
+ ['ambiguous continuation heading with a competing episode value',[['Clinical Documentation - continued',patient+'   Episode Number: 2 or 3',
+  'Narrative continued on page two.']],{identity:false,dates:true},{legacyIdentity:true}],
+ ['ambiguous continuation heading with an unrecognized field',[['Clinical Documentation - continued',patient+'   Section Reference: 7',
+  'Narrative continued on page two.']],{identity:false,dates:true}],
  ['different patient with a tight chart identifier',[['Clinical Documentation - continued','BRAVO EXAMPLE(000999)','Note Type: Individual']],{identity:false,dates:true}],
  ['different patient with an adjacent page counter',[['Narrative continues.',other+' Page 2 of 3','The note continued.']],{identity:false,dates:true}],
  ['different patient with a bare unbracketed identifier',[['Narrative continues.','BRAVO EXAMPLE 999','The note continued.']],{identity:false,dates:true}],
@@ -151,6 +159,29 @@ for(const [name,continuation,review,extra] of [
  assert.equal(downloads,1,job.code??job.message);
  const evidence=path.join(dir,'private','documents',job.id);
  assert.deepEqual(await readFile(evidence+'.pdf'),pdf);
+ if(extra?.legacyIdentity){
+  const snapshot_id=randomUUID(),file=path.join(path.dirname(evidence),snapshot_id);
+  const identity={patid:'123',source_patid:'000123',name:'ALPHA EXAMPLE',header:patient,episode_scope:'All Episodes',verified_in_chart_header:true};
+  const pages=(await inspectPrintout(pdf,()=>new Error('Synthetic episode fixture could not be inspected'))).map(({page,text})=>({page,text}));
+  const verification={...verifyPrintout(pages,filters,identity),identity_ok:true};
+  const source_file=file+'.json',meta={source_file:file+'.pdf',sha256:hash(pdf),bytes:pdf.length};
+  const legacy=JSON.stringify({action:'printout',form:filters.form,identity,pages,verification,pdf:meta,
+   request:{patient,provider,start_date:filters.start_date,end_date:filters.end_date,verified_before_generation:true},
+   document_identity_verified:true,document_dates_verified:true});
+  await writeFile(meta.source_file,pdf);
+  await writeFile(source_file,legacy);
+  app.store.save({id:snapshot_id,state:'complete',filters:validateDocuments(filters),
+   result:{action:'printout',source_file,sha256:hash(legacy),identity,pdf:meta}});
+  const read=await post('/api/patient/documents/read',{snapshot_id,expected_action:'printout',offset:1,limit:1});
+  if(review){
+   assert.deepEqual([read.status,read.data.code],[409,'DOCUMENT_IDENTITY_REVIEW']);
+   assert.equal(read.data.rows,undefined);
+  }else{
+   assert.equal(read.status,200);
+   assert.equal(read.data.rows[0].text,pages[1].text);
+  }
+  assert.deepEqual(await readFile(meta.source_file),pdf);
+ }
  if(review){
   assert.equal(job.state,'failed');
   assert.equal(job.code,'DOCUMENT_IDENTITY_REVIEW');
