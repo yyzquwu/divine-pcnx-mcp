@@ -15,15 +15,15 @@ export const validPatid=s=>typeof s==='string'&&/^\d{1,12}$/.test(s);
 export const sameChartPatient=(a,b)=>validPatid(a?.patid)&&validPatid(b?.patid)&&canon(a.patid)===canon(b.patid)&&typeof a.name==='string'&&typeof b.name==='string'&&!!nameKey(a.name)&&nameKey(a.name)===nameKey(b.name);
 // The report catalog uses Client ID and Member ID for chart IDs, and PATID-EP
 // for a chart ID plus episode. Qualified insurance and contact fields have their own IDs.
-const patientIdLabel=String.raw`PATID(?:\s*-\s*EP)?|(?:PATIENT|CLIENT|MEMBER)\s+ID|MRN|MEDICAL\s+RECORD\s+NUMBER`;
+const patientIdLabel=String.raw`PATID(?:\s*-\s*EP)?|(?:PATIENT|CLIENT|MEMBER)\s+ID(?:\s+NUMBER)?|MRN(?:[ \t]+NO)?|MEDICAL\s+RECORD\s+NUMBER`;
 const patientNameLabel=String.raw`\b(?:(?:Patient|Client)\s+Name(?:\s*\(\s*(?:PATID|ID)\s*\)(?:\s*[:=])?|\s*[:=])|(?:Patient|Client)\s*[:=])`;
-const idSeparator=String.raw`(?:\s*#(?:\s*[:=])?|\s*[:=]|\s+(?=[([]?[^\S\r\n]*\d))`;
+const idSeparator=String.raw`(?:\s*#(?:\s*[:=])?|\s*[:=]|(?<=NO)\.[ \t]*(?=\d)|[ \t]+-[ \t]+(?=\d)|\s+(?=[([]?[^\S\r\n]*\d))`;
 const idToken=String.raw`\d+(?:\s*-\s*\d+)?`;
 const idValue=String.raw`(?:\(\s*(${idToken})\s*\)|\[\s*(${idToken})\s*\]|(${idToken}))(?![\p{L}\p{N}./-]|[^\S\r\n]*(?:[/,;|+-][^\S\r\n]*\d|\d{3}[- ]\d{4}\b))`;
 const idField=labels=>String.raw`\b(${labels})\b${idSeparator}\s*(?:${idValue})?`;
 const rawIdFields=new RegExp(idField(patientIdLabel),'giu');
 const identityMarkers=new RegExp(String.raw`(?:[([][^\S\r\n]*)?${idField(patientIdLabel+'|ID')}|\([ \t]*(\d+)[ \t]*\)|\[[ \t]*(\d+)[ \t]*\]`,'giu');
-const startsWithPrintoutValue=new RegExp(String.raw`^\s*(?:${patientNameLabel}|${idField(patientIdLabel)}|(?:Parameters Selected|DOB|Date of Birth|Age|Phone|Telephone)\s*[:=]|(?:Date of Service|Service Date|Medication Review Date)\s*(?:[:=#]|\d))`,'iu');
+const startsWithPrintoutValue=new RegExp(String.raw`^\s*(?:${patientNameLabel}|${idField(patientIdLabel)}|(?:Parameters Selected|DOB|Date of Birth|Age|Phone|Telephone)\s*[:=]|(?:Date of Service|Service Date|DOS|Medication Review Date)\s*(?:[:=#]|\d))`,'iu');
 const contactRole=String.raw`Guardian|Parent|Guarantor|Subscriber|Emergency[ \t]+Contact|Responsible[ \t]+Party`;
 const ancillaryRole=String.raw`(?:Insurance(?:[ \t]+(?:Plan|Company|Policy))?|Insurer|Payer|Payor|Policy(?:[ \t]+Holder)?|Coverage|${contactRole}|Provider|Program|Service|Episode|Encounter|Facility|Site|Document)`;
 const qualifierSeparator=String.raw`(?:[ \t]+|[ \t]*[:=]\s*)`;

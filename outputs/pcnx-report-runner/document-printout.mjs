@@ -17,7 +17,7 @@ const date=String.raw`\d{1,2}/\d{1,2}/\d{4}`;
 const dateField=form=>form==='Progress Note Printout'?'Date of Service':'Medication Review Date';
 const dateValue=new RegExp(String.raw`^\s*(${date})(?![\p{L}\p{N}/]|[^\S\r\n]*(?:[-/,;|]|to\b)[^\S\r\n]*\d{1,4}[/.-])`,'iu');
 function clinicalDates(text,field){
- const labels=field==='Date of Service'?['Date of Service','Service Date']:[field];
+ const labels=field==='Date of Service'?['Date of Service','Service Date','DOS']:[field];
  const label=new RegExp(String.raw`\b(?:${labels.map(s=>s.replaceAll(' ','\\s+')).join('|')})\b(?:\s*[:=#]|\s+(?=\d{1,4}[/.-]))`,'gi');
  return [...text.matchAll(label)].filter(m=>printoutFieldAt(text,m.index))
   .map(m=>text.slice(m.index+m[0].length).match(dateValue)?.[1]??null);

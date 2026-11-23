@@ -123,7 +123,7 @@ test('saved detail and batch publications reject contradictory identity fields a
 
 const vendorConflicts=[
  'Client Name (PATID): EXAMPLE, BRAVO (456)',
- 'Client ID: 456','Member ID: 456','Client: EXAMPLE, BRAVO (456)',
+ 'MRN - 456','MRN No. 456','Patient ID Number: 456','Client ID: 456','Member ID: 456','Client: EXAMPLE, BRAVO (456)',
  'Patient Name (ID): EXAMPLE, BRAVO (456)','PATID-EP: 456-123'
 ];
 test('catalogued patient fields distinguish chart IDs, episode suffixes and qualified IDs',()=>{
@@ -147,7 +147,7 @@ test('only structured clinical Service Date fields control progress note verific
  const check=extra=>verifyPrintout([{text},{text:extra}],v,identity);
  const good=check('Service\nDate\n=\n07/09/2026\nDOB: 07/10/2026\nNext Service Date: 07/10/2026\nStaff discussed date of service: 07/10/2026.\nFollow-up is on 07/10/2026.');
  assert.equal(good.dates_ok,true);assert.deepEqual(good.document_dates,['2026-07-08','2026-07-09']);
- for(const field of ['Date of Service 07/10/2026','Service Date: 07/10/2026','Service Date 07/10/2026','Service Date:','Service Date: 07/09/2026 - 2026-07-10'])
+ for(const field of ['Date of Service 07/10/2026','Service Date: 07/10/2026','DOS: 07/10/2026','DOS:','Service Date 07/10/2026','Service Date:','Service Date: 07/09/2026 - 2026-07-10'])
   assert.equal(check(field).dates_ok,false,field);
 });
 
