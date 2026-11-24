@@ -2,6 +2,8 @@ param([ValidateSet('lease','identity','compile')][string]$Mode)
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 # Never enumerate processes or follow ParentProcessId. Job membership is assigned atomically by CreateProcess.
+function Initialize-BillingJobType {
+if ('BillingKernel' -as [type]) { return }
 Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
@@ -65,7 +67,8 @@ public static class BillingKernel {
   }
 }
 '@
-if($Mode -eq 'compile'){ 'compiled'; exit }
+}
+if($Mode -eq 'compile'){ Initialize-BillingJobType; 'compiled'; exit }
 $v=[Console]::ReadLine()|ConvertFrom-Json
 if($Mode -eq 'identity'){
   try{$p=[Diagnostics.Process]::GetProcessById([int]$v.pid);try{@{pid=$p.Id;born=$p.StartTime.ToUniversalTime().ToString('o')}|ConvertTo-Json -Compress}finally{$p.Dispose()}}
@@ -83,14 +86,18 @@ if($Mode -eq 'lease'){
       $oldDate=[DateTime]::Parse($old.born)
       try{$p=[Diagnostics.Process]::GetProcessById([int]$old.pid);try{if($p.StartTime.ToUniversalTime().ToString('o') -eq $old.born){throw 'Previous connector is still alive'}}finally{$p.Dispose()}}catch [ArgumentException]{}
     }
-    $bytes=[Text.Encoding]::UTF8.GetBytes(($v.owner|ConvertTo-Json -Compress));$f.Position=0;$f.SetLength(0);$f.Write($bytes,0,$bytes.Length);$f.Flush($true)
-    '{"locked":true}'
+    # Prove the process identity in the guardian that holds the exclusive file handle.
+    $p=[Diagnostics.Process]::GetProcessById([int]$v.owner.pid)
+    try{$owner=@{instance=$v.owner.instance;pid=$p.Id;born=$p.StartTime.ToUniversalTime().ToString('o')}}finally{$p.Dispose()}
+    $bytes=[Text.Encoding]::UTF8.GetBytes(($owner|ConvertTo-Json -Compress));$f.Position=0;$f.SetLength(0);$f.Write($bytes,0,$bytes.Length);$f.Flush($true)
+    @{locked=$true;owner=$owner}|ConvertTo-Json -Compress
     while($null -ne ($line=[Console]::ReadLine())){
       if($line -eq 'release'){$released=$true;break}
       $q=$line|ConvertFrom-Json
       try{
         if($q.marker -notmatch '^[a-f0-9-]{36}$'){throw 'Invalid job marker'}
         $name='Local\PCNX-Billing-'+$q.marker
+        if($q.mode -in 'launch','query','terminate','finish'){Initialize-BillingJobType}
         switch($q.mode){
           'launch' {if($jobs.ContainsKey($q.marker) -or $q.pipes.Count -ne 2){throw 'Invalid launch'};foreach($pipe in $q.pipes){if($pipe -notmatch '^\\\\\.\\pipe\\pcnx-billing-[a-f0-9]{64}$'){throw 'Invalid pipe'}};$jobs[$q.marker]=[BillingKernel]::Start($name,$q.exe,$q.command,$q.pipes[0],$q.pipes[1]);@{id=$q.id;contained=$true}|ConvertTo-Json -Compress}
           'query' {@{id=$q.id;active=[BillingKernel]::Inspect($name,$false)}|ConvertTo-Json -Compress}

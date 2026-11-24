@@ -20,6 +20,19 @@ import {crc32} from 'node:zlib';
 
 const owner={instance:'synthetic-service',pid:111,born:'2026-10-24T01:00:00.000Z'};
 const temp=async t=>{const dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-r9-'));t.after(()=>rm(dir,{recursive:true,force:true}));return dir;};
+test('lease acquisition releases a mismatched guardian identity before accepting work',async t=>{
+  const dir=await temp(t);
+  for(const wrong of ['instance','pid','born']){
+    let released=false;
+    const k=new BillingKernel(async(mode,{owner:claim})=>{
+      assert.equal(mode,'lease');
+      return {locked:true,owner:{...claim,born:owner.born,[wrong]:wrong==='pid'?0:'invalid'},
+        close:async()=>{released=true;}};
+    });
+    await assert.rejects(k.lease(dir),{code:'BILLING_SESSION_CLOSE_FAILED'});
+    assert.equal(released,true);assert.equal(k.guardian,null);
+  }
+});
 // A complete fake kernel: identity and job membership are independent of synthetic recycled parent PIDs.
 function kernel(){
   const jobs=new Map(),processes=new Map(),calls=[],locks=new Set();let live=true;
@@ -28,7 +41,7 @@ function kernel(){
     if(mode==='identity')return processes.get(v.pid)??null;
     if(mode==='lease'){
       if(locks.has(v.file))throw Error('INSTANCE_LOCKED');locks.add(v.file);
-      return{locked:true,exited:()=>!live,close:()=>{for(const ps of jobs.values())ps.clear();locks.delete(v.file);live=false;},request:async(mode,v)=>{
+      return{locked:true,owner:{...v.owner,born:processes.get(v.owner.pid).born},exited:()=>!live,close:()=>{for(const ps of jobs.values())ps.clear();locks.delete(v.file);live=false;},request:async(mode,v)=>{
         calls.push({mode,...v});
         if(mode==='launch'){jobs.set(v.marker,new Set([500,501]));return{contained:true};}
         if(mode==='terminate')jobs.get(v.marker)?.clear();

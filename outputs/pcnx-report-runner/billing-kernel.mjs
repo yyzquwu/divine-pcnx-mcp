@@ -38,7 +38,13 @@ export function kernelCall(mode, value, keep = false) {
       pending.set(id,{resolve,reject,t});child.stdin.write(JSON.stringify({...value,mode,id})+'\n');
     });
     const finish = (err, result) => { if(done)return;done=true;clearTimeout(timer);if(err||!keep)child.stdin.end();err?reject(err):resolve(result); };
-    const timer = setTimeout(() => { cancelled=true;child.stdin.end(); }, 15000);
+    // A cold Windows PowerShell can take longer than an operation's deadline to start.
+    // Only initial ownership acquisition uses this budget. No job can run before its reply.
+    const timer = setTimeout(() => {
+      cancelled=true;
+      if(keep&&!child.stdin.writableEnded)child.stdin.write('release\n');
+      finish(error());
+    }, mode==='lease'?90000:15000);
     const failed=()=>{finish(error());for(const p of pending.values()){clearTimeout(p.t);p.reject(error());}pending.clear();};
     child.on('error',failed);child.on('exit',failed);child.stdin.on('error',failed);child.stderr.on('data',()=>{});
     child.stdout.on('data',b=>{
@@ -61,10 +67,14 @@ export class BillingKernel {
   async identity(pid) { return this.call('identity',{pid}); }
   async lease(dir) {
     await mkdir(dir,{recursive:true});dir=await realpath(dir);this.dir=dir;
-    const owner={instance:randomUUID(),...await this.identity(process.pid)};
-    if(!owner.pid||!owner.born)throw error();
-    const lock=await this.call('lease',{file:path.join(dir,'connector-instance.lock'),owner},true);
-    if(!lock.locked)throw error();
+    const instance=randomUUID();
+    const lock=await this.call('lease',{file:path.join(dir,'connector-instance.lock'),owner:{instance,pid:process.pid}},true);
+    const owner=lock.owner;
+    if(!lock.locked||owner?.instance!==instance||owner.pid!==process.pid||
+      typeof owner.born!=='string'||!/^\d{4}-\d\d-\d\dT[\d:.]+Z$/.test(owner.born)||!Number.isFinite(Date.parse(owner.born))){
+      if(lock.locked)await lock.close();
+      throw error();
+    }
     this.guardian=lock;
     return {owner,release:lock.close,valid:()=>!lock.exited()};
   }
