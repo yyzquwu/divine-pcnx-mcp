@@ -291,7 +291,8 @@ test('typed measurements, group numbers and timed activities stay distinct from 
   'Bellflower CA 90706','Payer Member ID: 12345678','12 Step Meeting','4 Children','30 Day Notice',
   '1300 Art Therapy','0815 Snack','Pulse Oximetry: 98','Diastolic Pressure 80','Anxiety Score 6',
   'Pain Score 4','Body Mass Index 23','Patient Health Questionnaire 6','Invoice ID: 4456',
-  'Service Start Time: 09:00 AM','Service End Time: 10:00 AM']){
+  'Service Start Time: 09:00 AM','Service End Time: 10:00 AM','Pain Interference: 4',
+  '12 Step Meeting | Speaker: Staff','0815 Snack | Location: Kitchen']){
   assert.equal(check(row),true,row);
   assert.equal(check(body,row,'Location: Office'),true,row);
  }
@@ -331,6 +332,25 @@ test('continuation headings verify the chart tuple beside independent episode fi
   assert.equal(check('000123 EXAMPLE, ALPHA'+tail),true,tail);
   assert.equal(check('000999 EXAMPLE, BRAVO'+tail),false,tail);
  }
+ for(const [own,other] of [
+  ['000123 - ALPHA EXAMPLE','000999 - BRAVO EXAMPLE'],
+  ['(000123) ALPHA EXAMPLE','(000999) BRAVO EXAMPLE'],
+  ['[000123] EXAMPLE, ALPHA','[000999] EXAMPLE, BRAVO'],
+  ['ALPHA EXAMPLE (000123)','BRAVO EXAMPLE (000999)']
+ ])for(const tail of [' | Treatment Team: East','; Review Unit = Central',' — Coverage Group: East',' Treatment Team: East']){
+  assert.equal(check(own+tail),true,own+tail);
+  assert.equal(check(other+tail),false,other+tail);
+ }
+ for(const tail of [' - Episode Number: 2',' / Episode ID: 3',', Episode Status: Active']){
+  assert.equal(check('(000123) ALPHA EXAMPLE'+tail),true,tail);
+  assert.equal(check('(000999) BRAVO EXAMPLE'+tail),false,tail);
+ }
+ assert.equal(check('000123 - BRAVO EXAMPLE | Treatment Team: East'),false);
+ assert.equal(check('000123 - ALPHA EXAMPLE SMITH Treatment Team: East'),false);
+ assert.equal(check('000123 - Alpha Example Treatment Team: East'),false);
+ assert.equal(check('000123 - ALPHA EXAMPLE | Treatment Team: East PATID: 000999'),false);
+ assert.equal(check('000123 - ALPHA EXAMPLE | Treatment Team: East / BRAVO EXAMPLE (000123)'),false);
+ assert.equal(check('ALPHA EXAMPLE','(000123) Episode Number: 2'),true);
  for(const tail of [' (continued)',' Female, 34',' IOP',' Primary Counselor: Synthetic Staff',' Program: Synthetic Site (1942)',
   ' Episode: 2 Chart: 000123',' {000123}',' and EXAMPLE, ALPHA (000123)'])assert.equal(check(patient+tail),true,tail);
  for(const tail of [' (continued)',' Dx: F11.20',' Unknown Annotation',' Hawthorne Outpatient']){
