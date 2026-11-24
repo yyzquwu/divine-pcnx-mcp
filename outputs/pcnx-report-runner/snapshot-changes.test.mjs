@@ -1,3 +1,4 @@
+import { verifiedCatalogScopeFixture } from './patient-scope.fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {Store,key} from './store.mjs';
@@ -7,7 +8,7 @@ const make=t=>{const s=new Store(':memory:');t.after(()=>s.close());return s;};
 const row=(patid='00123',status='Active',extra={})=>({patid,Program:'Site A',Status:status,...extra});
 function seed(s,id,rows=[],extra={}) {
  const filters={report:'census',start_date:'2026-01-01',end_date:'2026-10-15',programs:['ALL'],format:'csv',...extra.filters},b={id,report:filters.report,filters,generated_at:new Date().toISOString(),records:rows.length,columns:['patid','Program','Status'],sha256:'a'.repeat(64),empty:!rows.length,...extra,filters};
- s.db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)').run(id,b.report,key(filters),b.generated_at,JSON.stringify(b));s.save({id,filters,state:'complete'});rows.forEach((r,i)=>s.db.prepare('INSERT INTO rows VALUES (?,?,?,?,?,?,?,?)').run(id,i,r.patid,'','','',null,JSON.stringify(r)));return b;
+ const result=verifiedCatalogScopeFixture(b);s.db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)').run(id,b.report,key(filters),b.generated_at,JSON.stringify(b));s.save({id,filters,state:'complete',result});rows.forEach((r,i)=>s.db.prepare('INSERT INTO rows VALUES (?,?,?,?,?,?,?,?)').run(id,i,r.patid,'','','',null,JSON.stringify(r)));return b;
 }
 const read=(s,v={})=>snapshotChanges(s,{domain:'admissions',before_snapshot_id:'a',after_snapshot_id:'b',...v});
 
@@ -70,7 +71,10 @@ test('cache binds source direction, field selection and exact patient restrictio
  assert.equal(read(s,{patids:['1']}).patients[0].patid,'1');assert.equal(scans,6);
  assert.equal(read(s,{before_snapshot_id:'b',after_snapshot_id:'a'}).patients[0].before_rows,1);assert.equal(scans,8);
  s.db.prepare('UPDATE rows SET d=? WHERE batch=? AND patid=?').run(JSON.stringify(row('001','Before')),'b','001');assert.equal(read(s).totals.changed_patients,1);assert.equal(scans,10);
- const b=s.batch('b');b.sha256='b'.repeat(64);s.db.prepare('UPDATE batches SET d=? WHERE id=?').run(JSON.stringify(b),'b');assert.equal(read(s).sources.after.sha256,b.sha256);assert.equal(scans,12);
+ const b=s.batch('b');b.sha256='b'.repeat(64);s.db.prepare('UPDATE batches SET d=? WHERE id=?').run(JSON.stringify(b),'b');
+ assert.throws(()=>read(s),e=>e.code==='ATTACHMENT_DATE_REVIEW_REQUIRED');
+ const revised=s.job('b');revised.result.sha256=b.sha256;s.save(revised);
+ assert.equal(read(s).sources.after.sha256,b.sha256);assert.equal(scans,12);
 });
 
 test('patient-restricted comparisons validate corrupt tail rows and complete source counts before retaining results',t=>{
@@ -100,6 +104,6 @@ test('a source mutation detected during a complete scan fails closed and never p
 
 test('a source revision during metadata selection cannot publish rows under an old fingerprint',t=>{
  const s=make(t);seed(s,'a',[row('1')]);seed(s,'b',[row('1','Changed')]);
- let changed=false;const batch=s.batch.bind(s);t.mock.method(s,'batch',id=>{const b=batch(id);if(!changed){changed=true;s.db.prepare('UPDATE batches SET d=? WHERE id=?').run(JSON.stringify({...b,sha256:'c'.repeat(64)}),id);}return b;});
+ let changed=false;const batch=s.batch.bind(s);t.mock.method(s,'batch',id=>{const b=batch(id);if(!changed){changed=true;s.db.prepare('UPDATE batches SET d=? WHERE id=?').run(JSON.stringify({...b,sha256:'c'.repeat(64)}),id);const j=s.job(id);j.result.sha256='c'.repeat(64);s.save(j);}return b;});
  assert.throws(()=>read(s),e=>e.code==='SOURCE_READ_FAILED');assert.equal(s.calculations.size,0);assert.equal(read(s).sources.before.sha256,'c'.repeat(64));
 });

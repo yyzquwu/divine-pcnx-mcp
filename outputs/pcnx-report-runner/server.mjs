@@ -40,6 +40,7 @@ const root = path.dirname(fileURLToPath(import.meta.url));
 // package.json is the single version source; the MCP worker reads the same file.
 const version = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')).version;
 const publicCatalogResult = (result, status) => {
+  if(result&&status.attachment_date_status==='unresolved')result={...result,attachment_date_proof:undefined};
   if (!result) return result;
   if (status.patient_scope_status==='unresolved') return {...result,patient_scope:undefined,patient_scope_proof:undefined};
   if (status.date_scope_status==='unresolved') return {...result,date_scope_proof:undefined};
@@ -424,10 +425,10 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
               const batch=store.batch(job.id);
               if(!await completedCatalogMatches(file,job,batch,checked.sha256,checked.patientSelector))
                 throw new ReportError('SOURCE_CHANGED','The saved attachment no longer matches this job.',409);
-              const status=store.savedScopeStatus(job,batch);
+              const status=store.savedScopeStatus(job,batch,checked);
               if(status.patient_scope_status==='unresolved')
                 res.setHeader('X-PCNX-Patient-Scope-Review','required');
-              if(status.date_scope_status==='unresolved')
+              if(status.date_scope_status==='unresolved'||status.attachment_date_status==='unresolved')
                 res.setHeader('X-PCNX-Date-Scope-Review','required');
               return send(checked);
             }

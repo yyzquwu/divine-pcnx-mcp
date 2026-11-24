@@ -1,3 +1,4 @@
+import { verifiedCatalogScopeFixture } from './patient-scope.fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, rm } from 'node:fs/promises';
@@ -16,9 +17,10 @@ test('reconciliation tools work over authenticated HTTP and real MCP without bro
   const app=await createServer({port:0,stateDir,downloads,runner:{status:async()=>({state:'ready'}),close:async()=>{},run:()=>{throw Error('Unexpected browser work');}}}),client=new Client({name:'reconciliation-check',version:'1'});
   const id=randomUUID(),missing=randomUUID(),filters={report:'census',start_date:'2000-01-01',end_date:'2026-10-14',programs:['ALL'],format:'csv'},row={'Patient ID':'000123','Patient Name':'SYNTHETIC EXAMPLE',Program:'DIVI 1200 Walnut Ave','Patient Status':'Active','Site Admission Date':'10/1/2026','Date of Discharge':''};
   const b={id,report:'census',filters,generated_at:new Date().toISOString(),columns:Object.keys(row),records:1,unique_clients:1,sha256:'a'.repeat(64),source_file:'synthetic.csv',coverage_start:filters.start_date,coverage_end:filters.end_date,empty:false};
+  const result=verifiedCatalogScopeFixture(b);
   app.store.db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)').run(id,b.report,key(filters),b.generated_at,JSON.stringify(b));
   app.store.db.prepare('INSERT INTO rows VALUES (?,?,?,?,?,?,?,?)').run(id,0,'000123',row.Program,'Active','',null,JSON.stringify(row));
-  app.store.save({id,filters,state:'complete',result:{snapshot_id:id}});
+  app.store.save({id,filters,state:'complete',result});
   const post=(route,body,token=app.token)=>fetch(app.base+route,{method:'POST',headers:{'Content-Type':'application/json','X-PCNX-Token':token},body:JSON.stringify(body)});
   try {
     await client.connect(new StdioClientTransport({command:process.execPath,args:[path.join(root,'mcp.mjs')],env:{...process.env,PCNX_TOOLSET:'legacy',PCNX_CONNECTION_FILE:path.join(stateDir,'private/connection.json')},stderr:'pipe'}));

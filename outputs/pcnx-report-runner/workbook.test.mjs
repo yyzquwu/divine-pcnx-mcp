@@ -707,3 +707,29 @@ test('catalog requires a readable workbook linked to a declared, well-formed wor
     await assert.rejects(readExport(file), invalid, reason);
   }
 });
+
+test('supplemental attachment date bounds apply outside the record table across reports', async () => {
+  const program='DIVI 1200 Walnut Ave', provider='Provider: DIVINE HEALTHCARE SERVICES, INC.';
+  const samples=[
+    ['county-aid-code',['Parameters Selected: PATID: All, '+provider+', From: 10/1/2026 to 10/2/2026'],
+      ['Patid-Ep','271 Posted Date','Eligibility Period','Eligibilty Info'],['00123-1','10/1/2026','9/1/2026 - 9/30/2026','Ending 12/31/2026']],
+    ['progress-note-status',['Progress Note Status Report'],['Patient ID','Patient Name','Date of Service','Status'],
+      ['00123','Fictional Person','10/01/2026','Ending 12/31/2026']],
+    ['discharge-reason',['Discharge Reason Report'],['PATID','Patient Name','Program','Date of Discharge','Discharge Reason'],
+      ['00123','Fictional Person',program,'10/01/2026','Ending 12/31/2026']],
+    ['census',['Census Report'],['Patient ID','Program','Patient Status','Site Admission Date','Date of Discharge'],
+      ['00123',program,'Active','10/01/2026','']]
+  ];
+  for(const [format,encode] of [['csv',csvRows],['xlsx',workbookRows]]){
+    for(const [report,title,columns,detail] of samples){
+      const filters={report,start_date:'2026-10-01',end_date:'2026-10-02',programs:['ALL'],format};
+      const primary=report==='county-aid-code'?[]:[['Date Range: 10/01/2026 - 10/02/2026']];
+      const validateRows=(fields,tail=[])=>inspectCatalogResult(encode([title,...primary,...fields,columns,detail,...tail]),filters);
+      await validateRows([['Starting 10/01/2026 Ending 10/02/2026'],['Printed 11/23/2026 9:15 AM']]);
+      for(const field of [[['Until 10/03/2026']],[['Not Before','09/30/2026']],[['Last Date'],['10/03/2026']]]){
+        await assert.rejects(validateRows(field),{code:'REPORT_MISMATCH'});
+      }
+      await assert.rejects(validateRows([],[['Cutoff: 10/03/2026']]),{code:'REPORT_MISMATCH'});
+    }
+  }
+});

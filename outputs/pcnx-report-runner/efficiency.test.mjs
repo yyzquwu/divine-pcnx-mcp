@@ -1,3 +1,4 @@
+import { verifiedCatalogScopeFixture } from './patient-scope.fixture.mjs';
 import './test-routing-exemption.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -24,8 +25,9 @@ test('old export metadata stays available beyond 100 snapshots through HTTP and 
     for (let i = 0; i < 102; i++) {
       const id = randomUUID(), at = new Date().toISOString(), b = {id,report:'census',filters,generated_at:at,source_file:path.join(downloads,id+'.csv'),sha256:'a'.repeat(64)};
       ids.push(id);
+      const result={name:id+'.csv',...verifiedCatalogScopeFixture(b)};
       app.store.db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)').run(id,'census',JSON.stringify(filters),at,JSON.stringify(b));
-      app.store.save({id,filters,state:'complete',result:{name:id+'.csv',snapshot_id:id},download_url:`/api/jobs/${id}/download`});
+      app.store.save({id,filters,state:'complete',result,download_url:`/api/jobs/${id}/download`});
     }
     assert.equal(app.store.snapshots().some(b=>b.id===ids[0]),false);
     const headers = {'X-PCNX-Token':app.token};

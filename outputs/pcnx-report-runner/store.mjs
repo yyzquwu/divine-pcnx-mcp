@@ -1,16 +1,17 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
+import { closeSync, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
 import path from 'node:path';
 import { assertCatalogCsv, catalogIdentifierLabels, CatalogSectionMismatch, inspectCsv, CsvLimit } from './csv.mjs';
 import { hasCatalogPatientScope, reportById } from './catalog.mjs';
 import { rowColumns, endDateReports } from './catalog-plans-drafts.mjs';
 import { ReportError, provider, readCatalogBytes } from './report.mjs';
 import { inspectCatalogParameters } from './report-header.mjs';
-import { csvUnavailable, maxCsvBytes } from './catalog-validation.mjs';
+import { csvUnavailable, maxCsvBytes, smallCsvBytes } from './catalog-validation.mjs';
 import { histId, histPid, entries, quality } from './history.mjs';
 import {chartRequestId} from './document-preflight.mjs';
 import {derivedValue, fallbackSql} from './derived-columns.mjs';
-import {jobAttempt,catalogCaptureProof,catalogProofFor,catalogEvidenceCode,catalogEvidenceMessage,catalogMetadataMatches,catalogResultScope,readCatalogMetadata,archivedPatientScopeProved,currentPatientScopeProved,hasCatalogPeriodScope,archivedPeriodProved,currentPeriodProved,catalogScopeIssue} from './catalog-evidence.mjs';
+import {jobAttempt,catalogCaptureProof,catalogProofFor,catalogEvidenceCode,catalogEvidenceMessage,catalogMetadataMatches,catalogResultScope,readCatalogMetadata,archivedPatientScopeProved,currentPatientScopeProved,hasCatalogPeriodScope,archivedPeriodProved,currentPeriodProved,catalogScopeIssue,archivedCaptureMatches,attachmentDateProof,attachmentDateIssue} from './catalog-evidence.mjs';
 
 export const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
 export const key = f => JSON.stringify(Object.fromEntries(Object.keys(f).sort().map(k=>[k,k==='programs'?[...f[k]].sort():f[k]])));
@@ -21,10 +22,41 @@ const now = () => new Date().toISOString();
 const iso = s => { const m = norm(s).match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:$|\s)/); const d = m && `${m[3]}-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}`; return d && Number.isFinite(Date.parse(d)) && new Date(d).toISOString().startsWith(d) ? d : null; };
 const err = (code, message, status = 400) => { throw new ReportError(code, message, status); };
 
+
+// A completed old archive may prove attachment dates from its original bytes.
+// Limit the synchronous lookup to small CSV files and bind it to the archived digest.
+function legacyAttachmentDates(batch,spec,{programs=batch.filters.programs,defaults}) {
+  try{
+    const file=batch.source_file, entry=lstatSync(file);
+    if(!entry.isFile()||entry.size>smallCsvBytes)return false;
+    const fd=openSync(file,'r');
+    let bytes;
+    try{
+      const before=fstatSync(fd);
+      if(!before.isFile()||before.dev!==entry.dev||before.ino!==entry.ino||before.size!==entry.size)return false;
+      bytes=Buffer.allocUnsafeSlow(before.size);
+      for(let offset=0;offset<bytes.length;){
+        const count=readSync(fd,bytes,offset,bytes.length-offset,offset);
+        if(!count)return false;
+        offset+=count;
+      }
+      const after=fstatSync(fd);
+      if(after.size!==before.size||after.mtimeMs!==before.mtimeMs)return false;
+    }finally{closeSync(fd);}
+    if(createHash('sha256').update(bytes).digest('hex')!==batch.sha256)return false;
+    const csv=inspectCsv(bytes,spec);
+    assertCatalogCsv(csv,spec);
+    const scope=inspectCatalogParameters(csv,spec,batch.filters,{provider,programs,defaults});
+    return scope.matches&&csv.records===batch.records&&
+      (scope.datesComplete||hasCatalogPatientScope(spec.id)||hasCatalogPeriodScope(spec.id));
+  }catch{return false;}
+}
+
 export class Store {
   constructor(file,{readOnly=false}={}) {
     this.db = new DatabaseSync(file,{readOnly});
     this.stmts = new Map();
+    this.attachmentChecks = new Map();
     if(readOnly)this.db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
     else {
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
@@ -187,10 +219,28 @@ export class Store {
     return j;
   }
   batch(id) { const r = this.stmt('SELECT d FROM batches WHERE id=?').get(id); return r ? JSON.parse(r.d) : null; }
-  snapshotEligible(b, job) {
-    if(hasCatalogPatientScope(b.report))return archivedPatientScopeProved(job===undefined?this.job(b.id):job,b);
-    if(hasCatalogPeriodScope(b.report))return archivedPeriodProved(job===undefined?this.job(b.id):job,b);
-    return true;
+  snapshotScopeIssue(b, job) {
+    const spec=reportById(b.report);
+    if(!spec)return null;
+    if(job===undefined)job=this.job(b.id);
+    if(hasCatalogPatientScope(b.report)&&!archivedPatientScopeProved(job,b)||
+      hasCatalogPeriodScope(b.report)&&!archivedPeriodProved(job,b))return catalogScopeIssue(b.report);
+    return this.attachmentDatesVerified(b,job,spec)?null:attachmentDateIssue;
+  }
+  snapshotEligible(b, job) { return !this.snapshotScopeIssue(b,job); }
+  attachmentDatesVerified(b,job,spec,checked) {
+    if(b.attachment_date_proof||job?.result?.attachment_date_proof)
+      return b.attachment_date_proof===attachmentDateProof&&job?.result?.attachment_date_proof===attachmentDateProof&&archivedCaptureMatches(job,b);
+    if(!archivedCaptureMatches(job,b,{legacyDigest:true})||typeof b.source_file!=='string'||
+      !path.isAbsolute(b.source_file)||path.basename(b.source_file)!==job.result.name||job.filters.format!=='csv')return false;
+    const scope=catalogResultScope(job.result), cacheKey=JSON.stringify([b.id,b.sha256,b.filters,b.source_file,scope]);
+    const cached=this.attachmentChecks.get(cacheKey);
+    if(cached===true||cached===false&&!checked)return cached;
+    const verified=checked?.sha256===b.sha256&&checked.csv?.records===b.records ?
+      checked.attachmentDatesComplete||hasCatalogPatientScope(spec.id)||hasCatalogPeriodScope(spec.id) : legacyAttachmentDates(b,spec,scope);
+    if(this.attachmentChecks.size>=128)this.attachmentChecks.delete(this.attachmentChecks.keys().next().value);
+    this.attachmentChecks.set(cacheKey,verified);
+    return verified;
   }
   savedPatientScopeStatus(job,batch) {
     if(job?.state!=='complete'||!hasCatalogPatientScope(job.filters?.report))return undefined;
@@ -199,14 +249,18 @@ export class Store {
       currentPatientScopeProved(job.filters.report,job.result)&&/^[a-f0-9]{64}$/.test(job.result.sha256);
     return verified?'verified_all_patients':'unresolved';
   }
-  savedScopeStatus(job,batch) {
-    const patient_scope_status=this.savedPatientScopeStatus(job,batch);
-    if(patient_scope_status)return {patient_scope_status};
-    if(job?.state!=='complete'||!hasCatalogPeriodScope(job.filters?.report))return {};
+  savedScopeStatus(job,batch,checked) {
+    if(job?.state!=='complete')return {};
+    const report=job.filters?.report,spec=reportById(report);
+    if(!spec)return {};
     if(batch===undefined&&job.filters.format==='csv')batch=this.batch(job.id);
-    const verified=job.filters.format==='csv'?batch&&archivedPeriodProved(job,batch):
-      currentPeriodProved(job.filters.report,job.result)&&/^[a-f0-9]{64}$/.test(job.result.sha256);
-    return {date_scope_status:verified?'verified_period':'unresolved'};
+    const patientScope=this.savedPatientScopeStatus(job,batch), period=hasCatalogPeriodScope(report);
+    const viewerVerified=!period||(job.filters.format==='csv'?batch&&archivedPeriodProved(job,batch):currentPeriodProved(report,job.result));
+    const attachmentVerified=job.filters.format==='csv'?batch&&this.attachmentDatesVerified(batch,job,spec,checked):
+      job.result?.attachment_date_proof===attachmentDateProof&&/^[a-f0-9]{64}$/.test(job.result.sha256);
+    return {...(patientScope&&{patient_scope_status:patientScope==='verified_all_patients'&&attachmentVerified?patientScope:'unresolved'}),
+      ...(period&&{date_scope_status:viewerVerified&&attachmentVerified?'verified_period':'unresolved'}),
+      ...(!attachmentVerified&&{attachment_date_status:'unresolved'})};
   }
   pending(f) { const r=this.stmt("SELECT d FROM jobs WHERE k=? AND state IN ('queued','running','waiting_sign_in') ORDER BY rowid LIMIT 1").get(key(f)); return r ? JSON.parse(r.d) : undefined; }
   cached(f, mins) {
@@ -228,12 +282,17 @@ export class Store {
     const f=b.filters,r=this.stmt(`SELECT d FROM jobs WHERE ${scopeWhere} ORDER BY rowid DESC LIMIT 1`).get(f.report,JSON.stringify([...f.programs].sort()),f.date_basis||'');
     const attempt = r && JSON.parse(r.d);
     const failed = attempt && ['failed','waiting_sign_in'].includes(attempt.state) && attempt.id !== b.id;
-    let scopeStatus;
-    if(hasCatalogPatientScope(b.report))scopeStatus=this.snapshotEligible(b)?{patient_scope_status:'verified_all_patients'}:
-      {patient_scope_status:'unresolved',patient_scope:undefined,patient_scope_proof:undefined,source_file:undefined};
-    if(hasCatalogPeriodScope(b.report))scopeStatus=this.snapshotEligible(b)?{date_scope_status:'verified_period'}:
-      {date_scope_status:'unresolved',date_scope_proof:undefined,source_file:undefined};
-    return { ...b, ...scopeStatus, age_minutes: Math.round((Date.now() - Date.parse(b.generated_at)) / 60000), stale: Date.now() - Date.parse(b.generated_at) > 86400000 || !!failed, last_refresh: attempt ? { id: attempt.id, state: attempt.state, code: attempt.code, message: attempt.message } : null };
+    const newer=attempt?.state==='complete'&&attempt.id!==b.id&&attempt.filters&&key(attempt.filters)===key(f)?this.batch(attempt.id):null;
+    const newerIssue=newer&&this.snapshotScopeIssue(newer,attempt);
+    const job=reportById(b.report)?this.job(b.id):null,scopeStatus=this.savedScopeStatus(job,b);
+    if(reportById(b.report)&&(job?.state!=='complete'||Object.values(scopeStatus).includes('unresolved'))){
+      if(!Object.keys(scopeStatus).length)scopeStatus.attachment_date_status='unresolved';
+      Object.assign(scopeStatus,{source_file:undefined,attachment_date_proof:undefined,
+        ...(scopeStatus.patient_scope_status==='unresolved'&&{patient_scope:undefined,patient_scope_proof:undefined}),
+        ...(scopeStatus.date_scope_status==='unresolved'&&{date_scope_proof:undefined})});
+    }
+    return { ...b, ...scopeStatus,
+      ...(newerIssue&&{newer_unvalidated_snapshot:{id:newer.id,code:newerIssue.code}}), age_minutes: Math.round((Date.now() - Date.parse(b.generated_at)) / 60000), stale: Date.now() - Date.parse(b.generated_at) > 86400000 || !!failed, last_refresh: attempt ? { id: attempt.id, state: attempt.state, code: attempt.code, message: attempt.message } : null };
   }
   async ingest(j, dir, evidence) {
     const f = path.join(dir, j.result.name);
@@ -273,7 +332,7 @@ export class Store {
     const pid = r => spec.history ? histPid(spec.id,r[id]) : fe || spec.id_in_parens ? norm(r[id]).match(/\((\d+)\)$/)[1] : norm(r[id]).split('-')[0];
     const data = csv.dataRows.map(r => Object.fromEntries(h.map((k,i) => [k, r[i]])));
     if (spec.history && data.some(r=>spec.agency_wide ? norm(r.Provider)!==provider : j.filters.programs[0]!=='ALL'&&!j.filters.programs.includes(norm(r.Program)))) err('IMPORT_INVALID','History provider or site identity differs from the request.',502);
-    const b = { id: j.id, report: j.filters.report, filters: j.filters, generated_at: meta.generated_at, imported_at: now(), coverage_start: meta.start_date, coverage_end: meta.end_date, date_basis: meta.date_basis, programs: meta.programs, records: data.length, unique_clients: new Set(csv.dataRows.map(pid)).size, columns: h, sha256, source_file: f, warnings: meta.warnings || [], empty: csv.empty, interpretation: j.filters.report === 'census' ? 'PCNX admission records; Active is not confirmed housing occupancy.' : 'Source report records; preserve service, site and episode distinctions.' };
+    const b = { id: j.id, report: j.filters.report, filters: j.filters, attachment_date_proof:attachmentDateProof, generated_at: meta.generated_at, imported_at: now(), coverage_start: meta.start_date, coverage_end: meta.end_date, date_basis: meta.date_basis, programs: meta.programs, records: data.length, unique_clients: new Set(csv.dataRows.map(pid)).size, columns: h, sha256, source_file: f, warnings: meta.warnings || [], empty: csv.empty, interpretation: j.filters.report === 'census' ? 'PCNX admission records; Active is not confirmed housing occupancy.' : 'Source report records; preserve service, site and episode distinctions.' };
     if(j.result.patient_scope)Object.assign(b,{patient_scope:j.result.patient_scope,patient_scope_proof:j.result.patient_scope_proof});
     if(hasCatalogPeriodScope(b.report))b.date_scope_proof=j.result.date_scope_proof;
     if (spec.history) Object.assign(b,{date_scope:meta.date_scope,quality:quality(spec.id,data),source_layout:csv.source_layout,omitted_fields:csv.omitted_fields,available_programs:meta.available_programs,program_selection:meta.program_selection,interpretation:spec.purpose});
@@ -291,7 +350,7 @@ export class Store {
         data.forEach((r,i)=>entries(spec.id,r,i).forEach(e=>put.run(j.id,i,e.slot,e.patid,e.site,e.status,JSON.stringify(e))));
       }
       j.result.snapshot_id = b.id;
-      if(b.patient_scope||b.date_scope_proof)j.result.sha256=sha256;
+      Object.assign(j.result,{sha256,attachment_date_proof:attachmentDateProof});
       j.state = 'complete'; j.finished_at = now(); j.message = `Downloaded and validated ${b.records} records.`;
       this.save(j);
       this.db.exec('COMMIT');
@@ -358,10 +417,8 @@ export class Store {
     // Default is the latest ALL-sites snapshot, never a later site-only sample.
     const revision=this.dataStamp(),b = v.snapshot_id ? this.batch(v.snapshot_id) : this.latest(report);
     if (!b || b.report !== report) err('NO_SNAPSHOT', 'No matching validated snapshot. Refresh ALL sites or specify a snapshot_id.', 404);
-    if (v.snapshot_id && !this.snapshotEligible(b)) {
-      const {code,message}=catalogScopeIssue(report);
-      err(code,message,409);
-    }
+    const issue=v.snapshot_id&&this.snapshotScopeIssue(b);
+    if(issue)err(issue.code,issue.message,409);
     const w = ['batch=?'], args = [b.id];
     const siteSql = fallbackSql(report,'site'), statusSql = fallbackSql(report,'status'); // L: derived-columns.mjs read-time fallback for captures stored with an empty column
     for (const [k,c] of [['patid','patid'],['site',siteSql],['status',statusSql],['level_of_care','loc']]) if (v[k]) { w.push(`${c}=? COLLATE NOCASE`); args.push(v[k].trim()); }
@@ -388,6 +445,8 @@ export class Store {
     if(v.date_from&&v.date_to&&v.date_from>v.date_to)err('INVALID_QUERY','Date range reversed.');
     const revision=this.dataStamp(),b=v.snapshot_id?this.batch(v.snapshot_id):this.latest(report,true);
     if(!b||b.report!==report||!b.quality)err('NO_SNAPSHOT','Refresh this history report to create a validated snapshot.',404);
+    const issue=v.snapshot_id&&this.snapshotScopeIssue(b);
+    if(issue)err(issue.code,issue.message,409);
     const w=['batch=?'],args=[b.id];
     for(const k of fields.filter(k=>!['snapshot_id','limit','offset','date_field','date_from','date_to'].includes(k))) if(v[k]) {
       if(k==='name'){w.push("(json_extract(d,'$.name')=? COLLATE NOCASE OR json_extract(d,'$.unlisted_name')=? COLLATE NOCASE)");args.push(v[k].trim(),v[k].trim());}

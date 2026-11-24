@@ -6,7 +6,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { catalogCaptureProof, catalogEvidenceCode, catalogName, catalogProofFor, jobAttempt, publishCatalog, stageCatalog } from './catalog-evidence.mjs';
+import { attachmentDateProof, catalogCaptureProof, catalogEvidenceCode, catalogName, catalogProofFor, jobAttempt, publishCatalog, stageCatalog } from './catalog-evidence.mjs';
 import { headerChecks } from './report-header.mjs';
 import { createServer } from './server.mjs';
 import { origin, provider, programs, ReportError, Runner, HOME_BLOCKERS } from './report.mjs';
@@ -478,12 +478,13 @@ test('catalog ingestion binds the capture pair to the job and attempt before add
   }finally{store.close();}
 });
 // Seed the recovery boundary with bytes already verified at capture time.
-async function publish(f,j,bytes,{metaFilters=j.filters,proof=catalogCaptureProof,records=1,patientScope,dateScopeProof}={}){
+async function publish(f,j,bytes,{metaFilters=j.filters,proof=catalogCaptureProof,records=1,patientScope,dateScopeProof,legacyAttachment=false}={}){
   const file=fileFor(f,j);
   const data=await stageCatalog(file,partial=>writeFile(partial,bytes));
   const result={name:path.basename(file),bytes:bytes.length,format:j.filters.format,empty:false,...(j.filters.format==='csv'?{records}:{}),
     ...(patientScope&&{patient_scope:patientScope}),
-    ...(patientScope&&(proof===catalogProofFor(j.filters.report)||proof==='owned-report-export-v4-'+(j.filters.report==='county-aid-code'?'county':'discharge')+'-selector')&&{patient_scope_proof:proof}),
+    ...(proof===catalogProofFor(j.filters.report)&&!legacyAttachment&&{attachment_date_proof:attachmentDateProof}),
+    ...(patientScope&&(proof===catalogProofFor(j.filters.report)||/owned-report-export-v[45]-/.test(proof))&&{patient_scope_proof:proof}),
     ...(dateScopeProof&&{date_scope_proof:dateScopeProof})};
   await publishCatalog(file,data,{...j.filters,...result,provider,generated_at:at()},{id:j.id,attempt:jobAttempt(j),filters:metaFilters,result,proof:proof??undefined});
   return file;
@@ -913,6 +914,7 @@ test('County and Aid Code current receipt binds the viewer and attachment withou
       ['current',proof,good], ['old',catalogCaptureProof,undefined], ['removed',proof,undefined],
       ['historical v3','owned-report-export-v3-county-selector',good],
       ['historical v4','owned-report-export-v4-county-selector',good],
+      ['historical v5','owned-report-export-v5-county-selector',good],
       ['unproved',proof,{viewer:'omitted',attachment:'omitted'}], ['wrong attachment',proof,{viewer:'all',attachment:'all'}],
       ['legacy carrying a new claim',catalogCaptureProof,good],
       ['attachment proved',proof,{viewer:'omitted',attachment:'all'},explicit],
@@ -1236,7 +1238,8 @@ test('patient-scope archive eligibility stays consistent across restart and reco
       const bytes=selector=>csv(columns,rows,`${aid?'':'Discharge Reason Report\r\n'}"Parameters Selected: ${selector?selector+', ':''}${range}"`);
       for(const [selector,downloadStatus,earlier] of [['PATID: 00123',502],['',200],['PATID: All',200],
         ['',200,aid?'owned-report-export-v3-county-selector':'owned-report-export-v3-discharge-selector'],
-        ['',200,aid?'owned-report-export-v4-county-selector':'owned-report-export-v4-discharge-selector']]){
+        ['',200,aid?'owned-report-export-v4-county-selector':'owned-report-export-v4-discharge-selector'],
+        ['',200,aid?'owned-report-export-v5-county-selector':'owned-report-export-v5-discharge-selector']]){
         const old=job(randomUUID(),filters),original=bytes(selector),file=fileFor(f,old),sha256=createHash('sha256').update(original).digest('hex');
         if(earlier)await publish(f,old,original,{proof:earlier,records:2,patientScope});
         else await writeFile(file,original);
@@ -1244,7 +1247,7 @@ test('patient-scope archive eligibility stays consistent across restart and reco
         // cannot reconstruct the missing historical viewer evidence.
         const b={id:old.id,report:filters.report,filters,columns,records:2,unique_clients:1,generated_at:at(),source_file:file,sha256};
         if(earlier)b.patient_scope=patientScope;
-        if(earlier?.includes('-v4-'))b.patient_scope_proof=earlier;
+        if(/-v[45]-/.test(earlier))b.patient_scope_proof=earlier;
         seed.stmt('INSERT INTO batches VALUES (?,?,?,?,?)').run(b.id,b.report,key(filters),b.generated_at,JSON.stringify(b));
         for(const [seq,row] of rows.entries()){
           const detail=Object.fromEntries(columns.map((column,i)=>[column,row[i]]));
@@ -1665,4 +1668,56 @@ test('same-ID publication refuses existing bytes before browser work and never r
   await assert.rejects(publishCatalog(otherFile,data,{},{}),{code:'EEXIST'});
   assert.deepEqual(await readFile(otherFile),winning);
   assert.deepEqual(await readFile(otherFile+'.partial'),xlsx);
+});
+
+test('archived Census attachments need explicit current date evidence for legacy reuse and recovery',async t=>{
+  const f=await fixture(t),seed=f.open();
+  const filters={report:'census',start_date:'2026-10-01',end_date:'2026-10-31',programs:['ALL'],format:'csv'};
+  const columns=['Patient ID','Program','Patient Status','Site Admission Date','Date of Discharge'];
+  const row=['00123','Synthetic Site','Active','10/02/2026',''];
+  const line=cells=>cells.map(cell=>'"'+cell+'"').join(',')+'\r\n';
+  const positive=['Provider Site Admission Dates: 10/01/2026 - 10/31/2026'];
+  const fixtures=[];
+  for(const [kind,metadata] of [['match',[positive]],['contradiction',[positive,['Starts: 01/01/2025']]],['omitted',[]]]){
+    const bytes=Buffer.from([['Census Report'],...metadata,columns,row].map(line).join(''));
+    const j=job(randomUUID(),filters),pending=job(randomUUID(),filters);
+    const file=await publish(f,j,bytes,{legacyAttachment:true});
+    await publish(f,pending,bytes,{legacyAttachment:true});
+    const sha256=createHash('sha256').update(bytes).digest('hex');
+    const batch={id:j.id,report:filters.report,filters,columns,records:1,generated_at:at(),source_file:file,sha256};
+    seed.stmt('INSERT INTO batches VALUES(?,?,?,?,?)').run(j.id,batch.report,key(filters),batch.generated_at,JSON.stringify(batch));
+    seed.stmt('INSERT INTO rows VALUES(?,?,?,?,?,?,?,?)').run(j.id,0,row[0],row[1],row[2],'',null,JSON.stringify(Object.fromEntries(columns.map((c,i)=>[c,row[i]]))));
+    seed.save({...j,state:'complete',result:{name:path.basename(file),format:'csv',snapshot_id:j.id,sha256}});
+    seed.save(pending);
+    fixtures.push({kind,j,pending,file,bytes});
+  }
+  seed.close();
+  for(const phase of ['upgrade','restart']){
+    const fake=syntheticRunner(),{app,request}=await f.launch(fake.runner);
+    try{
+      await app.queue.catalogRecovery;
+      for(const {kind,j,pending,file,bytes} of fixtures){
+        const match=kind==='match',bad=kind==='contradiction';
+        const old=await request('/api/jobs/'+j.id+'/data');
+        assert.equal(old.status,match?200:409,kind);
+        if(!match)assert.equal(old.data.code,'ATTACHMENT_DATE_REVIEW_REQUIRED');
+        const original=await fetch(app.base+'/api/jobs/'+j.id+'/download',{headers:{'X-PCNX-Token':app.token}});
+        assert.equal(original.status,bad?502:200,kind);
+        if(bad)assert.equal((await original.json()).code,'REPORT_MISMATCH');
+        else{
+          assert.deepEqual(Buffer.from(await original.arrayBuffer()),bytes);
+          assert.equal(original.headers.get('x-pcnx-date-scope-review'),match?null:'required');
+        }
+        const recovered=app.store.job(pending.id);
+        assert.equal(recovered.state,match?'complete':'failed',phase+' '+kind);
+        if(match)assert.equal(recovered.result.attachment_date_proof,attachmentDateProof);
+        else{
+          assert.equal(recovered.code,bad?'REPORT_MISMATCH':catalogEvidenceCode);
+          assert.equal(app.store.batch(pending.id),null);
+        }
+        assert.deepEqual(await readFile(file),bytes);
+      }
+      assert.deepEqual(fake.state.runs,[]);
+    }finally{await app.close({forceWorkerReview:true});}
+  }
 });

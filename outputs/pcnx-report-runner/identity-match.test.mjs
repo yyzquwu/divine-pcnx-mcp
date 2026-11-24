@@ -1,3 +1,4 @@
+import { verifiedCatalogScopeFixture } from './patient-scope.fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {Store,key} from './store.mjs';
@@ -7,7 +8,7 @@ import {identityMatch,sourceNameKey,inputNameKey} from './identity-match.mjs';
 const make=t=>{const s=new Store(':memory:');t.after(()=>s.close());return s;};
 function seed(s,id,report,rows,{start='2026-01-01',end='2026-11-10',at=new Date().toISOString(),programs=['ALL']}={}) {
   const filters={report,start_date:start,end_date:end,programs,format:'csv'},b={id,report,filters,generated_at:at,records:rows.length,columns:[...new Set(rows.flatMap(Object.keys))].filter(k=>k!=='patid'),sha256:'d'.repeat(64),empty:!rows.length};
-  s.db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)').run(id,report,key(filters),at,JSON.stringify(b));s.save({id,filters,state:'complete'});
+  const result=verifiedCatalogScopeFixture(b);s.db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)').run(id,report,key(filters),at,JSON.stringify(b));s.save({id,filters,state:'complete',result});
   rows.forEach((r,i)=>{const {patid,...d}=r;s.db.prepare('INSERT INTO rows VALUES (?,?,?,?,?,?,?,?)').run(id,i,patid,'','','',null,JSON.stringify(d));});
 }
 const person=(patid,name,dob)=>({patid,'Patient Name':name,'Date of Birth':dob,'Patient ID':patid,Program:'Site A'});

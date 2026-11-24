@@ -243,3 +243,57 @@ test('separated patient selectors and selected-subject prose cannot certify all 
     }
   }
 });
+
+test('scope revision 6 checks complete intervals and paired endpoints outside the grid', async t => {
+  const browser = await catalogBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage(), spec = reportById(filters.report);
+  const layouts = [
+    (a, b) => '<p>The batch covers ' + a + ' through ' + b + '</p>',
+    (a, b) => '<p>The printed batch encompasses ' + a + ' through ' + b + '</p>',
+    (a, b) => '<footer>' + a + ' - ' + b + '</footer>',
+    (a, b) => '<footer>Begin: ' + a + ' End: ' + b + '</footer>',
+    (a, b) => '<dl><dt>Start</dt><dd>' + a + '</dd><dt>End</dt><dd>' + b + '</dd></dl>',
+    (a, b) => '<footer>' + table('<tr><th>From</th><th>To</th></tr>' + cells(a, b)) + '</footer>'
+  ];
+  const read = async html => {
+    await page.setContent('<p>' + period + '</p>' + html);
+    const h = await readCatalogHeader(page, spec, filters, { timeout: 3000 });
+    return [h.ok, h.catalog_scope_regions_checked, h.catalog_scope_regions_revision];
+  };
+  for (const layout of layouts) {
+    assert.deepEqual(await read(grid + layout('10/01/2026', '10/02/2026')), [true, true, 6]);
+    assert.deepEqual(await read(grid + layout('09/01/2026', '09/02/2026')), [false, undefined, undefined]);
+  }
+  assert.deepEqual(await read(grid + '<footer>Through 10/02/2026</footer>'), [true, true, 6]);
+  assert.deepEqual(await read(grid + '<footer>Thru: 10/31/2026</footer>'), [false, undefined, undefined]);
+  assert.deepEqual(await read(grid.replace('Example', 'Service Dates ' + wrong)), [true, true, 6]);
+  assert.deepEqual(await read(grid.replace('Example', '<span>' + wrong + '</span>')), [true, true, 6]);
+  assert.deepEqual(await read(grid + '<footer>' + table('<tr><th>From</th><th>To</th></tr>' +
+    cells('10/01/2026')) + '</footer>'), [false, undefined, undefined]);
+});
+
+test('a County detail group count must belong to displayed rows and a multi-patient grid', async t => {
+  const browser = await catalogBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const report = 'county-aid-code', spec = reportById(report), request = { ...filters, report };
+  const caption = cells('Patid-Ep', 'Eligibility Period', '271 Posted Date', 'Eligibility Info');
+  const entry = id => cells(id + '-1', '10/2026', '10/01/2026', 'Active Coverage');
+  const total = (id, count) => '<tr><td colspan="4">PATID: ' + id + ' Records: ' + count + '</td></tr>';
+  const first = entry('000123') + total('000123', 1);
+  const last = entry('000124') + total('000124', 1);
+  const header = '<p>Parameters Selected: PATID: All, From: ' + window + '</p>';
+  for (const [html, ok] of [
+    [table(caption + first + last), true],
+    [table(caption + first + entry('000124') + total('000124', 2)), false],
+    [table(caption + first + entry('000124') + total('000123', 1)), false],
+    [table(caption + last), false],
+    [table(caption + first + last) + '<p>Filtered to PATID 000124</p>', false],
+    [table(caption + first + last) + '<footer>Chart 000124 only</footer>', false]
+  ]) {
+    await page.setContent(header + html);
+    const h = await readCatalogHeader(page, spec, request, { timeout: 3000 });
+    assert.deepEqual([h.ok, h.catalog_scope_regions_revision], [ok, ok ? 6 : undefined], html);
+  }
+});

@@ -1,3 +1,4 @@
+import { verifiedCatalogScopeFixture } from './patient-scope.fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {Store,key} from './store.mjs';
@@ -5,7 +6,7 @@ import {authorizationReview} from './authorization-review.mjs';
 import {patientData} from './patient-data.mjs';
 const make=t=>{const s=new Store(':memory:');t.after(()=>s.close());return s;};
 const row=(end='10/20/2026',x={})=>({Program:'Site A','Request Status':'Approved','Authorization Level Of Care':'Outpatient','Auth No.':'A1','Begin Date':'10/1/2026','End Date':end,'Request Date / Time':'10/1/2026',...x});
-function seed(s,id,rows=[],extra={}){const filters={report:'authorization-status',start_date:'2026-01-01',end_date:'2026-10-14',programs:['ALL'],format:'csv',...extra.filters},b={id,report:filters.report,filters,generated_at:new Date().toISOString(),records:rows.length,columns:Object.keys(rows[0]??{}),sha256:'a'.repeat(64),empty:!rows.length,...extra,filters};s.db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)').run(id,b.report,key(filters),b.generated_at,JSON.stringify(b));s.save({id,filters,state:'complete'});rows.forEach((r,i)=>s.db.prepare('INSERT INTO rows VALUES (?,?,?,?,?,?,?,?)').run(id,i,r.patid??'00123',r.Program??'',r['Request Status']??'',null,null,JSON.stringify(r)));}
+function seed(s,id,rows=[],extra={}){const filters={report:'authorization-status',start_date:'2026-01-01',end_date:'2026-10-14',programs:['ALL'],format:'csv',...extra.filters},b={id,report:filters.report,filters,generated_at:new Date().toISOString(),records:rows.length,columns:Object.keys(rows[0]??{}),sha256:'a'.repeat(64),empty:!rows.length,...extra,filters};const result=verifiedCatalogScopeFixture(b);s.db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)').run(id,b.report,key(filters),b.generated_at,JSON.stringify(b));s.save({id,filters,state:'complete',result});rows.forEach((r,i)=>s.db.prepare('INSERT INTO rows VALUES (?,?,?,?,?,?,?,?)').run(id,i,r.patid??'00123',r.Program??'',r['Request Status']??'',null,null,JSON.stringify(r)));}
 const read=(s,v={})=>authorizationReview(s,{patids:['00123'],as_of:'2026-10-14',...v});
 test('full-row date review preserves duplicates, exact IDs, overlap and bounded source references',t=>{
  const s=make(t);seed(s,'a',[...Array.from({length:5},()=>row()),row('10/20/2026',{'Auth No.':'A2'}),row('10/14/2026'),row('10/13/2026'),row('10/20/2026',{patid:'123'})]);

@@ -1,3 +1,4 @@
+import { verifiedCatalogScopeFixture } from './patient-scope.fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,mkdir} from 'node:fs/promises';
@@ -49,7 +50,7 @@ test('HTTP routes answer from the store without queuing jobs; changes run on the
   const stateDir = await mkdtemp(path.join(tmpdir(), 'pcnx-saved-tools-')), downloads = path.join(stateDir, 'downloads'); await mkdir(downloads);
   const app = await createServer({ port: 0, stateDir, downloads, runner: { status: async () => ({ state: 'ready' }), close: async () => {} } });
   try {
-    const s = app.store, put = (id, report, rows, end, at) => { const filters = { report, start_date: '2026-01-01', end_date: end, programs: ['ALL'], format: 'csv' }, b = { id, report, filters, generated_at: at, records: rows.length, columns: ['Program', 'Patient Status', 'Patient Name', 'Date of Birth'], sha256: 'e'.repeat(64), empty: !rows.length }; s.db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)').run(id, report, key(filters), at, JSON.stringify(b)); s.save({ id, filters, state: 'complete' }); rows.forEach((r, i) => s.db.prepare('INSERT INTO rows VALUES (?,?,?,?,?,?,?,?)').run(id, i, r.patid, '', '', '', null, JSON.stringify({ Program: 'Site A', 'Patient Status': 'Active', 'Patient Name': r.name, 'Date of Birth': '1/2/1990' }))); };
+    const s = app.store, put = (id, report, rows, end, at) => { const filters = { report, start_date: '2026-01-01', end_date: end, programs: ['ALL'], format: 'csv' }, b = { id, report, filters, generated_at: at, records: rows.length, columns: ['Program', 'Patient Status', 'Patient Name', 'Date of Birth'], sha256: 'e'.repeat(64), empty: !rows.length }; const result=verifiedCatalogScopeFixture(b);s.db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)').run(id, report, key(filters), at, JSON.stringify(b)); s.save({ id, filters, state: 'complete', result }); rows.forEach((r, i) => s.db.prepare('INSERT INTO rows VALUES (?,?,?,?,?,?,?,?)').run(id, i, r.patid, '', '', '', null, JSON.stringify({ Program: 'Site A', 'Patient Status': 'Active', 'Patient Name': r.name, 'Date of Birth': '1/2/1990' }))); };
     const day = h => new Date(Date.now() - h * 36e5).toISOString();
     put('c1', 'census', [{ patid: '1', name: 'Sample,Ana' }], '2026-11-09', day(30)); put('c2', 'census', [{ patid: '1', name: 'Sample,Ana' }, { patid: '2', name: 'Other,Ben' }], '2026-11-10', day(1));
     const jobs = s.count(['queued', 'running']), headers = { 'X-PCNX-Token': app.token, 'Content-Type': 'application/json' }, post = async (p, b) => { const r = await fetch(app.base + p, { method: 'POST', headers, body: JSON.stringify(b) }); return [r.status, await r.json()]; };

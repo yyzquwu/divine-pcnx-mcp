@@ -1,3 +1,4 @@
+import { verifiedCatalogScopeFixture } from './patient-scope.fixture.mjs';
 // 0.18.45 workstream B: Problem List Reminder and Documents in Draft catalog reports. All data below is invented.
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -250,8 +251,9 @@ async function bridgeFixture(t, deferred) {
 }
 function capture(s, id, filters) {
   const at = new Date().toISOString(), b = { id, report: filters.report, filters, generated_at: at, records: 0 };
+  const result=verifiedCatalogScopeFixture(b);
   s.db.prepare('INSERT INTO batches VALUES(?,?,?,?,?)').run(id, filters.report, key(filters), at, JSON.stringify(b));
-  s.save({ id, filters, state: 'complete', result: { snapshot_id: id } }); s.onCapture?.(id);
+  s.save({ id, filters, state: 'complete', result }); s.onCapture?.(id);
 }
 async function until(fn) { for (let i = 0; i < 400; i++) { if (await fn()) return; await new Promise(r => setTimeout(r, 15)); } assert.fail('Receipt did not settle'); }
 

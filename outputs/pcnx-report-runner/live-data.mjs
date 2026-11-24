@@ -1,5 +1,4 @@
 import {ReportError,validate} from './report.mjs';
-import {catalogScopeIssue} from './catalog-evidence.mjs';
 
 const fail=message=>{throw new ReportError('INVALID_REQUEST',message);};
 export function dataOptions(v={}){
@@ -23,7 +22,8 @@ export function jobData(store,id,options={},newExport=false){
   if(j.state!=='complete')return {...base,records:null,rows:null,source_row_numbers:null,next_offset:null,snapshot:null};
   const b=store.batch(id);
   if(!b||b.report!==j.filters.report||b.id!==j.result?.snapshot_id)throw new ReportError('SOURCE_READ_FAILED','The completed job has no matching validated report snapshot.',502);
-  if(!store.snapshotEligible(b,j)){const {code,message}=catalogScopeIssue(b.report);throw new ReportError(code,message,409);}
+  const issue=store.snapshotScopeIssue(b,j);
+  if(issue)throw new ReportError(issue.code,issue.message,409);
   const rr=store.stmt('SELECT seq,d FROM rows WHERE batch=? ORDER BY seq LIMIT ? OFFSET ?').all(id,limit,offset);
   return {...base,snapshot:store.fresh(b),records:b.records,unique_clients:b.unique_clients,columns:b.columns,record_unit:'original source report row',rows:rr.map(r=>JSON.parse(r.d)),source_row_numbers:rr.map(r=>r.seq+1),next_offset:offset+rr.length<b.records?offset+rr.length:null,source_note:'Rows and hash were validated at import. Export time is not a guarantee of the source record last-update time. Preserve report dates, warnings, programs and episode distinctions.'};
 }

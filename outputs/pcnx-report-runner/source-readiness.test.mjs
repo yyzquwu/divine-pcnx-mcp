@@ -98,3 +98,15 @@ test('Progress Note Status readiness excludes historical periods and selects a v
   a=read(s,r).requests[0];
   assert.equal(a.ready,true);assert.equal(a.source.snapshot_id,'verified');
 }));
+
+test('an older verified source stays ready with the newer unresolved exact capture visible',()=>fixture(s=>{
+  const r={...req,report:'progress-note-status'};
+  const kept=batch(s,'verified',r,3);
+  batch(s,'newer-unresolved',r,2,{},false);
+  const source=read(s,r).requests[0];
+  assert.equal(source.ready,true);
+  assert.equal(source.source.snapshot_id,kept.id);
+  assert.equal(source.unvalidated_snapshot_id,'newer-unresolved');
+  assert.ok(source.reasons.includes('date_scope_unresolved'));
+  assert.deepEqual(s.fresh(kept).newer_unvalidated_snapshot,{id:'newer-unresolved',code:'DATE_SCOPE_REVIEW_REQUIRED'});
+}));

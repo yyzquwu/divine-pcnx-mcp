@@ -4,7 +4,6 @@ import {createInterface} from 'node:readline';
 import path from 'node:path';
 import {isFullyQualified} from './paths.mjs';
 import {ARCHIVE_DEFERRED_REPORTS,deferUnsupported,releaseSupported} from './archive-scope.mjs';
-import {catalogScopeIssue} from './catalog-evidence.mjs';
 
 // An outbox entry commits with the validated capture. A receipt only follows a
 // PostgreSQL acknowledgement; a lost acknowledgement is safe to replay.
@@ -29,9 +28,10 @@ export class ArchiveBridge {
     let row;
     while((row=next.get())){
       const batch=this.store.batch(row.snapshot_id);
-      if(!batch||this.store.snapshotEligible(batch))return row;
+      const issue=batch&&this.store.snapshotScopeIssue(batch);
+      if(!issue)return row;
       this.store.stmt("UPDATE archive_outbox SET state='held',next_at=0,receipt=? WHERE snapshot_id=?").run(
-        JSON.stringify({state:'held',error:catalogScopeIssue(batch.report).code}),row.snapshot_id);
+        JSON.stringify({state:'held',error:issue.code}),row.snapshot_id);
     }
   }
   wake() {

@@ -1,3 +1,4 @@
+import { verifiedCatalogScopeFixture } from './patient-scope.fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
@@ -10,7 +11,10 @@ import { patientSnapshots } from './document-store.mjs';
 const f = { report:'census',programs:['ALL'],start_date:'2000-01-01',end_date:'2026-09-30',format:'csv' };
 const job = (id,filters=f,state='complete') => ({id,filters,state,message:id});
 const batch = (id,filters=f,extra={}) => ({id,report:filters.report,filters,generated_at:new Date().toISOString(),sha256:'synthetic-source-hash',...extra});
-const put = (s,b) => s.db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)').run(b.id,b.report,key(b.filters),b.generated_at,JSON.stringify(b));
+const put = (s,b) => {
+  s.save({...job(b.id,b.filters),result:verifiedCatalogScopeFixture(b)});
+  s.db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)').run(b.id,b.report,key(b.filters),b.generated_at,JSON.stringify(b));
+};
 const row = (s,b,seq,patid,site,status,loc='',end=null) => s.db.prepare('INSERT INTO rows VALUES (?,?,?,?,?,?,?,?)').run(b,seq,patid,site,status,loc,end,JSON.stringify({patid,site,status,loc,end,seq}));
 const hist = (s,b,seq,slot,extra={}) => {
   const e={patid:'00123',site:'Site A',status:'Active',seq,slot,name:'Synthetic medication',start_date:'2026-06-01',...extra};
@@ -19,7 +23,7 @@ const hist = (s,b,seq,slot,extra={}) => {
 const oldFresh = (s,b) => {
   const scope=v=>JSON.stringify([v.report,[...v.programs].sort(),v.date_basis||null]);
   const a=s.jobs().filter(j=>scope(j.filters)===scope(b.filters)).at(-1);
-  return {...b,age_minutes:Math.round((Date.now()-Date.parse(b.generated_at))/60000),stale:Date.now()-Date.parse(b.generated_at)>86400000||!!(a&&['failed','waiting_sign_in'].includes(a.state)&&a.id!==b.id),last_refresh:a?{id:a.id,state:a.state,code:a.code,message:a.message}:null};
+  return {...b,attachment_date_status:'unresolved',source_file:undefined,attachment_date_proof:undefined,age_minutes:Math.round((Date.now()-Date.parse(b.generated_at))/60000),stale:Date.now()-Date.parse(b.generated_at)>86400000||!!(a&&['failed','waiting_sign_in'].includes(a.state)&&a.id!==b.id),last_refresh:a?{id:a.id,state:a.state,code:a.code,message:a.message}:null};
 };
 const memory = t => { const s=new Store(':memory:'); t.after(()=>s.close()); return s; };
 
@@ -70,8 +74,8 @@ test('indexed freshness matches prior source-scope behavior across dates, sites,
 
 test('snapshots and cached refresh retain archived ordering, bounds, dedupe and latest ALL-sites selection',t=>{
   const s=memory(t),at=Date.now(); t.mock.method(Date,'now',()=>at);
-  for(let i=0;i<102;i++) { const b=batch(`b${i}`,f,{generated_at:new Date(at-i*1000).toISOString()}); put(s,b);s.save(job(b.id)); }
-  const sub=batch('subset',{...f,programs:['Site A']});put(s,sub);s.save(job(sub.id,sub.filters));
+  for(let i=0;i<102;i++) { const b=batch(`b${i}`,f,{generated_at:new Date(at-i*1000).toISOString()}); put(s,b); }
+  const sub=batch('subset',{...f,programs:['Site A']});put(s,sub);
   const bb=s.snapshots();assert.equal(bb.length,100);assert.equal(bb[0].id,'subset');assert.equal(bb.at(-1).id,'b3');
   assert.equal(s.query('census').snapshot.id,'b101');
   assert.equal(s.query('census',{snapshot_id:'b0'}).snapshot.id,'b0');
@@ -83,7 +87,7 @@ test('snapshots and cached refresh retain archived ordering, bounds, dedupe and 
 });
 
 test('filtered rows retain case-insensitive matching, inclusive dates, stable pages and distinct client counts',t=>{
-  const s=memory(t),b=batch('auth',{...f,report:'authorization-status'});put(s,b);s.save(job(b.id,b.filters));
+  const s=memory(t),b=batch('auth',{...f,report:'authorization-status'});put(s,b);
   row(s,b.id,2,'00234','Site B','Pending','OP','2026-10-01');
   row(s,b.id,0,'00123','Site A','Approved','OP','2026-09-30');
   row(s,b.id,1,'00123','Site A','Approved','IOP',null);
@@ -98,7 +102,7 @@ test('filtered rows retain case-insensitive matching, inclusive dates, stable pa
 
 test('history defaults require quality and ALL sites while archived rows retain medication slots and filters',t=>{
   const s=memory(t),mf={...f,report:'medication-history'};
-  for(const b of [batch('verified',mf,{quality:{}}),batch('missing-quality',mf),batch('site-only',{...mf,programs:['Site A']},{quality:{}})]) {put(s,b);s.save(job(b.id,b.filters));}
+  for(const b of [batch('verified',mf,{quality:{}}),batch('missing-quality',mf),batch('site-only',{...mf,programs:['Site A']},{quality:{}})]) {put(s,b);}
   hist(s,'verified',1,1,{patid:'00456',name:'Different',start_date:null});hist(s,'verified',0,6,{name:null,unlisted_name:'Synthetic medication',route:null});hist(s,'verified',0,1,{route:'Oral'});
   const q=s.history(mf.report,{name:'synthetic MEDICATION',site:'site a',status:'active',limit:1});
   assert.equal(q.snapshot.id,'verified');assert.equal(q.records,2);assert.equal(q.unique_clients,1);assert.equal(q.source_rows,1);assert.equal(q.rows[0].slot,1);assert.equal(q.next_offset,1);

@@ -1,3 +1,4 @@
+import { verifiedCatalogScopeFixture } from './patient-scope.fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Store,key } from './store.mjs';
@@ -9,7 +10,7 @@ const at='2026-10-20T12:00:00.000Z',make=t=>{const s=new Store(':memory:');t.aft
 const service={'Client ID':'00123','Contracting Provider Program':'A',Status:'Closed','Date of Service':'10/19/2026'},auth={'Member ID':'00123',Program:'A','Request Status':'Approved','Authorization Level Of Care':'OP','Auth No.':'A','Begin Date':'10/1/2026','End Date':'10/31/2026'};
 function seed(s,id,report,rows=[],extra={}) {
   const filters={report,start_date:'2026-10-01',end_date:'2026-10-20',programs:['ALL'],format:'csv',...extra.filters},b={id,report,generated_at:at,records:rows.length,columns:Object.keys(rows[0]??{}),sha256:'a'.repeat(64),empty:!rows.length,...extra,filters};
-  s.db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)').run(id,report,key(filters),b.generated_at,JSON.stringify(b));s.save({id,filters,state:'complete'});
+  const result=verifiedCatalogScopeFixture(b);s.db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)').run(id,report,key(filters),b.generated_at,JSON.stringify(b));s.save({id,filters,state:'complete',result});
   rows.forEach((r,i)=>s.db.prepare('INSERT INTO rows VALUES (?,?,?,?,?,?,?,?)').run(id,i,r['Client ID']??r['Member ID']??'00123','','',null,null,JSON.stringify(r)));return b;
 }
 
@@ -25,7 +26,7 @@ test('activity and authorization read their patient records once without cohort 
   const orig=s.stmt.bind(s),sql=[];t.mock.method(s,'stmt',q=>{sql.push(q);return orig(q);});
   for(const [fn,v,available] of [[patientActivity,{domains:['services-closed']},q=>q.results['services-closed'].source_rows],[authorizationReview,{},q=>q.source_rows]]) {
     sql.length=0;assert.equal(available(fn(s,{patids:['00123','123'],as_of:'2026-10-20',...v})),1);
-    assert.equal(sql.length,4);assert.equal(sql.filter(q=>q.includes('FROM rows')).length,1);assert.ok(sql.every(q=>!q.includes('COUNT(')&&!q.includes('ROW_NUMBER')));
+    assert.equal(sql.length,6);assert.equal(sql.filter(q=>q.includes('FROM rows')).length,1);assert.ok(sql.every(q=>!q.includes('COUNT(')&&!q.includes('ROW_NUMBER')));
   }
 });
 

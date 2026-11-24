@@ -1,3 +1,4 @@
+import { verifiedCatalogScopeFixture } from './patient-scope.fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,mkdir} from 'node:fs/promises';
@@ -11,7 +12,7 @@ import {createServer} from './server.mjs';
 function populate(s,n){
   const f={report:'census',start_date:'2000-01-01',end_date:'2026-10-20',programs:['ALL'],format:'csv'};
   s.db.exec('BEGIN');
-  for(const id of ['before','after']){const b={id,report:'census',filters:f,columns:['Patient ID','Status'],records:n,unique_clients:n,sha256:id.padEnd(64,'0'),generated_at:new Date().toISOString()};s.db.prepare('INSERT INTO batches VALUES(?,?,?,?,?)').run(id,'census',key(f),b.generated_at,JSON.stringify(b));const put=s.db.prepare('INSERT INTO rows VALUES(?,?,?,?,?,?,?,?)');for(let i=0;i<n;i++){const pid=String(i).padStart(8,'0');put.run(id,i,pid,'','','','',JSON.stringify({'Patient ID':pid,Status:id}));}}
+  for(const id of ['before','after']){const b={id,report:'census',filters:f,columns:['Patient ID','Status'],records:n,unique_clients:n,sha256:id.padEnd(64,'0'),generated_at:new Date().toISOString()};const result=verifiedCatalogScopeFixture(b);s.save({id,filters:f,state:'complete',result});s.db.prepare('INSERT INTO batches VALUES(?,?,?,?,?)').run(id,'census',key(f),b.generated_at,JSON.stringify(b));const put=s.db.prepare('INSERT INTO rows VALUES(?,?,?,?,?,?,?,?)');for(let i=0;i<n;i++){const pid=String(i).padStart(8,'0');put.run(id,i,pid,'','','','',JSON.stringify({'Patient ID':pid,Status:id}));}}
   s.db.exec('COMMIT');
 }
 const args={domain:'admissions',before_snapshot_id:'before',after_snapshot_id:'after',limit:10};

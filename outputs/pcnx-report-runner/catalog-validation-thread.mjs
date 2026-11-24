@@ -37,6 +37,7 @@ try {
       throw error;
     }
     result.scopeVerified = !scopeRequired || proof.complete;
+    result.attachmentDatesComplete = proof.datesComplete;
     if (proof.patientSelector) result.patientSelector = proof.patientSelector;
     result.dateScope = csv ? dateScope(csv,dateField,filters) : null;
   } else if (workbookRows) {

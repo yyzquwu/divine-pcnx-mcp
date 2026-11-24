@@ -12,7 +12,7 @@ import {lifetimeError} from './billing-lifetime.mjs';
 import {parallelRead} from './browser-workers.mjs';
 import {isDocumentAction} from './documents.mjs';
 import {holdPolicy,settleWorkerHold,workerReviewJournal,serialReviewMessage,MAX_SURFACE_REQUEUES} from './hold-policy.mjs';
-import {catalogName,hasCatalogEvidence,readCatalogEvidence,jobAttempt,catalogEvidenceCode,catalogEvidenceMessage,catalogRejected} from './catalog-evidence.mjs';
+import {catalogName,hasCatalogEvidence,readCatalogEvidence,jobAttempt,catalogEvidenceCode,catalogEvidenceMessage,catalogRejected,attachmentDateProof} from './catalog-evidence.mjs';
 import {savedSnapshot} from './freshness.mjs';
 import {callerSlug,currentCaller} from './caller.mjs';
 import {noteReuse,noteJoin,withCallers} from './usage.mjs';
@@ -105,7 +105,7 @@ export class Queue {
           delete recovered.hold_since;
           delete recovered.auto_reconnect_code;
           if(j.filters.format==='csv')await this.store.ingest(recovered,this.dir,evidence);
-          else this.store.save({...recovered,state:'complete',message:'Excel report recovered from verified local evidence.',finished_at:new Date().toISOString()});
+          else this.store.save({...recovered,result:{...recovered.result,attachment_date_proof:attachmentDateProof},state:'complete',message:'Excel report recovered from verified local evidence.',finished_at:new Date().toISOString()});
           continue;
         }
       }catch(e){

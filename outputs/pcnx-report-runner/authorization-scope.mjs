@@ -15,7 +15,7 @@ const bump=(m,k)=>{k=String(k??'').trim();m[k]=(m[k]??0)+1;};
 
 function batches(store) {
   const out=[];
-  for(const r of store.stmt('SELECT d FROM batches WHERE report=? ORDER BY rowid DESC').iterate(report)){try{const b=JSON.parse(r.d);if(obj(b?.filters)&&Array.isArray(b.columns))out.push(b);}catch{}}
+  for(const r of store.stmt('SELECT d FROM batches WHERE report=? ORDER BY rowid DESC').iterate(report)){try{const b=JSON.parse(r.d);if(obj(b?.filters)&&Array.isArray(b.columns)&&store.snapshotEligible(b))out.push(b);}catch{}}
   return out;
 }
 
