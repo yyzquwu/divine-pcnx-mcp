@@ -424,6 +424,40 @@ test('chart tuples survive collapsed fields and keep scoped numbers in clinical 
   assert.equal(check('Narrative begins.\n'+patient+' attended group today.\nNarrative continues.',true),true);
  }
 });
+test('chart delimiters, record roles and episode dates keep independent meanings',()=>{
+ for(const [form,field] of [['Progress Note Printout','Date of Service'],['Patient Medications Printout','Medication Review Date']]){
+  const request={...v,form};
+  const first=[form.toUpperCase(),params,'Provider: '+provider,'Patient Name (PATID): '+patient,
+   field+': 07/08/2026','Fictional note starts.'].join('\n');
+  const check=(row,body=false)=>verifyPrintout([{text:first},{text:[
+   ...(body?['The discussion continued.']:[]),row,'Location: Clinic','Discussion ends.'
+  ].join('\n')}],request,identity);
+  for(const row of ['000123:EXAMPLE, ALPHA | Pod: D','123/EXAMPLE, ALPHA - Intake Date: 05/01/2018',
+   '000123 — EXAMPLE, ALPHA | Episode: 3 Opened: 01/05/2026 Closed:',
+   patient+' - on 01/02/1998',patient+'   Episode Num: 3 ASAM: 3.5',
+   patient+'   No. 000123','Screening Hours: 25','Respirations Per Minute: 13','14 / 28','5 Weekend Pass']){
+   const result=check(row);
+   assert.equal(result.identity_ok,true,row);assert.equal(result.dates_ok,true,row);
+   assert.deepEqual(result.document_dates,['2026-07-08'],row);
+  }
+  for(const row of ['8137/OTHER, BETA Unknown Queue 14','9: Other, Beta Visitor Queue 4',
+   '123 / EXAMPLE, ALPHA | PATID: 000999',patient+' - on 01/02/1998 Client ID: 999',
+   patient+'   No. 000122','OTHER, HOUSE 2026','Other House 2026']){
+   assert.equal(check(row).identity_ok,false,row);
+   assert.equal(check(row,true).identity_ok,false,row);
+  }
+  for(const role of ['&','c/o','Parent:','Site:']){
+   const raw=role+' OTHER, BETA (000999)';
+   const result=verifyPrintout([{text:first.replace(field+':',raw+'\n'+field+':')}],request,identity);
+   assert.equal(result.identity_ok,false,raw);
+  }
+  for(const relation of ['merged from','duplicate of']){
+   const beneath=id=>verifyPrintout([{text:first.replace(field+':',relation+' '+id+'\n'+field+':')}],request,identity);
+   assert.equal(beneath('900002').identity_ok,false,relation);
+   assert.equal(beneath('000123').identity_ok,true,relation);
+  }
+ }
+});
 test('visible columns separate chart subjects, typed annotations, and secondary identifiers',()=>{
  const first=[v.form.toUpperCase(),params,'Provider: '+provider,'Patient Name (PATID): '+patient,
   'Date of Service: 07/08/2026','The fictional note began.'].join('\n');
