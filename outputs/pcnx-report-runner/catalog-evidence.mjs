@@ -13,30 +13,41 @@ export const catalogEvidenceCode = 'CATALOG_EVIDENCE_REVIEW_REQUIRED';
 export const catalogEvidenceMessage = 'Saved catalog evidence requires review. The original files are retained and this request will not run again.';
 export const patientScopeReviewCode = 'PATIENT_SCOPE_REVIEW_REQUIRED';
 export const patientScopeReviewMessage = 'This snapshot has no verified all-patient selection. Refresh the report for validated rows.';
+export const hasCatalogPeriodScope = report => report==='progress-note-status';
+export const catalogScopeIssue = report => hasCatalogPeriodScope(report) ?
+  {code:'DATE_SCOPE_REVIEW_REQUIRED',message:'This snapshot has no verified report period. Refresh the report for validated rows.'} :
+  {code:patientScopeReviewCode,message:patientScopeReviewMessage};
 export const catalogCaptureProof = 'owned-report-export-v2';
 const previousCaptureProof = 'owned-report-export-v1';
-const countyCaptureProof = 'owned-report-export-v4-county-selector';
-const dischargeCaptureProof = 'owned-report-export-v4-discharge-selector';
+const countyCaptureProof = 'owned-report-export-v5-county-selector';
+const dischargeCaptureProof = 'owned-report-export-v5-discharge-selector';
+const progressPeriodProof = 'owned-report-export-v5-progress-note-period';
 const historicalPatientProofs = {
-  'county-aid-code':'owned-report-export-v3-county-selector',
-  'discharge-reason':'owned-report-export-v3-discharge-selector'
+  'county-aid-code':['owned-report-export-v3-county-selector','owned-report-export-v4-county-selector'],
+  'discharge-reason':['owned-report-export-v3-discharge-selector','owned-report-export-v4-discharge-selector']
 };
-const patientCaptureProofs = new Set([countyCaptureProof,dischargeCaptureProof,...Object.values(historicalPatientProofs)]);
+const patientCaptureProofs = new Set([countyCaptureProof,dischargeCaptureProof,...Object.values(historicalPatientProofs).flat()]);
 export const catalogProofFor = report => report === 'discharge-reason' ? dischargeCaptureProof :
-  report === 'county-aid-code' ? countyCaptureProof : catalogCaptureProof;
+  report === 'county-aid-code' ? countyCaptureProof : hasCatalogPeriodScope(report) ? progressPeriodProof : catalogCaptureProof;
 export const patientScopeProved = scope => ['all','omitted'].includes(scope?.viewer) &&
   ['all','omitted'].includes(scope.attachment) && (scope.viewer === 'all' || scope.attachment === 'all') &&
   Object.keys(scope).length === 2;
 export const currentPatientScopeProved = (report,record) => hasCatalogPatientScope(report) &&
   record?.patient_scope_proof===catalogProofFor(report)&&patientScopeProved(record.patient_scope);
+export const currentPeriodProved = (report,record) => hasCatalogPeriodScope(report) && record?.date_scope_proof===progressPeriodProof;
 // Both records were committed together after import verified the capture receipt and file.
-export function archivedPatientScopeProved(job,batch){
+function archivedCaptureMatches(job,batch){
   const result=job?.result;
   return job?.state==='complete'&&job.id===batch.id&&result?.snapshot_id===batch.id&&
     job.filters?.report===batch.report&&isDeepStrictEqual(job.filters,batch.filters)&&
-    /^[a-f0-9]{64}$/.test(batch.sha256)&&result.sha256===batch.sha256&&
-    currentPatientScopeProved(batch.report,batch)&&result.patient_scope_proof===batch.patient_scope_proof&&
-    isDeepStrictEqual(result.patient_scope,batch.patient_scope);
+    /^[a-f0-9]{64}$/.test(batch.sha256)&&result.sha256===batch.sha256;
+}
+export function archivedPatientScopeProved(job,batch){
+  return archivedCaptureMatches(job,batch)&&currentPatientScopeProved(batch.report,batch)&&
+    job.result.patient_scope_proof===batch.patient_scope_proof&&isDeepStrictEqual(job.result.patient_scope,batch.patient_scope);
+}
+export function archivedPeriodProved(job,batch){
+  return archivedCaptureMatches(job,batch)&&currentPeriodProved(batch.report,batch)&&currentPeriodProved(batch.report,job.result);
 }
 export const catalogRejected = code => ['INVALID_DOWNLOAD','REPORT_MISMATCH','IMPORT_INVALID'].includes(code);
 export const catalogResultScope = result => ({
@@ -68,14 +79,20 @@ export function catalogMetadataMatches(meta,job,digest,{historical=false}={}){
   const hasScopeClaim=records.some(record=>record&&(Object.hasOwn(record,'patient_scope')||Object.hasOwn(record,'patient_scope_proof')));
   if(patientCaptureProofs.has(capture?.proof)||hasScopeClaim){
     if(!hasCatalogPatientScope(report)||!patientScopeProved(scope)||
-      !isDeepStrictEqual(scope,meta.patient_scope)||!isDeepStrictEqual(scope,capture.result?.patient_scope))return false;
+      !isDeepStrictEqual(scope,meta.patient_scope)||!isDeepStrictEqual(scope,capture?.result?.patient_scope))return false;
     // A completed original can retain a valid v3 byte receipt even when its
     // viewer proof predates the corrected page and footer checks.
     if(capture?.proof===catalogProofFor(report)){
       if(records.some(record=>!currentPatientScopeProved(report,record)))return false;
-    }else if(!historical||capture?.proof!==historicalPatientProofs[report]||
-      records.some(record=>Object.hasOwn(record,'patient_scope_proof')))return false;
+    }else{
+      const earlier=historicalPatientProofs[report]?.indexOf(capture?.proof)??-1;
+      if(!historical||earlier<0||records.some(record=>earlier===0 ? Object.hasOwn(record,'patient_scope_proof') :
+        record.patient_scope_proof!==capture.proof))return false;
+    }
   }
+  if(capture?.proof===progressPeriodProof||records.some(record=>record&&Object.hasOwn(record,'date_scope_proof'))){
+    if(capture?.proof!==progressPeriodProof||records.some(record=>!currentPeriodProved(report,record)))return false;
+  }else if(hasCatalogPeriodScope(report)&&!historical)return false;
   if(!Object.hasOwn(meta,'catalog_capture'))return true;
   return capture?.id===job.id&&capture.attempt===jobAttempt(job)&&
     isDeepStrictEqual(capture.filters,job.filters)&&capture.result?.name===job.result.name&&
@@ -92,7 +109,8 @@ export async function completedCatalogMatches(file,job,batch,digest,patientSelec
   }
   const scope=job.result.patient_scope;
   return catalogMetadataMatches(meta,job,digest,{historical:true})&&(!scope||scope.attachment===patientSelector)&&
-    (!batch||isDeepStrictEqual(scope,batch.patient_scope)&&job.result.patient_scope_proof===batch.patient_scope_proof);
+    (!batch||isDeepStrictEqual(scope,batch.patient_scope)&&job.result.patient_scope_proof===batch.patient_scope_proof&&
+      job.result.date_scope_proof===batch.date_scope_proof);
 }
 
 // Staging filenames are reserved before a download can write to them. A same-ID
@@ -138,7 +156,7 @@ export async function readCatalogEvidence(file,j,provider,inspectFile){
   const meta=await readCatalogMetadata(file);
   const {report,start_date,end_date,format}=j.filters,c=meta?.catalog_capture,r=c?.result;
   const generated=Date.parse(meta?.generated_at),started=Date.parse(j.last_started_at);
-  if(![catalogProofFor(report),historicalPatientProofs[report],catalogCaptureProof,previousCaptureProof].filter(Boolean).includes(c?.proof)||c.id!==j.id||c.attempt!==jobAttempt(j)||!isDeepStrictEqual(c.filters,j.filters)||!r||
+  if(![catalogProofFor(report),...(historicalPatientProofs[report]??[]),catalogCaptureProof,previousCaptureProof].includes(c?.proof)||c.id!==j.id||c.attempt!==jobAttempt(j)||!isDeepStrictEqual(c.filters,j.filters)||!r||
     meta.report!==report||meta.start_date!==start_date||meta.end_date!==end_date||meta.format!==format||meta.provider!==provider||
     r.name!==path.basename(file)||r.format!==format||typeof r.empty!=='boolean'||
     !Object.entries(r).every(([k,v])=>isDeepStrictEqual(v,meta[k]))||

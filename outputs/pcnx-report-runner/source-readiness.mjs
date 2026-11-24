@@ -1,5 +1,6 @@
 import { validate, ReportError } from './report.mjs';
 import { reportById } from './catalog.mjs';
+import { hasCatalogPeriodScope } from './catalog-evidence.mjs';
 import { key } from './store.mjs';
 import { patientReports } from './patient-data.mjs';
 import {exportWindows} from './export-policy.mjs';
@@ -30,7 +31,7 @@ export function sourceReadiness(store, v) {
     let b, unvalidated_snapshot_id = null, unvalidated_reason = null;
     for (const row of store.stmt('SELECT d FROM batches WHERE k=? ORDER BY at DESC,rowid DESC').iterate(k)) {
       const candidate = JSON.parse(row.d);
-      const reason = !store.snapshotEligible(candidate) ? 'patient_scope_unresolved' :
+      const reason = !store.snapshotEligible(candidate) ? (hasCatalogPeriodScope(candidate.report)?'date_scope_unresolved':'patient_scope_unresolved') :
         spec.history && !obj(candidate.quality) ? 'history_quality_unavailable' : null;
       if (reason) { unvalidated_snapshot_id ||= candidate.id; unvalidated_reason ||= reason; continue; }
       b = candidate; break;

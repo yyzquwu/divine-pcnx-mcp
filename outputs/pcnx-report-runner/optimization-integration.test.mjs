@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { verifiedCatalogScopeFixture } from './patient-scope.fixture.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp,mkdir,rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -15,12 +16,14 @@ import { validateDocuments } from './documents.mjs';
 const root=path.dirname(fileURLToPath(import.meta.url));
 test('activity and optional chart/component reuse work through HTTP and real MCP without browser access',async t=>{
   const stateDir=await mkdtemp(path.join(tmpdir(),'pcnx-test-')),downloads=path.join(stateDir,'downloads');t.after(()=>rm(stateDir,{recursive:true,force:true}));await mkdir(downloads);
-  const app=await createServer({port:0,stateDir,downloads,runner:{status:async()=>({state:'ready'}),close:async()=>{},run:()=>{throw Error('Unexpected browser work');}}}),c=new Client({name:'optimization-check',version:'1'});app.queue.paused=true;
+  const ownershipKernel={lease:async()=>({owner:{instance:randomUUID()},valid:()=>true,release:async()=>{}})};
+  const app=await createServer({port:0,stateDir,downloads,ownershipKernel,runner:{status:async()=>({state:'ready'}),close:async()=>{},run:()=>{throw Error('Unexpected browser work');}}}),c=new Client({name:'optimization-check',version:'1'});app.queue.paused=true;
   try {
     const identity={patid:'123',name:'ALPHA EXAMPLE',episode_scope:'All Episodes',verified_in_chart_header:true},at=new Date().toISOString(),chartId=randomUUID(),parts=['profile','index','loc'].map(action=>({id:randomUUID(),data:{action,identity,identity_verified:true,generated_at:at,changed_clinical_records:false,...(action==='profile'?{profile:{episodes:[],coverage:{}}}:action==='index'?{entries:[],coverage:{}}:{chart_summary:{assessments:[],records:0,assessment_state:'visible_empty',requested_scope:{requested:null},coverage:{}}})},records:0,record_unit:'synthetic',actual_scope:{},coverage:{}}));
     const result=await saveChartBundle(app.store,path.join(stateDir,'private/documents'),chartId,identity,parts);app.store.save({id:chartId,filters:validateDocuments({action:'chart',patid:'123'}),state:'complete',created_at:at,finished_at:at,result});
     const id=randomUUID(),filters={report:'progress-note-status',start_date:'2026-10-01',end_date:'2026-10-14',programs:['ALL'],format:'csv'},rows=[{Program:'Synthetic Site A','Form Status':'Draft','Date of Service':'10/10/2026'},{Program:'Synthetic Site A','Form Status':'Draft','Date of Service':'10/14/2026'}],b={id,report:filters.report,filters,generated_at:at,records:2,columns:Object.keys(rows[0]),sha256:'a'.repeat(64),empty:false};
-    app.store.db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)').run(id,b.report,key(filters),at,JSON.stringify(b));rows.forEach((r,i)=>app.store.db.prepare('INSERT INTO rows VALUES (?,?,?,?,?,?,?,?)').run(id,i,'00123','Synthetic Site A','Draft','',null,JSON.stringify(r)));app.store.save({id,filters,state:'complete',result:{snapshot_id:id}});
+    const reportResult={snapshot_id:id,...verifiedCatalogScopeFixture(b)};
+    app.store.db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)').run(id,b.report,key(filters),at,JSON.stringify(b));rows.forEach((r,i)=>app.store.db.prepare('INSERT INTO rows VALUES (?,?,?,?,?,?,?,?)').run(id,i,'00123','Synthetic Site A','Draft','',null,JSON.stringify(r)));app.store.save({id,filters,state:'complete',result:reportResult});
     await c.connect(new StdioClientTransport({command:process.execPath,args:[path.join(root,'mcp.mjs')],env:{...process.env,PCNX_TOOLSET:'legacy',PCNX_CONNECTION_FILE:path.join(stateDir,'private/connection.json')},stderr:'pipe'}));
     const catalog=await c.listTools();assert.equal(catalog.tools.length,39);assert.equal(catalog.tools.find(t=>t.name==='pcnx_patient_activity').annotations.readOnlyHint,true);
     const baseJobs=app.store.jobs().length;

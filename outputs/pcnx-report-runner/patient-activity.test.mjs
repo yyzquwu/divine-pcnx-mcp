@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { verifiedCatalogScopeFixture } from './patient-scope.fixture.mjs';
 import assert from 'node:assert/strict';
 import { Store,key } from './store.mjs';
 import { patientActivity } from './patient-activity.mjs';
@@ -6,7 +7,8 @@ import { patientActivity } from './patient-activity.mjs';
 const make=t=>{const s=new Store(':memory:');t.after(()=>s.close());return s;};
 function seed(s,id,report,rows=[],extra={}) {
   const filters={report,start_date:'2026-01-01',end_date:'2026-10-14',programs:['ALL'],format:'csv',...extra.filters},b={id,report,filters,generated_at:new Date().toISOString(),records:rows.length,columns:Object.keys(rows[0]??{}),sha256:'a'.repeat(64),empty:!rows.length,...extra,filters};
-  s.db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)').run(id,report,key(filters),b.generated_at,JSON.stringify(b));s.save({id,filters,state:'complete'});
+  const result=verifiedCatalogScopeFixture(b);
+  s.db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)').run(id,report,key(filters),b.generated_at,JSON.stringify(b));s.save({id,filters,result,state:'complete'});
   rows.forEach((r,i)=>s.db.prepare('INSERT INTO rows VALUES (?,?,?,?,?,?,?,?)').run(id,i,r.patid??'00123','',r.Status??'',null,null,JSON.stringify(r)));return b;
 }
 const row=(date,extra={})=>({'Contracting Provider Program':'Synthetic Site A',Status:'Closed','Date of Service':date,'Date Voided':'',...extra});

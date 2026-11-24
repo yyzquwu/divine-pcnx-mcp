@@ -1,7 +1,7 @@
 import { ReportError } from './report.mjs';
 import { isoDate } from './history.mjs';
 import { patientNameFields } from './catalog-plans-drafts.mjs';
-import { patientScopeReviewCode, patientScopeReviewMessage } from './catalog-evidence.mjs';
+import { catalogScopeIssue } from './catalog-evidence.mjs';
 
 import { patientDefinitions as defs, patientDomains, patientReports, identityPolicy as identity, selectionNote as selection, patientSource as resolvePatientSource } from './source-context.mjs';
 export { patientDomains, patientReports };
@@ -87,7 +87,9 @@ export function patientIds(store,v) {
       if(!b&&d.history&&!ids[domain])b=store.latest(d.report);
       if(!b||b.report!==d.report)return [domain,{...base,state:'missing',error:{code:'NO_SNAPSHOT',message:'No matching saved source. Source absence does not establish patient absence.'}}];
       const fresh=store.fresh(b),source={snapshot_id:b.id,report:b.report,filters:b.filters,generated_at:b.generated_at,coverage_start:b.coverage_start,coverage_end:b.coverage_end,date_basis:b.date_basis,sha256:b.sha256,stale:fresh.stale,age_minutes:fresh.age_minutes,last_refresh:fresh.last_refresh,selection:ids[domain]?'explicit_snapshot':d.history&&!b.quality?'latest_all_sites_unvalidated':'latest_validated_all_sites'};base.source=source;
-      if(fresh.patient_scope_status==='unresolved')return [domain,{...base,source:{...source,patient_scope_status:fresh.patient_scope_status},state:'unvalidated',error:{code:patientScopeReviewCode,message:patientScopeReviewMessage}}];
+      if(fresh.patient_scope_status==='unresolved'||fresh.date_scope_status==='unresolved')
+        return [domain,{...base,source:{...source,patient_scope_status:fresh.patient_scope_status,date_scope_status:fresh.date_scope_status},
+          state:'unvalidated',error:catalogScopeIssue(b.report)}];
       if(d.history&&!b.quality)return [domain,{...base,source,state:'unvalidated',error:{code:'HISTORY_NOT_VALIDATED',message:'Legacy history source lacks validated history quality; refresh before using identity candidates.'}}];
       const rr=store.stmt(`SELECT patid,COUNT(*) source_rows FROM rows WHERE batch=? AND patid IN (${variants.map(()=>'?').join(',')}) GROUP BY patid ORDER BY length(patid),patid`).all(b.id,...variants);
       const cols=nameFields[d.report].filter(c=>b.columns?.includes(c)),paths=cols.map(jsonPath);

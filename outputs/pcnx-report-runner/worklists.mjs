@@ -32,7 +32,7 @@ export const draftColumns={patient:['Patient Name (ID)','Patient Name (PATID)','
 
 function reportBatches(store,report,pins) {
   const out=[];
-  for(const r of store.stmt('SELECT d FROM batches WHERE report=? ORDER BY rowid DESC').iterate(report)){try{const b=JSON.parse(r.d);if(obj(b?.filters)&&Array.isArray(b.columns)&&(!pins||pins.has(b.id)))out.push(b);}catch{}}
+  for(const r of store.stmt('SELECT d FROM batches WHERE report=? ORDER BY rowid DESC').iterate(report)){try{const b=JSON.parse(r.d);if(obj(b?.filters)&&Array.isArray(b.columns)&&(!pins||pins.has(b.id))&&store.snapshotEligible(b))out.push(b);}catch{}}
   return out;
 }
 const sourceMeta=(store,b,role,extra={})=>{const f=store.fresh(b);return {role,report:b.report,snapshot_id:b.id,generated_at:b.generated_at,start_date:b.filters.start_date??null,end_date:b.filters.end_date??null,date_basis:b.filters.date_basis??null,programs:b.filters.programs,all_sites:allSites(b),records:b.records,sha256:b.sha256??null,stale:f.stale,age_minutes:f.age_minutes,last_refresh:f.last_refresh,...extra};};

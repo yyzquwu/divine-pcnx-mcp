@@ -39,8 +39,12 @@ import {ensureUsage,withCallers,usageReport,statusExtras} from './usage.mjs';
 const root = path.dirname(fileURLToPath(import.meta.url));
 // package.json is the single version source; the MCP worker reads the same file.
 const version = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')).version;
-const publicCatalogResult = (result, status) => status==='unresolved'&&result ?
-  {...result,patient_scope:undefined,patient_scope_proof:undefined} : result;
+const publicCatalogResult = (result, status) => {
+  if (!result) return result;
+  if (status.patient_scope_status==='unresolved') return {...result,patient_scope:undefined,patient_scope_proof:undefined};
+  if (status.date_scope_status==='unresolved') return {...result,date_scope_proof:undefined};
+  return result;
+};
 
 export async function createServer({ port = 4127, stateDir = path.resolve(root, '../../work/pcnx-runner'), downloads = path.join(root, 'downloads'), runner, inquiry, workflowBridge, token = randomBytes(32).toString('hex'), alertWebhook = process.env.PCNX_ALERT_WEBHOOK, workflowAnswerMs = WORKFLOW_RESUME_ANSWER_MS, onStop, autoRecoverDelays = [60000, 300000, 900000], autoRecoverPollMs = 15000, autoRecoverHourly = 6, ownershipKernel = new BillingKernel(), browserWorkers = process.env.PCNX_BROWSER_WORKERS || 4, shutdownGraceMs = 30000, shutdownAbortMs = 15000, autoReconnect } = {}) {
   const capacity=workerCount(browserWorkers);
@@ -420,8 +424,11 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
               const batch=store.batch(job.id);
               if(!await completedCatalogMatches(file,job,batch,checked.sha256,checked.patientSelector))
                 throw new ReportError('SOURCE_CHANGED','The saved attachment no longer matches this job.',409);
-              if(store.savedPatientScopeStatus(job,batch)==='unresolved')
+              const status=store.savedScopeStatus(job,batch);
+              if(status.patient_scope_status==='unresolved')
                 res.setHeader('X-PCNX-Patient-Scope-Review','required');
+              if(status.date_scope_status==='unresolved')
+                res.setHeader('X-PCNX-Date-Scope-Review','required');
               return send(checked);
             }
           });
@@ -895,8 +902,8 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
           await waitJob(job.id,options.wait_ms);if(res.destroyed)return;
           if(match[2])sendData(jobData(store,job.id,options));
           else {
-            const current=store.job(job.id),patient_scope_status=store.savedPatientScopeStatus(current);
-            send(200,{...withCallers(store,current),result:publicCatalogResult(current.result,patient_scope_status),patient_scope_status});
+            const current=store.job(job.id),scopeStatus=store.savedScopeStatus(current);
+            send(200,{...withCallers(store,current),result:publicCatalogResult(current.result,scopeStatus),...scopeStatus});
           }
           return;
         }
@@ -904,8 +911,8 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
         if (job.state !== 'complete') throw new ReportError('NOT_READY', 'The export has not completed.', 409);
         if (match[2] === '/export') {
           const b = store.batch(job.id), source = b ? store.fresh(b) : undefined;
-          const patient_scope_status=source?.patient_scope_status??store.savedPatientScopeStatus(job,b);
-          send(200, { id: job.id, state: job.state, filename: job.result.name, ...(Array.isArray(job.result.files) ? { files: job.result.files } : {}), file: source?.source_file, result: publicCatalogResult(job.result,patient_scope_status), filters: job.filters, source, download_url: job.download_url, patient_scope_status }); return;
+          const scopeStatus=store.savedScopeStatus(job,b);
+          send(200, { id: job.id, state: job.state, filename: job.result.name, ...(Array.isArray(job.result.files) ? { files: job.result.files } : {}), file: source?.source_file, result: publicCatalogResult(job.result,scopeStatus), filters: job.filters, source, download_url: job.download_url, ...scopeStatus }); return;
         }
         const names = [...u.searchParams.keys()];
         if (names.some(k => k !== 'name') || u.searchParams.getAll('name').length > 1) throw new ReportError('INVALID_REQUEST', 'Use at most one name query parameter.');

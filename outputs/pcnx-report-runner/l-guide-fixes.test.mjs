@@ -11,7 +11,7 @@ import {chromium} from 'playwright';
 import {Runner,validate,origin,provider,programs} from './report.mjs';
 import {reportById} from './catalog.mjs';
 import {Store,key} from './store.mjs';
-import {verifiedPatientScopeFixture} from './patient-scope.fixture.mjs';
+import {verifiedCatalogScopeFixture} from './patient-scope.fixture.mjs';
 import {Queue} from './queue.mjs';
 import {authorizationScope} from './authorization-scope.mjs';
 import {savedChanges,volatileColumns} from './saved-changes.mjs';
@@ -25,7 +25,7 @@ const at='2026-11-12T16:00:00.000Z';
 let n=0;
 function put(store,report,filters,columns,rows,{id=`L-${report}-${++n}`,generated_at=at,patid=r=>r[columns[0]]}={}){
   const f={report,format:'csv',...filters},b={id,report,filters:f,generated_at,imported_at:generated_at,records:rows.length,columns,sha256:String(n).padStart(64,'0'),empty:!rows.length};
-  const result={snapshot_id:id,...verifiedPatientScopeFixture(b)};
+  const result={snapshot_id:id,...verifiedCatalogScopeFixture(b)};
   store.db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)').run(id,report,key(f),generated_at,JSON.stringify(b));
   const ins=store.db.prepare('INSERT INTO rows VALUES (?,?,?,?,?,?,?,?)');
   rows.forEach((r,i)=>ins.run(id,i,String(patid(r)),String(r.Program??''),String(r.__status??''),String(r.__loc??''),r.__end??null,JSON.stringify(Object.fromEntries(columns.map(c=>[c,r[c]??''])))));
@@ -178,13 +178,13 @@ async function ingest(store,dir,report,columns,rows,extra={}){
   const j={id,filters:f,state:'running',attempts:1,last_started_at:new Date().toISOString(),result:{name,records:rows.length,format:'csv'}};
   const file=path.join(dir,name);
   const meta={...f,...j.result,provider,generated_at:new Date().toISOString(),programs:['ALL']};
-  if(report==='discharge-reason'){
+  if(report==='discharge-reason'||report==='progress-note-status'){
     const {catalogProofFor,jobAttempt,stageCatalog,publishCatalog}=await import('./catalog-evidence.mjs');
-    const patient_scope={viewer:'all',attachment:'omitted'};
-    const patient_scope_proof=catalogProofFor(report);
-    Object.assign(j.result,{patient_scope,patient_scope_proof});
+    const proof=catalogProofFor(report);
+    if(report==='discharge-reason') Object.assign(j.result,{patient_scope:{viewer:'all',attachment:'omitted'},patient_scope_proof:proof});
+    else j.result.date_scope_proof=proof;
     const bytes=await stageCatalog(file,Buffer.from(csv));
-    await publishCatalog(file,bytes,{...meta,patient_scope,patient_scope_proof},{id,attempt:jobAttempt(j),filters:f,result:j.result,proof:patient_scope_proof});
+    await publishCatalog(file,bytes,{...meta,...j.result},{id,attempt:jobAttempt(j),filters:f,result:j.result,proof});
   }else{
     const {writeFile}=await import('node:fs/promises');
     await writeFile(file,csv);

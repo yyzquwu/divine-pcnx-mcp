@@ -1,7 +1,7 @@
 import { key } from './store.mjs';
 import { ReportError } from './report.mjs';
 import { patientDomainDefinitions } from './catalog-plans-drafts.mjs';
-import { patientScopeReviewCode, patientScopeReviewMessage } from './catalog-evidence.mjs';
+import { catalogScopeIssue } from './catalog-evidence.mjs';
 
 export const patientDefinitions = {
   admissions: { report:'census',fields:{program:'Program',status:'Patient Status',level_of_care:'Level of Care Admitted',admission_date:'Site Admission Date',discharge_date:'Date of Discharge',last_billed_date:'Last Billed Date of Service'},dates:['admission_date','discharge_date','last_billed_date'],note:'Admission/site rows are retained separately, including overlapping dates. This source has no episode identifier; dates do not create one. Active status does not confirm current enrollment or housing occupancy.' },
@@ -31,7 +31,10 @@ export function patientSource(store,domain,snapshotId,exact=false) {
     if(!b&&d.history&&!snapshotId)b=store.latest(d.report);
     if(!b||b.report!==d.report)return unavailable('missing','NO_SNAPSHOT','No matching saved source. Refresh the report for ALL sites or choose a matching snapshot_id.');
     const snapshot=store.fresh(b);
-    if(snapshot.patient_scope_status==='unresolved')return unavailable('unvalidated',patientScopeReviewCode,patientScopeReviewMessage,snapshot);
+    if(snapshot.patient_scope_status==='unresolved'||snapshot.date_scope_status==='unresolved'){
+      const {code,message}=catalogScopeIssue(b.report);
+      return unavailable('unvalidated',code,message,snapshot);
+    }
     if(d.history&&!b.quality)return unavailable('unvalidated','HISTORY_NOT_VALIDATED','This legacy history snapshot lacks validated history quality. Refresh it before using patient history entries.',snapshot);
     const fm=Object.fromEntries(Object.entries(d.fields).map(([k,n])=>[k,d.history?n:[n].flat().find(c=>b.columns?.includes(c))??null]));
     const q={...base,state:'available',batch:b,snapshot,source_selection:snapshotId?'explicit_snapshot':'latest_validated_all_sites',all_sites:b.filters.programs.length===1&&b.filters.programs[0]==='ALL',snapshot_empty:b.empty===true,field_map:fm,field_map_kind:d.history?'normalized_history_entry':'source_column',record_unit:d.history?(domain==='medications'?'recorded medication slot':'source diagnosis row'):'source report row'};

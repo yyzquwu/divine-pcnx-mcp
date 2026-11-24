@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { verifiedCatalogScopeFixture } from './patient-scope.fixture.mjs';
 import assert from 'node:assert/strict';
 import {mkdtemp,writeFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -12,8 +13,9 @@ import {Queue} from './queue.mjs';
 const f={report:'progress-note-status',start_date:'2026-01-01',end_date:'2026-04-01',programs:['ALL'],format:'csv'};
 function capture(s,id,filters=f) {
   const at=new Date().toISOString(),b={id,report:filters.report,filters,generated_at:at,records:0};
+  const result={snapshot_id:id,...verifiedCatalogScopeFixture(b)};
   s.db.prepare('INSERT INTO batches VALUES(?,?,?,?,?)').run(id,filters.report,key(filters),at,JSON.stringify(b));
-  s.save({id,filters,state:'complete',result:{snapshot_id:id}});s.onCapture?.(id);
+  s.save({id,filters,state:'complete',result});s.onCapture?.(id);
 }
 async function until(fn){for(let i=0;i<400;i++){if(fn())return;await new Promise(r=>setTimeout(r,15));}assert.fail('Receipt did not settle');}
 async function fixture(t,mode='') {

@@ -478,12 +478,13 @@ test('catalog ingestion binds the capture pair to the job and attempt before add
   }finally{store.close();}
 });
 // Seed the recovery boundary with bytes already verified at capture time.
-async function publish(f,j,bytes,{metaFilters=j.filters,proof=catalogCaptureProof,records=1,patientScope}={}){
+async function publish(f,j,bytes,{metaFilters=j.filters,proof=catalogCaptureProof,records=1,patientScope,dateScopeProof}={}){
   const file=fileFor(f,j);
   const data=await stageCatalog(file,partial=>writeFile(partial,bytes));
   const result={name:path.basename(file),bytes:bytes.length,format:j.filters.format,empty:false,...(j.filters.format==='csv'?{records}:{}),
     ...(patientScope&&{patient_scope:patientScope}),
-    ...(patientScope&&proof===catalogProofFor(j.filters.report)&&{patient_scope_proof:proof})};
+    ...(patientScope&&(proof===catalogProofFor(j.filters.report)||proof==='owned-report-export-v4-'+(j.filters.report==='county-aid-code'?'county':'discharge')+'-selector')&&{patient_scope_proof:proof}),
+    ...(dateScopeProof&&{date_scope_proof:dateScopeProof})};
   await publishCatalog(file,data,{...j.filters,...result,provider,generated_at:at()},{id:j.id,attempt:jobAttempt(j),filters:metaFilters,result,proof:proof??undefined});
   return file;
 }
@@ -911,6 +912,7 @@ test('County and Aid Code current receipt binds the viewer and attachment withou
     for(const [name,version,scope,bytes=source] of [
       ['current',proof,good], ['old',catalogCaptureProof,undefined], ['removed',proof,undefined],
       ['historical v3','owned-report-export-v3-county-selector',good],
+      ['historical v4','owned-report-export-v4-county-selector',good],
       ['unproved',proof,{viewer:'omitted',attachment:'omitted'}], ['wrong attachment',proof,{viewer:'all',attachment:'all'}],
       ['legacy carrying a new claim',catalogCaptureProof,good],
       ['attachment proved',proof,{viewer:'omitted',attachment:'all'},explicit],
@@ -1135,6 +1137,84 @@ test('Discharge Reason Excel recovery requires current patient scope and serves 
   }finally{await app.close();}
 });
 
+test('Progress Note Status separates archived originals from verified period reuse', async t=>{
+  const f=await fixture(t),seed=f.open();
+  const filters={report:'progress-note-status',start_date:'2026-10-01',end_date:'2026-10-02',programs:['ALL'],format:'csv'};
+  const old=job(randomUUID(),filters), stale=job(randomUUID(),filters), current=job(randomUUID(),filters);
+  const columns=['Patient ID','Patient Name','Date of Service','Status'];
+  const row=['00123','Fictional Person','10/01/2026','Final'];
+  const bytes=Buffer.from('"Progress Note Status Report"\r\n"Date Range: 10/01/2026 - 10/02/2026"\r\n'+columns.join(',')+'\r\n'+row.join(',')+'\r\n');
+  const proof=catalogProofFor(filters.report);
+  const xlsxFilters={...filters,format:'xlsx'};
+  const oldWorkbook=job(randomUUID(),xlsxFilters), currentWorkbook=job(randomUUID(),xlsxFilters);
+  const sheets=[['Progress Note Status Report'],['Date Range: 10/01/2026 - 10/02/2026'],columns,row];
+  const xml=sheets.map((cells,i)=>`<row r="${i+1}">${cells.map((value,j)=>
+    `<c r="${String.fromCharCode(65+j)}${i+1}" t="inlineStr"><is><t>${value}</t></is></c>`).join('')}</row>`).join('');
+  const workbook=zipWorkbook({...workbookParts,[sheetPath]:workbookParts[sheetPath].replace(/<sheetData>.*<\/sheetData>/,`<sheetData>${xml}</sheetData>`)});
+  const xlsxOriginal=await publish(f,oldWorkbook,workbook);
+  await publish(f,currentWorkbook,workbook,{proof,dateScopeProof:proof});
+  seed.save({...oldWorkbook,state:'complete',finished_at:at(),result:{name:path.basename(xlsxOriginal),format:'xlsx',sha256:createHash('sha256').update(workbook).digest('hex')}});
+  seed.save(currentWorkbook);
+  const original=await publish(f,old,bytes);
+  await publish(f,stale,bytes);
+  await publish(f,current,bytes,{proof,dateScopeProof:proof});
+  const sha256=createHash('sha256').update(bytes).digest('hex');
+  const batch={id:old.id,report:filters.report,filters,columns,records:1,generated_at:at(),source_file:original,sha256};
+  seed.stmt('INSERT INTO batches VALUES (?,?,?,?,?)').run(old.id,filters.report,key(filters),batch.generated_at,JSON.stringify(batch));
+  seed.stmt('INSERT INTO rows VALUES (?,?,?,?,?,?,?,?)').run(old.id,0,row[0],'',row[3],'',null,JSON.stringify(Object.fromEntries(columns.map((name,i)=>[name,row[i]]))));
+  seed.save({...old,state:'complete',finished_at:at(),result:{name:path.basename(original),format:'csv',snapshot_id:old.id,sha256}});
+  seed.save(stale);
+  seed.save(current);
+  const bridge=new ArchiveBridge(seed,{}, {launch:()=>assert.fail('The historical capture reached dispatch')});
+  assert.equal(bridge.receipt(old.id).state,'held');
+  assert.equal(bridge.receipt(old.id).result.error,'DATE_SCOPE_REVIEW_REQUIRED');
+  await bridge.close();
+  seed.close();
+  for(const phase of ['recovery','restart']){
+    const fake=syntheticRunner(),{app,request}=await f.launch(fake.runner);
+    try{
+      await app.queue.catalogRecovery;
+      assert.equal(app.store.job(stale.id).code,catalogEvidenceCode,phase);
+      assert.deepEqual(await readFile(fileFor(f,stale)),bytes);
+      const get=id=>fetch(app.base+'/api/jobs/'+id+'/download',{headers:{'X-PCNX-Token':app.token}});
+      const prior=await request('/api/jobs/'+old.id+'/data');
+      assert.equal(prior.status,409);
+      assert.equal(prior.data.code,'DATE_SCOPE_REVIEW_REQUIRED');
+      const patient={domain:'progress-notes',patid:row[0]};
+      const held=await request('/api/patient/data',{...patient,snapshot_id:old.id});
+      assert.equal(held.data.state,'unvalidated');
+      assert.equal(held.data.error.code,'DATE_SCOPE_REVIEW_REQUIRED');
+      assert.equal(held.data.rows,null);
+      const available=await request('/api/patient/data',patient);
+      assert.equal(available.data.snapshot.id,current.id);
+      assert.equal(available.data.rows.length,1);
+      assert.equal((await request('/api/jobs/read',{ids:[old.id]})).data.jobs[0].date_scope_status,'unresolved');
+      const oldDownload=await get(old.id);
+      assert.equal(oldDownload.status,200);
+      assert.equal(oldDownload.headers.get('x-pcnx-date-scope-review'),'required');
+      assert.deepEqual(Buffer.from(await oldDownload.arrayBuffer()),bytes);
+      assert.equal(app.store.job(current.id).state,'complete');
+      assert.equal((await request('/api/jobs/'+current.id+'/data')).data.snapshot.date_scope_status,'verified_period');
+      assert.equal((await request('/api/data/fetch',filters)).data.id,current.id);
+      assert.equal((await request('/api/data/refresh',filters)).data.id,current.id);
+      const download=await get(current.id);
+      assert.equal(download.status,200);
+      assert.equal(download.headers.get('x-pcnx-date-scope-review'),null);
+      assert.deepEqual(Buffer.from(await download.arrayBuffer()),bytes);
+      for(const [entry,label] of [[oldWorkbook,'unresolved'],[currentWorkbook,'verified_period']]){
+        const meta=await request('/api/jobs/'+entry.id+'/export');
+        assert.equal(meta.data.date_scope_status,label);
+        const res=await get(entry.id);
+        assert.equal(res.status,200);
+        assert.equal(res.headers.get('x-pcnx-date-scope-review'),label==='unresolved'?'required':null);
+        assert.deepEqual(Buffer.from(await res.arrayBuffer()),workbook);
+        assert.equal(app.store.batch(entry.id),null);
+      }
+      assert.deepEqual(fake.state.runs,[]);
+    }finally{await app.close({forceWorkerReview:true});}
+  }
+});
+
 test('patient-scope archive eligibility stays consistent across restart and recovery', async t=>{
   const f=await fixture(t),seed=f.open(),patientScope={viewer:'all',attachment:'omitted'};
   const aidColumns=['Patid-Ep','271 Posted Date','Eligibility Period','Eligibilty Info'];
@@ -1155,7 +1235,8 @@ test('patient-scope archive eligibility stays consistent across restart and reco
           ['00123','Fictional Person','DIVI Synthetic','9/7/2026','Completed']];
       const bytes=selector=>csv(columns,rows,`${aid?'':'Discharge Reason Report\r\n'}"Parameters Selected: ${selector?selector+', ':''}${range}"`);
       for(const [selector,downloadStatus,earlier] of [['PATID: 00123',502],['',200],['PATID: All',200],
-        ['',200,aid?'owned-report-export-v3-county-selector':'owned-report-export-v3-discharge-selector']]){
+        ['',200,aid?'owned-report-export-v3-county-selector':'owned-report-export-v3-discharge-selector'],
+        ['',200,aid?'owned-report-export-v4-county-selector':'owned-report-export-v4-discharge-selector']]){
         const old=job(randomUUID(),filters),original=bytes(selector),file=fileFor(f,old),sha256=createHash('sha256').update(original).digest('hex');
         if(earlier)await publish(f,old,original,{proof:earlier,records:2,patientScope});
         else await writeFile(file,original);
@@ -1163,13 +1244,14 @@ test('patient-scope archive eligibility stays consistent across restart and reco
         // cannot reconstruct the missing historical viewer evidence.
         const b={id:old.id,report:filters.report,filters,columns,records:2,unique_clients:1,generated_at:at(),source_file:file,sha256};
         if(earlier)b.patient_scope=patientScope;
+        if(earlier?.includes('-v4-'))b.patient_scope_proof=earlier;
         seed.stmt('INSERT INTO batches VALUES (?,?,?,?,?)').run(b.id,b.report,key(filters),b.generated_at,JSON.stringify(b));
         for(const [seq,row] of rows.entries()){
           const detail=Object.fromEntries(columns.map((column,i)=>[column,row[i]]));
           seed.stmt('INSERT INTO rows VALUES (?,?,?,?,?,?,?,?)').run(b.id,seq,'00123','',row[3],'',null,JSON.stringify(detail));
         }
         seed.save({...old,state:'complete',finished_at:at(),result:{name:path.basename(file),format:'csv',records:2,snapshot_id:b.id,sha256,
-          ...(earlier&&{patient_scope:patientScope})}});
+          ...(earlier&&{patient_scope:patientScope}),...(b.patient_scope_proof&&{patient_scope_proof:b.patient_scope_proof})}});
         samples.push({old,original,downloadStatus,aid});
       }
     }

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Store, key } from './store.mjs';
-import { verifiedPatientScopeFixture } from './patient-scope.fixture.mjs';
+import { verifiedCatalogScopeFixture } from './patient-scope.fixture.mjs';
 import { patientData, patientOverview, patientIds, patientDomains } from './patient-data.mjs';
 import { entries, quality, medCols, dxCols } from './history.mjs';
 
@@ -9,7 +9,7 @@ const filters = report => ({report,programs:['ALL'],start_date:'2026-09-01',end_
 const make = t => {const s=new Store(':memory:');t.after(()=>s.close());return s;};
 function add(s,id,report,rr=[],extra={}) {
   const f={...filters(report),...extra.filters},b={id,report,filters:f,generated_at:new Date().toISOString(),coverage_start:f.start_date,coverage_end:f.end_date,date_basis:'saved source parameters',programs:f.programs,columns:Object.keys(rr[0]||{}),records:rr.length,unique_clients:rr.length?1:0,sha256:'a'.repeat(64),source_file:'synthetic.csv',empty:!rr.length,warnings:[],...extra,filters:f};
-  const result=verifiedPatientScopeFixture(b);
+  const result=verifiedCatalogScopeFixture(b);
   s.db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)').run(id,report,key(f),b.generated_at,JSON.stringify(b));
   rr.forEach((r,i)=>s.db.prepare('INSERT INTO rows VALUES (?,?,?,?,?,?,?,?)').run(id,i,r._patid||'00123',r.Program||'',r.Status||'',r['Level of Care Admitted']||'',null,JSON.stringify(r)));
   s.save({id,filters:f,state:'complete',result});

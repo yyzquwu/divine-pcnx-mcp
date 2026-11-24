@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Store, key } from './store.mjs';
-import { verifiedPatientScopeFixture } from './patient-scope.fixture.mjs';
+import { verifiedCatalogScopeFixture } from './patient-scope.fixture.mjs';
 import { patientData, patientDomains } from './patient-data.mjs';
 import { patientCohort } from './patient-cohort.mjs';
 import { sourceReadiness } from './source-readiness.mjs';
@@ -15,7 +15,7 @@ const pid=r=>r['Patient ID']??r['Member ID']??r['Client ID']??r.PATID??r['Patid-
 function add(s,id,report,rr=[],extra={}) {
   const f={report,start_date:'2026-09-01',end_date:'2026-09-30',programs:['ALL'],format:'csv',...extra.filters};
   const b={id,report,generated_at:new Date().toISOString(),coverage_start:f.start_date,coverage_end:f.end_date,date_basis:'saved source parameters',programs:f.programs,columns:Object.keys(rr[0]||{}),records:rr.length,unique_clients:new Set(rr.map(pid)).size,sha256:'a'.repeat(64),source_file:'synthetic.csv',empty:!rr.length,warnings:[],...extra,filters:f};
-  const result=verifiedPatientScopeFixture(b);
+  const result=verifiedCatalogScopeFixture(b);
   s.db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)').run(id,report,key(f),b.generated_at,JSON.stringify(b));
   rr.forEach((r,i)=>s.db.prepare('INSERT INTO rows VALUES (?,?,?,?,?,?,?,?)').run(id,i,pid(r),r.Program||'',r.Status||'',r['Level of Care Admitted']||'',null,JSON.stringify(r)));
   if(b.quality)rr.forEach((r,i)=>entries(report,r,i).forEach(e=>s.db.prepare('INSERT INTO history_entries VALUES (?,?,?,?,?,?,?)').run(id,i,e.slot,e.patid,e.site,e.status,JSON.stringify(e))));

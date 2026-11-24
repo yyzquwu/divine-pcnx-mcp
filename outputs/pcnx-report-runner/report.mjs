@@ -5,7 +5,7 @@ import path from 'node:path';
 import { prepareAuth, autoSignIn, bootstrapTaskSession, settleOpeningOverlay } from './auth.mjs';
 import { localVault } from './vault.mjs';
 import { hasCatalogPatientScope, reportById, reportProvider, reports } from './catalog.mjs';
-import {catalogName,hasCatalogEvidence,stageCatalog,publishCatalog,catalogProofFor,patientScopeProved,catalogEvidenceCode,catalogEvidenceMessage,catalogRejected} from './catalog-evidence.mjs';
+import {catalogName,hasCatalogEvidence,stageCatalog,publishCatalog,catalogProofFor,hasCatalogPeriodScope,patientScopeProved,catalogEvidenceCode,catalogEvidenceMessage,catalogRejected} from './catalog-evidence.mjs';
 import { todayPacific } from './catalog-plans-drafts.mjs';
 import { pinFormId, scopeField } from './report-plans-drafts.mjs';
 import { inspectCsv, CsvLimit, CsvSchemaError, CatalogSectionMismatch } from './csv.mjs';
@@ -1205,7 +1205,7 @@ export class Runner {
           throw Object.assign(new ReportError('REPORT_MISMATCH', 'The report header did not confirm the requested date range and basis.', 502),
             {worker_review_required:true,review_reason:'catalog_result_mismatch'});
         }
-        if(hasCatalogPatientScope(spec.id)&&h.patient_scope_regions_checked!==true) {
+        if((hasCatalogPatientScope(spec.id)||hasCatalogPeriodScope(spec.id))&&h.catalog_scope_regions_checked!==true) {
           throw Object.assign(new ReportError('REPORT_MISMATCH', 'The report viewer did not confirm all header and footer scopes.', 502),
             {worker_review_required:true,review_reason:'catalog_result_scope_unverified'});
         }
@@ -1259,6 +1259,7 @@ export class Runner {
       result = { name, bytes, empty: csv ? csv.empty : empty, ...(csv ? { records: csv.records, header_row: csv.header < 0 ? null : csv.header + 1, charset: csv.charset, ...(spec.status ? { source_batch_status: csv.source_batch_status, empty_marker: csv.empty_marker } : {}) } : {}), format: v.format, date_basis: spec.date_bases?.[v.date_basis] || spec.date_basis, ...(spec.status ? { batch_status: spec.status } : {}), programs: spec.agency_wide ? ['ALL'] : all ? live : v.programs };
       if (spec.id === 'county-aid-code') warnings.push('Eligibility Period, not request dates or 271 Posted Date, defines coverage. Missing responses do not establish ineligibility.');
       if (patientScope) Object.assign(result,{patient_scope:patientScope,patient_scope_proof:catalogProofFor(v.report)});
+      if (hasCatalogPeriodScope(v.report)) result.date_scope_proof=catalogProofFor(v.report);
       if (spec.id === 'financial-eligibility-change') warnings.push('Financial eligibility audit entries include previous values and open-ended setup dates. They do not independently establish monthly Medi-Cal eligibility.');
       if (spec.history) {
         warnings.push(spec.purpose);

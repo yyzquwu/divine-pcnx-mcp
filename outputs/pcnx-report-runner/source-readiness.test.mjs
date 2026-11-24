@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { verifiedCatalogScopeFixture } from './patient-scope.fixture.mjs';
 import assert from 'node:assert/strict';
 import { Store, key } from './store.mjs';
 import { validate, programs } from './report.mjs';
@@ -8,10 +9,11 @@ import { configureFreshness } from './freshness.mjs';
 const req = {report:'census',start_date:'2026-01-01',end_date:'2026-10-01'};
 const f = (r=req) => validate({...r,programs:r.programs||['ALL'],format:'csv'});
 const ago = m => new Date(Date.now()-m*60000).toISOString();
-function batch(s,id,r=req,mins=5,extra={}) {
+function batch(s,id,r=req,mins=5,extra={},verified=true) {
   const filters=f(r), b={id,report:r.report,filters,generated_at:ago(mins),imported_at:ago(mins),coverage_start:r.start_date,coverage_end:r.end_date,date_basis:'Source date parameter',programs:filters.programs,sha256:'a'.repeat(64),source_file:`${id}.csv`,records:2,unique_clients:1,empty:false,...extra};
+  const result=verified?verifiedCatalogScopeFixture(b):undefined;
   s.stmt('INSERT INTO batches VALUES (?,?,?,?,?)').run(id,r.report,key(filters),b.generated_at,JSON.stringify(b));
-  s.save({id,filters,state:'complete',created_at:ago(mins+1),finished_at:ago(mins)}); return b;
+  s.save({id,filters,result,state:'complete',created_at:ago(mins+1),finished_at:ago(mins)}); return b;
 }
 const attempt = (s,id,r,state,extra={}) => s.save({id,filters:f(r),state,created_at:ago(1),...extra});
 const read = (s,r=req,max_age_minutes=60) => sourceReadiness(s,{requests:[r],max_age_minutes});
@@ -85,4 +87,14 @@ test('planning has no writes or exports and preserves independent readiness per 
   batch(s,'saved');const before=s.db.prepare('SELECT total_changes() n').get().n;
   const r=sourceReadiness(s,{requests:[req,{...req,report:'progress-note-status'}]});
   assert.equal(r.ready,false);assert.deepEqual(r.snapshot_ids,{census:'saved'});assert.equal(r.requests[1].state,'missing');assert.equal(s.db.prepare('SELECT total_changes() n').get().n,before);
+}));
+
+test('Progress Note Status readiness excludes historical periods and selects a verified capture',()=>fixture(s=>{
+  const r={...req,report:'progress-note-status'};
+  batch(s,'old',r,2,{},false);
+  let a=read(s,r).requests[0];
+  assert.equal(a.state,'unvalidated');assert.equal(a.source,null);assert.ok(a.reasons.includes('date_scope_unresolved'));
+  batch(s,'verified',r,3);
+  a=read(s,r).requests[0];
+  assert.equal(a.ready,true);assert.equal(a.source.snapshot_id,'verified');
 }));

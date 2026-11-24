@@ -10,7 +10,7 @@ import { csvUnavailable, maxCsvBytes } from './catalog-validation.mjs';
 import { histId, histPid, entries, quality } from './history.mjs';
 import {chartRequestId} from './document-preflight.mjs';
 import {derivedValue, fallbackSql} from './derived-columns.mjs';
-import {jobAttempt,catalogCaptureProof,catalogProofFor,catalogEvidenceCode,catalogEvidenceMessage,catalogMetadataMatches,catalogResultScope,readCatalogMetadata,archivedPatientScopeProved,currentPatientScopeProved,patientScopeReviewCode,patientScopeReviewMessage} from './catalog-evidence.mjs';
+import {jobAttempt,catalogCaptureProof,catalogProofFor,catalogEvidenceCode,catalogEvidenceMessage,catalogMetadataMatches,catalogResultScope,readCatalogMetadata,archivedPatientScopeProved,currentPatientScopeProved,hasCatalogPeriodScope,archivedPeriodProved,currentPeriodProved,catalogScopeIssue} from './catalog-evidence.mjs';
 
 export const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
 export const key = f => JSON.stringify(Object.fromEntries(Object.keys(f).sort().map(k=>[k,k==='programs'?[...f[k]].sort():f[k]])));
@@ -188,7 +188,9 @@ export class Store {
   }
   batch(id) { const r = this.stmt('SELECT d FROM batches WHERE id=?').get(id); return r ? JSON.parse(r.d) : null; }
   snapshotEligible(b, job) {
-    return !hasCatalogPatientScope(b.report) || archivedPatientScopeProved(job===undefined?this.job(b.id):job,b);
+    if(hasCatalogPatientScope(b.report))return archivedPatientScopeProved(job===undefined?this.job(b.id):job,b);
+    if(hasCatalogPeriodScope(b.report))return archivedPeriodProved(job===undefined?this.job(b.id):job,b);
+    return true;
   }
   savedPatientScopeStatus(job,batch) {
     if(job?.state!=='complete'||!hasCatalogPatientScope(job.filters?.report))return undefined;
@@ -196,6 +198,15 @@ export class Store {
     const verified=job.filters.format==='csv'?batch&&archivedPatientScopeProved(job,batch):
       currentPatientScopeProved(job.filters.report,job.result)&&/^[a-f0-9]{64}$/.test(job.result.sha256);
     return verified?'verified_all_patients':'unresolved';
+  }
+  savedScopeStatus(job,batch) {
+    const patient_scope_status=this.savedPatientScopeStatus(job,batch);
+    if(patient_scope_status)return {patient_scope_status};
+    if(job?.state!=='complete'||!hasCatalogPeriodScope(job.filters?.report))return {};
+    if(batch===undefined&&job.filters.format==='csv')batch=this.batch(job.id);
+    const verified=job.filters.format==='csv'?batch&&archivedPeriodProved(job,batch):
+      currentPeriodProved(job.filters.report,job.result)&&/^[a-f0-9]{64}$/.test(job.result.sha256);
+    return {date_scope_status:verified?'verified_period':'unresolved'};
   }
   pending(f) { const r=this.stmt("SELECT d FROM jobs WHERE k=? AND state IN ('queued','running','waiting_sign_in') ORDER BY rowid LIMIT 1").get(key(f)); return r ? JSON.parse(r.d) : undefined; }
   cached(f, mins) {
@@ -217,10 +228,12 @@ export class Store {
     const f=b.filters,r=this.stmt(`SELECT d FROM jobs WHERE ${scopeWhere} ORDER BY rowid DESC LIMIT 1`).get(f.report,JSON.stringify([...f.programs].sort()),f.date_basis||'');
     const attempt = r && JSON.parse(r.d);
     const failed = attempt && ['failed','waiting_sign_in'].includes(attempt.state) && attempt.id !== b.id;
-    let patientScope;
-    if(hasCatalogPatientScope(b.report))patientScope=this.snapshotEligible(b)?{patient_scope_status:'verified_all_patients'}:
+    let scopeStatus;
+    if(hasCatalogPatientScope(b.report))scopeStatus=this.snapshotEligible(b)?{patient_scope_status:'verified_all_patients'}:
       {patient_scope_status:'unresolved',patient_scope:undefined,patient_scope_proof:undefined,source_file:undefined};
-    return { ...b, ...patientScope, age_minutes: Math.round((Date.now() - Date.parse(b.generated_at)) / 60000), stale: Date.now() - Date.parse(b.generated_at) > 86400000 || !!failed, last_refresh: attempt ? { id: attempt.id, state: attempt.state, code: attempt.code, message: attempt.message } : null };
+    if(hasCatalogPeriodScope(b.report))scopeStatus=this.snapshotEligible(b)?{date_scope_status:'verified_period'}:
+      {date_scope_status:'unresolved',date_scope_proof:undefined,source_file:undefined};
+    return { ...b, ...scopeStatus, age_minutes: Math.round((Date.now() - Date.parse(b.generated_at)) / 60000), stale: Date.now() - Date.parse(b.generated_at) > 86400000 || !!failed, last_refresh: attempt ? { id: attempt.id, state: attempt.state, code: attempt.code, message: attempt.message } : null };
   }
   async ingest(j, dir, evidence) {
     const f = path.join(dir, j.result.name);
@@ -230,7 +243,7 @@ export class Store {
     const sha256=createHash('sha256').update(bytes).digest('hex');
     // Fresh captures carry a digest in the runner result. Removing the sidecar's
     // capture block must not downgrade them to the old receipt-less import path.
-    const requiresProof=Object.hasOwn(j.result,'sha256')||Object.hasOwn(meta??{},'catalog_capture');
+    const requiresProof=hasCatalogPeriodScope(j.filters.report)||Object.hasOwn(j.result,'sha256')||Object.hasOwn(meta??{},'catalog_capture');
     const proof=meta?.catalog_capture?.proof, currentProof=catalogProofFor(j.filters.report);
     if(!catalogMetadataMatches(meta,j,sha256)||requiresProof&&![currentProof,catalogCaptureProof].includes(proof))
       err('IMPORT_INVALID','Saved catalog evidence does not match this job and attempt.',502);
@@ -262,6 +275,7 @@ export class Store {
     if (spec.history && data.some(r=>spec.agency_wide ? norm(r.Provider)!==provider : j.filters.programs[0]!=='ALL'&&!j.filters.programs.includes(norm(r.Program)))) err('IMPORT_INVALID','History provider or site identity differs from the request.',502);
     const b = { id: j.id, report: j.filters.report, filters: j.filters, generated_at: meta.generated_at, imported_at: now(), coverage_start: meta.start_date, coverage_end: meta.end_date, date_basis: meta.date_basis, programs: meta.programs, records: data.length, unique_clients: new Set(csv.dataRows.map(pid)).size, columns: h, sha256, source_file: f, warnings: meta.warnings || [], empty: csv.empty, interpretation: j.filters.report === 'census' ? 'PCNX admission records; Active is not confirmed housing occupancy.' : 'Source report records; preserve service, site and episode distinctions.' };
     if(j.result.patient_scope)Object.assign(b,{patient_scope:j.result.patient_scope,patient_scope_proof:j.result.patient_scope_proof});
+    if(hasCatalogPeriodScope(b.report))b.date_scope_proof=j.result.date_scope_proof;
     if (spec.history) Object.assign(b,{date_scope:meta.date_scope,quality:quality(spec.id,data),source_layout:csv.source_layout,omitted_fields:csv.omitted_fields,available_programs:meta.available_programs,program_selection:meta.program_selection,interpretation:spec.purpose});
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -277,7 +291,7 @@ export class Store {
         data.forEach((r,i)=>entries(spec.id,r,i).forEach(e=>put.run(j.id,i,e.slot,e.patid,e.site,e.status,JSON.stringify(e))));
       }
       j.result.snapshot_id = b.id;
-      if(b.patient_scope)j.result.sha256=sha256;
+      if(b.patient_scope||b.date_scope_proof)j.result.sha256=sha256;
       j.state = 'complete'; j.finished_at = now(); j.message = `Downloaded and validated ${b.records} records.`;
       this.save(j);
       this.db.exec('COMMIT');
@@ -344,7 +358,10 @@ export class Store {
     // Default is the latest ALL-sites snapshot, never a later site-only sample.
     const revision=this.dataStamp(),b = v.snapshot_id ? this.batch(v.snapshot_id) : this.latest(report);
     if (!b || b.report !== report) err('NO_SNAPSHOT', 'No matching validated snapshot. Refresh ALL sites or specify a snapshot_id.', 404);
-    if (v.snapshot_id && !this.snapshotEligible(b)) err(patientScopeReviewCode, patientScopeReviewMessage, 409);
+    if (v.snapshot_id && !this.snapshotEligible(b)) {
+      const {code,message}=catalogScopeIssue(report);
+      err(code,message,409);
+    }
     const w = ['batch=?'], args = [b.id];
     const siteSql = fallbackSql(report,'site'), statusSql = fallbackSql(report,'status'); // L: derived-columns.mjs read-time fallback for captures stored with an empty column
     for (const [k,c] of [['patid','patid'],['site',siteSql],['status',statusSql],['level_of_care','loc']]) if (v[k]) { w.push(`${c}=? COLLATE NOCASE`); args.push(v[k].trim()); }
