@@ -144,10 +144,13 @@ def ruled_rows(marks, rows, dashed):
  if len(candidates) > 4: return set()
  proved = set()
  for (x,r),rules in candidates:
-  rules.sort(reverse=True)
+  # Writer styles can paint the same edge more than once. Count it once for
+  # topology and keep every stroke in the clearance check.
+  ys = sorted({y for y,_ in rules},reverse=True)
+  if len(ys) < 3 or any(sum(y==a for y,_ in rules)>2 for a in ys): continue
   bands,tables = [],[]
-  start = rules[0][0]
-  for (top,_),(bottom,_) in zip(rules,rules[1:]):
+  start = ys[0]
+  for top,bottom in zip(ys,ys[1:]):
    band = (x,bottom,r,top)
    cells = {}
    for _,left,_,box in rows:
@@ -159,20 +162,52 @@ def ruled_rows(marks, rows, dashed):
    if not 12 <= top-bottom <= 48 or not cells or any(not contains(band,b) for v in cells.values() for b in v): break
    bands.append(cells)
   else:
-   tables.append((rules[-1][0],start,bands))
+   tables.append((ys[-1],start,bands))
    edges = set()
    if len(tables) > 4: continue
    for bottom,top,bands in tables:
     if not ruled_cells(bands,x,r): break
     crossing = [(seq,l,b,t) for seq,l,b,t in verticals if x <= l <= r and max(b,bottom) <= min(t,top)]
-    if crossing:
-     seq,l,b,t = crossing[0]
-     if len(crossing)!=1 or l not in (x,r) or (b,t)!=(bottom,top): break
-     edges.add(seq)
+    if len({l for _,l,_,_ in crossing}) != len(crossing) or any(l not in (x,r) or (b,t)!=(bottom,top) for _,l,b,t in crossing): break
+    edges.update(seq for seq,_,_,_ in crossing)
    else:
     proved.update(seq for _,seq in rules)
     proved.update(edges)
  return proved
+
+
+def ruled_columns(marks, rows):
+ # Column-only tables need an occupied cell on each side of every rule
+ # at every baseline. Do not claim lines from a mixed or incomplete grid.
+ if any(kind != 'vertical' for _,kind,_,_ in marks) or not 2 <= len(marks) <= 11: return set()
+ seqs,rects = zip(*((seq,rect) for seq,_,rect,_ in marks))
+ xs = sorted({x for x,_,_,_ in rects})
+ spans = {(y,t) for _,y,_,t in rects}
+ if len(xs)!=len(marks) or len(spans)!=1: return set()
+ (bottom,top), = spans
+ bands = {}
+ for _,left,base,box in rows:
+  if box[3] < bottom or box[1] > top: continue
+  if not bottom < box[1] < box[3] < top: return set()
+  col = bisect_right(xs,left)
+  cells = bands.setdefault(base,{})
+  if col in cells or (col>0 and box[0]<=xs[col-1]) or (col<len(xs) and box[2]>=xs[col]): return set()
+  cells[col] = left
+ if len(bands)<2 or any(len(cells)!=len(xs)+1 for cells in bands.values()): return set()
+ first = next(iter(bands.values()))
+ return set(seqs) if all(cells==first for cells in bands.values()) else set()
+
+
+def ruled_form(marks, rows, dashed):
+ # Form rules are one-to-one with the visible text lines in a single column.
+ if dashed or len(marks)!=len(rows) or not 2<=len(rows)<=8 or any(k!='line' for _,k,_,_ in marks): return set()
+ spans = {(x,r,half) for _,_,(x,_,r,_),half in marks}
+ if len(spans)!=1 or len({base for _,_,base,_ in rows})!=len(rows): return set()
+ rules = sorted((y,seq) for seq,_,(_,y,_,_),_ in marks)
+ anchors = sorted((base,left,box) for _,left,base,box in rows)
+ x,r,_ = next(iter(spans))
+ return {seq for _,seq in rules} if all(2<=base-y<=6 and x<=left<=x+6 and r>=box[2]
+                                      for (y,_),(base,left,box) in zip(rules,anchors)) else set()
 
 
 def truetype(data):
@@ -198,7 +233,7 @@ def truetype(data):
  return tables,units,glyphs,widths
 
 
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=8)
 def system_font(filename):
  if sys.platform != 'win32': raise ValueError()
  with (Path(os.environ.get('SystemRoot',r'C:\Windows'))/'Fonts'/filename).open('rb') as font:
@@ -237,7 +272,9 @@ def bounded_font_stream(data, flt, length):
 
 
 reportlab_faces = {'ArialMT':('arial.ttf',4), 'Arial-BoldMT':('arialbd.ttf',262148),
-                   'TimesNewRomanPSMT':('times.ttf',4), 'Calibri':('calibri.ttf',4)}
+                   'TimesNewRomanPSMT':('times.ttf',4), 'Calibri':('calibri.ttf',4),
+                   'SegoeUI':('segoeui.ttf',4), 'Verdana':('verdana.ttf',4),
+                   'Tahoma':('tahoma.ttf',4)}
 
 
 def reportlab_unicode(data, name):
@@ -330,11 +367,8 @@ def subset_geometry(subset, reference, code_map, gids, pdf_widths):
  return result
 
 
-def reportlab_font(raw, read_font):
- # Verify the outline and encoding before using an embedded font's geometry.
- if len(raw) > 1024*1024 or b'+0' not in raw: return {}
+def reportlab_face(name, read_font):
  try:
-  name, = set(re.findall(rb'/F[0-9]{1,3}\+0(?=\s+[0-9.]+\s+Tf\b)',raw))
   font = read_font(name.decode())
   if (set(font) != {'/Type','/Subtype','/BaseFont','/Name','/FirstChar','/LastChar','/Widths','/FontDescriptor','/ToUnicode'}
       or font['/Type'] != '/Font' or font['/Subtype'] != '/TrueType' or font['/Name'] != name.decode()
@@ -354,6 +388,14 @@ def reportlab_font(raw, read_font):
   glyphs = subset_geometry(truetype(desc['/FontFile2']),ref,code_map,gids,font['/Widths'])
   return {name:(glyphs,False)}
  except (AttributeError,IndexError,KeyError,OverflowError,OSError,RuntimeError,StructError,TypeError,ValueError,ZlibError): return {}
+
+
+def reportlab_font(raw, read_font):
+ # Verify each visible font resource, including mixed heading and body faces.
+ if len(raw) > 1024*1024 or b'+0' not in raw: return {}
+ names = set(re.findall(rb'/F[0-9]{1,3}\+0(?=\s+[0-9.]+\s+Tf\b)',raw))
+ if len(names)>4: return {}
+ return {k:v for name in names for k,v in reportlab_face(name,read_font).items()}
 
 
 def unicode_map(data):
@@ -511,18 +553,95 @@ def chrome_proof(raw,bounds,text,read_resources):
   proved = arial_glyphs(desc['/FontFile2'],a['/ToUnicode'],cid_widths(cid['/W']),cid['/DW'])
   valid = {k.encode() for k,v in states.items() if set(v) <= {'/Type','/CA','/ca','/BM','/SMask'} and
            v.get('/CA',1) == 1 and v.get('/ca',1) == 1 and v.get('/BM','/Normal') == '/Normal' and v.get('/SMask','/None') == '/None'}
-  return bool(proved) and chrome_underline(raw,bounds,text,{name.encode():proved},valid)
+  return bool(proved) and chrome_decoration(raw,bounds,text,{name.encode():proved},valid)
  except (AttributeError,IndexError,KeyError,OverflowError,RuntimeError,StopIteration,StructError,TypeError,ValueError): return False
 
 
-def chrome_underline(raw, bounds, text, fonts, states):
- # Chrome paints a thin rectangle before its text. Its skip-ink clips use
- # page-sized rectangular clips with small rectangular cutouts.
+def chrome_underlines(marks, rows, ink):
+ used = set()
+ for (x,y,r,t),holes,gray,before,points in marks:
+  if gray > .25 or points or not .1 <= t-y <= 2 or r-x < 36: return False
+  matches = [i for i,(left,baseline,right,_,_) in enumerate(rows)
+             if i>=before and abs(x-left)<=.6 and abs(r-right)<=.6 and 0<baseline-t<=4]
+  if len(matches)!=1 or matches[0] in used: return False
+  used.add(matches[0])
+  strips = [(x,r)]
+  for h in holes:
+   cut = (max(x,h[0]),y,min(r,h[2]),t)
+   if cut[0]>=cut[2] or h[1]>y or h[3]<t or not any(stroke_hits_ink(cut,glyph) for glyph in ink): return False
+   strips = [part for a,b in strips for part in ((a,min(b,h[0])),(max(a,h[2]),b)) if part[0]<part[1]]
+  if not strips or any(stroke_hits_ink((a,y,b,t),glyph) for a,b in strips for glyph in ink): return False
+ return True
+
+
+def chrome_band(mark, rows):
+ rect,holes,gray,before,points = mark
+ x,y,r,t = rect
+ left,baseline,_,_,box = rows[0]
+ # Descenders may extend below the pale band onto the white page.
+ return (not holes and not before and not points and gray>=.85 and 4<=t-y<=24
+         and abs(x-left)<=.6 and y<baseline<t and x<=box[0] and r>=box[2] and t>=box[3]
+         and not any(touches(rect,row[4]) for row in rows[1:]))
+
+
+def chrome_bevel(marks, rows):
+ # Chrome's inset horizontal rule is two adjoining strips and two endcaps.
+ if len(marks)!=4 or len(rows)<2 or any(h or b for _,h,_,b,_ in marks): return False
+ (upper,_,dark,_,p),(lower,_,light,_,q),(_,_,rgray,_,right),(_,_,lgray,_,left) = marks
+ x,mid,r,t = upper
+ a,y,b,m = lower
+ h = t-mid
+ if (p or q or not .4<=dark<=.7 or not .85<=light<=1 or rgray!=light or lgray!=dark
+     or not .25<=h<=1.5 or any(abs(i-j)>.02 for i,j in ((x,a),(r,b),(mid,m),(h,m-y)))): return False
+ expected = (((r-h,mid),(r-h,y),(r,y),(r,t)),((x,t),(x,y),(x+h,mid),(x+h,t)))
+ if any(len(corners)!=4 or any(abs(v-w)>.02 for a,b in zip(corners,want) for v,w in zip(a,b))
+        for corners,want in zip((right,left),expected)): return False
+ return (abs(x-rows[-1][0])<=.6 and r>=max(row[4][2] for row in rows)
+         and 0<min(row[4][1] for row in rows)-t<=24)
+
+
+def chrome_grid(marks, rows):
+ # Join filled border fragments along each axis, forming a closed lattice.
+ across,down = {},{}
+ for rect,holes,gray,before,points in marks:
+  if holes or gray>.25 or before or points: return None
+  x,y,r,t = (round(v,5) for v in rect)
+  if .1<=t-y<=2 and r-x>=6: across.setdefault((y,t),[]).append((x,r))
+  elif .1<=r-x<=2 and t-y>=6: down.setdefault((x,r),[]).append((y,t))
+  else: return None
+ xs,ys = sorted(down),sorted(across)
+ if not 3<=len(xs)<=5 or not 3<=len(ys)<=5: return None
+ for axes,groups,other in ((xs,down,ys),(ys,across,xs)):
+  if any(b-c<8 for (_,c),(b,_) in zip(axes,axes[1:])): return None
+  for axis in axes:
+   segments = sorted(groups[axis])
+   stop = other[0][0]
+   if segments[0][0]!=stop: return None
+   for a,b in segments:
+    if a>stop: return None
+    stop=max(stop,b)
+   if stop!=other[-1][1]: return None
+ border = (xs[0][0],ys[0][0],xs[-1][1],ys[-1][1])
+ possible = [(l,b,r,t) for (_,l),(r,_) in zip(xs,xs[1:]) for (_,b),(t,_) in zip(ys,ys[1:])]
+ filled,start = set(),None
+ for i,row in enumerate(rows):
+  box = row[4]
+  if box[1]>border[3] and start is None: continue
+  if start is None: start=i
+  matches = [k for k,cell in enumerate(possible) if contains(cell,box)]
+  if len(matches)!=1 or matches[0] in filled or any(touches(rect,box) for rect,*_ in marks): return None
+  filled.add(matches[0])
+ return start if start and len(filled)==len(possible) else None
+
+
+def chrome_decoration(raw, bounds, text, fonts, states):
+ # Prove Chrome's restricted straight paint and verify the extracted text
+ # against glyph runs. Skip-ink uses page clips with rectangular cutouts.
  if len(raw) > 128*1024 or not fonts or max(map(abs,bounds)) > 2048: return False
- args,stack,rects,corners,rows,ink = [],[],[],[],[],[]
+ args,stack,rects,corners,rows,ink,marks = [],[],[],[],[],[],[]
  sx,sy,dx,dy = 1,1,0,0
  clip,holes,gray = bounds,(),0
- pending,mark,bt,pos,end = None,None,False,None,0
+ pending,bt,pos,end = None,False,None,0
  for i,m in enumerate(token.finditer(raw)):
   if m.start() != end or i >= 12000: return False
   end,op = m.end(),m[0]
@@ -564,10 +683,20 @@ def chrome_underline(raw, bounds, text, fonts, states):
     if not contains(outer,hole) or hole[2]-hole[0] > 20 or hole[3]-hole[1] > 10 or len(holes) == 16: return False
     holes += (hole,)
    clip,pending,rects = outer,None,[]
-  elif op == b'f' and not bt and not corners and not n and len(rects) == 1 and mark is None and not rows and gray <= .25:
-   rect = rects.pop()
-   if not contains(clip,rect) or not .1 <= rect[3]-rect[1] <= 2 or rect[2]-rect[0] < 36: return False
-   mark = (rect,holes)
+  elif op == b'f' and not bt and not n and len(marks)<24:
+   points = tuple(corners)
+   if len(rects)==1 and not points: rect = rects.pop()
+   elif not rects and len(points)==4:
+    px,py = zip(*points)
+    rect = (min(px),min(py),max(px),max(py))
+    corners = []
+   else: return False
+   # Page translations can shift an exact clip edge by floating-point noise.
+   limit = (clip[0]-.00001,clip[1]-.00001,clip[2]+.00001,clip[3]+.00001)
+   if not contains(limit,rect): return False
+   rect = tuple(f(v,w) for f,v,w in zip((max,max,min,min),rect,clip))
+   if rect[2]<=rect[0] or rect[3]<=rect[1]: return False
+   marks.append((rect,holes,gray,len(rows),points))
   elif op == b'BT' and clean and not n and sy < 0:
    bt,pos,font,segments,ready = True,None,None,[],False
    first_glyph = len(ink)
@@ -595,23 +724,29 @@ def chrome_underline(raw, bounds, text, fonts, states):
     cursor += size*width
    segments.extend(visible); ready = False
   elif op == b'ET' and bt and not n and segments and not ready:
-   row = (start*sx+dx,baseline*sy+dy,cursor*sx+dx,''.join(segments))
    boxes = [r for r,*_ in ink[first_glyph:]]
-   if not boxes or rows and (rows[-1][1]-row[1] < 5 or previous_bottom <= max(r[3] for r in boxes)): return False
-   previous_bottom = min(r[1] for r in boxes)
+   if not boxes: return False
+   box = tuple(f(b[j] for b in boxes) for j,f in enumerate((min,min,max,max)))
+   row = (start*sx+dx,baseline*sy+dy,cursor*sx+dx,''.join(segments),box)
+   same = rows and abs(rows[-1][1]-row[1])<=.02
+   if same:
+    if rows[-1][4][2]>=box[0]: return False
+    previous_bottom=min(previous_bottom,box[1])
+   else:
+    if rows and (rows[-1][1]-row[1]<5 or previous_bottom<=box[3]): return False
+    previous_bottom=box[1]
    rows.append(row); bt = False
   else: return False
- if end != len(raw) or args or stack or rects or corners or bt or not rows or not mark: return False
- if [' '.join(r[3].split()) for r in rows] != [' '.join(s.split()) for s in text.splitlines() if s.strip()]: return False
- (x,y,r,t),holes = mark
- left,baseline,right,_ = rows[0]
- if abs(x-left) > .6 or abs(r-right) > .6 or not 0 < baseline-t <= 4: return False
- strips = [(x,r)]
- for h in holes:
-  cut = (max(x,h[0]),y,min(r,h[2]),t)
-  if cut[0] >= cut[2] or h[1] > y or h[3] < t or not any(stroke_hits_ink(cut,glyph) for glyph in ink): return False
-  strips = [part for a,b in strips for part in ((a,min(b,h[0])),(max(a,h[2]),b)) if part[0] < part[1]]
- return bool(strips) and not any(stroke_hits_ink((a,y,b,t),glyph) for a,b in strips for glyph in ink)
+ if end != len(raw) or args or stack or rects or corners or bt or not rows or not marks: return False
+ extracted = [' '.join(s.split()) for s in text.splitlines() if s.strip()]
+ visible = [' '.join(row[3].split()) for row in rows]
+ grid = chrome_grid(marks,rows) if len(marks)>=6 else None
+ if grid is not None:
+  return visible[:grid]==extracted[:grid] and ' '.join(visible[grid:])==' '.join(extracted[grid:])
+ if visible!=extracted or any(a[1]-b[1]<5 for a,b in zip(rows,rows[1:])): return False
+ return ((len(marks)<=2 and chrome_underlines(marks,rows,ink))
+         or (len(marks)==1 and chrome_band(marks[0],rows))
+         or chrome_bevel(marks,rows))
 
 
 def text_box(s, font, x, y, size, pad):
@@ -693,7 +828,7 @@ def decorations(raw, bounds, fonts):
    rows.append((i, x, y, box))
    shown,prior_box = True,box
   elif op == b'T*' and bt and not n: pass  # Trailing T* before ET (ReportLab).
-  elif op in (b'G', b'g', b'RG', b'rg') and not bt and nums and n == (1 if len(op) == 1 else 3) and 0 <= min(a) <= max(a) <= 1:
+  elif op in (b'G', b'g', b'RG', b'rg') and (not bt or op.islower()) and nums and n == (1 if len(op) == 1 else 3) and 0 <= min(a) <= max(a) <= 1:
    if op.isupper(): stroke = min(a)
    elif min(a) == max(a): fill = a[0]
    # Blue may be higher while red and green remain dark. This bound is
@@ -743,7 +878,7 @@ def decorations(raw, bounds, fonts):
   else: return False
  if end != len(raw) or args or stack or bt or path or not rows or not marks or (pale_text and shaded_fill): return False
 
- ruled = ruled_rows(marks,rows,dashed_marks)
+ ruled = ruled_rows(marks,rows,dashed_marks) | ruled_columns(marks,rows) | ruled_form(marks,rows,dashed_marks)
  grid = grid_lines([m for m in marks if m[0] not in ruled],rows)
  if grid is None or grid & dashed_marks: return False
  grid.update(ruled)
@@ -871,7 +1006,7 @@ except ModuleNotFoundError as e:
            if (face := (a := obj.get_object()).get('/BaseFont','')[1:]) in advances and a.get('/Subtype') == '/Type1'
            and all(k[1:] in font_keys for k in a) and a.get('/Encoding') in (None, '/WinAnsiEncoding', '/StandardEncoding')}
   bounds = tuple(map(float,p.mediabox))
-  return not (proved_decoration(raw,bounds,fonts,lambda name: font_value(resources['/Font'][name],budget=[256])) or chrome_proof(raw,bounds,text,lambda:
+  return not (proved_decoration(raw,bounds,fonts,lambda name: font_value(resources['/Font'][name],budget=[256])) or '/ColorSpace' not in resources and chrome_proof(raw,bounds,text,lambda:
       (font_value(resources['/Font']),font_value(resources['/ExtGState']))))
 else:
  f.TOOLS.mupdf_display_errors(False);f.TOOLS.mupdf_display_warnings(False)
@@ -947,7 +1082,8 @@ else:
   res = resources_for(p)
   fonts_obj = m.pdf_dict_gets(res,'Font')
   return not (proved_decoration(raw,bounds,names,lambda name: font_value(m.pdf_dict_gets(fonts_obj,name[1:]),budget=[256]))
-              or chrome_proof(raw,bounds,text,lambda: (font_value(fonts_obj),font_value(m.pdf_dict_gets(res,'ExtGState')))))
+              or m.pdf_is_null(m.pdf_dict_gets(res,'ColorSpace')) and
+              chrome_proof(raw,bounds,text,lambda: (font_value(fonts_obj),font_value(m.pdf_dict_gets(res,'ExtGState')))))
 
 
 def page_data(i, p):

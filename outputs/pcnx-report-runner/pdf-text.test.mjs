@@ -275,12 +275,14 @@ for variant in ('clear','overlap','two-empty'):
  if variant != 'two-empty':
   text=c.beginText(240,650)
   text.setLeading(12)
+  text.setFillGray(0)
   text.textLines(['Synthetic note', 'continued here'])
   c.drawText(text)
  c.drawString(78,620,'Location'); c.drawString(240,620,'Office')
  c.drawString(78,602,'Duration')
  for y in (594,612,638 if variant=='overlap' else 630,660,678):
   c.setLineWidth(1 if y==660 else .5); c.line(72,y,480,y)
+ c.setLineWidth(.5); c.line(72,660,480,660)
  c.showPage()
 c.save()`,file],opts);
  const expected=['text','uninspectable','uninspectable'];
@@ -307,13 +309,16 @@ pdfmetrics.registerFont(TTFont('VeraSynthetic',str(Path(reportlab.__file__).pare
 cases=[('ArialSynthetic',712,'Narrative for Jos\\u00e9 N\\u00fa\\u00f1ez.','text'),
        ('ArialSynthetic',702,'Narrative for Jos\\u00e9 N\\u00fa\\u00f1ez.','uninspectable'),
        ('VeraSynthetic',712,'Synthetic note body.','uninspectable')]
-for face,filename in (('ArialBoldSynthetic','arialbd.ttf'),('TimesSynthetic','times.ttf'),('CalibriSynthetic','calibri.ttf')):
+for face,filename in (('ArialBoldSynthetic','arialbd.ttf'),('TimesSynthetic','times.ttf'),('CalibriSynthetic','calibri.ttf'),
+                      ('SegoeSynthetic','segoeui.ttf'),('VerdanaSynthetic','verdana.ttf'),('TahomaSynthetic','tahoma.ttf')):
  if (fonts/filename).is_file():
   pdfmetrics.registerFont(TTFont(face,str(fonts/filename)))
   cases.append((face,712,'Synthetic note body.','text'))
 c=Canvas(sys.argv[1],pageCompression=1)
 for font,y,body,_ in cases:
- c.setFont(font,10); c.drawString(54,720,'SYNTHETIC TITLE'); c.drawString(54,702,body)
+ c.setFont(font,10); c.drawString(54,720,'SYNTHETIC TITLE')
+ if font=='ArialBoldSynthetic': c.setFont('ArialSynthetic',10)
+ c.drawString(54,702,body)
  c.setLineWidth(.5); c.line(54,y,558,y); c.showPage()
 c.save()
 with PdfWriter() as w:
@@ -356,4 +361,26 @@ test('both PDF backends prove Chrome underlines with skip-ink clearance',async t
   assert.deepEqual(primary.map(p=>p.coverage),expected);
   assert.deepEqual((await read(file,'--inspect')).map(p=>p.coverage),expected);
  }
+ const content='<div>SYNTHETIC TITLE</div><div>Patient name (PATID): EXAMPLE, ALPHA (000123)</div><div>Synthetic note body.</div>';
+ const grid=value=>`<table><tr><td>Field</td><td>Value</td></tr><tr><td>Location</td><td>${value}</td></tr></table>`;
+ const variants=[
+  ['rule','<hr>','text'],
+  ['grid',grid('Office'),'text'],
+  ['underline','','text'],
+  ['band','','text'],
+  ['crossing','<hr>','uninspectable'],
+  ['grid',grid(''),'uninspectable'],
+  ['checkbox','<input type="checkbox" checked>','uninspectable']
+ ];
+ await page.setContent(`<style>body{font:11pt Arial;margin:0}section{page-break-after:always;white-space:nowrap}
+  td{border:1px solid #000;padding:2px 6px}table{border-collapse:collapse;margin-top:8px}
+  .underline div:nth-child(-n+2){text-decoration:underline}.band div:first-child{background:#eee}
+  .crossing hr{margin-top:-12px}</style>
+  ${variants.map(([name,extra])=>`<section class="${name}">${content}${extra}</section>`).join('')}`);
+ const margin={top:'.75in',bottom:'.75in',left:'.75in',right:'.75in'};
+ await page.pdf({path:file,format:'Letter',margin,printBackground:true});
+ const expected=variants.map(c=>c[2]);
+ const primary=JSON.parse((await run(pdfPython(),[script,file,'--inspect'],opts)).stdout.trim().slice('PCNX_PDF_JSON='.length));
+ assert.deepEqual(primary.map(p=>p.coverage),expected);
+ assert.deepEqual((await read(file,'--inspect')).map(p=>p.coverage),expected);
 });
