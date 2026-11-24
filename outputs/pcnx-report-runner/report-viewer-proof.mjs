@@ -604,6 +604,12 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
   const requiresResultScope=()=>asyncOpen||blank(openedUrl);
   const resultScopeClear=()=>!requiresResultScope()||scopeAccepted;
   const waitForControls=async(p,timeout)=>{
+    try{return await admitControls(p,timeout);}
+    catch(error){attemptCheck.controls_error=error?.name==='TimeoutError'?'timeout':error?.message==='The report viewer requires review.'?'interrupted':'other';throw error;}
+    finally{attemptCheck.reason_at_exit=reason??null;}
+  };
+  const admitControls=async(p,timeout)=>{
+    attemptCheck.controls='bind';
     if(!await bindPopup(p)||!href||p.url()!==href){
       refuse('viewer_ownership_unverified');return null;
     }
@@ -617,20 +623,26 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     if(viewerRequest?.url()!==href||!destined||!requestFrame||!requestAnswered||!popupCurrent(p)){
       refuse('viewer_attempt_unverified');return null;
     }
+    attemptCheck.controls='selector';
     const start=performance.now(),holder=await wait(p.waitForSelector('iframe#Viewer',{state:'visible',timeout}));
+    attemptCheck.controls='content_frame';
     try{control=await holder.contentFrame();if(!control){attemptCheck.controls='no_control_frame';return null;}navigation(control);}
     finally{await holder.dispose();}
     const remaining=()=>Math.max(1,timeout-(performance.now()-start));
+    attemptCheck.controls='export_button';
     await wait(control.getByRole('button',{name:'Export',exact:true}).waitFor({state:'visible',timeout:remaining()}));
     const main=p.mainFrame(),content=control.childFrames()[0];
     attemptCheck.controls='parent_check';attemptCheck.control_parent_main=control.parentFrame()===main;attemptCheck.control_parent_null=control.parentFrame()===null;
     attemptCheck.viewer_frames=viewer.frames().length;attemptCheck.control_children=control.childFrames().length;
     if(control.parentFrame()!==main)return null;
     attemptCheck.controls='past_parent';
+    attemptCheck.controls='content_load';
     if(content&&blank(content.url()))await wait(content.waitForURL(url=>url.origin===viewerOrigin,{waitUntil:'domcontentloaded',timeout:remaining()}));
     if(content)await wait(content.waitForLoadState('domcontentloaded',{timeout:remaining()}));
     frames=[main,control,...(content?[content]:[])];urls=frames.map(f=>f.url());
+    attemptCheck.controls='requests';
     if(frames.some(f=>(preControlRequests.get(f)??0)>1)){refuse('download_before_ok');return null;}
+    attemptCheck.controls='surface';
     attemptCheck.frame_urls=urls.map(u=>approved(u)?'viewer':blank(u)?'blank':!URL.canParse(u)?'unparsable':new URL(u).origin===formOrigin?'pcnx':new URL(u).protocol==='https:'?'other_https':'other');
     attemptCheck.content_frame=!!content;attemptCheck.control_children=control.childFrames().length;
     if(!urls.every(approved)||!await clear()){blocked=true;return null;}

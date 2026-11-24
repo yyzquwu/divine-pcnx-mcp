@@ -49,7 +49,9 @@ function chainShape(c){
   frames:Array.isArray(x.frames)?x.frames.slice(0,4).map(v=>typeof v==='string'&&/^[a-z0-9_]{1,24}$/.test(v)?v:'other'):[]};}
  if(obj(c.admission)&&Array.isArray(c.admission.frame_urls))o.frame_urls=c.admission.frame_urls.slice(0,4).map(v=>['viewer','blank','unparsable','pcnx','other_https','other'].includes(v)?v:'other');
  if(obj(c.admission)){const x=c.admission;o.content_frame=x.content_frame===true;o.control_children=n(x.control_children);o.viewer_frames=n(x.viewer_frames);
-  if(['no_control_frame','parent_check','past_parent'].includes(x.controls))o.controls=x.controls;
+  if(['bind','selector','content_frame','no_control_frame','export_button','parent_check','past_parent','content_load','requests','surface'].includes(x.controls))o.controls=x.controls;
+  if(['timeout','interrupted','other'].includes(x.controls_error))o.controls_error=x.controls_error;
+  if(typeof x.reason_at_exit==='string'&&/^[a-z_]{1,40}$/.test(x.reason_at_exit))o.reason_at_exit=x.reason_at_exit;
   for(const k of ['control_parent_main','control_parent_null'])if(typeof x[k]==='boolean')o[k]=x[k];}
  if(typeof c.viewer_guid_every_step==='boolean')o.viewer_guid_every_step=c.viewer_guid_every_step;
  if(obj(c.page)){const p=c.page,ms=x=>Number.isSafeInteger(x)?Math.max(-600000,Math.min(600000,x)):null;o.page={};
