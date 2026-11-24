@@ -3,12 +3,12 @@ import test,{after} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile,readdir} from 'node:fs/promises';
 import path from 'node:path';
-import {catalogBrowser,fixture,csv,filters} from './catalog-browser.fixture.mjs';
+import {catalogBrowser,fixture,csv,dialog,filters} from './catalog-browser.fixture.mjs';
 import {catalogCaptureProof} from './catalog-evidence.mjs';
 import {admitValidation,downloadAdmission} from './catalog-validation.mjs';
 import {inspectCatalogResult,origin,provider} from './report.mjs';
 import {reportById} from './catalog.mjs';
-import {originalViewerPages,reportViewerCurrent} from './report-viewer-proof.mjs';
+import {originalViewerPages,reportViewerCurrent,viewerOrigin} from './report-viewer-proof.mjs';
 import {Queue} from './queue.mjs';
 import {Store} from './store.mjs';
 
@@ -176,6 +176,66 @@ test('catalog keeps ambiguous or mismatched results out of the archive and holds
     assert.ok(viewer&&!viewer.isClosed());
     assert.equal(await viewer.opener(),r.page);
     assert.equal(reportViewerCurrent(viewer),false);
+  });
+});
+
+test('catalog holds an asynchronous Process despite a successful matching session-token exchange', {timeout:90000}, async t=>{
+  const endpoints=['formPresubmit','getReportDataOnSubmit','createReportSessionToken'];
+  const form=reportById(filters.report).form_id;
+  const viewer=viewerOrigin+'/AvatarNX-ReportViewer/View.aspx?baseUrl=synthetic-base&statelessGuid=synthetic-form&reportTokenID=synthetic-token';
+  const replies={formPresubmit:{},getReportDataOnSubmit:{data:{
+    timeStamp:'synthetic-time',stackPointer:'synthetic-pointer',reportData:'synthetic-report'
+  }},createReportSessionToken:{reportTokenID:'synthetic-token'}};
+  for(const mode of ['current listener','older continuation','owned blank'])await t.test(mode,async t=>{
+    const owned=mode==='owned blank';
+    const {r,p,ctx}=await runFixture(t,{processMode:owned?'inline':'listener',download:()=>scoped()});
+    const exchanges=[],downloads=[];
+    await ctx.route(url=>url.origin===origin&&endpoints.includes(url.pathname.slice(1)),async route=>{
+      const req=route.request();
+      const name=new URL(req.url()).pathname.slice(1),body=req.postDataJSON();
+      exchanges.push([name,req.method(),req.frame()===p.mainFrame(),body.statelessGuid,body.value?.form]);
+      await route.fulfill({status:200,json:replies[name]});
+    });
+    ctx.on('request',req=>{
+      if(new URL(req.url()).pathname==='/download')downloads.push(req);
+    });
+    const attemptedViewer=ctx.waitForEvent('request',{predicate:req=>req.url()===viewer,timeout:20000});
+    attemptedViewer.catch(()=>{});
+    await p.evaluate(({viewer,form,dialog,mode})=>{
+      const statelessGuid='synthetic-form';
+      const post=async(name,fields={})=>(await fetch('/'+name,{method:'POST',
+        body:JSON.stringify({statelessGuid,...fields}),headers:{'Content-Type':'application/json'}})).json();
+      const complete=async popup=>{
+        await post('formPresubmit',{homeviewGuid:'synthetic-home'});
+        await post('getReportDataOnSubmit');
+        const {reportTokenID}=await post('createReportSessionToken',{value:{form}});
+        document.body.innerHTML=dialog;
+        const url=new URL(viewer);url.searchParams.set('reportTokenID',reportTokenID);
+        (popup??window.open('about:blank')).location.href=url.href;
+      };
+      let release;
+      if(mode==='older continuation'){
+        const previous=new Promise(resolve=>{release=resolve;});
+        previous.then(()=>complete());
+      }
+      window.run=release??(()=>complete(mode==='owned blank'?window.open('about:blank'):null));
+    },{viewer,form,dialog,mode});
+    const {q,store}=queue(t,r);
+    const job=await q.wait(q.submit(filters).id,{timeoutMs:20000});
+    await attemptedViewer;
+    assert.deepEqual(exchanges,endpoints.map(name=>[name,'POST',true,'synthetic-form',
+      name==='createReportSessionToken'?form:undefined]));
+    assert.deepEqual([job.state,job.code,job.report_failure?.review_reason],
+      ['failed','WORKER_REVIEW_REQUIRED',owned?'viewer_attempt_unverified':'viewer_process_unverified']);
+    assert.equal(downloads.length,0);
+    assert.deepEqual(await files(r),[]);
+    assert.deepEqual(store.snapshots(),[]);
+    assert.equal(outbox(store),0);
+    assert.equal(q.paused,true);
+    const [popup]=originalViewerPages(r,ctx);
+    assert.ok(popup&&!popup.isClosed());
+    assert.equal(await popup.opener(),r.page);
+    assert.equal(reportViewerCurrent(popup),false);
   });
 });
 
