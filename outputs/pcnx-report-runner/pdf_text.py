@@ -634,6 +634,33 @@ def chrome_grid(marks, rows):
  return start if start and len(filled)==len(possible) else None
 
 
+def chrome_grid_text(rows, visible, extracted, grid, text):
+ if visible[:grid]!=extracted[:grid] or len(extracted)<=grid: return False
+ if ' '.join(visible[grid:])==' '.join(extracted[grid:]): return True
+ # Some readers omit the space between adjacent cells on one baseline.
+ # The proved cell runs supply only that separator, with each word preserved.
+ lines = text.splitlines(keepends=True)
+ first = [i for i,s in enumerate(lines) if s.strip()][grid]
+ tail = ''.join(lines[first:])
+ pattern = [r'\s*']
+ for i in range(grid,len(rows)):
+  if i>grid: pattern.append(r'(\s*)' if abs(rows[i-1][1]-rows[i][1])<=.02 else r'\s+')
+  pattern.append(r'\s+'.join(map(re.escape,visible[i].split())))
+ match = re.fullmatch(''.join(pattern)+r'\s*',tail)
+ if not match: return False
+ for i in range(len(match.groups()),0,-1):
+  if not match[i]:
+   pos = match.start(i)
+   tail = tail[:pos]+' '+tail[pos:]
+ return ''.join(lines[:first])+tail
+
+
+def covered_chrome(result, raw, bounds, read_resources):
+ proof = chrome_proof(raw,bounds,result['text'],read_resources)
+ if isinstance(proof,str): result['text'] = proof
+ return bool(proof)
+
+
 def chrome_decoration(raw, bounds, text, fonts, states):
  # Prove Chrome's restricted straight paint and verify the extracted text
  # against glyph runs. Skip-ink uses page clips with rectangular cutouts.
@@ -742,7 +769,7 @@ def chrome_decoration(raw, bounds, text, fonts, states):
  visible = [' '.join(row[3].split()) for row in rows]
  grid = chrome_grid(marks,rows) if len(marks)>=6 else None
  if grid is not None:
-  return visible[:grid]==extracted[:grid] and ' '.join(visible[grid:])==' '.join(extracted[grid:])
+  return chrome_grid_text(rows,visible,extracted,grid,text)
  if visible!=extracted or any(a[1]-b[1]<5 for a,b in zip(rows,rows[1:])): return False
  return ((len(marks)<=2 and chrome_underlines(marks,rows,ink))
          or (len(marks)==1 and chrome_band(marks[0],rows))
@@ -992,8 +1019,8 @@ except ModuleNotFoundError as e:
           and ('/Border' in a or '/BS' in a)
           and ('/Border' not in a or a['/Border'] == [0,0,0])
           and ('/BS' not in a or a['/BS'].get('/W') == 0 and a['/BS'].get('/S', '/S') == '/S'))
- def opaque(p, text):
-  has_text = bool(text.strip())
+ def opaque(p, result):
+  has_text = bool(result['text'].strip())
   stream = p.get_contents()
   if any(not invisible(a.get_object()) for a in p.annotations or []) or p.get('/Group'): return True
   resources = p['/Resources'] if '/Resources' in p else {}
@@ -1006,7 +1033,7 @@ except ModuleNotFoundError as e:
            if (face := (a := obj.get_object()).get('/BaseFont','')[1:]) in advances and a.get('/Subtype') == '/Type1'
            and all(k[1:] in font_keys for k in a) and a.get('/Encoding') in (None, '/WinAnsiEncoding', '/StandardEncoding')}
   bounds = tuple(map(float,p.mediabox))
-  return not (proved_decoration(raw,bounds,fonts,lambda name: font_value(resources['/Font'][name],budget=[256])) or '/ColorSpace' not in resources and chrome_proof(raw,bounds,text,lambda:
+  return not (proved_decoration(raw,bounds,fonts,lambda name: font_value(resources['/Font'][name],budget=[256])) or '/ColorSpace' not in resources and covered_chrome(result,raw,bounds,lambda:
       (font_value(resources['/Font']),font_value(resources['/ExtGState']))))
 else:
  f.TOOLS.mupdf_display_errors(False);f.TOOLS.mupdf_display_warnings(False)
@@ -1064,8 +1091,8 @@ else:
   return (get('Subtype') == ('name','/Link') and fields <= link_keys and fields.intersection(('Border','BS'))
           and ('Border' not in fields or get('Border') == ('array','[0 0 0]'))
           and ('BS' not in fields or get('BS/W') == ('int','0') and get('BS/S') in (('null','null'),('name','/S'))))
- def opaque(p, text):
-  has_text = bool(text.strip())
+ def opaque(p, result):
+  has_text = bool(result['text'].strip())
   fonts = p.get_fonts(full=True)
   if (any(not invisible(x) for x,_,_ in p.annot_xrefs()) or any(font[2] == 'Type3' for font in fonts)
       or d.xref_get_key(p.xref,'Group')[0] != 'null' or unsafe_states(p)): return True
@@ -1083,7 +1110,7 @@ else:
   fonts_obj = m.pdf_dict_gets(res,'Font')
   return not (proved_decoration(raw,bounds,names,lambda name: font_value(m.pdf_dict_gets(fonts_obj,name[1:]),budget=[256]))
               or m.pdf_is_null(m.pdf_dict_gets(res,'ColorSpace')) and
-              chrome_proof(raw,bounds,text,lambda: (font_value(fonts_obj),font_value(m.pdf_dict_gets(res,'ExtGState')))))
+              covered_chrome(result,raw,bounds,lambda: (font_value(fonts_obj),font_value(m.pdf_dict_gets(res,'ExtGState')))))
 
 
 def page_data(i, p):
@@ -1091,7 +1118,7 @@ def page_data(i, p):
  result = {'page': i+1, 'text': text}
  if check:
   has_text = bool(text.strip())
-  result['coverage'] = 'uninspectable' if opaque(p, text) else 'text' if has_text else 'blank'
+  result['coverage'] = 'uninspectable' if opaque(p, result) else 'text' if has_text else 'blank'
  return result
 
 

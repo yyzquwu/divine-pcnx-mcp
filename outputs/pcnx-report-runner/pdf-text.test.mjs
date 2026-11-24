@@ -381,6 +381,19 @@ test('both PDF backends prove Chrome underlines with skip-ink clearance',async t
  await page.pdf({path:file,format:'Letter',margin,printBackground:true});
  const expected=variants.map(c=>c[2]);
  const primary=JSON.parse((await run(pdfPython(),[script,file,'--inspect'],opts)).stdout.trim().slice('PCNX_PDF_JSON='.length));
- assert.deepEqual(primary.map(p=>p.coverage),expected);
- assert.deepEqual((await read(file,'--inspect')).map(p=>p.coverage),expected);
+ for(const pages of [primary,await read(file,'--inspect')]){
+  assert.deepEqual(pages.map(p=>p.coverage),expected);
+  assert.match(pages[1].text,/\bLocation\s+Office\b/);
+ }
+ const changed=fallback.replace('sys.argv=sys.argv[1:];',`
+from pypdf import PageObject
+extract = PageObject.extract_text
+def split_cell(self,*args,**kwargs):
+ return extract(self,*args,**kwargs).replace('Location','Loc ation')
+PageObject.extract_text = split_cell
+sys.argv=sys.argv[1:]
+`);
+ const mismatched=JSON.parse((await run(py,['-c',changed,script,file,'--inspect'],opts)).stdout.trim().slice('PCNX_PDF_JSON='.length));
+ assert.match(mismatched[1].text,/Loc ation/);
+ assert.deepEqual(mismatched.map(p=>p.coverage),expected.map((v,i)=>i===1?'uninspectable':v));
 });
