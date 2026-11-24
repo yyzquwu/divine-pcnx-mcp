@@ -76,9 +76,11 @@ test('provider fields retain printed surname forms and exclude following note he
   const field=form==='Progress Note Printout'?'Date of Service':'Medication Review Date';
   const read=rows=>pagePrintoutMetadata({form,pdf:{sha256:sha},
    pages:[{text:[field+': 10/01/2026','Provider Name:',...rows].join('\n')}]}).documents[0];
-  for(const value of ['Sample McDonald Jr.','Sample St. James','Sample de los Santos','Sample Staff (Counselor)'])
+  for(const value of ['Sample McDonald Jr.','Sample St. James','Sample de los Santos','Sample Staff (Counselor)','Harper Van Buren III'])
    assert.equal(read([value,'The client discussed the visit.']).provider_name,value);
   for(const layout of [[],[''],['Case Management Note','The client attended.'],
+   ['Treatment Goals','The client attended.'],['Presenting Concerns','The client discussed the visit.'],
+   ['Recovery Objectives','The client discussed the visit.'],['Strengths and Needs','The client attended.'],
    ['Treatment Plan Review','Service Type: Counseling'],['The client discussed the visit.','Service Type: Counseling']])
    assert.equal(read(layout).provider_name,null,layout.join(' / '));
  }

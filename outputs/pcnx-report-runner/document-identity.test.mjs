@@ -458,6 +458,29 @@ test('chart delimiters, record roles and episode dates keep independent meanings
   }
  }
 });
+test('typed chart values bind to captions within one physical page',()=>{
+ for(const [form,field] of [['Progress Note Printout','Date of Service'],['Patient Medications Printout','Medication Review Date']]){
+  const request={...v,form};
+  const p1=[form.toUpperCase(),params,'Provider: '+provider,'Patient Name (PATID): '+patient,
+   field+': 07/08/2026','The visit began.'].join('\n');
+  const check=(...rows)=>verifyPrintout([{text:p1},{text:['Page 2 of 2',...rows].join('\n')}],request,identity).identity_ok;
+  for(const [id,name,want] of [['000123','EXAMPLE, ALPHA',true],['000999','EXAMPLE, BRAVO',false],
+   ['000123','EXAMPLE, BRAVO',false],['000999','EXAMPLE, ALPHA',false]]){
+   assert.equal(check('Medical Record No.',id,'Patient Full Name (Last, First)',name),want);
+   assert.equal(check('Medical Record Number (MRN)','Name of Patient',id,name),want);
+   assert.equal(check('Chart Number / Client Name',id+' '+name),want);
+   assert.equal(check('Medical Record No.: '+id,'Patient Full Name (Last, First): '+name),want);
+  }
+  assert.equal(check('Patient First Name: ALPHA','Patient Last Name: EXAMPLE','Patient Number: 000123'),true);
+  assert.equal(check('Patient First Name','BRAVO','Patient Last Name','EXAMPLE','Patient Number','000123'),false);
+  assert.equal(check('000999','BRAVO EXAMPLE','Treatment Team: East'),false);
+  assert.equal(check('Medical Record No.','Patient Full Name (Last, First)','EXAMPLE, ALPHA'),false);
+  assert.equal(check('Medical Record No.','000123','Patient Full Name (Last, First)','Care coordination resumed.'),false);
+  assert.equal(check('The patient discussed a medical record number with staff.','Lab Accession ID: 900002'),true);
+  assert.equal(check('42 CFR Part 2'),true);
+  assert.equal(verifyPrintout([{text:p1+'\nMedical Record No.'},{text:'000123\nPage 2 of 2'}],request,identity).identity_ok,false);
+ }
+});
 test('visible columns separate chart subjects, typed annotations, and secondary identifiers',()=>{
  const first=[v.form.toUpperCase(),params,'Provider: '+provider,'Patient Name (PATID): '+patient,
   'Date of Service: 07/08/2026','The fictional note began.'].join('\n');

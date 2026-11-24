@@ -119,6 +119,9 @@ const extraBracketId=new RegExp(bracketId,'gu');
 const tailNameLabel=/\b(?:(?:Patient|Client)\s+Name(?:\s*\((?:PATID|ID)\))?|Patient|Client)\s*[:=]\s*/giu;
 const joinedChartName=new RegExp(String.raw`(?:^|\s)(?:(?:and|aka|[-–—])\s+|[&/|]\s*)${headingName}(?=\s*(?:[([{<]|\b(?:${chartLabel})\b|$))`,'gu');
 const bareChartTail=/^(?:(?:#|No\.)\s*)?(\d+)(?=$|[\s,;|])/i;
+const medicalRecordCaption=String.raw`Medical[ \t]+Record[ \t]+(?:Number|No\.?|ID)(?:[ \t]*\(MRN\))?`;
+const patientNameCaption=String.raw`(?:(?:Patient|Client)[ \t]+(?:Full[ \t]+)?Name|Name[ \t]+of[ \t]+(?:Patient|Client))(?:[ \t]*\((?:Last[ \t]*,[ \t]*First(?:[ \t]*,[ \t]*Middle)?|First[ \t]+Last)\))?`;
+const patientNamePart=String.raw`(?:Patient|Client)[ \t]+(?:First|Last)[ \t]+Name`;
 const separatedChartNumber=/(?:^|\s)[/#|]\s*(\d+)(?=$|[\s,;|])/g;
 const namedNumberTail=/\b\p{Lu}[\p{L}\p{M}'’-]+,\s*\p{Lu}[\p{L}\p{M}'’-]+(?:\s+\p{Lu}[\p{L}\p{M}'’.-]*)?\s+(\d+)\s*$/u;
 const columnBoundary=/[^\S\r\n]{2,}|[\t|;]/;
@@ -255,7 +258,7 @@ const pageDate=new RegExp(String.raw`^(?:${clinicalField})\b${fieldSeparator}`,'
 const noteLabels=String.raw`Note Type|Service Type|(?:Rendering )?Provider Name|Program(?: Completing Form)?|(?:Service )?(?:Start|End) Time|Location|Duration|CPT Code`;
 const noteField=new RegExp(`^(${noteLabels})\\s*[:=]\\s*(.*)$`,'i');
 const printedClockField=new RegExp(String.raw`^(?:Service )?(?:Start|End) Time\s*[:=]\s*${time}$`,'i');
-const printedNoteLabel=new RegExp(String.raw`(?:^|[ \t]+)(${noteLabels}|${clinicalField}|(?:Patient|Client) Name(?: \(PATID\))?|Episode(?: Number)?|DOB|(?:Final|Draft) - Electronically Signed)[ \t]*[:=]`,'gi');
+const printedNoteLabel=new RegExp(String.raw`(?:^|[ \t]+)(${noteLabels}|${clinicalField}|${patientNameCaption}(?: \(PATID\))?|${patientNamePart}|${medicalRecordCaption}|Episode(?: Number)?|DOB|(?:Final|Draft) - Electronically Signed)[ \t]*[:=]`,'gi');
 const demographicSeparator=String.raw`(?:\s*[:=]\s*|\s+)`;
 const demographicValue=String.raw`(?:(?:DOB|Date of Birth)${demographicSeparator}\(?${date}\)?|Age${demographicSeparator}\(?\d{1,3}\)?|(?:Phone|Telephone)${demographicSeparator}\(?\d{3}\)?[ -]*\d{3}[ -]\d{4}|(?:Sex|Gender)${demographicSeparator}(?:Female|Male|F|M|X|Unknown))`;
 const patientDemographic=new RegExp(String.raw`^\(?(?:(?:DOB|Date of Birth|Age|Phone|Telephone|Sex|Gender)\s*[:=]|${demographicValue}(?=$|[\s,;|)]))`,'i');
@@ -474,7 +477,7 @@ function patientHeading(line,headingPosition=false,previous='',next=''){
  const [chart]=line.matchAll(chartValue);
  if(chart?.index===0&&chart[0]===line&&/^(?:Chart\b|Patient$|Client$)/i.test(chart[1]))return null;
  if(episodeField.test(line)||episodeMetadata.test(line)||otherHeaderId.test(line)||phoneLine.test(line)||contactNumber.test(line)||
-  scoredObservation.test(line)||progressAnnotation(line)||quantityField.test(line)||countField.test(line)||clinicalTiming(line)||
+  scoredObservation.test(line)||progressAnnotation(line)||quantityField.test(line)||countField.test(line)||clinicalTiming(line)||headerFooter.test(line)||
   scopedPhone.test(line)||titledStaffNumber.test(line)||/^(?:Tax Identification|Taxpayer Identification)\s+\d{9}$/i.test(line)||
   /^\d{4}\s+(?:Tax )?Form$/i.test(line)||printedClockField.test(line)||pageDate.test(line)||
   /^(?:Final|Draft) - Electronically Signed:/i.test(line)||
@@ -541,53 +544,93 @@ function wrappedHeading(line,next,headingPosition){
  const independent=numberFirstHeading(next);
  return independent&&!headingAnnotation.test(independent.name)?null:patientHeading(line+' '+next,headingPosition);
 }
-const stackedCaption=/((?:Patient|Client) Name|Chart(?: Number| No\.?| ID)?|(?:Patient|Client) ID(?: Number)?|PATID|MRN|Medical Record Number)\s*([:=#])?/gi;
+const chartCaption=String.raw`${patientNamePart}|${patientNameCaption}|${medicalRecordCaption}|(?:Patient|Client)[ \t]+(?:ID(?:[ \t]+Number)?|Number|No\.?)|Chart(?:[ \t]+(?:Number|No\.?|ID))?|PATID|MRN(?:[ \t]+No\.?)?`;
+const stackedCaption=new RegExp(String.raw`(${chartCaption})[ \t]*([:=#])?`,'giu');
+const inlineChartCaption=new RegExp(String.raw`^(${chartCaption})(?![\p{L}\p{N}])[ \t]*[:=#][ \t]*(.+)$`,'iu');
+const ordinaryNameCaption=/^(?:Patient|Client)[ \t]+Name$/i;
+const captionKey=title=>/\bFirst\s+Name$/i.test(title)?'first':/\bLast\s+Name$/i.test(title)?'last':
+ /Name/i.test(title)?'name':'id';
 const stackedId=/^(?:#\s*)?(\d{1,12})$/;
 const stackedBracket=new RegExp('^'+bracketId+'$','iu');
 const stackedIdValue=value=>value.match(stackedId)?.[1]??value.match(stackedBracket)?.slice(1).find(Boolean);
 const stackedName=value=>displayName.test(value.replace(/[^\S\r\n]+/g,' ').replace(nameParticle,' '))?value:null;
 function chartCaptions(raw){
  const labels=[...raw.matchAll(stackedCaption)];
- if(!labels.length||raw.replace(stackedCaption,'').replace(/[|;\s]/g,''))return [];
- return labels.map(([,field,mark])=>({key:/name$/i.test(field)?'name':'id',mark}));
+ if(!labels.length||raw.replace(stackedCaption,'').replace(/[|;/\s]/g,''))return [];
+ return labels.map(([,field,mark])=>({key:captionKey(field),mark,ordinary:ordinaryNameCaption.test(field)}));
+}
+function chartValues(labels,row){
+ const columns=row.split(columnBoundary).map(value=>value.trim());
+ if(columns.length>1)return columns;
+ if(labels.length!==2)return columns;
+ // A collapsed ID/name row still has a numeric cell at a known end.
+ const keys=labels.map(label=>label.key).join(',');
+ const value=keys==='id,name'?row.match(/^(#?\s*\d{1,12})\s+(.+)$/):
+  keys==='name,id'?row.match(/^(.+?)\s+(#?\s*\d{1,12})$/):null;
+ return value?value.slice(1):columns;
+}
+function inlineChartValue(row){
+ const inline=row.match(inlineChartCaption);
+ if(!inline||ordinaryNameCaption.test(inline[1]))return null;
+ const key=captionKey(inline[1]);
+ return key!=='id'||/^(?:Medical Record|(?:Patient|Client) (?:No\.?|Number)\b)/i.test(inline[1])?[key,inline[2]]:null;
 }
 function stackedChart(lines,i,headingPosition){
  const {raw}=lines[i],next=lines[i+1]?.raw??'',labels=chartCaptions(raw);
  const later=lines[i+2]?.raw??'';
- if(!labels.length){
-  const id=headingPosition&&stackedIdValue(raw),name=id&&next.includes(',')&&stackedName(next);
-  return name?{stacked:true,id,name,end:i+2}:null;
- }
  const result={stacked:true,end:i+1};
  const set=(key,value)=>{
   const parsed=key==='id'?stackedIdValue(value):stackedName(value);
   if(!parsed||Object.hasOwn(result,key))result.ambiguous=true;
   else result[key]=parsed;
  };
- const nextLabels=chartCaptions(next);
- const paired=labels.length===2?labels:labels.length===1&&nextLabels.length===1?[...labels,...nextLabels]:null;
- if(paired){
-  const firstValue=i+(labels.length===2?1:2),first=lines[firstValue]?.raw??'';
-  const cells=first.split(columnBoundary).map(value=>value.trim());
-  const values=cells.length===1?[first,lines[firstValue+1]?.raw??'']:cells;
-  if(values.length!==2)return {...result,ambiguous:true};
-  paired.forEach(({key},j)=>set(key,values[j]));
-  result.end=firstValue+(cells.length===1?2:1);
+ const complete=()=>{
+  if(result.first||result.last){
+   if(!result.first||!result.last||result.name)result.ambiguous=true;
+   else result.name=result.first+' '+result.last;
+  }
   return result;
+ };
+ const adjacent=()=>{
+  while(!result.ambiguous){
+   const row=lines[result.end]?.raw??'',inline=inlineChartValue(row),captions=chartCaptions(row);
+   if(inline){
+    set(...inline);
+    result.end++;
+   }else if(captions.length===1){
+    set(captions[0].key,lines[result.end+1]?.raw??'');
+    result.end+=2;
+   }else break;
+  }
+  return complete();
+ };
+ if(!labels.length){
+  const inline=inlineChartValue(raw);
+  if(inline){
+   set(...inline);
+   return adjacent();
+  }
+  const id=headingPosition&&stackedIdValue(raw),name=id&&/[ ,]/.test(next)&&stackedName(next);
+  return name?{stacked:true,id,name,end:i+2}:null;
  }
- if(labels.length!==1)return {...result,ambiguous:true};
+ const nextLabels=chartCaptions(next);
+ if(labels.length>1||nextLabels.length){
+  const captions=[...labels,...nextLabels],firstValue=i+(nextLabels.length?2:1);
+  const cells=chartValues(captions,lines[firstValue]?.raw??'');
+  const values=cells.length===1?lines.slice(firstValue,firstValue+captions.length).map(({raw})=>raw):cells;
+  if(values.length!==captions.length)return {...result,ambiguous:true};
+  captions.forEach(({key},j)=>set(key,values[j]));
+  result.end=firstValue+(cells.length===1?captions.length:1);
+  return adjacent();
+ }
  const [label]=labels,after=chartCaptions(later);
  // Ordinary "Client Name:" print fields can contain a native tuple or
  // demographics across lines. Keep the existing parser for those fields.
- if(label.key==='name'&&(/^\(\s*(?:PATID|ID)\s*\)\s*[:=]?$/i.test(next)||
+ if(label.ordinary&&(/^\(\s*(?:PATID|ID)\s*\)\s*[:=]?$/i.test(next)||
   label.mark&&!after.some(other=>other.key==='id')))return null;
  set(label.key,next);
  result.end=i+2;
- if(after.length===1){
-  set(after[0].key,lines[i+3]?.raw??'');
-  result.end=i+4;
- }else if(after.length>1||chartCaptions(next).length)result.ambiguous=true;
- return result;
+ return adjacent();
 }
 const followsPatientLabel=(lines,i)=>patientNameFields(lines[i-1]?.raw??'',true)[0]?.index===0;
 function pageHeadings(page){
@@ -845,7 +888,7 @@ const providerNamePart=String.raw`(?:St\.|\p{Lu}[\p{L}\p{M}'’-]+|\p{Lu}\.?)`;
 const providerParticle=String.raw`(?:d[aeiou]|del|della|la|las|le|los|van|von|der|den|di|bin|al)`;
 const providerSuffix=String.raw`(?:Jr\.?|Sr\.?|II|III|IV|V)`;
 const printedProviderName=new RegExp(String.raw`^(?:Dr\.\s+)?${providerNamePart}(?:,? +(?:${providerParticle} +)*${providerNamePart}){1,5}(?:,? +${providerSuffix})?$`,'u');
-const providerNarrativeHeading=/^(?:(?:Client|Patient)\b|(?:Progress|Data)\b.*\b(?:Goals|Plan)$|Check In$|Subjective$|Relapse Prevention Group$|.*\b(?:Note|Assessment|Review|Summary|Education|Observations|Update|Intervention|Session|Counseling|Exam|Problem|Observed|Collected)$)/i;
+const providerNarrativeHeading=/^(?:(?:Client|Patient)\b|(?:Progress|Data)\b.*\b(?:Goals|Plan)$|Check In$|Subjective$|Mental Status$|Strengths and Needs$|Response to Interventions?$|Relapse Prevention Group$|.*\b(?:Note|Assessment|Review|Summary|Education|Observations|Update|Interventions?|Session|Counseling|Exam|Problems?|Goals?|Objectives?|Concerns?|Barriers?|Symptoms?|Observed|Collected)$)/i;
 const qualifiedProviderValue=/\s+\((?:Counselor|Clinician|Provider|Therapist|Prescriber|\d{4,12})\)$/i;
 const wrappedProviderValue=value=>!providerNarrativeHeading.test(value)&&printedProviderName.test(value.replace(qualifiedProviderValue,''));
 export function describePrintout(pages,form,sha){
