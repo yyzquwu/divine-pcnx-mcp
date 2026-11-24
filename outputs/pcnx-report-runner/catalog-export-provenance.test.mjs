@@ -262,7 +262,9 @@ test('catalog accepts the live PCNX Process chain and refuses stale, foreign or 
     ['viewer token the chain did not issue','pcnx-chain-stale-token',()=>scoped(),'viewer_attempt_unverified'],
     ['token request for another report form','pcnx-chain-other-form',()=>scoped(),'viewer_attempt_unverified'],
     ['two chains from one click','pcnx-chain-double',()=>scoped(),'viewer_attempt_unverified'],
-    ['chain sent after the click finished dispatching','pcnx-chain-timer',()=>scoped(),'viewer_process_unverified']
+    ['chain sent after the click finished dispatching','pcnx-chain-timer',()=>scoped(),'viewer_process_unverified'],
+    ['live chain through a cached send, timed inside the click','pcnx-chain-captured',()=>scoped(),null],
+    ['cached-send chain run by a timer after the click','pcnx-chain-captured-timer',()=>scoped(),'viewer_process_unverified']
   ])await t.test(name,async t=>{
     const {r,ctx}=await runFixture(t,{processMode,download});
     let requested=0;
@@ -286,7 +288,8 @@ test('catalog accepts the live PCNX Process chain and refuses stale, foreign or 
     assert.equal(q.paused,true);
     if(expected.startsWith('viewer_'))assert.equal(requested,0);
     if(expected==='viewer_attempt_unverified'||expected==='viewer_process_unverified'){
-      assert.equal(job.report_failure.viewer_chain?.in_click,processMode!=='pcnx-chain-timer');
+      assert.equal(job.report_failure.viewer_chain?.in_click,!processMode.endsWith('timer'));
+      if(processMode.endsWith('timer'))assert.equal(job.report_failure.viewer_chain?.page?.timed_in_click??false,false);
     }
   });
 });

@@ -35,12 +35,16 @@ function pickerShape(d){
  return o;
 }
 const CHAIN_STEPS=['formPresubmit','getReportDataOnSubmit','createReportSessionToken'];
-const keyNames=v=>Array.isArray(v)?v.slice(0,12).filter(k=>typeof k==='string'&&/^w{1,40}$/.test(k)):[];
+const keyNames=v=>Array.isArray(v)?v.slice(0,12).filter(k=>typeof k==='string'&&/^[A-Za-z0-9_]{1,40}$/.test(k)):[];
 function chainShape(c){
  const o={},n=x=>Number.isSafeInteger(x)&&x>=0?Math.min(64,x):0;
  o.before=n(c.before);o.steps=n(c.steps);
  for(const k of ['in_click','outside','foreign','order','async_open','blank_open','viewer_token_issued','viewer_guid_in_chain'])if(typeof c[k]==='boolean')o[k]=c[k];
  if(Array.isArray(c.viewer_params))o.viewer_params=keyNames(c.viewer_params);
+ if(obj(c.page)){const p=c.page,ms=x=>Number.isSafeInteger(x)?Math.max(-600000,Math.min(600000,x)):null;o.page={};
+  for(const k of ['opens','sends','fetches','matched','starts'])o.page[k]=n(p[k]);
+  for(const k of ['wrapped','observer','t1_bubble','timed_in_click'])if(typeof p[k]==='boolean')o.page[k]=p[k];
+  o.page.dispatch_ms=ms(p.dispatch_ms);o.page.start_offset_ms=ms(p.start_offset_ms);}
  for(const s of CHAIN_STEPS)if(obj(c[s])){const x=c[s],y={};
   for(const k of ['body','json','names_form','names_date','names_program','response','carries_previous_response'])if(typeof x[k]==='boolean')y[k]=x[k];
   y.keys=keyNames(x.keys);y.response_keys=keyNames(x.response_keys);o[s]=y;}

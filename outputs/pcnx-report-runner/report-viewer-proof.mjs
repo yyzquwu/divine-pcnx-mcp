@@ -161,7 +161,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
   const {pages:pending,watchers}=contexts.get(ctx);
   let viewer,href,control,controlHref,frames,urls,changed=false,blocked=false,closing=false,closedDuringCleanup=false,stopped=false,reject,reason;
   let dispatched=false,session,processMarker,processDispatched=false,opening=false,openedUrl,blankDestination,openingSeen=false,returnedPopup=false,pageObserved;
-  let openerTarget,openerFrame,priorTargets,boundPopup,scopeAccepted=false;
+  let openerTarget,openerFrame,priorTargets,boundPopup,scopeAccepted=false,dispatchEvidence;
   let viewerRequest,receiptCurrent,stopReceipt;
   const mainWorlds=new Map();
   const preControlRequests=new WeakMap();
@@ -189,7 +189,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     if(!processDispatched){refuse('viewer_before_process');return;}
     if(!opening&&formId&&openedUrl===undefined){
       // The live listener chain: the popup comes from the token response's callback.
-      if(!chain.inClick){refuse('viewer_process_unverified');return;}
+      if(chain.outside||!chain.inClick&&!dispatchEvidence){refuse('viewer_process_unverified');return;}
       if(chain.steps.length!==CHAIN.length||chain.foreign||chain.order){refuse('viewer_attempt_unverified');return;}
       if(!blank(event.url)&&!VIEWER_URL.test(event.url)){refuse('viewer_ownership_changed');return;}
       openedUrl=event.url;asyncOpen=true;returnedPopup=true;
@@ -309,9 +309,15 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     chain.responses.set(entry.step,session.send('Network.getResponseBody',{requestId})
       .then(({body,base64Encoded})=>base64Encoded?Buffer.from(body,'base64').toString('utf8'):body,()=>null));
   }
+  // In-click proof of the presubmit: the page marker, or exactly one presubmit whose
+  // resource-timing start lies inside the accepted click's dispatch window.
+  const readEvidence=()=>bounded(async()=>dispatchEvidence?await dispatchEvidence.evaluate(f=>f()):null);
+  const timedInClick=ev=>!!ev&&typeof ev.t0==='number'&&typeof ev.t1==='number'&&ev.starts.length===1&&
+    ev.starts[0]>=ev.t0&&ev.starts[0]<=ev.t1&&ev.matched<=1;
+  const dispatchProven=async()=>!chain.outside&&(chain.inClick||timedInClick(await readEvidence()));
   // The viewer must carry the token that this click's own chain returned.
   const tokenBound=url=>bounded(async()=>{
-    if(!asyncOpen||!VIEWER_URL.test(url)||chain.steps.length!==CHAIN.length||chain.foreign||chain.order||!chain.inClick)return false;
+    if(!asyncOpen||!VIEWER_URL.test(url)||chain.steps.length!==CHAIN.length||chain.foreign||chain.order||!await dispatchProven())return false;
     const query=new URL(url).searchParams,token=query.get('reportTokenID'),guid=query.get('statelessGuid');
     const [bodies,response]=await Promise.all([Promise.all(CHAIN.map(s=>chain.bodies.get(s))),chain.responses.get(CHAIN[2])]);
     if(!token||typeof response!=='string'||!namesForm(bodies[2],formId))return false;
@@ -324,6 +330,16 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
   const chainShape=async()=>{
     const out={before:chain.before,steps:chain.steps.length,in_click:chain.inClick,outside:chain.outside,foreign:chain.foreign,
       order:chain.order,async_open:asyncOpen,blank_open:openedUrl!==undefined&&blank(openedUrl)};
+    try{
+      const ev=await readEvidence();
+      if(ev&&typeof ev==='object'){
+        const n=x=>Number.isSafeInteger(x)?x:0,ms=x=>Number.isFinite(x)?Math.round(x):null;
+        out.page={opens:n(ev.opens),sends:n(ev.sends),fetches:n(ev.fetches),matched:n(ev.matched),wrapped:ev.wrapped===true,
+          observer:ev.observer===true,t1_bubble:ev.t1_bubble===true,starts:Array.isArray(ev.starts)?ev.starts.length:0,
+          dispatch_ms:ms(ev.t1-ev.t0),start_offset_ms:Array.isArray(ev.starts)&&ev.starts.length?ms(ev.starts[0]-ev.t0):null,
+          timed_in_click:timedInClick(ev)};
+      }
+    }catch{/* diagnostics only */}
     try{
       const bodies=await bounded(()=>Promise.all(CHAIN.map(s=>chain.bodies.get(s)??null)));
       const responses=await bounded(()=>Promise.all(CHAIN.map(s=>chain.responses.get(s)??null)));
@@ -433,19 +449,33 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
           try{const u=new URL(url,location.href);return u.origin===location.origin&&u.pathname.split('/').pop()==='formPresubmit';}
           catch{return false;}
         };
+        // Counters and the dispatch window are diagnostics plus a second in-click signal:
+        // the presubmit's resource-timing start must fall inside the accepted click's dispatch.
+        const seen={opens:0,sends:0,fetches:0,matched:0,t0:null,t1:null,t1_bubble:false,starts:[],observer:false,wrapped:false};
+        if(chainProof&&typeof PerformanceObserver==='function')try{
+          new PerformanceObserver(list=>{for(const e of list.getEntries())if(seen.t0!==null&&presubmit(e.name)&&seen.starts.length<8)seen.starts.push(e.startTime);})
+            .observe({type:'resource'});
+          seen.observer=true;
+        }catch{/* no resource timing */}
+        const ended=()=>{if(seen.t0!==null&&seen.t1===null)seen.t1=performance.now();};
+        const bubbleEnd=event=>{if(event===accepted&&seen.t1===null){seen.t1=performance.now();seen.t1_bubble=true;}};
         const note=url=>{
+          if(armed&&chainProof&&clicked&&presubmit(url))seen.matched++;
           if(!armed||!chainProof||!clicked||!presubmit(url))return;
           emit(marker,accepted&&accepted.eventPhase!==0?'presubmit':'presubmit_outside');
         };
-        const wrappedXOpen=function(method,url){urls.set(this,String(url));return Reflect.apply(xOpen,this,arguments);};
-        const wrappedXSend=function(){note(urls.get(this));return Reflect.apply(xSend,this,arguments);};
+        const wrappedXOpen=function(method,url){seen.opens++;urls.set(this,String(url));return Reflect.apply(xOpen,this,arguments);};
+        const wrappedXSend=function(){seen.sends++;note(urls.get(this));return Reflect.apply(xSend,this,arguments);};
         const wrappedFetch=function(input){
+          seen.fetches++;
           note(typeof Request==='function'&&input instanceof Request?input.url:String(input));
           return Reflect.apply(nativeFetch,this,arguments);
         };
         if(chainProof){
           proto.open=wrappedXOpen;proto.send=wrappedXSend;
           if(typeof nativeFetch==='function')window.fetch=wrappedFetch;
+          seen.wrapped=proto.open===wrappedXOpen&&proto.send===wrappedXSend;
+          window.addEventListener('click',bubbleEnd,false);
         }
         const restore=()=>{
           armed=false;
@@ -454,6 +484,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
           if(proto.open===wrappedXOpen)proto.open=xOpen;
           if(proto.send===wrappedXSend)proto.send=xSend;
           if(window.fetch===wrappedFetch)window.fetch=nativeFetch;
+          window.removeEventListener('click',bubbleEnd,false);
           window.removeEventListener('click',observe,true);
         };
         const observe=event=>{
@@ -464,12 +495,12 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
             el.onclick!==(handler?wrappedHandler:null)||window.open!==wrappedOpen||verify&&!verify.arm()){
             event.preventDefault();event.stopImmediatePropagation();return;
           }
-          clicked=true;accepted=event;emit(marker,'click');
+          clicked=true;accepted=event;seen.t0=event.timeStamp;setTimeout(ended,0);emit(marker,'click');
         };
         if(handler)el.onclick=wrappedHandler;
         window.open=wrappedOpen;
         window.addEventListener('click',observe,true);
-        return {proof:()=>({clicked,destination}),revoke:()=>{armed=false;},restore};
+        return {proof:()=>({clicked,destination}),evidence:()=>({...seen,starts:[...seen.starts]}),revoke:()=>{armed=false;},restore};
       },{href:opener.url(),marker:processMarker,verify,allowNamed,viewerPattern:VIEWER_URL.source,chainProof:!!formId});
       if(!await activation.evaluate(a=>!!a)||changed||r.page!==opener||!inventory()){
         refuse('viewer_process_unverified');return false;
@@ -477,6 +508,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
       click=element.click({timeout:5000});
       await wait(click);
       const {clicked,destination}=await activation.evaluate(a=>a.proof());
+      if(formId)dispatchEvidence=await activation.evaluateHandle(a=>a.evidence);
       if(blank(openedUrl)&&VIEWER_URL.test(destination??''))blankDestination=destination;
       if(!clicked)refuse('viewer_process_unverified');
       return clicked&&processDispatched&&!changed;
@@ -535,6 +567,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     if(!await bindPopup(p)||!href||p.url()!==href){
       refuse('viewer_ownership_unverified');return null;
     }
+    if(asyncOpen&&!await dispatchProven()){refuse('viewer_process_unverified');return null;}
     const destined=asyncOpen?(blank(openedUrl)||openedUrl===href)&&await tokenBound(href):
       blank(openedUrl)?blankDestination===href:openedUrl===href;
     if(viewerRequest?.url()!==href||!destined||

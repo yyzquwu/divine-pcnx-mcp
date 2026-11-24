@@ -49,20 +49,21 @@ export async function fixture(t,{report=spec,homeDelay=0,parallel=false,holdCont
  const chainForm=processMode==='pcnx-chain-other-form'?'USER_Report999':report.form_id;
  const chainRun=`(()=>{const guid='synthetic-guid';
    const post=(name,body,done)=>{const x=new XMLHttpRequest();x.open('POST','/'+name);x.setRequestHeader('Content-Type','application/json');
-     x.onload=()=>done(JSON.parse(x.responseText));x.send(JSON.stringify({statelessGuid:guid,...body}));};
+     x.onload=()=>done(JSON.parse(x.responseText));(window.capturedSend??x.send).call(x,JSON.stringify({statelessGuid:guid,...body}));};
    post('formPresubmit',{homeviewGuid:'synthetic-home'},()=>post('getReportDataOnSubmit',{},d=>post('createReportSessionToken',
      {value:JSON.stringify({form:${JSON.stringify(chainForm)},reportData:d.data.reportData})},t=>{
      const w=window.open('about:blank');const u=new URL(${JSON.stringify(vo+'/AvatarNX-ReportViewer/View.aspx')});
      u.searchParams.set('baseUrl','synthetic-base');u.searchParams.set('statelessGuid',guid);
      u.searchParams.set('reportTokenID',${processMode==='pcnx-chain-stale-token'?"'tok-stale-000000'":'t.reportTokenID'});
      w.location.href=u.href;})));})()`;
- const chainOpen=processMode==='pcnx-chain-timer'?`setTimeout(()=>${chainRun},0)`:processMode==='pcnx-chain-double'?`${chainRun};${chainRun}`:chainRun;
+ // -captured modes send through a reference taken at page load, as a framework that caches native methods would.
+ const chainOpen=processMode.endsWith('timer')?`setTimeout(()=>${chainRun},0)`:processMode==='pcnx-chain-double'?`${chainRun};${chainRun}`:chainRun;
  let tokens=0;
  const open=chainMode?chainOpen:staleListener?'releaseOld()':staleBlank?"pending=window.open('about:blank')":processMode.startsWith('blank')?
    `const popup=window.open('about:blank');setTimeout(()=>{popup.location.href=${JSON.stringify(viewer)};},80);`:processMode==='bound-blank'?
    `window.open('about:blank','pcnxReportViewer');window.open(${JSON.stringify(viewer)},'pcnxReportViewer');`:
    `window.open(${JSON.stringify(viewer)}${processMode==='named'?",'pcnxReportViewer'":''})`;
- const main=`<script>${previous}window.home=()=>{location.hash='/home';document.body.innerHTML=${JSON.stringify(home)}};window.form=()=>{location.hash='/form/report';document.body.innerHTML=${JSON.stringify(markup)};${bind}};window.run=()=>{document.body.innerHTML=${JSON.stringify(dialogMarkup(report))};${missingPopup?'':open}};onload=home;</script>`;
+ const main=`<script>${processMode.includes('-captured')?'window.capturedSend=XMLHttpRequest.prototype.send;':''}${previous}window.home=()=>{location.hash='/home';document.body.innerHTML=${JSON.stringify(home)}};window.form=()=>{location.hash='/form/report';document.body.innerHTML=${JSON.stringify(markup)};${bind}};window.run=()=>{document.body.innerHTML=${JSON.stringify(dialogMarkup(report))};${missingPopup?'':open}};onload=home;</script>`;
  const options=(nativeSubmit?`<form id="aspnetForm" method="post" action="/download">
     <input type="hidden" name="__VIEWSTATE" value="fixture">${controls.replace(/<button onclick="location[^>]+>Ok/,'<button id="submit" type="submit">Ok').replace('<button onclick=', '<button type="button" onclick=')}</form>`:
     controls.replace("location.href='/download'",okAction))+controlScript;
