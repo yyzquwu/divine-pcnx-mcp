@@ -12,7 +12,7 @@ import { csvUnavailable, maxCsvBytes } from './catalog-validation.mjs';
 import { histId, histPid, entries, quality } from './history.mjs';
 import {chartRequestId} from './document-preflight.mjs';
 import {derivedValue, fallbackSql} from './derived-columns.mjs';
-import {jobAttempt,catalogCaptureProof,catalogProofFor,catalogEvidenceCode,catalogEvidenceMessage,catalogMetadataMatches,catalogResultScope,readCatalogMetadata,archivedPatientScopeProved,currentPatientScopeProved,hasCatalogPeriodScope,archivedPeriodProved,currentPeriodProved,catalogScopeIssue,archivedCaptureMatches,attachmentDateProof,historicalAttachmentDateProof,attachmentDateIssue,attachmentDatePending} from './catalog-evidence.mjs';
+import {jobAttempt,catalogCaptureProof,catalogProofFor,catalogEvidenceCode,catalogEvidenceMessage,catalogMetadataMatches,catalogResultScope,readCatalogMetadata,archivedPatientScopeProved,currentPatientScopeProved,hasCatalogPeriodScope,archivedPeriodProved,currentPeriodProved,catalogScopeIssue,archivedCaptureMatches,attachmentDateProof,isHistoricalAttachmentDateProof,attachmentDateIssue,attachmentDatePending} from './catalog-evidence.mjs';
 
 export const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
 export const key = f => JSON.stringify(Object.fromEntries(Object.keys(f).sort().map(k=>[k,k==='programs'?[...f[k]].sort():f[k]])));
@@ -38,7 +38,7 @@ function catalogArchiveFilters(filters) {
 function legacyAttachmentCandidate(b,job,downloads) {
   if(!b||!reportById(b.report)||archivedViewerScopeIssue(b,job)||!archivedCaptureMatches(job,b,{legacyDigest:true}))return null;
   const proof=b.attachment_date_proof, filters=job.filters;
-  if(proof!==job.result.attachment_date_proof||proof!==undefined&&proof!==historicalAttachmentDateProof||
+  if(proof!==job.result.attachment_date_proof||proof!==undefined&&!isHistoricalAttachmentDateProof(proof)||
     !catalogArchiveFilters(filters)||
     !Number.isSafeInteger(b.records)||b.records<0||typeof b.source_file!=='string'||!b.source_file||
     !isFullyQualified(b.source_file)||path.basename(b.source_file)!==job.result.name||job.result.format!=='csv'||

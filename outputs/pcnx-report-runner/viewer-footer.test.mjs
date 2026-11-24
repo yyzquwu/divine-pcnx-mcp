@@ -10,6 +10,59 @@ const window = period.slice('Date Range: '.length), wrong = '01/01/2025 - 02/01/
 const cells = (...values) => '<tr>' + values.map(value => '<td>' + value + '</td>').join('') + '</tr>';
 const table = html => '<table>' + html + '</table>';
 
+test('operational dates and display choices cannot hide a selected report period', async t => {
+  const browser = await catalogBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage(), spec = reportById(filters.report);
+  const options = choice => table('<caption>Report Parameters</caption>' +
+    cells('Include Drafts', choice) + cells('Start Date', '10/01/2026') + cells('End Date', '10/02/2026'));
+  const footer = text => '<footer>' + text + '</footer>';
+  const variants = [
+    [footer('Fiscal Year: 07/01/2026 - 06/30/2027'), true],
+    [footer('Report ran 11/23/2026 9:15 AM - 11/23/2026 9:16 AM'), true],
+    [footer('Printed 11/23/2026 - Page 1 of 1'), true],
+    [footer('Contract Period: 07/01/2026 - 06/30/2027<br>Since 01/01/2025'), false],
+    [footer('Fiscal Year: 07/01/2026 - 06/30/2027, Reporting Period: ' + wrong), false],
+    [footer('Reporting Month: January 2025'), false],
+    [footer('Begin Date 10/01/2026 End Date 10/02/2026'), true],
+    ['<div><b>Start Date</b><br>01/01/2025</div>', false],
+    [table(cells('Start Date', '10/01/2026', 'End Date', '02/01/2025')), false],
+    [options('No'), true],
+    [options('Yes, for ' + wrong), false]
+  ];
+  for (const [tail, ok] of variants) {
+    await page.setContent('<p>' + period + '</p>' + grid + tail);
+    const h = await readCatalogHeader(page, spec, filters, { timeout: 3000 });
+    assert.deepEqual([h.ok, h.catalog_scope_regions_revision], [ok, ok ? 7 : undefined], tail);
+  }
+});
+
+test('patient selection language binds in prose and parameter cells while ordinary details stay intact', async t => {
+  const browser = await catalogBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  for (const report of ['county-aid-code','discharge-reason']) {
+    const spec = reportById(report), request = { ...filters, report };
+    const heading = '<p>Parameters Selected: PATID: All, From: ' + window + '</p>';
+    for (const [detail, tail, ok] of [
+      [grid.replace('Example', 'Limited to patient 000123'), '', true],
+      [grid, '<p>Run for client 000123</p>', false],
+      [grid, '<p>Only chart 000123</p>', false],
+      [grid, '<aside><div>Enter PATID:</div><div>000123</div></aside>', false],
+      [grid, '<aside><div>Enter PATID:</div><div>All</div></aside>', true],
+      [grid, table(cells('Patient Filter', '000123')), false],
+      [grid, table('<caption>Selection Criteria</caption>' + cells('Selected PATID', 'All')), true],
+      [grid, table('<caption>Selection Criteria</caption>' + cells('Selected PATID', '000123')), false],
+      [grid, table('<caption>Other Settings</caption>' + cells('Start Date', '10/01/2026', 'Chart #', '000123')), false]
+    ]) {
+      await page.setContent(heading + detail + tail);
+      const h = await readCatalogHeader(page, spec, request, { timeout: 3000 });
+      assert.deepEqual([h.ok, h.patient_selector, h.catalog_scope_regions_revision],
+        [ok, ok ? 'all' : 'conflict', ok ? 7 : undefined], tail);
+    }
+  }
+});
+
 test('footers outside a detail table must agree with the report header', async t => {
   const browser = await catalogBrowser();
   t.after(() => browser.close());
@@ -273,7 +326,7 @@ test('scope revision 7 checks complete intervals and paired endpoints outside th
     cells('10/01/2026')) + '</footer>'), [false, undefined, undefined]);
 });
 
-test('a County detail group count must belong to displayed rows and a multi-patient grid', async t => {
+test('a County detail group count must agree with the adjacent displayed records', async t => {
   const browser = await catalogBrowser();
   t.after(() => browser.close());
   const page = await browser.newPage();
@@ -288,7 +341,9 @@ test('a County detail group count must belong to displayed rows and a multi-pati
     [table(caption + first + last), true],
     [table(caption + first + entry('000124') + total('000124', 2)), false],
     [table(caption + first + entry('000124') + total('000123', 1)), false],
-    [table(caption + last), false],
+    [table(caption + last), true],
+    [table(caption + entry('000124') + total('000125', 1)), false],
+    [table(caption + entry('000124') + total('000124', 2)), false],
     [table(caption + first + last) + '<p>Filtered to PATID 000124</p>', false],
     [table(caption + first + last) + '<footer>Chart 000124 only</footer>', false]
   ]) {

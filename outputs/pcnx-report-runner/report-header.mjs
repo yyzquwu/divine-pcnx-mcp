@@ -121,7 +121,7 @@ const viewerActorOn = /\s+on\s+(?=\d|[a-z]+(?:,|\s+\d))/i;
 const viewerClock = /\b\d{1,2}:\d{2}/;
 const zoneAbbreviation = String.raw`(?:(?:UTC|GMT)(?:[+-](?:(?:0\d|1[0-3]):[0-5]\d|14:00))?|[PMCE][DS]T)`;
 const viewerPrintZone = new RegExp(String.raw`\s+(?:${zoneAbbreviation}|\((?:${zoneAbbreviation}|(?:Pacific|Mountain|Central|Eastern) (?:Standard|Daylight) Time)\))$`, 'i');
-const viewerPageSuffix = /(?:^|\s)page\s+(\d{1,7})\s+of\s+(\d{1,7})\s*$/i;
+const viewerPageSuffix = /(?:^|\s)(?:[-–—]\s+)?page\s+(\d{1,7})\s+of\s+(\d{1,7})\s*$/i;
 const viewerAddress = /^\d{1,7} +[\p{L}\p{N}][\p{L}\p{M}\p{N} .'-]* +(?:ave(?:nue)?|st(?:reet)?|blvd|boulevard|rd|road|dr|drive|way|ln|lane|ct|court)\.?, +[\p{L}\p{M} .'-]+, +(?:[a-z]{2}|California) +\d{5}(?:-\d{4})?$/iu;
 const viewerRecord = /^(?:[\p{L}\p{M}.'’-]+(?: [\p{L}\p{M}.'’-]+)*,\s+[\p{L}\p{M}.'’ -]+[ \t]*\(\d+\)(?=\s|$)|\d+(?:-\d+)?[ \t]+[\p{L}\p{M}.'’ -]+,\s*[\p{L}\p{M}])/u;
 const viewerColumn = /^(?:(?:patient|client) (?:name|id|identifier)(?: \((?:pat)?id\))?|patid(?:[- ]ep| #)?|episode|form(?: name| status)?|(?:entry|note|site admission|discharge) date|last name)$/i;
@@ -141,13 +141,22 @@ const viewerPeriodField = /(?:from|(?:report(?:ing)?\s+)?period)/i;
 const viewerPeriodWords = /(?:for\s+the\s+period|reporting\s+period\s+from|period\s+covered|covering|dates)/i;
 const viewerPeriodAlias = new RegExp('^\\s*' + viewerPeriodWords.source +
   '(?:\\s*:\\s*|\\s+(?=' + DATE_LIKE.source + '))', 'iu');
-const viewerBoundLabel = /(?:start|begin|end)/i;
+const viewerStartAlias = /(?:(?:report(?:ing)?\s+)?(?:start(?:\s*date)?|begin(?:ning|\s+date)?|first\s+date)|since)/i;
+const viewerEndAlias = /(?:(?:report(?:ing)?\s+)?(?:end(?:\s*date|ing)?|last\s+date)|up\s+to)/i;
+const viewerBoundLabel = new RegExp(viewerStartAlias.source + '|' + viewerEndAlias.source, 'i');
+const viewerEndName = new RegExp('^(?:' + viewerEndAlias.source + ')$', 'i');
+const viewerBoundName = new RegExp('^(?:' + viewerBoundLabel.source + ')$', 'i');
+const viewerMonthLabel = /reporting\s+month/i;
+const viewerMonth = new RegExp('(?:^|[;\\n])\\s*' + viewerMonthLabel.source +
+  '(?:\\s*:\\s*|\\s+)([^;\\n]+)', 'gi');
 const viewerShortBound = new RegExp('(^|[ \\t])(' + viewerBoundLabel.source +
   ')(?:[ \\t]*:[ \\t]*|[ \\t]+)(?=' + DATE_LIKE.source + ')', 'giu');
 const viewerEndExtension = new RegExp('^\\s*(?:through|thru|until)(?:\\s*:\\s*|\\s+)(?=' + DATE_LIKE.source + ')', 'iu');
 const viewerIntervalSeparator = String.raw`(?:[-–—]|(?:to|through|thru|until)\b\s*:?)\s*`;
 const viewerCompleteInterval = new RegExp(DATE_LIKE.source + '(?:' + printedClock.source.slice(1) + ')?\\s*' +
   viewerIntervalSeparator + DATE_LIKE.source, 'giu');
+const viewerFiscalOrContract = /^(?:fiscal year|contract period)\s*:\s*/i;
+const viewerRunInterval = /^report ran(?:\s*:\s*|\s+)/i;
 const viewerIntervalBoundary = new RegExp('^' + viewerIntervalSeparator, 'i');
 const viewerBetween = new RegExp('\\bbetween\\s+(' + DATE_LIKE.source + '(?:' +
   printedClock.source.slice(1) + ')?)\\s+and\\s+(?=' + DATE_LIKE.source + ')', 'giu');
@@ -210,6 +219,20 @@ function withoutViewerPageSuffix(line) {
   return page && +page[1] > 0 && +page[1] <= +page[2] ? line.slice(0, page.index).trimEnd() : line;
 }
 
+function operationalViewerInterval(line) {
+  const fiscal = viewerFiscalOrContract.exec(line), run = viewerRunInterval.exec(line);
+  if (!fiscal && !run) return false;
+  const value = viewerScopeDates(line.slice((fiscal ?? run)[0].length));
+  const first = printedDate(value);
+  if (!first || !viewerIntervalBoundary.test(first.rest)) return false;
+  const start = value.slice(0, value.length - first.rest.length).trimEnd();
+  const end = first.rest.replace(viewerIntervalBoundary, '');
+  const last = printedDate(end);
+  return !!last && !last.rest && viewerStamp(start) && viewerStamp(end) && first.date <= last.date &&
+    (!!fiscal || viewerClock.test(start) && viewerClock.test(end) &&
+      (first.date < last.date || first.seconds <= last.seconds));
+}
+
 function viewerRecordLine(line, spec, dates) {
   if (viewerAddress.test(line)) return false;
   return viewerRecord.test(line) || (spec.id === 'census' && dates.length > 0 && /^\d{4,12}\s+\p{L}/u.test(line));
@@ -223,7 +246,7 @@ function viewerDateValue(raw, spec, structural = false) {
   let detail = false, afterPair = false, patientParameters = false, invalid = raw.length > maxText || rows.length > maxLines;
   for (const [i, row] of rows.slice(0, maxLines).entries()) {
     let line = withoutViewerPageSuffix(row.trim());
-    if (!line) continue;
+    if (!line || operationalViewerInterval(line)) continue;
     const actor = viewerPrintedBy.exec(line), stamp = actor ?? viewerPrint.exec(line);
     if (stamp) {
       const value = line.slice(stamp.index + stamp[0].length);
@@ -241,13 +264,13 @@ function viewerDateValue(raw, spec, structural = false) {
     }
     if (!line || viewerAddress.test(line)) continue;
     line = viewerScopeDates(line).replace(viewerBoundComparison, (_, label, operator) => {
-      const end = /^end(?:\s+date)?$/i.test(label);
+      const end = viewerEndName.test(label) || isEnd(label);
       invalid ||= !(end ? /^(?:<=|≤)$/ : /^(?:>=|≥)$/).test(operator);
-      return (/^(?:start|begin|end)$/i.test(label) ? label + ' Date' : label) + ': ';
+      return (viewerBoundName.test(label) ? (end ? 'End Date' : 'Start Date') : label) + ': ';
     });
     line = normalizeViewerExtension(line).replace(viewerPeriodAlias, 'Reporting Period: ').replace(viewerBarePeriod, '$1: ')
       .replace(viewerEndExtension, 'End Date: ').replace(viewerShortBound, (_, space, label) =>
-        space + (/^end$/i.test(label) ? 'End Date: ' : 'Start Date: '));
+        space + (viewerEndName.test(label) ? 'End Date: ' : 'Start Date: '));
 
     const dates = [...line.matchAll(DATE_LIKE)];
     const cells = line.split('\t').map(key).filter(Boolean);
@@ -257,7 +280,7 @@ function viewerDateValue(raw, spec, structural = false) {
     patientParameters ||= checkPatientScope && patientParameterEnvelope.test(line);
     const patientField = checkPatientScope && !cells.slice(1).some(c => columns.has(c) || viewerColumn.test(c)) &&
       (patientSelectorStart.test(line) || unpunctuatedPatientSelector.test(line) || catalogPatientNames.has(cells[0]) || unprovedPatientLabel.test(cells[0] ?? '') ||
-        viewerSelectedValue.test(line) || viewerPatientSubject.test(line) ||
+        viewerSelectedValue.test(line) || viewerPatientScope.test(line) ||
         patientParameters && patientReportMetadataField.test(line));
     const caption = !pair && !patientField && dates.length === 0 && cells.length > 0 && cells.every(c => catalogColumnCaption.test(c)) &&
       (columns.has(cells[0]) || cells.some(c => viewerColumn.test(c)) || viewerFlatColumns.test(line));
@@ -422,7 +445,9 @@ export function catalogWorkbookMarkers(spec) {
     dateFields: new RegExp(String.raw`(?<![\w/])(?:${dateLabels(spec)}|${attachmentRangeName})(?=[\t ]*(?::|$))${titleRange}|${catalogIntervalLead.source}|${catalogStartPhrase.source}|${catalogBoundLead.source}`, 'imu'),
     dateFollow: new RegExp(dateFollow.source + '|' + catalogDateSuffix.source, 'i'),
     // Keep separate patient parameter rows even when they have no date cell.
-    metadataDate: hasCatalogPatientScope(spec.id) ? patientReportWorkbookMetadata : DATE_LIKE,
+    metadataDate: new RegExp((hasCatalogPatientScope(spec.id) ?
+      patientReportWorkbookMetadata.source.replace(DATE_LIKE.source, attachmentDateToken) : attachmentDateToken) +
+      '|' + catalogPrintCaption.source, 'imu'),
     recordId: catalogSectionRecord(spec),
     headerId: new RegExp(String.raw`^\s*(?:${identifiers.map(literal).join('|')})\s*$`, 'i'),
     columnCaption: catalogColumnCaption,
@@ -437,6 +462,11 @@ const dateFollow = new RegExp(String.raw`^\s*(?:${intervalText}|[-–—]|${inte
 const dateContinuation = text => text === workbookFormulaValue || text === workbookFormulaScope || dateFollow.test(text);
 // These are boundary operators in report metadata. Detail cells are excluded
 // by the section scan before the attachment parser assigns any date semantics.
+// The workbook reader retains sub-second native serials as date + "T?".
+// Keep that token and ISO date-times so the endpoint check can reject bad precision.
+const attachmentDateToken = DATE_LIKE.source.replace(String.raw`(?![\p{L}\p{N}])`,
+  String.raw`(?=T(?:\d|\?)|(?![\p{L}\p{N}]))`);
+const attachmentDateTokens = new RegExp(attachmentDateToken, 'giu');
 const catalogStartBounds = String.raw`(?:starts?|started|starting|begin|begins|beginning|first|from|effective|commencing)(?:\s+date)?|(?:posted\s+)?since|on\s+or\s+after|not\s+before|lower\s+date\s+limit|report(?:ing)?\s+period\s+(?:starts?|begins?)`;
 const catalogEndBounds = String.raw`(?:ends?|ended|ending|stop|last|through|thru|until|cutoff)(?:\s+date)?|to\s+date|up\s+to|no\s+later\s+than|upper\s+date\s+limit|report(?:ing)?\s+period\s+ends?`;
 const attachmentRangeName = String.raw`report\s+period`;
@@ -453,12 +483,14 @@ function attachmentParameterLabel(name) {
 }
 const catalogBoundLabel = new RegExp(`^(?:${catalogBoundNames})$`, 'i');
 const catalogEndBound = new RegExp(`^(?:${catalogEndBounds})${catalogQualifier}$`, 'i');
-const catalogBoundLead = new RegExp(String.raw`(^|[,;]\s*)(${catalogBoundNames})(?=\s*(?::|$)|\s+(?:on\s+)?${DATE_LIKE.source})`, 'iu');
-const catalogBoundPhrase = new RegExp(String.raw`(^|[,;]\s*)(${catalogBoundNames})\s+(?:on\s+)?(?=${DATE_LIKE.source})`, 'giu');
+const catalogBoundLead = new RegExp(String.raw`(^|[,;]\s*)(${catalogBoundNames})(?=\s*(?::|$)|\s+(?:on\s+)?${attachmentDateToken})`, 'iu');
+const catalogBoundPhrase = new RegExp(String.raw`(^|[,;]\s*)(${catalogBoundNames})\s+(?:on\s+)?(?=${attachmentDateToken})`, 'giu');
 const catalogPairedBounds = String.raw`(?:ends?(?:\s+date)?|ended|ending|stop(?:\s+date)?|last\s+date|cutoff|(?:posted\s+)?since|on\s+or\s+after|not\s+before|no\s+later\s+than)${catalogQualifier}`;
-const catalogPairedBoundPhrase = new RegExp(String.raw`(?<endpoint>${DATE_LIKE.source}(?:${printedClock.source.slice(1)})?)\s+(?<label>${catalogPairedBounds})\s+(?:on\s+)?(?=${DATE_LIKE.source})`, 'giu');
-const printLabel = String.raw`(?:printed(?:\s+(?:on|date))?|(?:print|run)\s+date)\s*:`;
-const catalogPrintStamp = /^(?:printed(?:\s+on)?|(?:print|run)\s+date)(?:\s*:\s*|\s+)(.+)$/i;
+const catalogPairedBoundPhrase = new RegExp(String.raw`(?<endpoint>${attachmentDateToken}(?:${printedClock.source.slice(1)})?)\s+(?<label>${catalogPairedBounds})\s+(?:on\s+)?(?=${attachmentDateToken})`, 'giu');
+const catalogPrintName = String.raw`printed(?:\s+(?:on|date))?|(?:print|run)\s+date|report\s+run|last\s+run|generated(?:\s+on)?|as\s+of|data\s+through|last\s+updated`;
+const printLabel = String.raw`(?:${catalogPrintName})\s*:`;
+const catalogPrintStamp = new RegExp(String.raw`^(?:${catalogPrintName})(?:\s*:\s*|\s+)(.+)$`, 'i');
+const catalogPrintCaption = new RegExp(String.raw`^(?:${catalogPrintName})\s*:?$`, 'i');
 function isCatalogPrintStamp(text) {
   const m = catalogPrintStamp.exec(normalize(text));
   const date = m && printedDate(m[1]);
@@ -468,12 +500,69 @@ function isCatalogPrintStamp(text) {
 const catalogDateSuffix = new RegExp(String.raw`^\s*(?:${printLabel}|page\s+\d+\s+of\s+\d+\s*$|inclusive\s*$|\(date of service\)\s*$)`, 'i');
 const catalogIntervalLead = /^\s*(?:prior|previous|alternate|alternative|comparison|additional|other|earlier|extended)\s+(?:(?:reporting|date)\s+)?(?:period|range|window)\b/i;
 const catalogIntervalSeparator = String.raw`(?:[-–—]|(?:to|through|thru|until)\b\s*:?)\s*`;
-const catalogInterval = new RegExp(String.raw`${DATE_LIKE.source}(?:${printedClock.source.slice(1)})?\s*${catalogIntervalSeparator}${DATE_LIKE.source}`, 'giu');
+const catalogInterval = new RegExp(String.raw`${attachmentDateToken}(?:${printedClock.source.slice(1)})?\s*${catalogIntervalSeparator}${attachmentDateToken}`, 'giu');
 const hasCatalogInterval = text => text.search(catalogInterval) >= 0;
 const catalogDateContinuation = text => dateContinuation(text) || catalogDateSuffix.test(text) ||
   catalogIntervalLead.test(text) || hasCatalogInterval(text);
 const catalogIntervalBoundary = new RegExp('^' + catalogIntervalSeparator, 'i');
 const printSuffix = new RegExp(String.raw`(?:^|\s)${printLabel}\s*(.+)$`, 'i');
+
+// The table scanner has already excluded patient and service records. A label
+// followed by a date here is scope-bearing unless it is a complete run stamp.
+// Unknown labels can contradict the request but cannot establish its dates.
+const dateCaptionShape = String.raw`[\p{L}][\p{L}\p{M}\p{N} ._'’()/<>≤≥=–-]{0,119}`;
+const dateCaption = new RegExp(String.raw`^${dateCaptionShape}\s*:?$`, 'u');
+const dateCaptionSeparator = String.raw`(?:\s*:\s*|\s+|(?<=[<>≤≥=]))`;
+const attachedDate = new RegExp(String.raw`^(?<caption>${dateCaptionShape}?)${dateCaptionSeparator}(?<value>${attachmentDateToken}.*)$`, 'iu');
+const joinedDateFields = new RegExp(String.raw`[,;]\s*(?=${dateCaptionShape}(?:\s*:|${dateCaptionSeparator}${attachmentDateToken}))`, 'iu');
+const leadingDate = new RegExp('^' + attachmentDateToken, 'iu');
+const betweenDates = new RegExp(String.raw`\band\s+(?=${attachmentDateToken})`, 'iu');
+const strictDateOperator = /(?:[<>]$|\b(?:before|after|prior to|earlier than|later than)$)/i;
+const inclusiveDateOperator = /(?:\b(?:on or|not) (?:before|after)|\bno (?:earlier|later) than)$/i;
+
+function supplementalAttachmentDatesMatch(rows, known, spec, filters) {
+  const dateFits = (point, end) => point?.date === filters[end ? 'end_date' : 'start_date'] &&
+    (point.seconds === 0 || end && point.seconds === 86399) && (!end || spec.end !== null);
+  const check = (caption, text) => {
+    if (known.test(caption) || isCatalogPrintStamp(caption + ': ' + text)) return true;
+    if (exclusiveBound.test(caption) || strictDateOperator.test(caption) && !inclusiveDateOperator.test(caption)) return false;
+    const first = printedDate(catalogDateValue(text, spec));
+    if (!first) return false;
+    if (!first.rest) {
+      const label = caption.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase();
+      const lower = /(?:>=|≥)$|\b(?:not before|on or after|no earlier than|start|starting|begin|beginning|earliest|min(?:imum)?|from|since)\b/.test(label);
+      const upper = /(?:<=|≤)$|\b(?:not after|on or before|no later than|end|ending|latest|max(?:imum)?|until|through|to)\b/.test(label);
+      return (!upper && dateFits(first, false)) || (!lower && dateFits(first, true));
+    }
+    const value = /^between$/i.test(caption) ? first.rest.replace(betweenDates, '') :
+      first.rest.replace(catalogIntervalBoundary, '');
+    const last = value !== first.rest && printedDate(value);
+    return dateFits(first, false) && dateFits(last, true) && !last.rest;
+  };
+  let previous = [];
+  for (const row of rows) {
+    if (!row.some(cell => cell.trim())) continue;
+    let left = '';
+    const captions = [];
+    for (const [column, cell] of row.entries()) {
+      for (const line of lines(cell).flatMap(part => normalize(part).split(joinedDateFields)).filter(Boolean)) {
+        if (isCatalogPrintStamp(line)) continue;
+        const inline = attachedDate.exec(line)?.groups;
+        if (inline && !check(inline.caption.trim(), inline.value)) return false;
+        if (leadingDate.test(line)) {
+          const caption = left || captions[column] || previous[column] ||
+            (previous.filter(Boolean).length === 1 ? previous.find(Boolean) : '');
+          if (caption && !check(caption, line)) return false;
+          if (!caption && !hasCatalogInterval(line) && !check('', line)) return false;
+        }
+        left = captions[column] = !inline && line.search(attachmentDateTokens) < 0 && dateCaption.test(line) ?
+          line.replace(/\s*:\s*$/, '') : '';
+      }
+    }
+    previous = captions;
+  }
+  return true;
+}
 
 // Detail rows have already been removed by the table scanner. Check complete
 // intervals printed in metadata even when spacing or a caption separates them
@@ -490,7 +579,7 @@ function metadataIntervalsMatch(rows, spec, filters) {
     });
   };
   const checkPending = () => {
-    const dates = alternative ? [...pending.matchAll(DATE_LIKE)].length : 0;
+    const dates = alternative ? [...pending.matchAll(attachmentDateTokens)].length : 0;
     if (dates && dates !== 2) return false;
     return pending && (dates || hasCatalogInterval(pending)) ? check(pending) : true;
   };
@@ -503,7 +592,7 @@ function metadataIntervalsMatch(rows, spec, filters) {
     } else {
       if (!checkPending()) return false;
       alternative = catalogIntervalLead.test(text);
-      pending = alternative || text.search(DATE_LIKE) === 0 ? text : undefined;
+      pending = alternative || leadingDate.test(text) ? text : undefined;
     }
   }
   return checkPending();
@@ -583,7 +672,7 @@ function* printedFields(rows, bare, inline, plainBasis, dateName, patientNames, 
             if (!date || stopped) break;
           }
         }
-        yield { label, value: trimValue(value) };
+        yield { label, value: trimValue(value), row: at };
       }
     }
     row = next;
@@ -647,10 +736,17 @@ function hasUnsupportedPatientParameter(rows, knownLabel) {
   return false;
 }
 
-const viewerSelectedPatient = /(?:selected\s+(?:patient|client)|(?:patient|client)\s+selected)/i;
-const viewerSelectedValue = new RegExp('^' + viewerSelectedPatient.source + '\\s*[:=]\\s*([^\\n]*)', 'i');
-const viewerPatientSubject = /^(?:selected\s+(?:patient|client)|report\s+run\s+for\s+(?:patient|client))\s+\S[^\n]*\(\d+\)(?=\s|$)/iu;
-const viewerIndividualFilter = /^(?:(?:filtered|limited)\s+to\s+patid(?:\s*#)?(?:\s*[:=]\s*|\s+)\d+(?=\s|$)|chart\s+\d+\s+only\b)/iu;
+const viewerPatientNoun = /(?:patients?|clients?|members?|patid|charts?|mrn)/i;
+const viewerSelectedPatient = new RegExp(
+  '(?:selected|enter|select)\\s+' + viewerPatientNoun.source + '|' +
+  '(?:1\\s+)?' + viewerPatientNoun.source + '\\s+(?:selected|filter|selection|scope)|' +
+  '(?:patient|client|member|chart)\\s+(?:id|identifier|no\\.?|number|#)|individual', 'i');
+const viewerSelectedValue = new RegExp('^(' + viewerSelectedPatient.source + ')\\s*(?:[:=]\\s*|\\s+(?=\\d))([^\\n]*)', 'i');
+const viewerPatientScope = new RegExp(
+  '^(?:(?:(?:(?:report\\s+)?run\\s+)?for|(?:filtered|limited|restricted)\\s+(?:by|to)|only|filter\\s*:)\\s*|' +
+  '(?:selected|select|enter)\\s+)' + viewerPatientNoun.source +
+  '(?:\\s+(?:id|no\\.?|number|#)|\\s*#)?(?:\\s*[:=]\\s*|\\s+)(?:\\d+\\b|[^\\n]*\\(\\d+\\))|' +
+  '^(?:patient|client|chart|patid)\\s+\\d+\\s+only\\b|^(?:patients|clients)\\s*:\\s*1\\s*\\(\\d+\\)', 'iu');
 
 function viewerPatientSelector(text, spec) {
   const { bare, inline, dateName } = parameterPatterns(spec);
@@ -658,8 +754,10 @@ function viewerPatientSelector(text, spec) {
   for (const raw of lines(text)) {
     const line = raw.trim();
     const selected = viewerSelectedValue.exec(line);
-    if (viewerPatientSubject.test(line) || viewerIndividualFilter.test(line) || selected && !allCatalogPatients(selected[1].trim())) return 'conflict';
-    if (!selected) rows.push(raw.split('\t'));
+    if (viewerPatientScope.test(line)) return 'conflict';
+    if (selected && !catalogPatientNames.has(key(selected[1]))) {
+      if (!allCatalogPatients(selected[2].trim())) return 'conflict';
+    } else rows.push(raw.split('\t'));
   }
   if (hasUnsupportedPatientParameter(rows, bare)) return 'conflict';
   let state = 'omitted';
@@ -761,7 +859,7 @@ export function inspectCatalogParameters(source, spec, v, { provider, programs, 
     let tableScope = false, tableDates = false;
     for (const { title, rows, table } of sections) {
       const seen = new Set();
-      let start = false, end = false, rangeHeading = false;
+      let start = false, end = false, rangeHeading = false, rangeContinuation;
       if (workbook && (table?.includes(workbookFormulaScope) || rows.some(row => row.includes(workbookFormulaScope)))) return { matches: false };
       if (table?.some(cell => lines(cell).some(line => [...line.matchAll(inline)].length))) return { matches: false };
       const metadata = layout.summaryHeaders.size || layout.groupPrograms.size ? rows.map(row => {
@@ -769,12 +867,27 @@ export function inspectCatalogParameters(source, spec, v, { provider, programs, 
         const group = layout.groupPrograms.get(row);
         return group && resolveProgram(group) ? [] : row;
       }) : rows;
-      if (!metadataIntervalsMatch(metadata, spec, v)) return { matches: false };
+      if (!metadataIntervalsMatch(metadata, spec, v) || !supplementalAttachmentDatesMatch(metadata, bare, spec, v)) return { matches: false };
       if (patientNames.size && hasUnsupportedPatientParameter(metadata.map(row =>
-        row.map(cell => lines(cell).filter(line => !isCatalogPrintStamp(line)).join('\n'))), bare)) return { matches: false };
-      for (const { label, value } of printedFields(metadata, bare, inline, plainBasis, dateName, patientNames, spec, true)) {
+        isCatalogPrintStamp(row.join(' ')) ? [] : row.map(cell =>
+          lines(cell).filter(line => !isCatalogPrintStamp(line)).join('\n'))), bare)) return { matches: false };
+      for (const { label, value, row } of printedFields(metadata, bare, inline, plainBasis, dateName, patientNames, spec, true)) {
         if (workbook && value.includes(workbookFormulaValue)) return { matches: false };
         if (catalogBoundLabel.test(label) && exclusiveBound.test(label)) return { matches: false };
+        const preceding = rangeContinuation;
+        rangeContinuation = undefined;
+        if (preceding && row <= preceding.row + 1) {
+          if (!preceding.started && label === 'from' && !hasCatalogInterval(value)) {
+            if (!dateParameterMatches('start date', catalogDateValue(value, spec), spec, v)) return { matches: false };
+            rangeContinuation = { row, started: true };
+            continue;
+          }
+          if (preceding.started && /^(?:through|thru)$/.test(label)) {
+            if (!dateParameterMatches('end date', catalogDateValue(value, spec), spec, v)) return { matches: false };
+            start = end = true;
+            continue;
+          }
+        }
         if (label === 'from' && rangeHeading && hasCatalogInterval(value)) {
           if (!dateParameterMatches('date range', catalogDateValue(value, spec), spec, v)) return { matches: false };
           start = end = true;
@@ -788,7 +901,7 @@ export function inspectCatalogParameters(source, spec, v, { provider, programs, 
           continue;
         }
         if (dateName.test(label)) {
-          if (!value && isRange(label)) { rangeHeading = true; continue; }
+          if (!value && isRange(label)) { rangeHeading = true; rangeContinuation = { row }; continue; }
           if (!dateParameterMatches(label, catalogDateValue(value, spec), spec, v)) return { matches: false };
           if (!isEnd(label)) start = true;
           if (isEnd(label) || isRange(label)) end = true;
@@ -834,14 +947,23 @@ function supplementalHeaderChecks(text, v, spec, patientScope) {
   const { agrees, start_date, end_date } = viewerDateParameters(scope, spec, v);
   const patient_selector = patientScope ? viewerPatientSelector(scope, spec) : undefined;
   const basis = Object.entries(spec.basis_header ?? {}).some(([key, rx]) => key !== v.date_basis && new RegExp(rx, 'i').test(scope)) ? false : null;
-  const displayedDates = viewerScopeDates(text);
+  const displayedDates = viewerScopeDates(lines(text).map(line => line.trim())
+    .filter(line => !operationalViewerInterval(withoutViewerPageSuffix(line))).join('\n'));
+  const monthsAgree = [...displayedDates.matchAll(viewerMonth)].every(([, value]) => {
+    const month = new RegExp('^(' + MONTH_RX + ')\\.?\\s+(\\d{4})$', 'i').exec(withoutViewerPageSuffix(value.trim()));
+    if (!month) return false;
+    const number = MONTH_NAMES.findIndex(name => name.startsWith(month[1].slice(0, 3).toLowerCase())) + 1;
+    const prefix = month[2] + '-' + String(number).padStart(2, '0');
+    const last = new Date(Date.UTC(+month[2], number, 0)).getUTCDate();
+    return v.start_date === prefix + '-01' && v.end_date === prefix + '-' + last;
+  });
   const intervalsAgree = [...displayedDates.matchAll(viewerCompleteInterval)].every(({ index }) => {
     const start = printedDate(displayedDates.slice(index));
     const end = start && printedDate(start.rest.replace(viewerIntervalBoundary, ''));
     return spec.end !== null && start?.date === v.start_date && start.seconds === 0 &&
       end?.date === v.end_date && (end.seconds === 0 || end.seconds === 86399);
   });
-  return { ok: !invalid && agrees && intervalsAgree && basis !== false && patient_selector !== 'conflict',
+  return { ok: !invalid && agrees && intervalsAgree && monthsAgree && basis !== false && patient_selector !== 'conflict',
     start_date, end_date, basis, ...(patient_selector && { patient_selector }) };
 }
 const block = (text, ownTemplate) => {
@@ -887,7 +1009,7 @@ const viewerHeading = spec => spec.heading ?? (spec.id === 'financial-eligibilit
 const viewerPageSelector = '.page,[data-page-number]';
 const viewerBannerSelector = 'header,[role=banner]';
 const viewerFooterSelector = 'footer,tfoot,[role=contentinfo]';
-const viewerParameterCaption = /^\s*(?:report\s+)?parameters\s*$/i;
+const viewerParameterCaption = /^\s*(?:(?:report\s+)?parameters|(?:report|selection)\s+criteria)\s*$/i;
 const viewerParameterHeading = 'h1,h2,h3,h4,h5,h6,[role=heading]';
 export const CATALOG_SCOPE_REGIONS_REVISION = 7;
 
@@ -895,8 +1017,8 @@ export const CATALOG_SCOPE_REGIONS_REVISION = 7;
 // then deduplicate equal scope text only after inspecting the elements.
 function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern, flatColumnPattern, captionPattern, pairPattern, supplementalPairPattern,
   datePattern, fieldPattern, patientPattern, dateTermPattern, patientTermPattern, recordPattern,
-  heading, extraIntervalPattern, completeIntervalPattern, dateFragment, printPattern, numberedPageSelector, headerSelector, footerSelector,
-  parameterCaption, parameterHeading, parameterFields, maxText, maxScope, maxHeadings, maxRows }) {
+  heading, extraIntervalPattern, completeIntervalPattern, dateFragment, intervalSeparator, printPattern, numberedPageSelector, headerSelector, footerSelector,
+  parameterCaption, parameterHeading, parameterFields, reportId, maxText, maxScope, maxHeadings, maxRows }) {
   const scopes = new Map(), additions = new Map(), hosts = new WeakMap(), pageTables = new WeakMap(), boundaries = new WeakMap();
   const rowSelector = 'tr,[role=row]', tableSelector = 'table,[role=table],[role=grid]';
   const cellSelector = 'td,th,[role=cell],[role=gridcell],[role=columnheader],[role=rowheader]';
@@ -949,6 +1071,7 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
   const headingStart = new RegExp('^(?:' + heading + ')', 'i');
   const extraInterval = new RegExp(extraIntervalPattern, 'iu');
   const completeInterval = new RegExp(completeIntervalPattern, 'iu');
+  const weekInterval = new RegExp('^' + dateFragment + '\\s*' + intervalSeparator + dateFragment + '$', 'iu');
   const headingLabel = new RegExp('^(?:' + heading + ')\\s*$', 'i');
   const limit = s => s.slice(0, maxText + 1);
   const limitScope = s => s.slice(0, maxScope + 1);
@@ -1326,7 +1449,8 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
   if (parameters.size) {
     const parameterField = new RegExp(parameterFields, 'iu');
     const ancillaryField = /^(?:program(?:s|\(s\))?|note status|sort by)$/i;
-    const knownField = name => parameterField.test(name) || ancillaryField.test(name);
+    const displayOption = /^(?:include|show|display)\s+(?:drafts?|totals?|page numbers?|column (?:labels|headers))$/i;
+    const knownField = name => parameterField.test(name) || ancillaryField.test(name) || displayOption.test(name);
     for (const table of parameters) {
       const outerRow = table.parentElement?.closest(rowSelector);
       const outerCells = outerRow ? visibleCells(outerRow) : [];
@@ -1341,7 +1465,7 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
       const fromTo = names => names.length === 2 && names[0].toLowerCase() === 'from' && names[1].toLowerCase() === 'to';
       const first = rows[0] ? cells(rows[0]) : [];
       if (first.length === 1 && printed(first[0]) && first[0].rowSpan === 1 && first[0].colSpan > 1 &&
-          /^(?:dates|(?:report\s+)?parameters)$/i.test(read(first[0]).trim()) &&
+          (/^dates$/i.test(read(first[0]).trim()) || parameterTableLabel.test(read(first[0]))) &&
           rows[1] && cells(rows[1]).length === first[0].colSpan) rows.shift();
       const bind = (labels, values) => {
         if (!labels.length || labels.length !== values.length || !labels.every(wholeCell) || !values.every(wholeCell)) return false;
@@ -1354,7 +1478,10 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
           const inputs = [...value.querySelectorAll('input')].filter(printed);
           const text = read(value).trim();
           if (inputs.length > 1 || inputs.length && (text || !inputs[0].matches(readonlyField))) return false;
-          if (parameterField.test(name)) addSupplement(name + ': ' + (inputs.length ? inputValue(inputs[0]) : text));
+          const selected = inputs.length ? inputValue(inputs[0]) : text;
+          if (displayOption.test(name) && !/^(?:yes|no|true|false|on|off)$/i.test(selected)) return false;
+          if (parameterField.test(name)) addSupplement(name + ': ' + selected);
+          else if (dateLike.test(selected) || patient?.test(selected)) return false;
         }
         return true;
       };
@@ -1368,27 +1495,40 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
       if (!complete) unresolved(read(table));
     }
   }
-  // A trailing count can label a patient group within a County detail grid.
-  // Bind it to the preceding rows and require evidence of another group.
+  // A spanning total labels the immediately preceding detail records only
+  // after its identifier and count agree with the grid.
   const patientGroupTotal = (row, boundary) => {
-    const total = /^patid:\s*(\d+)\s+records:\s*(\d{1,7})$/i.exec(read(row).trim());
-    if (!total) return false;
+    const total = /^patid\s*:?\s*(\d+)\s+(?:records|total)\s*:\s*(\d{1,7})$/i.exec(read(row).trim());
+    if (reportId !== 'county-aid-code' || !total || Number(total[2]) === 0) return false;
     const [cell] = visibleCells(row), columns = visibleCells(boundary);
     const id = columns.findIndex(c => cellKey(c) === 'patid-ep');
     if (id < 0 || cell.colSpan !== columns.length) return false;
-    let count = 0, groupEnded = false;
+    let count = 0;
     for (let previous = row.previousElementSibling; previous && previous !== boundary; previous = previous.previousElementSibling) {
       if (remaining-- <= 0) return false;
       const cells = visibleCells(previous);
       const patientId = cells.length === columns.length && /^(\d+)-\d+$/.exec(cellKey(cells[id]))?.[1];
-      if (!groupEnded && patientId === total[1]) count++;
-      else {
-        groupEnded = true;
-        if (patientId && patientId !== total[1]) return count === Number(total[2]);
-      }
+      if (patientId !== total[1]) break;
+      count++;
     }
-    return false;
+    return count === Number(total[2]);
   };
+  const censusWeekTotal = (row, boundary) => {
+    if (reportId !== 'census') return false;
+    const [cell] = visibleCells(row), columns = visibleCells(boundary);
+    if (cell?.colSpan !== columns.length || !columns.some(c => cellKey(c) === 'site admission date')) return false;
+    const summary = /^week\s+(.+?)\s*:\s*(\d{1,7})$/i.exec(read(row).trim());
+    if (!summary || !weekInterval.test(summary[1]) || Number(summary[2]) === 0) return false;
+    let count = 0;
+    for (let previous = row.previousElementSibling; previous && previous !== boundary; previous = previous.previousElementSibling) {
+      if (remaining-- <= 0) return false;
+      const cells = visibleCells(previous);
+      if (cells.length !== columns.length || !isRecord(cells, read(previous), cellKey(cells[0]))) break;
+      count++;
+    }
+    return count === Number(summary[2]);
+  };
+  const pairedRows = new WeakSet();
   // Independent fields can corroborate or contradict a verified header.
   // A detail cell, or a comment before more rows in its grid, supplies neither.
   for (const el of elements) {
@@ -1411,7 +1551,7 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
     const boundary = table && firstDetail(table);
     if (row && boundary && (boundary === row || precedes(boundary, row)) && !footer && !isPageBanner(row)) {
       if (visibleCells(row).length !== 1) continue;
-      if (patient && patientGroupTotal(row, boundary)) continue;
+      if (patientGroupTotal(row, boundary) || censusWeekTotal(row, boundary)) continue;
       let followedByDetail = false;
       for (let next = row.nextElementSibling; next; next = next.nextElementSibling) {
         if (remaining-- <= 0) break;
@@ -1439,10 +1579,28 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
       const cell = row && el.closest(cellSelector);
       const label = cell || el;
       const value = label.nextElementSibling;
+      if (row && row.children.length > 2) {
+        if (pairedRows.has(row)) continue;
+        const cells = visibleCells(row);
+        if (cells.length === row.children.length && cells.length % 2 === 0 &&
+          cells.every((label, i) => i % 2 !== 0 || pairCells([label, cells[i + 1]]))) {
+          pairedRows.add(row);
+          for (let i = 0; i < cells.length; i += 2) addSupplement(fieldLabel(read(cells[i])) + ': ' + read(cells[i + 1]).trim());
+          continue;
+        }
+      }
       if (printed(value) && !value.querySelector(rowSelector) && raw === read(label).trim() &&
           (row ? row.children.length === 2 && cell === row.firstElementChild && pairCells([cell, value]) :
             !value.matches(tableSelector + ',' + pageSelector + ',' + headerSelector + ',' + footerSelector) &&
-            splitField(raw, read(value).trim()))) addSupplement(fieldLabel(raw) + ': ' + read(value).trim());
+            splitField(raw, read(value).trim()))) {
+        addSupplement(fieldLabel(raw) + ': ' + read(value).trim());
+        continue;
+      }
+      else if (!row && value?.matches('br') && label === label.parentElement.firstElementChild && !value.nextElementSibling) {
+        const parentLines = read(label.parentElement).trim().split(/\r?\n/);
+        if (parentLines.length === 2 && parentLines[0].trim() === raw && splitField(raw, parentLines[1].trim()))
+          addSupplement(fieldLabel(raw) + ': ' + parentLines[1].trim());
+      }
       if (!field.test(raw) && !patient?.test(raw)) continue;
     }
     const next = !row && !dateLike.test(raw) && el.nextElementSibling;
@@ -1474,6 +1632,7 @@ export async function readCatalogHeader(content, spec, v, { emptyText = 'No Data
   const all = typeof found.filter === 'function' ? found.filter({ visible: true }) : found;
   const checkPatientScope = hasCatalogPatientScope(spec.id);
   const checkCatalogScope = checkPatientScope || hasCatalogPeriodScope(spec.id);
+  const inspectParameters = checkCatalogScope || spec.id === 'census';
   const structural = typeof all.evaluateAll === 'function';
   const expandedScan = structural && typeof all.or === 'function';
   const alternate = checkPatientScope ? /\b(?:reporting\s+period|from)\s*:/i : /\breporting\s+period\s*:/i;
@@ -1487,34 +1646,34 @@ export async function readCatalogHeader(content, spec, v, { emptyText = 'No Data
   const patientLabels = checkPatientScope ? [...catalogPatientLabels, ...supplementalPatientLabels(spec)].map(literal).join('|') +
     '|' + unprovedPatientName : null;
   const patientField = patientLabels && new RegExp('^(?:' + patientLabels + ')(?:\\s*(?:#\\s*)?[:=]|\\s+(?=\\d))|' +
-    [viewerSelectedValue, viewerPatientSubject, viewerIndividualFilter].map(pattern => pattern.source).join('|'), 'iu');
+    [viewerSelectedValue, viewerPatientScope].map(pattern => pattern.source).join('|'), 'iu');
   const patientTerm = patientLabels && new RegExp('^(?:' + patientLabels + ')\\s*[:=]?$', 'i');
   const splitPatientTerm = checkPatientScope && new RegExp('^(?:' +
     [...catalogPatientLabels.map(literal), unprovedPatientName, viewerSelectedPatient.source].join('|') + ')\\s*[:=]?$', 'i');
-  const dateField = checkCatalogScope ? new RegExp([viewerAuxDate, viewerPeriodAlias, viewerShortBound, viewerEndExtension, viewerBoundComparison]
-    .map(pattern => pattern.source).join('|'), 'iu') : viewerAuxDate;
+  const dateField = inspectParameters ? new RegExp([viewerAuxDate, viewerPeriodAlias, viewerShortBound, viewerEndExtension, viewerBoundComparison,
+    new RegExp('^\\s*' + viewerMonthLabel.source + '\\b', 'i')].map(pattern => pattern.source).join('|'), 'iu') : viewerAuxDate;
   const completeInterval = new RegExp(viewerCompleteInterval.source + '|' + viewerBetween.source, 'iu');
   const dom = { useParent, columns: [...columnLabels(spec)], titles: [spec.form, spec.title, ...(spec.csv_titles ?? [])].filter(Boolean).map(key),
     columnPattern: viewerColumn.source, flatColumnPattern: viewerFlatColumns.source, captionPattern: catalogColumnCaption.source, pairPattern,
     supplementalPairPattern: checkPatientScope ? supplementalPatientPair(spec).source : null, datePattern: viewerDates.source,
     fieldPattern: dateField.source, patientPattern: patientField?.source, recordPattern: viewerRecord.source, heading,
-    dateTermPattern: checkCatalogScope ? viewerAuxDateLabel.source : null, patientTermPattern: splitPatientTerm?.source,
+    dateTermPattern: inspectParameters ? viewerAuxDateLabel.source : null, patientTermPattern: splitPatientTerm?.source,
     extraIntervalPattern: viewerScopeTail.source, completeIntervalPattern: completeInterval.source,
-    dateFragment: DATE_LIKE.source, printPattern: viewerPrint.source,
+    dateFragment: DATE_LIKE.source, intervalSeparator: viewerIntervalSeparator, printPattern: viewerPrint.source,
     numberedPageSelector: viewerPageSelector, headerSelector: viewerBannerSelector, footerSelector: viewerFooterSelector,
-    parameterCaption: checkCatalogScope ? viewerParameterCaption.source : null,
+    parameterCaption: inspectParameters ? viewerParameterCaption.source : null,
     parameterHeading: viewerParameterHeading,
     parameterFields: '^(?:' + [...parameterLabels(spec).map(literal), dateLabel, viewerPeriodField.source, viewerPeriodWords.source, viewerBoundLabel.source,
       ...(patientLabels ? [unprovedPatientName, viewerSelectedPatient.source] : [])].join('|') + ')$',
-    maxText: MAX_TEXT, maxScope: VIEWER_DOM_TEXT,
+    reportId: spec.id, maxText: MAX_TEXT, maxScope: VIEWER_DOM_TEXT,
     maxHeadings: MAX_VIEWER_HEADINGS, maxRows: MAX_VIEWER_ROWS };
   let scopeNodes = all;
   if (expandedScan) {
-    for (const pattern of [viewerScopeTail, completeInterval, dateField, patientField, checkCatalogScope && viewerAuxDateLabel, splitPatientTerm].filter(Boolean))
+    for (const pattern of [viewerScopeTail, completeInterval, dateField, patientField, inspectParameters && viewerAuxDateLabel, splitPatientTerm].filter(Boolean))
       scopeNodes = scopeNodes.or(content.getByText(pattern).filter({ visible: true }));
     scopeNodes = scopeNodes.or(content.locator('dt:visible').filter({ hasText: viewerAuxDateLabel }));
     if (patientTerm) scopeNodes = scopeNodes.or(content.locator('dt:visible').filter({ hasText: patientTerm }));
-    if (checkCatalogScope) {
+    if (inspectParameters) {
       scopeNodes = scopeNodes.or(content.locator('caption:visible').filter({ hasText: viewerParameterCaption }).locator('..'));
       scopeNodes = scopeNodes.or(content.getByRole('table', { name: viewerParameterCaption }).and(content.locator('table:visible')));
       scopeNodes = scopeNodes.or(content.locator('table[aria-labelledby]:visible'));

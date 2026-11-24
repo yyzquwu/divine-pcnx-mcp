@@ -15,8 +15,9 @@ export const patientScopeReviewCode = 'PATIENT_SCOPE_REVIEW_REQUIRED';
 export const patientScopeReviewMessage = 'This snapshot has no verified all-patient selection. Refresh the report for validated rows.';
 export const hasCatalogPeriodScope = report => report==='progress-note-status';
 export const catalogViewerProofRevision = 7;
-export const attachmentDateProof = 'catalog-attachment-dates-v2';
+export const attachmentDateProof = 'catalog-attachment-dates-v3';
 export const historicalAttachmentDateProof = 'catalog-attachment-dates-v1';
+export const isHistoricalAttachmentDateProof = proof => proof===historicalAttachmentDateProof||proof==='catalog-attachment-dates-v2';
 export const attachmentDatePending = {code:'ATTACHMENT_DATE_VALIDATION_PENDING',message:'The saved attachment date check is pending. Retry after verification.'};
 export const attachmentDateIssue = {code:'ATTACHMENT_DATE_REVIEW_REQUIRED',message:'This snapshot has no verified attachment date bounds. Refresh the report for validated rows.'};
 export const catalogScopeIssue = report => hasCatalogPeriodScope(report) ?
@@ -84,7 +85,7 @@ export function catalogMetadataMatches(meta,job,digest,{historical=false}={}){
   const records=[job.result,meta,capture?.result];
   const fileProof=meta.attachment_date_proof, jobFileProof=job.result.attachment_date_proof;
   if(fileProof!==capture?.result?.attachment_date_proof||
-    fileProof!==undefined&&fileProof!==attachmentDateProof&&fileProof!==historicalAttachmentDateProof)return false;
+    fileProof!==undefined&&fileProof!==attachmentDateProof&&!isHistoricalAttachmentDateProof(fileProof))return false;
   // Recovery may record a new validation of historical bytes without replacing
   // the original sidecar. Its new result still needs the exact archived digest.
   if(jobFileProof!==fileProof&&(!historical||jobFileProof!==attachmentDateProof||

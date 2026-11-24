@@ -28,13 +28,16 @@ export function sourceReadiness(store, v) {
     const k = key(f), spec = reportById(f.report), reasons = [];
     const raw = store.stmt('SELECT d FROM jobs WHERE k=? ORDER BY rowid DESC LIMIT 1').get(k);
     const last = raw ? JSON.parse(raw.d) : null, pending = store.pending(f);
-    let b, unvalidated_snapshot_id = null, unvalidated_reason = null;
+    let b, unvalidated_snapshot_id = null, unvalidated_reason = null, unvalidated_code;
     for (const row of store.stmt('SELECT id,d FROM batches WHERE k=? ORDER BY at DESC,rowid DESC').iterate(k)) {
       const candidate = JSON.parse(row.d);
       const issue=store.snapshotScopeIssue(candidate);
       const reason = issue ? (issue===attachmentDateIssue?'attachment_date_unresolved':issue===attachmentDatePending?'attachment_date_pending':issue.code==='DATE_SCOPE_REVIEW_REQUIRED'?'date_scope_unresolved':'patient_scope_unresolved') :
         spec.history && !obj(candidate.quality) ? 'history_quality_unavailable' : null;
-      if (reason) { unvalidated_snapshot_id ||= row.id; unvalidated_reason ||= reason; continue; }
+      if (reason) {
+        if (!unvalidated_snapshot_id) { unvalidated_snapshot_id=row.id; unvalidated_reason=reason; unvalidated_code=issue?.code; }
+        continue;
+      }
       b = candidate; break;
     }
     const age = b ? (now-Date.parse(b.generated_at))/60000 : null;
@@ -44,7 +47,7 @@ export function sourceReadiness(store, v) {
     const policy=policyFor(f.report),by_policy=!!b&&max>0&&age>max&&policyAllows(policy,Date.parse(b.generated_at),now);
     const stale = !!b && (max===0 || invalid_time || age>max&&!by_policy || failed);
     if (!b) reasons.push(unvalidated_reason??'no_exact_snapshot');
-    else if(unvalidated_reason)reasons.push(unvalidated_reason);
+    else if(unvalidated_reason)reasons.push('newer_snapshot_unvalidated');
     if (b && invalid_time) reasons.push('invalid_source_time');
     if (b && age>max) reasons.push(by_policy?'source_within_report_freshness_policy':'source_older_than_max_age');
     if (max===0) reasons.push('fresh_export_required');
@@ -59,7 +62,11 @@ export function sourceReadiness(store, v) {
     } else if (failed && last.code==='SIGN_IN_REQUIRED') { state='waiting_sign_in'; recommended_action='connect'; }
     if(queue_waiting_report_review){state='review_required';recommended_action='review';reasons.push('queue_requires_report_review');}
     const ready = recommended_action==='reuse';
-    if (ready) { snapshot_ids[f.report]=b.id; reasons.push(b.records===0?'validated_empty_source':'exact_source_within_max_age'); }
+    if (ready) {
+      snapshot_ids[f.report]=b.id;
+      if (b.records===0) reasons.push('validated_empty_source');
+      else if (!by_policy) reasons.push('exact_source_within_max_age');
+    }
     const source = b ? {
       snapshot_id:b.id, report:b.report, filters:b.filters, generated_at:b.generated_at, imported_at:b.imported_at,
       coverage_start:b.coverage_start, coverage_end:b.coverage_end, date_basis:b.date_basis, programs:b.programs,
@@ -70,7 +77,8 @@ export function sourceReadiness(store, v) {
     } : null;
     const {format,...refresh} = f;
     return {request:structuredClone(v.requests[i]),filters:f,state,ready,recommended_action,reasons,source,pending_job:job(pending),last_attempt:job(last),
-      ...(unvalidated_snapshot_id?{unvalidated_snapshot_id}:{}),refresh_request:{...refresh,max_age_minutes:0},
+      ...(unvalidated_snapshot_id?{unvalidated_snapshot_id,unvalidated_reason}:{}),
+      ...(b&&unvalidated_code&&{newer_unvalidated_snapshot:{id:unvalidated_snapshot_id,code:unvalidated_code}}),refresh_request:{...refresh,max_age_minutes:0},
       refresh_windows:exportWindows(refresh).map(f=>({...f,max_age_minutes:0}))};
   });
   const patient_snapshot_ids=Object.fromEntries(Object.entries(patientReports).filter(([,r])=>snapshot_ids[r]).map(([d,r])=>[d,snapshot_ids[r]]));

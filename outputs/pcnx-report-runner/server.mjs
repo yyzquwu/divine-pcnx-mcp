@@ -428,6 +428,9 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
               if(!await completedCatalogMatches(file,job,batch,checked.sha256,checked.patientSelector))
                 throw new ReportError('SOURCE_CHANGED','The saved attachment no longer matches this job.',409);
               const status=store.savedScopeStatus(job,batch);
+              const attachment=status.attachment_date_check??status.attachment_date_status??'verified';
+              res.setHeader('X-PCNX-Attachment-Date-Status',attachment);
+              if(status.date_scope_status)res.setHeader('X-PCNX-Date-Scope-Status',status.date_scope_status);
               if(status.attachment_date_check==='pending')res.setHeader('X-PCNX-Attachment-Date-Check','pending');
               if(status.patient_scope_status==='unresolved')
                 res.setHeader('X-PCNX-Patient-Scope-Review','required');

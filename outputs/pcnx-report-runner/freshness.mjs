@@ -106,7 +106,8 @@ export function freshnessGlance(store,now=Date.now()) {
   const today=pacificDay(now);
   return {checked_at:new Date(now).toISOString(),pacific_day:today,reports:reports.map(r=>{
     const b=store.latest(r.id),ms=Date.parse(b?.generated_at),p=policyFor(r.id);
-    return {report:r.id,policy:{minutes:p.minutes,same_day:p.same_day},latest_capture_at:b?.generated_at??null,
+    const newer=b&&store.fresh?.(b)?.newer_unvalidated_snapshot;
+    return {report:r.id,...(newer&&{newer_unvalidated_snapshot:newer}),policy:{minutes:p.minutes,same_day:p.same_day},latest_capture_at:b?.generated_at??null,
       age_minutes:Number.isFinite(ms)?Math.round(Math.max(0,ageOf(ms,now))):null,captured_today:Number.isFinite(ms)?pacificDay(ms)===today:false,
       within_policy:Number.isFinite(ms)?policyAllows(p,ms,now):false,snapshot_id:b?.id??null,
       window:b?{start_date:b.filters?.start_date,end_date:b.filters?.end_date,date_basis:b.filters?.date_basis??null}:null};
