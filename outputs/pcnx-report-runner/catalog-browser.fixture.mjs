@@ -43,7 +43,22 @@ export async function fixture(t,{report=spec,homeDelay=0,parallel=false,holdCont
    staleBlank?`let pending;const old=setInterval(()=>{if(pending){
    clearInterval(old);pending.location.href=${JSON.stringify(viewer.replace('synthetic','old'))};
  }},25);`:'';
- const open=staleListener?'releaseOld()':staleBlank?"pending=window.open('about:blank')":processMode.startsWith('blank')?
+ // Live PCNX shape: the Process listener sends formPresubmit; each load callback sends the next step;
+ // the token callback opens a blank popup and navigates it to the viewer with the issued token.
+ const chainMode=processMode.startsWith('pcnx-chain');
+ const chainForm=processMode==='pcnx-chain-other-form'?'USER_Report999':report.form_id;
+ const chainRun=`(()=>{const guid='synthetic-guid';
+   const post=(name,body,done)=>{const x=new XMLHttpRequest();x.open('POST','/'+name);x.setRequestHeader('Content-Type','application/json');
+     x.onload=()=>done(JSON.parse(x.responseText));x.send(JSON.stringify({statelessGuid:guid,...body}));};
+   post('formPresubmit',{homeviewGuid:'synthetic-home'},()=>post('getReportDataOnSubmit',{},d=>post('createReportSessionToken',
+     {value:JSON.stringify({form:${JSON.stringify(chainForm)},reportData:d.data.reportData})},t=>{
+     const w=window.open('about:blank');const u=new URL(${JSON.stringify(vo+'/AvatarNX-ReportViewer/View.aspx')});
+     u.searchParams.set('baseUrl','synthetic-base');u.searchParams.set('statelessGuid',guid);
+     u.searchParams.set('reportTokenID',${processMode==='pcnx-chain-stale-token'?"'tok-stale-000000'":'t.reportTokenID'});
+     w.location.href=u.href;})));})()`;
+ const chainOpen=processMode==='pcnx-chain-timer'?`setTimeout(()=>${chainRun},0)`:processMode==='pcnx-chain-double'?`${chainRun};${chainRun}`:chainRun;
+ let tokens=0;
+ const open=chainMode?chainOpen:staleListener?'releaseOld()':staleBlank?"pending=window.open('about:blank')":processMode.startsWith('blank')?
    `const popup=window.open('about:blank');setTimeout(()=>{popup.location.href=${JSON.stringify(viewer)};},80);`:processMode==='bound-blank'?
    `window.open('about:blank','pcnxReportViewer');window.open(${JSON.stringify(viewer)},'pcnxReportViewer');`:
    `window.open(${JSON.stringify(viewer)}${processMode==='named'?",'pcnxReportViewer'":''})`;
@@ -53,6 +68,9 @@ export async function fixture(t,{report=spec,homeDelay=0,parallel=false,holdCont
     controls.replace("location.href='/download'",okAction))+controlScript;
  const routeHandler=async route=>{
   const u=new URL(route.request().url());
+  if(u.origin===origin&&['formPresubmit','getReportDataOnSubmit','createReportSessionToken'].includes(u.pathname.slice(1)))
+   return route.fulfill({status:200,json:u.pathname==='/formPresubmit'?{}:u.pathname==='/getReportDataOnSubmit'?
+     {data:{timeStamp:'synthetic-time',stackPointer:'synthetic-pointer',reportData:'synthetic-report-data'}}:{reportTokenID:'tok-'+String(++tokens).padStart(12,'0')}});
   if(u.pathname==='/controls')await holdControls?.();
   if(u.pathname==='/download'){
    const send=()=>route.fulfill({contentType:'text/csv',headers:{'Content-Disposition':'attachment; filename="synthetic.csv"'},body:download(u)});

@@ -179,17 +179,22 @@ test('catalog keeps ambiguous or mismatched results out of the archive and holds
   });
 });
 
-test('catalog holds an asynchronous Process despite a successful matching session-token exchange', {timeout:90000}, async t=>{
+test('catalog binds an asynchronous Process to its own session-token exchange and holds a chain the click did not start', {timeout:90000}, async t=>{
   const endpoints=['formPresubmit','getReportDataOnSubmit','createReportSessionToken'];
   const form=reportById(filters.report).form_id;
   const viewer=viewerOrigin+'/AvatarNX-ReportViewer/View.aspx?baseUrl=synthetic-base&statelessGuid=synthetic-form&reportTokenID=synthetic-token';
   const replies={formPresubmit:{},getReportDataOnSubmit:{data:{
     timeStamp:'synthetic-time',stackPointer:'synthetic-pointer',reportData:'synthetic-report'
   }},createReportSessionToken:{reportTokenID:'synthetic-token'}};
-  for(const mode of ['current listener','older continuation','owned blank'])await t.test(mode,async t=>{
+  // A continuation the click itself releases sends a new chain with the form's current values; the
+  // printed scope binds its content. One that a timer runs after the dispatch did not come from this click.
+  const expected={'current listener':['complete'],'continuation released by the click':['complete'],
+    'owned blank':['failed','WORKER_REVIEW_REQUIRED','viewer_attempt_unverified'],
+    'earlier continuation on a timer':['failed','WORKER_REVIEW_REQUIRED','viewer_process_unverified']};
+  for(const mode of Object.keys(expected))await t.test(mode,async t=>{
     const owned=mode==='owned blank';
     const {r,p,ctx}=await runFixture(t,{processMode:owned?'inline':'listener',download:()=>scoped()});
-    const exchanges=[],downloads=[];
+    const exchanges=[],downloads=[],held=expected[mode][0]==='failed';
     await ctx.route(url=>url.origin===origin&&endpoints.includes(url.pathname.slice(1)),async route=>{
       const req=route.request();
       const name=new URL(req.url()).pathname.slice(1),body=req.postDataJSON();
@@ -214,9 +219,14 @@ test('catalog holds an asynchronous Process despite a successful matching sessio
         (popup??window.open('about:blank')).location.href=url.href;
       };
       let release;
-      if(mode==='older continuation'){
+      if(mode==='continuation released by the click'){
         const previous=new Promise(resolve=>{release=resolve;});
         previous.then(()=>complete());
+      }
+      if(mode==='earlier continuation on a timer'){
+        let clicked=false;
+        const previous=setInterval(()=>{if(clicked){clearInterval(previous);complete();}},5);
+        release=()=>{clicked=true;};
       }
       window.run=release??(()=>complete(mode==='owned blank'?window.open('about:blank'):null));
     },{viewer,form,dialog,mode});
@@ -225,8 +235,13 @@ test('catalog holds an asynchronous Process despite a successful matching sessio
     await attemptedViewer;
     assert.deepEqual(exchanges,endpoints.map(name=>[name,'POST',true,'synthetic-form',
       name==='createReportSessionToken'?form:undefined]));
-    assert.deepEqual([job.state,job.code,job.report_failure?.review_reason],
-      ['failed','WORKER_REVIEW_REQUIRED',owned?'viewer_attempt_unverified':'viewer_process_unverified']);
+    assert.deepEqual([job.state,job.code,job.report_failure?.review_reason].slice(0,expected[mode].length),expected[mode],JSON.stringify(job.report_failure));
+    if(!held){
+      assert.equal(job.result.records,1);
+      assert.equal(downloads.length,1);
+      assert.equal(store.snapshots().length,1);
+      return;
+    }
     assert.equal(downloads.length,0);
     assert.deepEqual(await files(r),[]);
     assert.deepEqual(store.snapshots(),[]);
@@ -236,6 +251,43 @@ test('catalog holds an asynchronous Process despite a successful matching sessio
     assert.ok(popup&&!popup.isClosed());
     assert.equal(await popup.opener(),r.page);
     assert.equal(reportViewerCurrent(popup),false);
+  });
+});
+
+test('catalog accepts the live PCNX Process chain and refuses stale, foreign or mismatched results', {timeout:180000}, async t=>{
+  for(const [name,processMode,download,expected] of [
+    ['live chain with printed scope','pcnx-chain',()=>scoped(),null],
+    ['live chain without printed scope','pcnx-chain',()=>csv,'catalog_result_scope_unverified'],
+    ['live chain returning a previous-year result','pcnx-chain',()=>scoped(2025),'catalog_result_mismatch'],
+    ['viewer token the chain did not issue','pcnx-chain-stale-token',()=>scoped(),'viewer_attempt_unverified'],
+    ['token request for another report form','pcnx-chain-other-form',()=>scoped(),'viewer_attempt_unverified'],
+    ['two chains from one click','pcnx-chain-double',()=>scoped(),'viewer_attempt_unverified'],
+    ['chain sent after the click finished dispatching','pcnx-chain-timer',()=>scoped(),'viewer_process_unverified']
+  ])await t.test(name,async t=>{
+    const {r,ctx}=await runFixture(t,{processMode,download});
+    let requested=0;
+    ctx.on('request',req=>{if(new URL(req.url()).pathname==='/download')requested++;});
+    const {q,store}=queue(t,r);
+    const job=await q.wait(q.submit(filters).id,{timeoutMs:20000});
+    if(!expected){
+      assert.equal(job.state,'complete',JSON.stringify(job.report_failure));
+      assert.equal(job.result.records,1);
+      assert.equal(requested,1);
+      assert.deepEqual(store.snapshots().map(s=>s.id),[job.id]);
+      assert.equal(originalViewerPages(r,ctx).size,0);
+      return;
+    }
+    assert.equal(job.state,'failed');
+    assert.equal(job.report_failure?.review_reason,expected,JSON.stringify(job.report_failure));
+    assert.equal(job.result,undefined);
+    assert.deepEqual(store.snapshots(),[]);
+    assert.equal(outbox(store),0);
+    assert.deepEqual(await files(r),[]);
+    assert.equal(q.paused,true);
+    if(expected.startsWith('viewer_'))assert.equal(requested,0);
+    if(expected==='viewer_attempt_unverified'||expected==='viewer_process_unverified'){
+      assert.equal(job.report_failure.viewer_chain?.in_click,processMode!=='pcnx-chain-timer');
+    }
   });
 });
 

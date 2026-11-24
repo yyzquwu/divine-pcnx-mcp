@@ -34,6 +34,18 @@ function pickerShape(d){
  o.panel.wrapper=obj(n.wrapper)?{scroll_height:int(n.wrapper.scroll_height),client_height:int(n.wrapper.client_height),scroll_top:int(n.wrapper.scroll_top),last_option_in_view:n.wrapper.last_option_in_view===true,paged_reason:en(n.wrapper.paged_reason,['paginator','load_more','setsize_above_dom','none'],'none')}:null;
  return o;
 }
+const CHAIN_STEPS=['formPresubmit','getReportDataOnSubmit','createReportSessionToken'];
+const keyNames=v=>Array.isArray(v)?v.slice(0,12).filter(k=>typeof k==='string'&&/^w{1,40}$/.test(k)):[];
+function chainShape(c){
+ const o={},n=x=>Number.isSafeInteger(x)&&x>=0?Math.min(64,x):0;
+ o.before=n(c.before);o.steps=n(c.steps);
+ for(const k of ['in_click','outside','foreign','order','async_open','blank_open','viewer_token_issued','viewer_guid_in_chain'])if(typeof c[k]==='boolean')o[k]=c[k];
+ if(Array.isArray(c.viewer_params))o.viewer_params=keyNames(c.viewer_params);
+ for(const s of CHAIN_STEPS)if(obj(c[s])){const x=c[s],y={};
+  for(const k of ['body','json','names_form','names_date','names_program','response','carries_previous_response'])if(typeof x[k]==='boolean')y[k]=x[k];
+  y.keys=keyNames(x.keys);y.response_keys=keyNames(x.response_keys);o[s]=y;}
+ return o;
+}
 export const reportCode=code=>codes.has(code)?code:'OTHER_REPORT_ERROR';
 export function reportFailure(v){
  if(!obj(v))return {};
@@ -58,6 +70,7 @@ export function reportFailure(v){
  }
  if(obj(v.dialog))r.dialog=dialogShape(v.dialog);
  if(obj(v.header))r.header=headerShape(v.header); // workstream J (report-header.mjs)
+ if(obj(v.viewer_chain))r.viewer_chain=chainShape(v.viewer_chain); // Process chain structure: flags, counts and key names only
  if(obj(v.viewer))r.viewer=viewerShape(v.viewer); // workstream J (report-viewer-wait.mjs): blank report window diagnosis
  // 0.18.9 billing: the bounded wait after the mode pick, and the check list's fixed read state (no entry text).
  if(Number.isSafeInteger(v.after_mode_wait_ms)&&v.after_mode_wait_ms>=0)r.after_mode_wait_ms=Math.min(600000,v.after_mode_wait_ms);

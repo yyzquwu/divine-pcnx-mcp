@@ -1113,7 +1113,7 @@ export class Runner {
       await p.locator(`[id="nxSubmitButton_${spec.form_id}"]`).waitFor({ state: 'visible', timeout: 60000 });
       formProof=await catalogFormProof(p,spec,HOME_BLOCKERS,provider);
       if(!formProof)throw catalogReview('catalog_form_unverified');
-      viewerGuard=watchReportViewer(this,p,v.report,HOME_BLOCKERS,{format:v.format});
+      viewerGuard=watchReportViewer(this,p,v.report,HOME_BLOCKERS,{format:v.format,formId:spec.form_id,request:v});
       const edit=async(operation,locator,action=element=>element.click({timeout:5000}))=>{
         if(!await formProof.edit(locator,operation,action))throw catalogReview('catalog_form_changed');
       };
@@ -1295,6 +1295,7 @@ export class Runner {
       }
       if(e.review_reason?.startsWith('catalog_'))retainCatalogForm(p);
       if(stage==='wait_report_viewer'||stage==='wait_report_popup')primary.viewer=viewerWaitState(viewer,viewerFrom); // workstream J
+      if(viewerGuard&&(e.worker_review_required||viewerGuard.refusal()))primary.viewer_chain=await viewerGuard.chainDiagnostics().catch(()=>null);
       // Snapshot before cleanup can close a popup or change the owned page.
       if(e.name==='TimeoutError'||e.code==='REPORT_DATE_REVIEW_REQUIRED'){
         let ownedPopupCount;try{ownedPopupCount=task.ownedPopupCount?.();}catch{}
