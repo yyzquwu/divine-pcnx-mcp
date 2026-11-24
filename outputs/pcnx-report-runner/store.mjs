@@ -11,7 +11,7 @@ import { csvUnavailable, maxCsvBytes, smallCsvBytes } from './catalog-validation
 import { histId, histPid, entries, quality } from './history.mjs';
 import {chartRequestId} from './document-preflight.mjs';
 import {derivedValue, fallbackSql} from './derived-columns.mjs';
-import {jobAttempt,catalogCaptureProof,catalogProofFor,catalogEvidenceCode,catalogEvidenceMessage,catalogMetadataMatches,catalogResultScope,readCatalogMetadata,archivedPatientScopeProved,currentPatientScopeProved,hasCatalogPeriodScope,archivedPeriodProved,currentPeriodProved,catalogScopeIssue,archivedCaptureMatches,attachmentDateProof,attachmentDateIssue} from './catalog-evidence.mjs';
+import {jobAttempt,catalogCaptureProof,catalogProofFor,catalogEvidenceCode,catalogEvidenceMessage,catalogMetadataMatches,catalogResultScope,readCatalogMetadata,archivedPatientScopeProved,currentPatientScopeProved,hasCatalogPeriodScope,archivedPeriodProved,currentPeriodProved,catalogScopeIssue,archivedCaptureMatches,attachmentDateProof,historicalAttachmentDateProof,attachmentDateIssue} from './catalog-evidence.mjs';
 
 export const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
 export const key = f => JSON.stringify(Object.fromEntries(Object.keys(f).sort().map(k=>[k,k==='programs'?[...f[k]].sort():f[k]])));
@@ -229,8 +229,10 @@ export class Store {
   }
   snapshotEligible(b, job) { return !this.snapshotScopeIssue(b,job); }
   attachmentDatesVerified(b,job,spec,checked) {
-    if(b.attachment_date_proof||job?.result?.attachment_date_proof)
-      return b.attachment_date_proof===attachmentDateProof&&job?.result?.attachment_date_proof===attachmentDateProof&&archivedCaptureMatches(job,b);
+    const proof=b.attachment_date_proof, jobProof=job?.result?.attachment_date_proof;
+    if(proof!==jobProof)return false;
+    if(proof===attachmentDateProof)return archivedCaptureMatches(job,b);
+    if(proof!==undefined&&proof!==historicalAttachmentDateProof)return false;
     if(!archivedCaptureMatches(job,b,{legacyDigest:true})||typeof b.source_file!=='string'||
       !path.isAbsolute(b.source_file)||path.basename(b.source_file)!==job.result.name||job.filters.format!=='csv')return false;
     const scope=catalogResultScope(job.result), cacheKey=JSON.stringify([b.id,b.sha256,b.filters,b.source_file,scope]);

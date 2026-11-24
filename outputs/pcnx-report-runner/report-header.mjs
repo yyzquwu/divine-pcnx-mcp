@@ -395,7 +395,7 @@ function parameterLabels(spec) {
 
 // The worker scans all cells and retains rows that can affect this parser, preserving column positions.
 export function catalogWorkbookMarkers(spec) {
-  const labels = [...parameterLabels(spec).map(literal), dateLabels(spec), catalogBoundNames].join('|');
+  const labels = [...parameterLabels(spec).map(literal), dateLabels(spec), attachmentRangeName, catalogBoundNames].join('|');
   const headings = [...catalogTitles(spec).map(title => literal(title.replace(/ report$/i, '')) +
     String.raw`(?:\s+report)?(?:\s+${catalogTitleQualifier})?`),
     ...[...catalogWorkbookIdentifiers, ...columnLabels(spec)].map(literal), catalogPageNumber.source].join('|');
@@ -406,7 +406,7 @@ export function catalogWorkbookMarkers(spec) {
   return {
     marker: new RegExp(String.raw`^\s*(?:(?:${labels})(?=\s*(?::|$))|(?:${headings})\s*$|${envelopeLabel}${basis ? '|' + basis : ''})`, 'im'),
     continuation: new RegExp(String.raw`^\s*(?:${labels})[\t ]*:?\s*$`, 'im'),
-    dateFields: new RegExp(String.raw`(?<![\w/])(?:${dateLabels(spec)})(?=[\t ]*(?::|$))${titleRange}|${catalogIntervalLead.source}|${catalogStartPhrase.source}|${catalogBoundLead.source}`, 'imu'),
+    dateFields: new RegExp(String.raw`(?<![\w/])(?:${dateLabels(spec)}|${attachmentRangeName})(?=[\t ]*(?::|$))${titleRange}|${catalogIntervalLead.source}|${catalogStartPhrase.source}|${catalogBoundLead.source}`, 'imu'),
     dateFollow: new RegExp(dateFollow.source + '|' + catalogDateSuffix.source, 'i'),
     // Keep separate patient parameter rows even when they have no date cell.
     metadataDate: hasCatalogPatientScope(spec.id) ? patientReportWorkbookMetadata : DATE_LIKE,
@@ -424,14 +424,25 @@ const dateFollow = new RegExp(String.raw`^\s*(?:${intervalText}|[-–—]|${inte
 const dateContinuation = text => text === workbookFormulaValue || text === workbookFormulaScope || dateFollow.test(text);
 // These are boundary operators in report metadata. Detail cells are excluded
 // by the section scan before the attachment parser assigns any date semantics.
-const catalogStartBounds = String.raw`(?:starts?|started|starting|begin|begins|beginning|first|from|effective|commencing)(?:\s+date)?|(?:posted\s+)?since|on\s+or\s+after|not\s+before`;
-const catalogEndBounds = String.raw`(?:ends?|ended|ending|stop|last|through|thru|until|cutoff)(?:\s+date)?|to\s+date|up\s+to|no\s+later\s+than`;
-const catalogBoundNames = catalogStartBounds + '|' + catalogEndBounds;
+const catalogStartBounds = String.raw`(?:starts?|started|starting|begin|begins|beginning|first|from|effective|commencing)(?:\s+date)?|(?:posted\s+)?since|on\s+or\s+after|not\s+before|lower\s+date\s+limit|report(?:ing)?\s+period\s+(?:starts?|begins?)`;
+const catalogEndBounds = String.raw`(?:ends?|ended|ending|stop|last|through|thru|until|cutoff)(?:\s+date)?|to\s+date|up\s+to|no\s+later\s+than|upper\s+date\s+limit|report(?:ing)?\s+period\s+ends?`;
+const attachmentRangeName = String.raw`report\s+period`;
+const qualifier = mode => String.raw`(?:\s*\(\s*(?:${mode})\s*\)|\s+(?:${mode}))`;
+const inclusiveQualifier = qualifier(String.raw`inclusive|incl\.?`);
+const exclusiveQualifier = qualifier(String.raw`exclusive|excl\.?`);
+const catalogQualifier = `(?:${inclusiveQualifier}|${exclusiveQualifier})?`;
+const catalogBoundNames = `(?:${catalogStartBounds}|${catalogEndBounds})${catalogQualifier}`;
+const stripInclusive = new RegExp(inclusiveQualifier + '$', 'i');
+const exclusiveBound = new RegExp(exclusiveQualifier + '$', 'i');
+function attachmentParameterLabel(name) {
+  if (name === 'report period') return 'reporting period';
+  return catalogBoundLabel.test(name) ? name.replace(stripInclusive, '') : name;
+}
 const catalogBoundLabel = new RegExp(`^(?:${catalogBoundNames})$`, 'i');
-const catalogEndBound = new RegExp(`^(?:${catalogEndBounds})$`, 'i');
+const catalogEndBound = new RegExp(`^(?:${catalogEndBounds})${catalogQualifier}$`, 'i');
 const catalogBoundLead = new RegExp(String.raw`(^|[,;]\s*)(${catalogBoundNames})(?=\s*(?::|$)|\s+(?:on\s+)?${DATE_LIKE.source})`, 'iu');
 const catalogBoundPhrase = new RegExp(String.raw`(^|[,;]\s*)(${catalogBoundNames})\s+(?:on\s+)?(?=${DATE_LIKE.source})`, 'giu');
-const catalogPairedBounds = String.raw`ends?|ended|ending|stop(?:\s+date)?|last\s+date|cutoff|(?:posted\s+)?since|on\s+or\s+after|not\s+before|no\s+later\s+than`;
+const catalogPairedBounds = String.raw`(?:ends?(?:\s+date)?|ended|ending|stop(?:\s+date)?|last\s+date|cutoff|(?:posted\s+)?since|on\s+or\s+after|not\s+before|no\s+later\s+than)${catalogQualifier}`;
 const catalogPairedBoundPhrase = new RegExp(String.raw`(?<endpoint>${DATE_LIKE.source}(?:${printedClock.source.slice(1)})?)\s+(?<label>${catalogPairedBounds})\s+(?:on\s+)?(?=${DATE_LIKE.source})`, 'giu');
 const printLabel = String.raw`(?:printed(?:\s+(?:on|date))?|(?:print|run)\s+date)\s*:`;
 const catalogPrintStamp = /^(?:printed(?:\s+on)?|(?:print|run)\s+date)(?:\s*:\s*|\s+)(.+)$/i;
@@ -510,10 +521,11 @@ function* printedFields(rows, bare, inline, plainBasis, dateName, patientNames, 
       text = text.replace(dischargePositionalRange, '$1Date Range: ');
     if (patientNames.size) text = envelope.test(text) ? text.replace(patientSelectorDelimiter, '$1$2: ') :
       text.replace(unpunctuatedPatientSelector, '$1: ');
-    if (bare.test(text)) return { column, text, fields: [{ label: key(text), value: '' }] };
+    const label = name => catalogBounds ? attachmentParameterLabel(key(name)) : key(name);
+    if (bare.test(text)) return { column, text, fields: [{ label: label(text), value: '' }] };
     const found = [...text.matchAll(inline)];
     const fields = found.length && (!found[0].index || envelope.test(text.slice(0, found[0].index)))
-      ? found.map((m, i) => ({ label: key(m[1]), value: trimValue(text.slice(m.index + m[0].length, found[i + 1]?.index)) })) : [];
+      ? found.map((m, i) => ({ label: label(m[1]), value: trimValue(text.slice(m.index + m[0].length, found[i + 1]?.index)) })) : [];
     return { column, text, fields };
   }));
   const values = list => list.filter(cell => cell.text);
@@ -566,7 +578,7 @@ function* printedFields(rows, bare, inline, plainBasis, dateName, patientNames, 
 }
 
 function parameterPatterns(spec, catalogBounds = false) {
-  const dates = dateLabels(spec), labels = [...parameterLabels(spec).map(literal), dates, ...(catalogBounds ? [catalogBoundNames] : [])].join('|');
+  const dates = dateLabels(spec), labels = [...parameterLabels(spec).map(literal), dates, ...(catalogBounds ? [attachmentRangeName, catalogBoundNames] : [])].join('|');
   const extra = supplementalPatientLabels(spec).map(literal);
   const fields = extra.length ? String.raw`(?:${extra.join('|')})|(?:${labels})(?=\s*:)` : labels;
   return {
@@ -749,6 +761,7 @@ export function inspectCatalogParameters(source, spec, v, { provider, programs, 
         row.map(cell => lines(cell).filter(line => !isCatalogPrintStamp(line)).join('\n'))), bare)) return { matches: false };
       for (const { label, value } of printedFields(metadata, bare, inline, plainBasis, dateName, patientNames, spec, true)) {
         if (workbook && value.includes(workbookFormulaValue)) return { matches: false };
+        if (catalogBoundLabel.test(label) && exclusiveBound.test(label)) return { matches: false };
         if (catalogBoundLabel.test(label) && (!dateName.test(label) || label === 'from' && !hasCatalogInterval(value))) {
           // A secondary endpoint can contradict a report window. It does
           // not count as proof that the report selected the requested dates.
@@ -856,14 +869,15 @@ const viewerPageSelector = '.page,[data-page-number]';
 const viewerBannerSelector = 'header,[role=banner]';
 const viewerFooterSelector = 'footer,tfoot,[role=contentinfo]';
 const viewerParameterCaption = /^\s*report\s+parameters\s*$/i;
-export const CATALOG_SCOPE_REGIONS_REVISION = 6;
+const viewerParameterHeading = 'h1,h2,h3,h4,h5,h6,[role=heading]';
+export const CATALOG_SCOPE_REGIONS_REVISION = 7;
 
 // Inspect one snapshot of the visible matches. Cache work by DOM container,
 // then deduplicate equal scope text only after inspecting the elements.
 function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern, flatColumnPattern, captionPattern, pairPattern, supplementalPairPattern,
   datePattern, fieldPattern, patientPattern, dateTermPattern, patientTermPattern, recordPattern,
   heading, extraIntervalPattern, completeIntervalPattern, dateFragment, printPattern, numberedPageSelector, headerSelector, footerSelector,
-  parameterCaption, parameterFields, maxText, maxScope, maxHeadings, maxRows }) {
+  parameterCaption, parameterHeading, parameterFields, maxText, maxScope, maxHeadings, maxRows }) {
   const scopes = new Map(), additions = new Map(), hosts = new WeakMap(), pageTables = new WeakMap(), boundaries = new WeakMap();
   const rowSelector = 'tr,[role=row]', tableSelector = 'table,[role=table],[role=grid]';
   const cellSelector = 'td,th,[role=cell],[role=gridcell],[role=columnheader],[role=rowheader]';
@@ -873,6 +887,7 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
   const pageMarkers = new RegExp(pageNumber.source, 'gi');
   const column = new RegExp(columnPattern, 'i'), record = new RegExp(recordPattern, 'u'), anchor = new RegExp(heading, 'i');
   const read = node => node?.innerText ?? '';
+  const printed = node => node?.getClientRects().length && getComputedStyle(node).visibility === 'visible';
   const footerBounds = el => {
     if (!el.closest(footerSelector)) return false;
     const cells = [...(el.rows[0]?.cells ?? [])];
@@ -880,8 +895,20 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
       /^\s*from\s*:?\s*$/i.test(read(cells[0])) && /^\s*to\s*:?\s*$/i.test(read(cells[1]));
   };
   const parameterTableLabel = parameterCaption && new RegExp(parameterCaption, 'i');
-  const parameters = new Set(parameterTableLabel ? elements.filter(el => el.matches('table') &&
-    (parameterTableLabel.test(read(el.caption)) || parameterTableLabel.test(el.getAttribute('aria-label') ?? '') || footerBounds(el))) : []);
+  const parameters = new Set();
+  if (parameterTableLabel) for (const el of elements) {
+    if (el.matches('table')) {
+      const idrefs = (el.getAttribute('aria-labelledby') ?? '').trim().split(/\s+/).filter(Boolean);
+      const labels = idrefs.map(id => el.getRootNode().getElementById(id)).filter(Boolean);
+      if (parameterTableLabel.test(read(el.caption)) || parameterTableLabel.test(el.getAttribute('aria-label') ?? '') ||
+          parameterTableLabel.test(labels.filter(printed).map(read).join(' ')) ||
+          parameterTableLabel.test(labels.map(read).join(' ')) || footerBounds(el)) parameters.add(el);
+    } else if (el.matches(parameterHeading) && printed(el) && parameterTableLabel.test(read(el))) {
+      const table = el.nextElementSibling;
+      if (table?.matches('table:not([aria-label],[aria-labelledby])') && printed(table) && !read(table.caption).trim())
+        parameters.add(table);
+    }
+  }
   const inParameters = el => parameters.has(el.closest(tableSelector));
   const primary = elements.filter(el => !el.matches(footerSelector) && !inParameters(el) && anchor.test(read(el)));
   const count = primary.length;
@@ -1269,7 +1296,6 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
       additions.set(scope, { own: limit(raw), parent: null, scope });
   };
   const unresolved = raw => { ambiguous ??= { own: limit(raw), parent: null, scope: limitScope(raw) }; };
-  const printed = node => node?.getClientRects().length && getComputedStyle(node).visibility === 'visible';
   const fieldLabel = raw => raw.trim().replace(/\s*[:=]\s*$/, '').replace(/\s+/g, ' ');
   // A parameter table has its own schema, including empty cells. A regular
   // detail table with the same column names stays in the record flow.
@@ -1281,8 +1307,8 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
       if (outerRow && !table.closest(footerSelector) && isRecord(outerCells, read(outerRow), cellKey(outerCells[0]))) continue;
       if (table.rows.length > remaining) { remaining = -1; break; }
       remaining -= table.rows.length;
-      const rows = [...table.rows].filter(printed);
       const cells = row => [...row.cells];
+      const rows = [...table.rows].filter(row => printed(row) || cells(row).some(printed));
       const wholeCell = cell => printed(cell) && cell.colSpan === 1 && cell.rowSpan === 1 && !cell.querySelector(tableSelector);
       const isColumnLabel = cell => cell.matches('th:not([scope=row],[scope=rowgroup])');
       const bind = (labels, values) => {
@@ -1429,6 +1455,7 @@ export async function readCatalogHeader(content, spec, v, { emptyText = 'No Data
     dateFragment: DATE_LIKE.source, printPattern: viewerPrint.source,
     numberedPageSelector: viewerPageSelector, headerSelector: viewerBannerSelector, footerSelector: viewerFooterSelector,
     parameterCaption: checkCatalogScope ? viewerParameterCaption.source : null,
+    parameterHeading: viewerParameterHeading,
     parameterFields: '^(?:' + [...parameterLabels(spec).map(literal), dateLabel, viewerPeriodField.source, viewerPeriodWords.source, viewerBoundLabel.source,
       ...(patientLabels ? [unprovedPatientName, viewerSelectedPatient.source] : [])].join('|') + ')$',
     maxText: MAX_TEXT, maxScope: VIEWER_DOM_TEXT,
@@ -1442,6 +1469,8 @@ export async function readCatalogHeader(content, spec, v, { emptyText = 'No Data
     if (checkCatalogScope) {
       scopeNodes = scopeNodes.or(content.locator('caption:visible').filter({ hasText: viewerParameterCaption }).locator('..'));
       scopeNodes = scopeNodes.or(content.getByRole('table', { name: viewerParameterCaption }).and(content.locator('table:visible')));
+      scopeNodes = scopeNodes.or(content.locator('table[aria-labelledby]:visible'));
+      scopeNodes = scopeNodes.or(content.locator(':is(' + viewerParameterHeading + '):visible').filter({ hasText: viewerParameterCaption }));
       scopeNodes = scopeNodes.or(content.locator(viewerFooterSelector).locator('table:visible'));
     }
     scopeNodes = scopeNodes.or(content.locator(viewerFooterSelector).filter({ visible: true }));

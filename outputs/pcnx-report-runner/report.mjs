@@ -5,7 +5,7 @@ import path from 'node:path';
 import { prepareAuth, autoSignIn, bootstrapTaskSession, settleOpeningOverlay } from './auth.mjs';
 import { localVault } from './vault.mjs';
 import { hasCatalogPatientScope, reportById, reportProvider, reports } from './catalog.mjs';
-import {catalogName,hasCatalogEvidence,stageCatalog,publishCatalog,catalogProofFor,hasCatalogPeriodScope,attachmentDateProof,patientScopeProved,catalogEvidenceCode,catalogEvidenceMessage,catalogRejected} from './catalog-evidence.mjs';
+import {catalogName,hasCatalogEvidence,stageCatalog,publishCatalog,catalogProofFor,hasCatalogPeriodScope,catalogViewerProofRevision,attachmentDateProof,patientScopeProved,catalogEvidenceCode,catalogEvidenceMessage,catalogRejected} from './catalog-evidence.mjs';
 import { todayPacific } from './catalog-plans-drafts.mjs';
 import { pinFormId, scopeField } from './report-plans-drafts.mjs';
 import { inspectCsv, CsvLimit, CsvSchemaError, CatalogSectionMismatch } from './csv.mjs';
@@ -20,7 +20,7 @@ import {loginTransition} from './login-transition.mjs';
 import {returnOwnedPrintout} from './printout-return.mjs';
 import {reloadLockedHome,lockedHome} from './idle-session.mjs';
 import {gatedBootstrap,routingAttempt,guardFor,isRefusal,noteRoutingFailure,routingFailure} from './auto-reconnect.mjs';
-import { CATALOG_SCOPE_REGIONS_REVISION,readCatalogHeader,readControlDefaults,dateShapes} from './report-header.mjs'; // workstream J
+import { readCatalogHeader,readControlDefaults,dateShapes} from './report-header.mjs'; // workstream J
 import {withTitleOverride} from './report-title-overrides.mjs'; // workstream J
 import {runStarted,viewerWaitState} from './report-viewer-wait.mjs'; // workstream J: blank-viewer diagnosis
 import {originalViewerPages,viewerUrl,wasReportViewer,watchReportViewer} from './report-viewer-proof.mjs';
@@ -1205,7 +1205,7 @@ export class Runner {
           throw Object.assign(new ReportError('REPORT_MISMATCH', 'The report header did not confirm the requested date range and basis.', 502),
             {worker_review_required:true,review_reason:'catalog_result_mismatch'});
         }
-        if((hasCatalogPatientScope(spec.id)||hasCatalogPeriodScope(spec.id))&&(h.catalog_scope_regions_checked!==true||h.catalog_scope_regions_revision!==CATALOG_SCOPE_REGIONS_REVISION)) {
+        if((hasCatalogPatientScope(spec.id)||hasCatalogPeriodScope(spec.id))&&(h.catalog_scope_regions_checked!==true||h.catalog_scope_regions_revision!==catalogViewerProofRevision)) {
           throw Object.assign(new ReportError('REPORT_MISMATCH', 'The report viewer did not confirm all header and footer scopes.', 502),
             {worker_review_required:true,review_reason:'catalog_result_scope_unverified'});
         }

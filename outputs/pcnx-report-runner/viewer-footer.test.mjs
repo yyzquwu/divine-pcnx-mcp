@@ -244,7 +244,7 @@ test('separated patient selectors and selected-subject prose cannot certify all 
   }
 });
 
-test('scope revision 6 checks complete intervals and paired endpoints outside the grid', async t => {
+test('scope revision 7 checks complete intervals and paired endpoints outside the grid', async t => {
   const browser = await catalogBrowser();
   t.after(() => browser.close());
   const page = await browser.newPage(), spec = reportById(filters.report);
@@ -262,13 +262,13 @@ test('scope revision 6 checks complete intervals and paired endpoints outside th
     return [h.ok, h.catalog_scope_regions_checked, h.catalog_scope_regions_revision];
   };
   for (const layout of layouts) {
-    assert.deepEqual(await read(grid + layout('10/01/2026', '10/02/2026')), [true, true, 6]);
+    assert.deepEqual(await read(grid + layout('10/01/2026', '10/02/2026')), [true, true, 7]);
     assert.deepEqual(await read(grid + layout('09/01/2026', '09/02/2026')), [false, undefined, undefined]);
   }
-  assert.deepEqual(await read(grid + '<footer>Through 10/02/2026</footer>'), [true, true, 6]);
+  assert.deepEqual(await read(grid + '<footer>Through 10/02/2026</footer>'), [true, true, 7]);
   assert.deepEqual(await read(grid + '<footer>Thru: 10/31/2026</footer>'), [false, undefined, undefined]);
-  assert.deepEqual(await read(grid.replace('Example', 'Service Dates ' + wrong)), [true, true, 6]);
-  assert.deepEqual(await read(grid.replace('Example', '<span>' + wrong + '</span>')), [true, true, 6]);
+  assert.deepEqual(await read(grid.replace('Example', 'Service Dates ' + wrong)), [true, true, 7]);
+  assert.deepEqual(await read(grid.replace('Example', '<span>' + wrong + '</span>')), [true, true, 7]);
   assert.deepEqual(await read(grid + '<footer>' + table('<tr><th>From</th><th>To</th></tr>' +
     cells('10/01/2026')) + '</footer>'), [false, undefined, undefined]);
 });
@@ -294,6 +294,60 @@ test('a County detail group count must belong to displayed rows and a multi-pati
   ]) {
     await page.setContent(header + html);
     const h = await readCatalogHeader(page, spec, request, { timeout: 3000 });
-    assert.deepEqual([h.ok, h.catalog_scope_regions_revision], [ok, ok ? 6 : undefined], html);
+    assert.deepEqual([h.ok, h.catalog_scope_regions_revision], [ok, ok ? 7 : undefined], html);
+  }
+});
+
+test('complete checks bind parameter fields equally for visible table naming mechanisms', async t => {
+  const browser = await catalogBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage(), spec = reportById(filters.report);
+  const heading = '<h3 id="scope-name">Report Parameters</h3>';
+  const dateColumns = '<thead><tr><th>Start Date</th><th>End Date</th></tr></thead>';
+  const rows = end => dateColumns + '<tbody>' + cells('10/01/2026', end) + '</tbody></table>';
+  const tables = [
+    '<table><caption>Report Parameters</caption>',
+    '<table aria-label="Report Parameters">',
+    heading + '<table aria-labelledby="scope-name">',
+    '<h3 id="scope-name">Report</h3><span id="scope-kind">Parameters</span><table aria-labelledby="scope-name scope-kind">',
+    '<h3>Report Parameters</h3><table>'
+  ];
+  const read = async tail => {
+    await page.setContent('<article><header><p>' + period + '</p></header>' + grid + '</article><article>' + tail + '</article>');
+    const h = await readCatalogHeader(page, spec, filters, { timeout: 3000 });
+    return [h.ok, h.catalog_scope_regions_checked, h.catalog_scope_regions_revision];
+  };
+  for (const table of tables) {
+    assert.deepEqual(await read(table + rows('10/02/2026') + grid), [true, true, 7], table);
+    assert.deepEqual(await read(table + rows('10/01/2026') + grid), [false, undefined, undefined], table);
+  }
+  const named = heading + '<table aria-labelledby="scope-name">' + dateColumns + '<tbody>';
+  assert.deepEqual(await read(named + cells('10/01/2026', '10/02/2026') + cells('10/01/2026', '10/01/2026') +
+    '</tbody></table>' + grid), [false, undefined, undefined]);
+  assert.deepEqual(await read(named + '<tr style="visibility:hidden"><td style="visibility:visible">10/01/2026</td><td>10/02/2026</td></tr>' +
+    cells('10/01/2026', '10/02/2026') + '</tbody></table>' + grid), [false, undefined, undefined]);
+  const detail = grid.replace('<table>', '<table aria-labelledby="detail-name">').replace('Example', 'Reporting Period: ' + wrong);
+  assert.deepEqual(await read('<h4 id="detail-name">Detail Rows</h4><h3>Report Parameters</h3>' + detail), [true, true, 7]);
+});
+
+test('referenced and adjacent parameter tables check patient selectors independently from detail rows', async t => {
+  const browser = await catalogBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  for (const report of ['county-aid-code', 'discharge-reason']) {
+    const spec = reportById(report), request = { ...filters, report };
+    const header = '<header>Parameters Selected: PATID: All, From: ' + window + '</header>';
+    const read = async tail => {
+      await page.setContent('<article>' + header + grid + '</article><article>' + tail + grid + '</article>');
+      const h = await readCatalogHeader(page, spec, request, { timeout: 3000 });
+      return [h.ok, h.patient_selector, h.catalog_scope_regions_revision];
+    };
+    const columns = '<thead><tr><th>Patient ID</th><th>Start Date</th><th>End Date</th></tr></thead>';
+    for (const label of ['<h3 id="patient-scope">Report Parameters</h3><table aria-labelledby="patient-scope">',
+      '<h3>Report Parameters</h3><table>']) {
+      const fields = value => label + columns + '<tbody>' + cells(value, '10/01/2026', '10/02/2026') + '</tbody></table>';
+      assert.deepEqual(await read(fields('All')), [true, 'all', 7]);
+      assert.deepEqual(await read(fields('00123')), [false, 'conflict', undefined]);
+    }
   }
 });

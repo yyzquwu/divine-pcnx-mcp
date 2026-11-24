@@ -733,3 +733,33 @@ test('supplemental attachment date bounds apply outside the record table across 
     }
   }
 });
+
+test('qualified attachment endpoints bind in CSV and native Excel metadata outside detail rows', async () => {
+  const provider='Provider: DIVINE HEALTHCARE SERVICES, INC.';
+  const site='DIVI 1200 Walnut Ave';
+  const samples=[
+    ['progress-note-status',['Progress Note Status Report'],
+      ['Patient ID','Patient Name','Date of Service','Status'],['00123','Fictional Person','10/01/2026','End Date (inclusive): 09/01/2026']],
+    ['county-aid-code',['Parameters Selected: PATID: All, '+provider+', From: 10/1/2026 to 10/2/2026'],
+      ['Patid-Ep','271 Posted Date','Eligibility Period','Eligibilty Info'],['00123-1','10/1/2026','9/1/2026 - 9/30/2026','Start Date (inclusive): 09/01/2026']],
+    ['discharge-reason',['Discharge Reason Report'],
+      ['PATID','Patient Name','Program','Date of Discharge','Discharge Reason'],['00123','Fictional Person',site,'10/01/2026','Completed']],
+    ['census',['Census Report'],
+      ['Patient ID','Program','Patient Status','Site Admission Date','Date of Discharge'],['00123',site,'Active','10/01/2026','']]
+  ];
+  for(const [format,encode] of [['csv',csvRows],['xlsx',workbookRows]]){
+    const endpoint=day=>format==='xlsx'?new Date('2026-10-0'+day+'T00:00:00Z'):'10/0'+day+'/2026';
+    const start=['Start Date (inclusive):',endpoint(1)], ending=['End Date (inclusive):',endpoint(2)];
+    for(const [report,title,columns,detail] of samples){
+      const filters={report,start_date:'2026-10-01',end_date:'2026-10-02',programs:['ALL'],format};
+      const inspect=(first,last)=>inspectCatalogResult(encode([title,first,last,columns,detail]),filters);
+      const matched=await inspect(start,ending);
+      assert.equal(matched.scopeVerified,true,report+' '+format);
+      if(report==='county-aid-code')assert.equal(matched.patientSelector,'all');
+      else if(report!=='discharge-reason')assert.equal(matched.attachmentDatesComplete,true,report+' '+format);
+      await assert.rejects(inspect(start,['End Date (inclusive):',endpoint(1)]),{code:'REPORT_MISMATCH'});
+      await assert.rejects(inspect(['Start Date (incl.):',endpoint(2)],ending),{code:'REPORT_MISMATCH'});
+      await assert.rejects(inspect(start,['End Date (exclusive):',endpoint(2)]),{code:'REPORT_MISMATCH'});
+    }
+  }
+});
