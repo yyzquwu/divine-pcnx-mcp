@@ -628,6 +628,8 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     if(content)await wait(content.waitForLoadState('domcontentloaded',{timeout:remaining()}));
     frames=[main,control,...(content?[content]:[])];urls=frames.map(f=>f.url());
     if(frames.some(f=>(preControlRequests.get(f)??0)>1)){refuse('download_before_ok');return null;}
+    attemptCheck.frame_urls=urls.map(u=>approved(u)?'viewer':blank(u)?'blank':!URL.canParse(u)?'unparsable':new URL(u).origin===formOrigin?'pcnx':new URL(u).protocol==='https:'?'other_https':'other');
+    attemptCheck.content_frame=!!content;attemptCheck.control_children=control.childFrames().length;
     if(!urls.every(approved)||!await clear()){blocked=true;return null;}
     registered.set(viewer,{kind,clear:()=>resultScopeClear()&&clear(),current:()=>resultScopeClear()&&current()});
     return control;
