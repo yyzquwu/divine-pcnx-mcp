@@ -6,7 +6,7 @@ export const catalogFormRetained=page=>unsafeForms.has(page);
 
 // Hold control identities and values in their original renderer. Only the fixed
 // verdict crosses into the report runner.
-function pin({formId,title,blockers,provider}){
+function pin({formId,title,blockers,provider,program}){
   const originalUrl=location.href,originalDocument=document;
   const actions='button,[role="button"],input[type="button"],input[type="submit"]';
   const editors='input:not([type="hidden"],[type="button"],[type="submit"],[type="reset"],[type="image"]),textarea,select,[contenteditable]:not([contenteditable="false"]),[role="textbox"],[role="searchbox"],[role="combobox"],[role="option"],[role="checkbox"],[role="radio"],[role="switch"],[role="spinbutton"],[role="slider"],.p-dropdown-label,.p-multiselect-label,.p-multiselect-token,.p-autocomplete-token';
@@ -100,10 +100,24 @@ function pin({formId,title,blockers,provider}){
     const live=read(),after=new Map(live?.controls.map(row=>[row[0],row]));
     const list=e=>['provider','program'].includes(kind)&&listOption(e,kind);
     const dropdownPart=(group,e)=>group.contains(e)&&e.matches('[role="combobox"],[role="option"],.p-dropdown-label');
-    const permitted=e=>kind==='text'&&e===element||list(e)||
+    const dateGroup=kind==='text'&&element.matches('input.nx-form-date-input')&&element.closest('app-date');
+    const mirrorSelector='input[ngbdatepicker][hidden][aria-label="Date Input"]';
+    const dateMirror=dateGroup&&dateGroup.querySelectorAll('input').length===2&&
+      dateGroup.querySelectorAll(mirrorSelector).length===1?dateGroup.querySelector(mirrorSelector):null;
+    const permitted=e=>kind==='text'&&e===element||e===dateMirror&&success&&!visible(e)&&
+      element.value===expected&&e.value===expected&&/^\d{2}\/\d{2}\/\d{4}$/.test(expected)||list(e)||
       kind==='clear'&&['',' search'].some(suffix=>name(e)===label+suffix)||
       kind==='open'&&dropdownPart(group,e)||kind==='choose'&&(dropdownPart(dropdown.group,e)||dropdown.options.has(e));
     const appeared=live?.controls.filter(([e])=>!options.has(e)).map(([e])=>e)??[];
+    // Selecting the provider mounts the program list's empty accessibility input.
+    // Bind its one-time appearance to the original program widget and its new options.
+    const programClear=program&&single(start.buttons,program+' Clear');
+    const checklist=programClear?.closest?.('.nx-checklist-container');
+    const virtualInput='app-checklist-virtualscroll > .ui-listbox > .ui-listbox-list-wrapper > .ui-helper-hidden-accessible > input[type="text"][readonly][aria-label="Checklist Virtual Scroll"]';
+    const programHelper=success&&kind==='provider'&&option(element)&&label===provider&&
+      checklist?.contains(programClear)&&live?.buttons.includes(programClear)&&
+      appeared.some(e=>checklist.contains(e)&&listOption(e,'program'))&&checklist.querySelectorAll(virtualInput).length===1
+      ?checklist.querySelector(virtualInput):null;
     // A choice list can be mounted in a portal. A new overlay may contain only
     // options, and those options belong to the dropdown opened by this action.
     const overlay=kind==='open'?new Set(appeared.filter(option)):new Set();
@@ -114,7 +128,7 @@ function pin({formId,title,blockers,provider}){
     const invalid=removedAnchor(observer.takeRecords())||!formIntact(live)||live.dialogs.length||!overlayClear||
       baseline.some(([e,state,,shape])=>after.get(e)?.[1]!==state&&(!permitted(e)||
         (after.has(e)?after.get(e)[3]!==shape&&!(kind==='choose'&&e===choice):!option(e))))||
-      appeared.some(e=>!(list(e)||overlay.has(e)))||
+      appeared.some(e=>!(list(e)||overlay.has(e)||e===programHelper&&!e.value&&!e.getClientRects().length))||
       success&&kind==='text'&&element.value!==expected||
       success&&kind==='choose'&&normalize(choice?.innerText)!==expected;
     if(dirty||invalid){dirty=true;return false;}
@@ -193,7 +207,7 @@ function pin({formId,title,blockers,provider}){
 }
 
 export async function catalogFormProof(page,spec,blockers,provider){
-  const receipt=await page.evaluateHandle(pin,{formId:spec.form_id,title:spec.form,blockers,provider});
+  const receipt=await page.evaluateHandle(pin,{formId:spec.form_id,title:spec.form,blockers,provider,program:spec.program});
   if(!await receipt.evaluate(r=>!!r)||!await opaqueShadowClear(page)){
     await receipt.evaluate(r=>r?.dispose()).catch(()=>{});
     await receipt.dispose();return null;

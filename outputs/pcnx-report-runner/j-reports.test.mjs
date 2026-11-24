@@ -10,9 +10,10 @@ import { validReportTitle, titleForms, titleAliases, readVocabulary, readSelectV
 import { EXPECTED, expectedFor } from './discovery-expected.mjs';
 import { reportFailure } from './report-diagnostics.mjs';
 import { reportById, reports, publicReports } from './catalog.mjs';
-import { validate, headerMatches } from './report.mjs';
+import { validate, headerMatches, HOME_BLOCKERS } from './report.mjs';
 import { dateFields } from './report-dates.mjs';
 import { inspectCsv } from './csv.mjs';
+import {catalogFormProof} from './catalog-form-proof.mjs';
 import { todayPacific } from './catalog-plans-drafts.mjs';
 
 const plan = reportById('problem-list-reminder'), drafts = reportById('documents-in-draft');
@@ -719,6 +720,47 @@ test('run: a warning after verified receipt retains the catalog file and origina
 });
 
 const exportedHeading='<div>Enter Start Date: 01/01/2026</div><div>Enter End Date: 11/10/2026</div>'+bodyRows;
+
+test('a date picker may mirror only its own verified date into its hidden calendar field',async t=>{
+  const page=await (await fixtureBrowser()).newPage();t.after(()=>page.close());
+  const expected='11/20/2026';
+  for(const variant of ['matching','wrong value','unrelated date','visible']){
+    await page.setContent(`<button id="nxSubmitButton_${drafts.form_id}">Process</button><button>Discard</button>
+      <app-date><input class="nx-form-date-input" aria-label="Start Date date">
+      ${variant==='unrelated date'?'</app-date><app-date>':''}<input ngbdatepicker aria-label="Date Input" ${variant==='visible'?'':'hidden'}></app-date>`);
+    const field=page.getByRole('textbox',{name:'Start Date date'}),proof=await catalogFormProof(page,drafts,HOME_BLOCKERS,provider);
+    try{
+      const ok=await proof.edit(field,{kind:'text',label:'Start Date date',expected},async e=>{
+        await e.fill(expected);await page.locator('[ngbdatepicker]').evaluate((n,v)=>n.value=v,variant==='wrong value'?'11/19/2026':expected);
+      });
+      assert.equal(ok,variant==='matching',variant);
+    }finally{await proof.dispose();}
+  }
+});
+
+test('provider selection admits only the empty program checklist accessibility control',async t=>{
+  const page=await (await fixtureBrowser()).newPage();t.after(()=>page.close());
+  for(const variant of ['normal','editable','prefilled','visible','foreign']){
+    await page.setContent(`<button id="nxSubmitButton_${drafts.form_id}">Process</button><button>Discard</button>
+      <div role="option">${provider}</div><div class="nx-checklist-container"><button>${drafts.program} Clear</button></div>`);
+    const choice=page.getByRole('option',{name:provider});
+    const proof=await catalogFormProof(page,drafts,HOME_BLOCKERS,provider);
+    try{
+      const ok=await proof.edit(choice,{kind:'provider',label:provider},async element=>{
+        await element.click();
+        await page.evaluate(({variant,site})=>{
+          const widget=document.querySelector('.nx-checklist-container');
+          const mount=variant==='foreign'?document.body:widget;
+          mount.insertAdjacentHTML('beforeend','<app-checklist-virtualscroll><div class="ui-listbox"><div class="ui-listbox-list-wrapper"><div class="ui-helper-hidden-accessible"><input type="text" readonly aria-label="Checklist Virtual Scroll"></div></div></div></app-checklist-virtualscroll>');
+          const helper=mount.querySelector('input');helper.hidden=variant!=='visible';
+          helper.readOnly=variant!=='editable';if(variant==='prefilled')helper.value='unrelated';
+          const option=document.createElement('div');option.setAttribute('role','option');option.textContent=site;widget.append(option);
+        },{variant,site:programs[0]});
+      });
+      assert.equal(ok,variant==='normal',variant);
+    }finally{await proof.dispose();}
+  }
+});
 test('run: guide option controls are used only in their export section',async t=>{
   for(const mode of ['csv','double isolate','table','xlsx','unbound export radio','unknown editor','group resets page isolate'])await t.test(mode,async t=>{
     const xlsx=mode==='xlsx',both=['double isolate','table'].includes(mode),supported=both||['csv','xlsx'].includes(mode);
