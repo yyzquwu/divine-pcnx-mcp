@@ -347,7 +347,7 @@ test('continuation headings verify the chart tuple beside independent episode fi
  }
  assert.equal(check('000123 - BRAVO EXAMPLE | Treatment Team: East'),false);
  assert.equal(check('000123 - ALPHA EXAMPLE SMITH Treatment Team: East'),false);
- assert.equal(check('000123 - Alpha Example Treatment Team: East'),false);
+ assert.equal(check('000123 - Alpha Example Treatment Team: East'),true);
  assert.equal(check('000123 - ALPHA EXAMPLE | Treatment Team: East PATID: 000999'),false);
  assert.equal(check('000123 - ALPHA EXAMPLE | Treatment Team: East / BRAVO EXAMPLE (000123)'),false);
  assert.equal(check('ALPHA EXAMPLE','(000123) Episode Number: 2'),true);
@@ -391,6 +391,37 @@ test('clinical fields next to chart evidence retain their role',()=>{
   patient+' Counselor: SMITH, JOHN | PATID: 9',patient+' / 9',patient+' #9',
   patient+' / BRAVO EXAMPLE',patient+' Unassigned value 9','#000999 Bravo Example']){
   assert.equal(body(row),false,row);
+ }
+});
+test('chart tuples survive collapsed fields and keep scoped numbers in clinical roles',()=>{
+ for(const [form,date] of [['Progress Note Printout','Date of Service'],['Patient Medications Printout','Medication Review Date']]){
+  const request={...v,form};
+  const first=[form.toUpperCase(),params,'Provider: '+provider,'Patient Name (PATID): '+patient,
+   date+': 07/08/2026','The fictional patient described their goals.'].join('\n');
+  const check=(row,body=false)=>verifyPrintout([{text:first},{
+   text:[...(body?['Continued the synthetic discussion.']:[]),row,'Location: Clinic'].join('\n')
+  }],request,identity).identity_ok;
+  for(const field of ['Treatment Team: Synthetic Staff','Clinician: Synthetic Staff','Wing: North','Cohort 7',
+   'Recovery Bridge Housing','see prior page']){
+   for(const gap of [' ','   ','\n']){
+    assert.equal(check('000123 Alpha Example'+gap+field),true,field);
+    assert.equal(check('000999 Beta Other'+gap+field),false,field);
+   }
+  }
+  for(const row of ['OTHER, BETA 000999 Recovery Bridge Housing','OTHER, BETA 000999 see prior page',
+   '000999; OTHER, BETA','000123 Alpha Example Smith Clinic 2','Client #000999','Chart Number: 000999',
+   ...['OTHER, AL 70412','OTHER, PA 70412','OTHER, BETA 000999 Treatment Team: East',
+    'Clinician: SMITH, JOHN PATID: 000999','Unit 3B / OTHER, BETA (000999)'].map(tail=>patient+' '+tail)]){
+   assert.equal(check(row),false,row);
+   assert.equal(check(row,true),false,row);
+  }
+  for(const row of ['Chart Number: 000123',patient+' Client ID 123 Episode 2','1200 Walnut Ave Apt 204',
+   'Pain Severity: 4','Craving Strength: 5','Days Since Last Use: 14',
+   '24 Hour Supervision','2 Late Arrivals','1000 Anger Management','988 Called','Clinician: SMITH, JOHN',
+   ...['Hawthorne, CA 90250','Long Beach CA 90805','Hawthorne Clinic 2','Unit 3B','Week 6 of 12','IOP 3x weekly'].map(tail=>patient+' '+tail)])
+   assert.equal(check(row),true,row);
+  assert.equal(check(patient+' attended group today.'),false);
+  assert.equal(check('Narrative begins.\n'+patient+' attended group today.\nNarrative continues.',true),true);
  }
 });
 test('visible columns separate chart subjects, typed annotations, and secondary identifiers',()=>{

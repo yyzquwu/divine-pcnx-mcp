@@ -109,7 +109,16 @@ export async function readSavedIndex(store,dir,id,{exactPath=false}={}){
  return {d,j,file,...verifyIndex(d,j,id)};
 }
 
-async function savedPrintoutPages(store,dir,id,d,result,cachedProof){
+function savedPrintoutProofKey(job,id,sha256){
+ if(!digest(sha256))return undefined;
+ const {patid,form,start_date,end_date}=job.filters;
+ const name=job.result.identity?.name;
+ const chart=validPatid(patid)&&typeof name==='string'&&nameKey(name);
+ return JSON.stringify([sha256,form,start_date,end_date,chart?[canon(patid),chart]:id]);
+}
+
+async function savedPrintoutPages(store,dir,id,d,job,cachedProof){
+ const {result,filters:{form,start_date,end_date}}=job;
  const file=path.join(dir,`${id}.pdf`),changed=()=>new ReportError('SOURCE_CHANGED','Original PDF failed its path, size or hash check.',409);
  if(typeof d.pdf.source_file!=='string'||path.resolve(d.pdf.source_file)!==path.resolve(file))throw changed();
  const {data,bytes,sha256}=await readPrintout(file,{
@@ -122,11 +131,11 @@ async function savedPrintoutPages(store,dir,id,d,result,cachedProof){
  // interior whitespace, blank rows, line order, and physical pages intact.
  const textDigest=text=>hash(text);
  const edgeDigest=text=>hash(text.replace(/\r\n?/g,'\n').replace(/^[ \t]+|[ \t]+$/gm,'').replace(/\n+$/,''));
- const scope={form:d.form,start_date:d.request.start_date,end_date:d.request.end_date};
+ const scope={form,start_date,end_date};
  const meaning=pages=>{
   const verification=verifyPrintout(pages,scope,d.identity);
   if(!verification.identity_ok||!verification.dates_ok||!verification.parameters_verified||verification.empty_marker)return null;
-  const documents=describePrintout(pages,d.form,sha256);
+  const documents=describePrintout(pages,form,sha256);
   if(!documents?.length)return null;
   const spans=documents.map(({document_ref,...note})=>{
    const cut=document_ref.split('@')[1];
@@ -139,22 +148,22 @@ async function savedPrintoutPages(store,dir,id,d,result,cachedProof){
  };
  let proofs=savedPrintoutProofs.get(store);
  if(!proofs){proofs=new Map();savedPrintoutProofs.set(store,proofs);}
- // A queued cached read holds the completed proof for result.pdf.sha256.
- // The file and both recorded digests have been checked above.
- let inspection=cachedProof??proofs.get(sha256);
+ // Meaning is specific to the verified chart and submitted filters. A queued
+ // read may reuse it once its own PDF path, size and hashes have been checked.
+ const key=savedPrintoutProofKey(job,id,sha256);
+ let inspection=cachedProof??proofs.get(key);
  if(!inspection){
-  // Readers of the same bytes share extraction. Only digests and coverage are cached.
   inspection=inspectPrintout(data,()=>new ReportError('PDF_TEXT_UNAVAILABLE','Saved PDF page text and graphical coverage could not be inspected. The original is retained privately.',409)).then(pages=>{
    return Object.assign(pages.map(({page,text,coverage})=>({page,textSha256:textDigest(text),edgeSha256:edgeDigest(text),coverage})),
     {meaning:meaning(pages)});
   });
   if(proofs.size>=maxSavedPrintoutProofs)proofs.delete(proofs.keys().next().value);
-  proofs.set(sha256,inspection);
+  proofs.set(key,inspection);
  }
  let proof;
  try{proof=await inspection;}
- catch(error){if(proofs.get(sha256)===inspection)proofs.delete(sha256);throw error;}
- if(proofs.get(sha256)===inspection)proofs.set(sha256,proof);
+ catch(error){if(proofs.get(key)===inspection)proofs.delete(key);throw error;}
+ if(proofs.get(key)===inspection)proofs.set(key,proof);
  if(proof.some(p=>p.coverage==='uninspectable'))throw review('A saved PDF page contains content whose identity and dates require visual review.');
  if(proof.length!==d.pages.length||d.pages.some(({page,text,coverage},i)=>page!==proof[i].page||
   edgeDigest(text)!==proof[i].edgeSha256||coverage!==undefined&&coverage!==proof[i].coverage))
@@ -174,7 +183,7 @@ export async function readDocuments(store,dir,v){
  const j=store.job(v.snapshot_id);
  if(!j||j.state!=='complete'||j.filters?.report!=='patient-documents'||typeof j.result?.source_file!=='string')throw new ReportError('NO_SNAPSHOT','No completed patient document snapshot matched.',404);
  if(j.filters.action!=='printout')return readSavedDocument(store,dir,v,j,limit,offset);
- const proof=savedPrintoutProofs.get(store)?.get(j.result.pdf?.sha256);
+ const proof=savedPrintoutProofs.get(store)?.get(savedPrintoutProofKey(j,v.snapshot_id,j.result.pdf?.sha256));
  const cached=Array.isArray(proof)?proof:undefined;
  return readWithPrintoutSlot(cached?cachedReads:coldReads,()=>readSavedDocument(store,dir,v,j,limit,offset,cached));
 }
@@ -211,7 +220,7 @@ async function readSavedDocument(store,dir,v,j,limit,offset,cachedProof){
   const {identity,request,verification}=d,f=j.filters,r=j.result;
   if(!d.pdf||!Array.isArray(d.pages)||!d.pages.length||d.pages.length>200||d.pages.some((p,i)=>!obj(p)||p.page!==i+1||typeof p.text!=='string'))invalid();
   if(!validPatid(f.patid)||canon(f.patid)!==canon(identity.patid)||!savedChartIdentityMatches(identity,identity)||r.identity!==undefined&&!savedChartIdentityMatches(r.identity,identity)||!sameChartPatient(patientLabelIdentity(request?.patient),identity)||request.provider!==provider||request.verified_before_generation!==true)throw new ReportError('IDENTITY_MISMATCH','Saved printout request or patient verification evidence conflicts.',409);
-  d.pages=await savedPrintoutPages(store,dir,v.snapshot_id,d,r,cachedProof);
+  d.pages=await savedPrintoutPages(store,dir,v.snapshot_id,d,j,cachedProof);
   const computed=verifyPrintout(d.pages,f,identity);
   const agrees=k=>JSON.stringify(computed[k])===JSON.stringify(verification[k]);
   // A legacy receipt may list only the exact title-case date labels. Every
