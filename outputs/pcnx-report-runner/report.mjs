@@ -51,9 +51,33 @@ const HOME_LOGIN_SELECTOR = visibleSelectors(HOME_BLOCKERS.login);
 const TEXT_FIELDS='input'+['hidden','button','submit','reset','image','checkbox','radio','color','range'].map(type=>`:not([type="${type}" i])`).join('');
 const TASK_CHOICES='select,input[type="checkbox"],input[type="radio"]';
 const pageSearches=new WeakMap();
+// The signed-in vendor Home wraps its sole Explore input in a native form.
+// Recheck the element, its associated controls and its live value in the caller's
+// renderer turn. A second form or a user's pending query still requires review.
+async function withExploreForm(page,read){
+  if(page.url()!==HOME_URL||typeof page.evaluateHandle!=='function')return read(null);
+  const allowed=await page.evaluateHandle(({href,receipt,otherBlockers})=>form=>{
+    if(location.href!==href||form.matches(otherBlockers)||!form.matches('app-dashboard main app-homeview app-exploresearch form:not([role],[action],[method],[target])'))return false;
+    const input=form.firstElementChild;
+    return form.getRootNode()===document&&form.children.length===1&&!form.textContent.trim()&&
+      input?.matches('input#homeviewSearchText[type="text"][aria-label="What can I help you find?"]')&&
+      document.querySelectorAll('#homeviewSearchText').length===1&&
+      form.elements.length===1&&form.elements[0]===input&&input.form===form&&
+      !input.disabled&&!input.readOnly&&!input.isContentEditable&&input.checkVisibility()&&
+      input.getBoundingClientRect().width>0&&input.getBoundingClientRect().height>0&&
+      (input.value===''||receipt?.owns(input)===true);
+  },{href:HOME_URL,receipt:await ownedSearchReceipt(page),otherBlockers:[HOME_BLOCKERS.dialogs,HOME_BLOCKERS.editors,HOME_BLOCKERS.login,'[id^="nxSubmitButton_"]'].join(',')}).catch(()=>null);
+  try{return await read(allowed);}finally{await allowed?.dispose().catch(()=>{});}
+}
+async function hasBlockingControl(page,selector){
+  const controls=page.locator(selector);
+  if(!await controls.count())return false;
+  return withExploreForm(page,allowed=>allowed?
+    controls.evaluateAll((elements,allow)=>elements.some(e=>!allow(e)),allowed):true);
+}
 export async function homeSurfaceBlocked(page,{allowLogin=false,allowDialogs=false}={}){
   const controls=[HOME_FORM_SELECTOR,EMBEDDED_SELECTOR,visibleSelectors(HOME_BLOCKERS.editors),TASK_AUTH_INPUT_SELECTOR,...(allowDialogs?[]:[DIALOG_SELECTOR]),...(allowLogin?[]:[HOME_LOGIN_SELECTOR])];
-  return await page.locator(controls.join(',')).count()>0
+  return await hasBlockingControl(page,controls.join(','))
     || await page.getByRole('button',{name:'Discard',exact:true}).isVisible()
     || !allowLogin&&await page.getByRole('button',{name:'Login with Enterprise Credentials',exact:true}).isVisible();
 }
@@ -70,7 +94,7 @@ async function taskCloseClear(page,{href,ownedSubmitId,ownedForm,formProof,taskD
   const choices=visibleSelectors(TASK_CHOICES);
   const selectors=choicesOnly?[choices]:[DIALOG_SELECTOR,TASK_AUTH_INPUT_SELECTOR,HOME_FORM_SELECTOR,capture?HOME_BLOCKERS.embedded:EMBEDDED_SELECTOR,HOME_LOGIN_SELECTOR,buttons,fields,visibleSelectors(TEXT_FIELDS),choices];
   if(!choicesOnly&&!await opaqueShadowClear(page))return false;
-  return await page.locator(selectors.join(',')).evaluateAll((els,{href,printout,formProof,taskDocument,blockers,signedOut,checkCompletion,inputs,textFields,choicesOnly,choiceSelector,capture,allowedEmbed,allowedControl,requiredInputs,searchReceipt})=>{
+  return await withExploreForm(page,explore=>page.locator(selectors.join(',')).evaluateAll((els,{href,printout,formProof,taskDocument,blockers,signedOut,checkCompletion,inputs,textFields,choicesOnly,choiceSelector,capture,allowedEmbed,allowedControl,requiredInputs,searchReceipt,explore})=>{
     if(location.href!==href||taskDocument&&document!==taskDocument)return false;
     const expected=e=>inputs.findLast(field=>field.element===e);
     if(requiredInputs.some(e=>!els.includes(e)||!e.isConnected||!expected(e)))return false;
@@ -92,7 +116,7 @@ async function taskCloseClear(page,{href,ownedSubmitId,ownedForm,formProof,taskD
     const own=!!printout&&submits.length===1&&submits[0].id===printout&&(!formProof||submits[0]===formProof.submit&&formProof.href===href);
     if(submits.length&&!own)return false;
     if(formProof&&(capture||submits.length||href!==`${location.origin}/#/home`)&&(!own||!els.includes(formProof.discard)))return false;
-    const forms=els.filter(e=>e.matches('form,[role="form"]'));
+    const forms=els.filter(e=>e.matches('form,[role="form"]')&&!explore?.(e));
     if(forms.length&&(!own||forms.length!==1||!forms[0].contains(submits[0])&&submits[0].form!==forms[0]))return false;
     return els.every(e=>{
       if(e!==allowedControl&&e.matches(textFields)&&!e.readOnly&&!e.matches(':disabled')&&(expected(e)?expected(e).value!==e.value:!!e.value.trim()))return false;
@@ -103,7 +127,7 @@ async function taskCloseClear(page,{href,ownedSubmitId,ownedForm,formProof,taskD
       return own&&e===submits[0]||!e.matches('button,[role="button"],input[type="button"],input[type="submit"]')||
         !/^(?:save|submit|sign|finali[sz]e)\b/i.test(label)&&(label!=='Discard'||own&&(!formProof||e===formProof.discard));
     });
-  },{href,printout,formProof,taskDocument,blockers:HOME_BLOCKERS,signedOut,checkCompletion,inputs,textFields:TEXT_FIELDS,choicesOnly,choiceSelector:TASK_CHOICES,capture,allowedEmbed,allowedControl,requiredInputs,searchReceipt})===true;
+  },{href,printout,formProof,taskDocument,blockers:HOME_BLOCKERS,signedOut,checkCompletion,inputs,textFields:TEXT_FIELDS,choicesOnly,choiceSelector:TASK_CHOICES,capture,allowedEmbed,allowedControl,requiredInputs,searchReceipt,explore}))===true;
 }
 export const taskChoiceClear=(page,ownedInputs=[])=>taskCloseClear(page,{href:page.url(),ownedInputs,choicesOnly:true});
 export const provider = reportProvider;
@@ -308,7 +332,7 @@ async function liveAuthenticated(page){
 export async function homeDomVerified(page,mutationKey){
   if(!await opaqueShadowClear(page))return false;
   const search=await ownedSearchReceipt(page);
-  const proof=await page.evaluate(({href,blockers,mutationKey,textFields,choices,search})=>{
+  const proof=await withExploreForm(page,explore=>page.evaluate(({href,blockers,mutationKey,textFields,choices,search,explore})=>{
     const visible=e=>{
       if(!e.isConnected)return false;
       const s=getComputedStyle(e);
@@ -341,13 +365,13 @@ export async function homeDomVerified(page,mutationKey){
       if(!e.multiple)defaults=defaults.length?defaults.slice(-1):e.size<=1?options.filter(o=>!o.matches(':disabled')).slice(0,1):[];
       return selected.length!==defaults.length||selected.some((o,i)=>o!==defaults[i]);
     });
-    const clear=!changedChoice&&!all(Object.values(blockers).join(',')).some(e=>e.matches('dialog[open]')||visible(e))
+    const clear=!changedChoice&&!all(Object.values(blockers).join(',')).some(e=>(e.matches('dialog[open]')||visible(e))&&!explore?.(e))
       &&!all(textFields).some(e=>visible(e)&&!e.readOnly&&!e.disabled&&e.value.trim()&&!search?.owns(e))
       &&!buttons.some(e=>['Discard','Login with Enterprise Credentials'].includes(name(e))||/^(?:save|submit|sign|finali[sz]e)\b/i.test(name(e)));
     return {home:location.href===href,logout:buttons.some(e=>!hiddenFromRole(e)&&name(e)==='Logout'),
       divine:/AVPM\s*\|\s*DIVI\s*\|/.test(document.body?.innerText||''),
       clear:clear&&(!mutationKey||window[mutationKey]?.unchanged()===true)};
-  },{href:HOME_URL,blockers:HOME_BLOCKERS,mutationKey,textFields:TEXT_FIELDS,choices:TASK_CHOICES,search:search??null});
+  },{href:HOME_URL,blockers:HOME_BLOCKERS,mutationKey,textFields:TEXT_FIELDS,choices:TASK_CHOICES,search:search??null,explore}));
   return !!proof&&Object.keys(proof).length===4&&['home','logout','divine','clear'].every(k=>proof[k]===true);
 }
 async function homeProof(r,{timeoutMs=3000,allowedPages}={},auth){
@@ -548,7 +572,7 @@ export class Runner {
         const authenticated=await this.isAuthenticated(page);
         if(modal||await page.locator(`${DIALOG_SELECTOR},${TASK_AUTH_INPUT_SELECTOR},${EMBEDDED_SELECTOR}`).count())return hold({issue:modal?.code==='SIGN_IN_REQUIRED'?null:modal});
         if(!ownPrintout&&(submits.length||await discard(page)))return hold();
-        if(!ownPrintout&&await page.locator('form:visible,[role="form"]:visible').count())return hold();
+        if(!ownPrintout&&await hasBlockingControl(page,'form:visible,[role="form"]:visible'))return hold();
         signedOut=!authenticated&&await signedOutHome(page);
         const enterprise=page.getByRole('button',{name:'Login with Enterprise Credentials',exact:true});
         if(startup&&authenticated&&(!await homeDomVerified(page)||!await taskChoiceClear(page)))return hold();
@@ -1318,7 +1342,7 @@ export class Runner {
     if(context.pages().some(q=>q!==p&&!q.isClosed()))return {safe:false,reason:'extra_pages_open'};
     const surface=(await this.status()).session_surface;
     if(!surface?.at_home||p.url()!==HOME_URL)return {safe:false,reason:'not_at_home'};
-    if(surface.discard_visible||await p.locator(HOME_FORM_SELECTOR).count())return {safe:false,reason:'form_open'};
+    if(surface.discard_visible||await hasBlockingControl(p,HOME_FORM_SELECTOR))return {safe:false,reason:'form_open'};
     if(await p.locator(DIALOG_SELECTOR).count())return {safe:false,reason:'dialog_open'};
     if(await p.locator(TASK_AUTH_INPUT_SELECTOR).count())return {safe:false,reason:'auth_input_open'};
     if(!await homeProof(this,{allowedPages:context.pages()},liveAuthenticated)||this.busy||this.browser!==browser||

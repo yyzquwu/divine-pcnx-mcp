@@ -5,7 +5,7 @@ import {randomUUID} from 'node:crypto';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {chromium} from 'playwright';
-import {Runner,HOME_URL,origin} from './report.mjs';
+import {Runner,HOME_URL,origin,homeDomVerified,homeSurfaceBlocked,rememberOwnedSearch} from './report.mjs';
 import {createServer} from './server.mjs';
 import {Store} from './store.mjs';
 import {startHoldWatch} from './hold-policy.mjs';
@@ -94,6 +94,31 @@ async function surface(page,html='',url=HOME_URL){
   if(page.url()!==url)await page.goto(url);
   await page.setContent('<!doctype html><body>'+normal+html+'</body>');
 }
+
+test('Home accepts its Explore search form and retains foreign forms and manual queries',async t=>{
+  const {page}=await fixture(t);
+  const widget='<app-dashboard><main><app-homeview><app-exploresearch><form id="explore"><input type="text" id="homeviewSearchText" aria-label="What can I help you find?"></form></app-exploresearch></app-homeview></main></app-dashboard>';
+  const reset=()=>page.setContent('<div>AVPM | DIVI | Synthetic</div><button>Logout</button>'+widget);
+  const verify=async expected=>{
+    assert.equal(await homeSurfaceBlocked(page),!expected);
+    assert.equal(await homeDomVerified(page),expected);
+  };
+  await reset();await verify(true);
+  const input=page.locator('#homeviewSearchText');
+  await input.fill('manual');await verify(false);
+  await input.fill('Synthetic report');await rememberOwnedSearch(page,input,'Synthetic report','catalog');await verify(true);
+  await input.fill('changed');await verify(false);
+  for(const mutate of [
+    ()=>document.querySelector('form').insertAdjacentHTML('afterend','<form><input></form>'),
+    ()=>document.body.insertAdjacentHTML('beforeend','<input form="explore">'),
+    ()=>document.querySelector('form').setAttribute('aria-modal','true'),
+    ()=>document.querySelector('form').append(document.createElement('button')),
+    ()=>document.body.append(document.querySelector('form')),
+    ()=>document.querySelector('input').setAttribute('autocomplete','one-time-code')
+  ]){
+    await reset();await page.evaluate(mutate);await verify(false);
+  }
+});
 
 test('watcher retains the original worker and durable checkpoint for every startup blocker',async t=>{
   const {app,runner,browser}=await fixture(t);
