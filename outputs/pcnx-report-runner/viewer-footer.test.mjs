@@ -192,3 +192,54 @@ test('independent patient parameters must bind all selector fields before scope 
     }
   }
 });
+
+test('standalone split fields and explicit period prose are checked without reading detail dates', async t => {
+  const browser = await catalogBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage(), spec = reportById(filters.report);
+  const layouts = [
+    dates => table(cells('Reporting Period', dates)),
+    dates => table('<tr><th scope="row">Reporting Period</th><td>' + dates + '</td></tr>'),
+    dates => '<div><div>Reporting Period</div><div>' + dates + '</div></div>',
+    ...['For the period ', 'Reporting period from ', 'Period Covered: ', 'Covering ', 'Dates: '].map(prefix =>
+      dates => '<footer>' + prefix + dates.replace(' - ', ' through ') + '</footer>')
+  ];
+  for (const layout of layouts) for (const dates of [window, wrong]) {
+    await page.setContent('<p>' + period + '</p>' + grid + layout(dates));
+    const h = await readCatalogHeader(page, spec, filters, { timeout: 3000 });
+    assert.deepEqual([h.ok, h.catalog_scope_regions_checked], [dates === window, dates === window || undefined], layout(dates));
+  }
+  const detail = grid.replace('Example', '<span>Reporting Period</span><span>' + wrong + '</span>')
+    .replace('Final', 'For the period ' + wrong);
+  await page.setContent('<p>' + period + '</p>' + detail);
+  assert.equal((await readCatalogHeader(page, spec, filters)).catalog_scope_regions_checked, true);
+});
+
+test('separated patient selectors and selected-subject prose cannot certify all patients', async t => {
+  const browser = await catalogBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const subject = 'FICTIONAL, PERSON (00123)';
+  const detail = grid.replace('Example', '<span>Client ID</span><span>00123</span>')
+    .replace('Final', 'Report run for client ' + subject);
+  for (const report of ['county-aid-code', 'discharge-reason']) {
+    const spec = reportById(report), request = { ...filters, report };
+    const first = '<header>Parameters Selected: PATID: All, From: ' + window + '</header>';
+    for (const [html, ok] of [
+      [grid + '<div><div>Client ID</div><div>All</div></div>', true],
+      [grid + table(cells('PATID', 'N/A')), true],
+      [grid + '<footer>Selected Patient: All</footer>', true],
+      [grid + '<div><div>Client ID</div><div>00123</div></div>', false],
+      [grid + table(cells('PATID', '00123')), false],
+      [grid + table(cells('Selected Patient', subject)), false],
+      [grid + '<div>Selected Patient: ' + subject + '</div>', false],
+      [grid + '<div>Report run for client ' + subject + '</div>', false],
+      [detail, true]
+    ]) {
+      await page.setContent(first + html);
+      const h = await readCatalogHeader(page, spec, request, { timeout: 3000 });
+      assert.deepEqual([h.ok, h.patient_selector, h.catalog_scope_regions_checked],
+        [ok, ok ? 'all' : 'conflict', ok || undefined], report + ' ' + html);
+    }
+  }
+});
