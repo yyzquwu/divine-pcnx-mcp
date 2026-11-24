@@ -55,7 +55,7 @@ test('a text-only all-patient header cannot certify the structural region scan',
   const page = { getByText: matcher => typeof matcher === 'string' ? { count: async () => 0 } :
     { first: () => ({ waitFor: async () => {} }), count: async () => 1, nth: () => locator } };
   const result = await readCatalogHeader(page, reportById(report), { ...filters, report });
-  assert.deepEqual([result.ok, result.patient_selector, result.patient_scope_regions_checked], [true, 'all', undefined]);
+  assert.deepEqual([result.ok, result.patient_selector, result.catalog_scope_regions_checked], [true, 'all', undefined]);
 });
 
 test('later semantic footers check period and patient fields without treating detail as evidence', async t => {
@@ -79,7 +79,7 @@ test('later semantic footers check period and patient fields without treating de
     for (const [footer, expectedSelector] of [['PATID: All', 'all'], [table(cells('PATID:', '000123')), 'conflict']]) {
       const h = await read(base + numbered(2, header, footer, asDetail), report);
       assert.deepEqual([h.ok, h.patient_selector], [expectedSelector === 'all', expectedSelector]);
-      assert.equal(h.patient_scope_regions_checked, expectedSelector === 'all' ? true : undefined);
+      assert.equal(h.catalog_scope_regions_checked, expectedSelector === 'all' ? true : undefined);
     }
     const otherBlock = '<hr><section>' + table(cells('Client ID:', '000123')) + grid + '</section>';
     assert.equal((await read(base + otherBlock, report)).patient_selector, 'conflict');
@@ -139,4 +139,56 @@ test('standalone extensions must agree with the request and never borrow dates f
   const stampedExtension = 'Printed: 11/23/2026 9:15 AM by Synthetic User through 12/31/2026';
   for (const line of [stampedExtension, stampedExtension + ' Page 3 of 3'])
     assert.equal((await read(grid + '<p>' + line + '</p>')).ok, false);
+});
+
+test('captioned parameter tables bind visible headings to every value row', async t => {
+  const browser = await catalogBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage(), spec = reportById(filters.report);
+  const dateColumns = '<thead><tr><th>Start Date</th><th>End Date</th></tr></thead>';
+  const first = '<article><header><p>' + period + '</p></header>' + grid + '</article>';
+  const layout = (rows, caption = 'Report Parameters') => first + '<article>' +
+    table('<caption>' + caption + '</caption>' + dateColumns + '<tbody>' + rows + '</tbody>') + grid + '</article>';
+  const correct = cells('10/01/2026', '10/02/2026'), different = cells('09/01/2026', '09/02/2026');
+  for (const [html, ok] of [
+    [layout(correct), true], [layout(different, 'Service Detail'), true], [layout(different), false],
+    [layout(correct + different), false], [layout(cells('10/01/2026')), false],
+    [layout('<tr><td>10/01/2026</td><td style="visibility:hidden">10/02/2026</td></tr>'), false]
+  ]) {
+    await page.setContent(html);
+    const h = await readCatalogHeader(page, spec, filters, { timeout: 3000 });
+    assert.deepEqual([h.ok, h.catalog_scope_regions_checked], [ok, ok ? true : undefined], html);
+  }
+});
+
+test('independent patient parameters must bind all selector fields before scope is certified', async t => {
+  const browser = await catalogBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const parameters = (label, value) => '<footer>' + table('<caption>Report Parameters</caption>' +
+    '<thead><tr><th>' + label + '</th><th>Start Date</th><th>End Date</th></tr></thead>' +
+    '<tbody>' + cells(value, '10/01/2026', '10/02/2026') + '</tbody>') + '</footer>';
+  const definition = (label, value) => '<article><header><dl><dt>' + label + '</dt>' +
+    value + '</dl></header>' + grid + '</article>';
+  for (const report of ['county-aid-code', 'discharge-reason']) {
+    const spec = reportById(report), request = { ...filters, report };
+    const first = '<article><header>Parameters Selected: PATID: N/A, From: ' + window + '</header>' + grid + '</article>';
+    for (const [html, ok, selector] of [
+      [definition('Client ID', '<dd>All</dd>'), true, 'all'],
+      [definition('Client ID', '<dd>000123</dd>'), false, 'conflict'],
+      [definition('PATID', '<dd hidden>000123</dd>'), false, 'omitted'],
+      [definition('PATID', '<dd>All</dd><dd>000123</dd>'), false, 'omitted'],
+      [definition('Member ID', '<dd>000123</dd>'), false, 'conflict'],
+      [parameters('Patient ID', 'All'), true, 'all'],
+      [parameters('Patient ID', ''), true, 'all'],
+      [parameters('Patient ID', '000123'), false, 'conflict'],
+      [parameters('Unknown Selector', '000123'), false, 'omitted'],
+      [grid.replace('Example', '<dl><dt>Client ID</dt><dd>000123</dd></dl>'), true, 'all']
+    ]) {
+      await page.setContent(first + html);
+      const h = await readCatalogHeader(page, spec, request, { timeout: 3000 });
+      assert.deepEqual([h.ok, h.patient_selector, h.catalog_scope_regions_checked],
+        [ok, selector, ok ? true : undefined], report + ' ' + html);
+    }
+  }
 });

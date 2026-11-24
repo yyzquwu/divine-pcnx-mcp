@@ -6,6 +6,7 @@
 // {Month} (several are given names). A patient name, identifier or date of birth therefore cannot appear, whatever the layout.
 import { headerBasisMatches, headerMatches, programs as configuredPrograms } from './report.mjs';
 import { allCatalogPatients, hasCatalogPatientScope } from './catalog.mjs';
+import { hasCatalogPeriodScope } from './catalog-evidence.mjs';
 import { requiredColumns } from './catalog-plans-drafts.mjs';
 import { catalogColumnCaption, catalogPageNumber, catalogSectionRecord, catalogTitleQualifier, catalogTitles, catalogWorkbookIdentifierLabels, catalogWorkbookIdentifiers, censusWorkbookNeighbors, scanCatalogSections } from './csv.mjs';
 import { workbookFormulaScope, workbookFormulaValue } from './ooxml.mjs';
@@ -803,12 +804,13 @@ const viewerHeading = spec => spec.heading ?? (spec.id === 'financial-eligibilit
 const viewerPageSelector = '.page,[data-page-number]';
 const viewerBannerSelector = 'header,[role=banner]';
 const viewerFooterSelector = 'footer,tfoot,[role=contentinfo]';
+const viewerParameterCaption = /^\s*report\s+parameters\s*$/i;
 
 // Inspect one snapshot of the visible matches. Cache work by DOM container,
 // then deduplicate equal scope text only after inspecting the elements.
 function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern, flatColumnPattern, captionPattern, pairPattern, supplementalPairPattern,
   datePattern, fieldPattern, patientPattern, recordPattern, heading, extraIntervalPattern, dateFragment, printPattern, numberedPageSelector, headerSelector, footerSelector,
-  maxText, maxScope, maxHeadings, maxRows }) {
+  parameterCaption, parameterFields, maxText, maxScope, maxHeadings, maxRows }) {
   const scopes = new Map(), additions = new Map(), hosts = new WeakMap(), pageTables = new WeakMap(), boundaries = new WeakMap();
   const rowSelector = 'tr,[role=row]', tableSelector = 'table,[role=table],[role=grid]';
   const pageSelector = 'section,article,[role=region],' + numberedPageSelector;
@@ -817,7 +819,11 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
   const pageMarkers = new RegExp(pageNumber.source, 'gi');
   const column = new RegExp(columnPattern, 'i'), record = new RegExp(recordPattern, 'u'), anchor = new RegExp(heading, 'i');
   const read = node => node?.innerText ?? '';
-  const primary = elements.filter(el => !el.matches(footerSelector) && anchor.test(read(el)));
+  const parameterTableLabel = parameterCaption && new RegExp(parameterCaption, 'i');
+  const parameters = new Set(parameterTableLabel ? elements.filter(el => el.matches('table') &&
+    (parameterTableLabel.test(read(el.caption)) || parameterTableLabel.test(el.getAttribute('aria-label') ?? ''))) : []);
+  const inParameters = el => parameters.has(el.closest(tableSelector));
+  const primary = elements.filter(el => !el.matches(footerSelector) && !inParameters(el) && anchor.test(read(el)));
   const count = primary.length;
   if (elements.length > maxHeadings * 4 || count > maxHeadings) return { count, examined: 0, limited: true, matches: [] };
   const pair = new RegExp(pairPattern, 'iu'), date = new RegExp(datePattern, 'i');
@@ -1136,7 +1142,7 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
   }
   for (const el of elements) {
     const row = el.closest(rowSelector), table = row?.closest(tableSelector);
-    if (!table || !(anchor.test(read(el)) || field.test(read(el)))) continue;
+    if (!table || parameters.has(table) || !(anchor.test(read(el)) || field.test(read(el)))) continue;
     if (!headerRowsByTable.has(table)) headerRowsByTable.set(table, new Set());
     headerRowsByTable.get(table).add(row);
   }
@@ -1189,20 +1195,57 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
       !host.querySelector(headerSelector) && (boundary || lines.some(text => bodySummary.test(text))))) continue;
     if (!scopes.has(scope)) addScope({ own: limit(scope), parent: useParent ? limit(scope) : null, scope });
   }
+  const addSupplement = (raw, scope = raw) => {
+    scope = limitScope(scope);
+    if (!scopes.has(scope) && !additions.has(scope)) additions.set(scope, { own: limit(raw), parent: null, scope });
+  };
+  const unresolved = raw => { ambiguous ??= { own: limit(raw), parent: null, scope: limitScope(raw) }; };
+  const printed = node => node?.getClientRects().length && getComputedStyle(node).visibility === 'visible';
+  const fieldLabel = raw => raw.trim().replace(/\s*[:=]\s*$/, '').replace(/\s+/g, ' ');
+  // A parameter table has its own schema, including empty cells. A regular
+  // detail table with the same column names stays in the record flow.
+  if (parameters.size) {
+    const parameterField = new RegExp(parameterFields, 'iu');
+    for (const table of parameters) {
+      const outerRow = table.parentElement?.closest(rowSelector);
+      const outerCells = outerRow ? visibleCells(outerRow) : [];
+      if (outerRow && !table.closest(footerSelector) && isRecord(outerCells, read(outerRow), cellKey(outerCells[0]))) continue;
+      if (table.rows.length > remaining) { remaining = -1; break; }
+      remaining -= table.rows.length;
+      const rows = [...table.rows].filter(printed);
+      const cells = row => [...row.cells];
+      const wholeCell = cell => printed(cell) && cell.colSpan === 1 && cell.rowSpan === 1 && !cell.querySelector(tableSelector);
+      const isColumnLabel = cell => cell.matches('th:not([scope=row],[scope=rowgroup])');
+      const bind = (labels, values) => {
+        if (!labels.length || labels.length !== values.length || !labels.every(wholeCell) || !values.every(wholeCell)) return false;
+        const names = labels.map(cell => fieldLabel(read(cell)));
+        if (names.some(name => !parameterField.test(name))) return false;
+        for (const [i, name] of names.entries()) addSupplement(name + ': ' + read(values[i]).trim());
+        return true;
+      };
+      const columns = rows.length > 1 && cells(rows[0]).length > 0 && cells(rows[0]).every(isColumnLabel);
+      const complete = columns ? rows.slice(1).every(row => cells(row).every(cell => cell.matches('td')) &&
+        bind(cells(rows[0]), cells(row))) : rows.length > 0 && rows.every(row => {
+        const [label, value, ...extra] = cells(row);
+        return label?.matches('th') && value?.matches('td') && extra.length === 0 && bind([label], [value]);
+      });
+      if (!complete) unresolved(read(table));
+    }
+  }
   // Independent fields can corroborate or contradict a verified header.
   // A detail cell, or a comment before more rows in its grid, supplies neither.
   for (const el of elements) {
     if (remaining-- <= 0) break;
+    if (inParameters(el)) continue;
     let raw = read(el).trim();
     const row = el.closest(rowSelector);
     const semanticFooter = el.matches(footerSelector);
+    const definition = el.matches('dt');
     if (semanticFooter) {
       const boundary = firstDetail(el);
       if (boundary) raw = before(el, boundary).trim();
     }
-    if (el.matches('dt') && el.nextElementSibling?.matches('dd') && el.nextElementSibling.getClientRects().length)
-      raw = raw.replace(/\s*:\s*$/, '') + ': ' + read(el.nextElementSibling);
-    if (!(semanticFooter || field.test(raw) || patient?.test(raw) || extraInterval.test(raw)) ||
+    if (!(semanticFooter || definition || field.test(raw) || patient?.test(raw) || extraInterval.test(raw)) ||
       el.closest('nav,[role=navigation]') || !row && inFlatRecord(el)) continue;
     const table = row?.closest(tableSelector);
     const footer = el.closest(footerSelector);
@@ -1217,10 +1260,17 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
       }
       if (followedByDetail) continue;
     }
+    if (definition) {
+      const value = el.nextElementSibling;
+      if (!value?.matches('dd') || !printed(value) || value.querySelector(tableSelector) ||
+          value.nextElementSibling?.matches('dd') && printed(value.nextElementSibling)) unresolved(raw);
+      else addSupplement(fieldLabel(raw) + ': ' + read(value).trim());
+      continue;
+    }
     const next = !row && !dateLike.test(raw) && el.nextElementSibling;
     const scope = limitScope(row ? headerText(row) : next && /^\s*\d/.test(read(next)) ? raw + ' ' + read(next) : raw);
     if (!row && !dateLike.test(scope) && !patient?.test(scope) && anchor.test(raw)) continue;
-    if (!scopes.has(scope) && !additions.has(scope)) additions.set(scope, { own: limit(raw), parent: null, scope });
+    addSupplement(raw, scope);
   }
   if (remaining < 0) return { count, examined, limited: true, ambiguous, matches: [...scopes.values()] };
   return { count, examined, limited: false, ambiguous, matches: [...scopes.values()], additions: [...additions.values()] };
@@ -1245,6 +1295,7 @@ export async function readCatalogHeader(content, spec, v, { emptyText = 'No Data
   const found = content.getByText(new RegExp(heading, 'i'));
   const all = typeof found.filter === 'function' ? found.filter({ visible: true }) : found;
   const checkPatientScope = hasCatalogPatientScope(spec.id);
+  const checkCatalogScope = checkPatientScope || hasCatalogPeriodScope(spec.id);
   const structural = typeof all.evaluateAll === 'function';
   const expandedScan = structural && typeof all.or === 'function';
   const alternate = checkPatientScope ? /\b(?:reporting\s+period|from)\s*:/i : /\breporting\s+period\s*:/i;
@@ -1255,14 +1306,19 @@ export async function readCatalogHeader(content, spec, v, { emptyText = 'No Data
   const pairPattern = viewerPairLabel.source + (checkPatientScope ? '|^(?:' +
     [...catalogPatientLabels, ...supplementalPatientLabels(spec)].map(literal).join('|') +
     ')\\s*:?$|' + patientReportMetadataField.source : '');
-  const patientField = checkPatientScope ? new RegExp('^(?:' + catalogPatientLabels.map(literal).join('|') +
-    '|' + unprovedPatientName + ')(?:\\s*(?:#\\s*)?[:=]|\\s+(?=\\d))', 'i') : null;
+  const patientLabels = checkPatientScope ? [...catalogPatientLabels, ...supplementalPatientLabels(spec)].map(literal).join('|') +
+    '|' + unprovedPatientName : null;
+  const patientField = patientLabels && new RegExp('^(?:' + patientLabels + ')(?:\\s*(?:#\\s*)?[:=]|\\s+(?=\\d))', 'i');
+  const patientTerm = patientLabels && new RegExp('^(?:' + patientLabels + ')\\s*[:=]?$', 'i');
   const dom = { useParent, columns: [...columnLabels(spec)], titles: [spec.form, spec.title, ...(spec.csv_titles ?? [])].filter(Boolean).map(key),
     columnPattern: viewerColumn.source, flatColumnPattern: viewerFlatColumns.source, captionPattern: catalogColumnCaption.source, pairPattern,
     supplementalPairPattern: checkPatientScope ? supplementalPatientPair(spec).source : null, datePattern: viewerDates.source,
     fieldPattern: viewerAuxDate.source, patientPattern: patientField?.source, recordPattern: viewerRecord.source, heading,
     extraIntervalPattern: viewerScopeTail.source, dateFragment: DATE_LIKE.source, printPattern: viewerPrint.source,
     numberedPageSelector: viewerPageSelector, headerSelector: viewerBannerSelector, footerSelector: viewerFooterSelector,
+    parameterCaption: checkCatalogScope ? viewerParameterCaption.source : null,
+    parameterFields: '^(?:' + [...parameterLabels(spec).map(literal), dateLabel, viewerPeriodField.source,
+      ...(patientLabels ? [unprovedPatientName] : [])].join('|') + ')$',
     maxText: MAX_TEXT, maxScope: VIEWER_DOM_TEXT,
     maxHeadings: MAX_VIEWER_HEADINGS, maxRows: MAX_VIEWER_ROWS };
   let scopeNodes = all;
@@ -1270,6 +1326,11 @@ export async function readCatalogHeader(content, spec, v, { emptyText = 'No Data
     for (const pattern of [viewerScopeTail, viewerAuxDate, patientField].filter(Boolean))
       scopeNodes = scopeNodes.or(content.getByText(pattern).filter({ visible: true }));
     scopeNodes = scopeNodes.or(content.locator('dt:visible').filter({ hasText: viewerAuxDateLabel }));
+    if (patientTerm) scopeNodes = scopeNodes.or(content.locator('dt:visible').filter({ hasText: patientTerm }));
+    if (checkCatalogScope) {
+      scopeNodes = scopeNodes.or(content.locator('caption:visible').filter({ hasText: viewerParameterCaption }).locator('..'));
+      scopeNodes = scopeNodes.or(content.getByRole('table', { name: viewerParameterCaption }).and(content.locator('table:visible')));
+    }
     scopeNodes = scopeNodes.or(content.locator(viewerFooterSelector).filter({ visible: true }));
   }
   const scan = structural ? await scopeNodes.evaluateAll(viewerDomHeaders, dom) : await viewerTextHeaders(all, useParent);
@@ -1290,7 +1351,7 @@ export async function readCatalogHeader(content, spec, v, { emptyText = 'No Data
   const samples = mismatch > 0 ? [evidence[mismatch], ...evidence.slice(0, mismatch), ...evidence.slice(mismatch + 1)] : evidence;
   const text = ambiguous?.scope ?? evidence[representative]?.scope ?? '';
   return { ok, empty, text, characters: text.length, ...(checkPatientScope && { patient_selector }),
-    ...(ok && checkPatientScope && expandedScan && { patient_scope_regions_checked: true }), diagnostic: ok ? null :
+    ...(ok && checkCatalogScope && expandedScan && { catalog_scope_regions_checked: true }), diagnostic: ok ? null :
     headerDiagnostic({ spec, count, matches: (ambiguous ? [ambiguous, ...samples] : samples).slice(0, MAX_MATCHES), empty, checks, scan }) };
 }
 
