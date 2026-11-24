@@ -865,9 +865,11 @@ test('attended_connect journal: already authenticated with no latch, no routing'
 test('attended_connect journal: in the retry wait and already authenticated resets, bound to the generation at arrival', async () => {
   const g = await latched(), x = makeRunner({ guard: g, signed: true });
   x.r.idleReloadPage = x.r.page;
-  const { app, done } = await serve({ runner: x.r, autoReconnect: g });
+  // This case measures the attended reset. The background poll can clear the same streak first.
+  const { app, done } = await serve({ runner: x.r, autoReconnect: g, autoRecoverPollMs: MIN });
   try {
-    await post(app, '/api/session/open', { attended: true }, sameOrigin(app));
+    const response = await post(app, '/api/session/open', { attended: true }, sameOrigin(app));
+    assert.equal(response.status, 200);
     assert.equal(x.r.idleReloadPage, null, 'the durable attended reset ends the failed idle period');
     assert.deepEqual((await attendedLines(g)).map(attendedFields), [{ event: 'attended_connect', outcome: 'verified_home', routed: false, cleared: true, failure_generation: 1 }]);
   } finally { await done(); }
