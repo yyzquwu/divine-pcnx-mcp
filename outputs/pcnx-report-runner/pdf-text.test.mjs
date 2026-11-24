@@ -284,8 +284,16 @@ for variant in ('clear','overlap','two-empty'):
   c.setLineWidth(1 if y==660 else .5); c.line(72,y,480,y)
  c.setLineWidth(.5); c.line(72,660,480,660)
  c.showPage()
+for drift in (0,6):
+ c.setFont('Helvetica',10)
+ for i,(item,value) in enumerate([('Service','Minutes'),('Individual','60'),('Group','90'),('Case Management','15')]):
+  c.drawString(78,668-i*18,item)
+  c.drawRightString(474-(drift if i==2 else 0),668-i*18,value)
+ c.setLineWidth(.5)
+ for y in (606,624,642,660,678): c.line(72,y,480,y)
+ c.showPage()
 c.save()`,file],opts);
- const expected=['text','uninspectable','uninspectable'];
+ const expected=['text','uninspectable','uninspectable','text','uninspectable'];
  const primary=JSON.parse((await run(pdfPython(),[script,file,'--inspect'],opts)).stdout.trim().slice('PCNX_PDF_JSON='.length));
  assert.deepEqual(primary.map(p=>p.coverage),expected);
  assert.deepEqual((await read(file,'--inspect')).map(p=>p.coverage),expected);
@@ -308,9 +316,12 @@ pdfmetrics.registerFont(TTFont('ArialSynthetic',str(fonts/'arial.ttf')))
 pdfmetrics.registerFont(TTFont('VeraSynthetic',str(Path(reportlab.__file__).parent/'fonts'/'Vera.ttf')))
 cases=[('ArialSynthetic',712,'Narrative for Jos\\u00e9 N\\u00fa\\u00f1ez.','text'),
        ('ArialSynthetic',702,'Narrative for Jos\\u00e9 N\\u00fa\\u00f1ez.','uninspectable'),
-       ('VeraSynthetic',712,'Synthetic note body.','uninspectable')]
+       ('VeraSynthetic',712,'Synthetic note body.','uninspectable'),
+       ('ArialSynthetic',712,'\\u201cSynthetic\\u201d \\u2013 note \\u2022 detail','text')]
 for face,filename in (('ArialBoldSynthetic','arialbd.ttf'),('TimesSynthetic','times.ttf'),('CalibriSynthetic','calibri.ttf'),
-                      ('SegoeSynthetic','segoeui.ttf'),('VerdanaSynthetic','verdana.ttf'),('TahomaSynthetic','tahoma.ttf')):
+                      ('SegoeSynthetic','segoeui.ttf'),('VerdanaSynthetic','verdana.ttf'),('TahomaSynthetic','tahoma.ttf'),
+                      ('ArialItalicSynthetic','ariali.ttf'),('GeorgiaSynthetic','georgia.ttf'),
+                      ('CalibriBoldSynthetic','calibrib.ttf'),('TimesBoldSynthetic','timesbd.ttf')):
  if (fonts/filename).is_file():
   pdfmetrics.registerFont(TTFont(face,str(fonts/filename)))
   cases.append((face,712,'Synthetic note body.','text'))
@@ -363,6 +374,8 @@ test('both PDF backends prove Chrome underlines with skip-ink clearance',async t
  }
  const content='<div>SYNTHETIC TITLE</div><div>Patient name (PATID): EXAMPLE, ALPHA (000123)</div><div>Synthetic note body.</div>';
  const grid=value=>`<table><tr><td>Field</td><td>Value</td></tr><tr><td>Location</td><td>${value}</td></tr></table>`;
+ const larger='<table>'+[['Dose','Amount','Route'],['Medicine A','50 mg','PO'],['Medicine B','75 mg','PO'],['Medicine C','90 mg','PO']]
+  .map(row=>'<tr>'+row.map(cell=>`<td>${cell}</td>`).join('')+'</tr>').join('')+'</table>';
  const variants=[
   ['rule','<hr>','text'],
   ['grid',grid('Office'),'text'],
@@ -372,13 +385,17 @@ test('both PDF backends prove Chrome underlines with skip-ink clearance',async t
   ['grid',grid(''),'uninspectable'],
   ['checkbox','<input type="checkbox" checked>','uninspectable']
  ];
- await page.setContent(`<style>body{font:11pt Arial;margin:0}section{page-break-after:always;white-space:nowrap}
+ const margin={top:'.75in',bottom:'.75in',left:'.75in',right:'.75in'};
+ const render=async cases=>{
+  await page.setContent(`<style>body{font:11pt Arial;margin:0}section{page-break-after:always;white-space:nowrap}
   td{border:1px solid #000;padding:2px 6px}table{border-collapse:collapse;margin-top:8px}
   .underline div:nth-child(-n+2){text-decoration:underline}.band div:first-child{background:#eee}
-  .crossing hr{margin-top:-12px}</style>
-  ${variants.map(([name,extra])=>`<section class="${name}">${content}${extra}</section>`).join('')}`);
- const margin={top:'.75in',bottom:'.75in',left:'.75in',right:'.75in'};
- await page.pdf({path:file,format:'Letter',margin,printBackground:true});
+   .crossing hr{margin-top:-12px}.shade tr:first-child td,.misplaced-shade tr:nth-child(2) td{background:#ddd}
+   .bold-rule div:first-child{font-weight:bold}</style>
+   ${cases.map(([name,extra])=>`<section class="${name}">${content}${extra}</section>`).join('')}`);
+  await page.pdf({path:file,format:'Letter',margin,printBackground:true});
+ };
+ await render(variants);
  const expected=variants.map(c=>c[2]);
  const primary=JSON.parse((await run(pdfPython(),[script,file,'--inspect'],opts)).stdout.trim().slice('PCNX_PDF_JSON='.length));
  for(const pages of [primary,await read(file,'--inspect')]){
@@ -396,4 +413,16 @@ sys.argv=sys.argv[1:]
  const mismatched=JSON.parse((await run(py,['-c',changed,script,file,'--inspect'],opts)).stdout.trim().slice('PCNX_PDF_JSON='.length));
  assert.match(mismatched[1].text,/Loc ation/);
  assert.deepEqual(mismatched.map(p=>p.coverage),expected.map((v,i)=>i===1?'uninspectable':v));
+ const decorated=[
+  ['rule-grid','<hr>'+grid('Office'),'text'],
+  ['large',larger,'text'],
+  ['shade',larger,'text'],
+  ['misplaced-shade',larger,'uninspectable'],
+  ['bold-rule','<hr>','text']
+ ];
+ // Keep generated page origins within the bounded Chrome coordinates.
+ await render(decorated);
+ const decoratedPrimary=JSON.parse((await run(pdfPython(),[script,file,'--inspect'],opts)).stdout.trim().slice('PCNX_PDF_JSON='.length));
+ assert.deepEqual(decoratedPrimary.map(p=>p.coverage),decorated.map(c=>c[2]));
+ assert.deepEqual((await read(file,'--inspect')).map(p=>p.coverage),decorated.map(c=>c[2]));
 });

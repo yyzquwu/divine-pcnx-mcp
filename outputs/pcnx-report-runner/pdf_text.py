@@ -88,9 +88,34 @@ def grid_lines(marks, rows):
   actual = {lines[i] for i in component}
   xs = sorted({x for x,_,r,_ in actual if x == r})
   ys = sorted({y for _,y,_,t in actual if y == t})
-  if (len(xs) < 2 or len(ys) < 3 or any(b-a < 12 for axis in (xs,ys) for a,b in zip(axis,axis[1:]))
-      or len(component) != len(xs)+len(ys)): return None
+  if len(xs) < 2 or len(ys) < 2 or any(b-a < 12 for axis in (xs,ys) for a,b in zip(axis,axis[1:])): return None
+  if len(component) != len(actual):
+   # A writer may repaint the same separator when styling the header.
+   header = (xs[0],ys[-2],xs[-1],ys[-2])
+   if len(ys)<3 or len(component)!=len(actual)+1 or sum(lines[i]==header for i in component)!=2: return None
   expected = {(x,ys[0],x,ys[-1]) for x in xs} | {(xs[0],y,xs[-1],y) for y in ys}
+  if len(xs)==len(ys)==2 and actual==expected:
+   bands = {}
+   frame = (xs[0],ys[0],xs[-1],ys[-1])
+   for _,left,base,box in rows:
+    if not touches(frame,box): continue
+    if not contains(frame,box): return None
+    bands.setdefault(base,{}).setdefault(left,[]).append(box)
+   if len(bands)<3 or len({len(cells) for cells in bands.values()})!=1 or not ruled_cells(
+       [bands[y] for y in sorted(bands,reverse=True)],xs[0],xs[-1]): return None
+   accepted.update(component)
+   continue
+  if len(ys)<3: return None
+  if len(xs)>2 and len(ys)>3:
+   # A spanned title retains the outer frame. Only the inner vertical
+   # rules end immediately beneath its single populated cell.
+   roof = {(x,ys[0],x,ys[-1]) for x in xs[1:-1]}
+   if actual==(expected-roof)|{(x,ys[0],x,ys[-2]) for x in xs[1:-1]}:
+    span = (xs[0],ys[-2],xs[-1],ys[-1])
+    title = [(x,b) for _,x,_,b in rows if touches(span,b)]
+    if len(title)!=1 or not 0<=title[0][0]-xs[0]<=12 or not contains(span,title[0][1]): return None
+    expected = actual
+    ys = ys[:-1]
   cells = (len(xs)-1)*(len(ys)-1)
   if actual != expected or cells > len(rows)+1: return None
   occupied = set()
@@ -118,19 +143,28 @@ def ruled_cells(bands, left, right):
  if len(bands) < 2: return False
  origins = sorted(bands[0])
  if not 2 <= len(origins) <= 12 or not 0 <= origins[0]-left <= 12: return False
+ right_aligned = all(len(cells)==len(origins) and len(cells[max(cells)])==1 for cells in bands)
+ if right_aligned:
+  right_edges = [cells[max(cells)][0][2] for cells in bands]
+  right_aligned = max(right_edges)-min(right_edges)<=.02 and 0<right-max(right_edges)<=12
  edges = dict(zip(origins,origins[1:]+[right]))
- blanks, complete = 0,False
+ blanks, full = [],0
  for i,cells in enumerate(bands):
+  if right_aligned:
+   keys = sorted(cells)
+   if keys[:-1]!=origins[:-1] or keys[-1]<origins[-1]: return False
+   cells = dict(zip(origins,(cells[x] for x in keys)))
   if cells.keys()-edges.keys() or origins[0] not in cells: return False
-  blanks += len(origins)-len(cells)
-  complete |= i > 0 and len(cells) == len(origins)
+  blanks.extend((i,x) for x in edges.keys()-cells.keys())
+  full += i > 0 and len(cells) == len(origins)
   prior_right = left
   for x,boxes in sorted(cells.items()):
    boxes.sort(key=lambda box:box[1])
    if (len(boxes) > 2 or any(b[0] <= prior_right or b[2] >= edges[x] for b in boxes)
        or len(boxes)==2 and (i==0 or boxes[0][3] >= boxes[1][1])): return False
    prior_right = max(box[2] for box in boxes)
- return blanks <= 1 and complete
+ return bool(full) and (len(blanks)<=1 or len(blanks)==2 and full>=2
+                        and blanks[0][0]!=blanks[1][0] and blanks[0][1]==blanks[1][1])
 
 
 def ruled_rows(marks, rows, dashed):
@@ -233,6 +267,9 @@ def truetype(data):
  return tables,units,glyphs,widths
 
 
+reportlab_marks = {0x2013,0x2018,0x2019,0x201C,0x201D,0x2022}
+
+
 @lru_cache(maxsize=8)
 def system_font(filename):
  if sys.platform != 'win32': raise ValueError()
@@ -249,7 +286,7 @@ def system_font(filename):
  starts = unpack_from('>'+str(seg)+'H',cm,16+2*seg)
  deltas = unpack_from('>'+str(seg)+'h',cm,16+4*seg)
  result = {}
- for char in (*range(32,127),*range(192,256)):
+ for char in (*range(32,127),*range(192,256),*reportlab_marks):
   i = bisect_right(ends,char-1)
   if i >= seg or char < starts[i]: continue
   base = 16+6*seg+2*i
@@ -274,7 +311,13 @@ def bounded_font_stream(data, flt, length):
 reportlab_faces = {'ArialMT':('arial.ttf',4), 'Arial-BoldMT':('arialbd.ttf',262148),
                    'TimesNewRomanPSMT':('times.ttf',4), 'Calibri':('calibri.ttf',4),
                    'SegoeUI':('segoeui.ttf',4), 'Verdana':('verdana.ttf',4),
-                   'Tahoma':('tahoma.ttf',4)}
+                    'Tahoma':('tahoma.ttf',4), 'CourierNewPSMT':('cour.ttf',5),
+                    'Georgia':('georgia.ttf',4), 'Arial-ItalicMT':('ariali.ttf',68),
+                    'Calibri-Bold':('calibrib.ttf',262148), 'TimesNewRomanPS-BoldMT':('timesbd.ttf',262148),
+                    'TrebuchetMS':('trebuc.ttf',4), 'Consolas':('consola.ttf',5),
+                    'ArialNarrow':('ARIALN.TTF',4), 'SegoeUI-Semibold':('seguisb.ttf',262148),
+                    'MicrosoftSansSerif':('micross.ttf',4), 'LucidaSans':('lsans.ttf',4),
+                    'Verdana-Bold':('verdanab.ttf',262148)}
 
 
 def reportlab_unicode(data, name):
@@ -297,7 +340,7 @@ def reportlab_unicode(data, name):
    if code != char: raise ValueError()
    if code < 127: result[code] = char
   elif char:
-   if not 192 <= char <= 255 or char in (215,247): raise ValueError()
+   if char not in reportlab_marks and (not 192 <= char <= 255 or char in (215,247)): raise ValueError()
    result[code] = char
  if len(set(result.values())) != len(result): raise ValueError()
  return result
@@ -355,10 +398,10 @@ def subset_geometry(subset, reference, code_map, gids, pdf_widths):
   prove(gid,original)
   w,lsb = metrics[gid]
   width = pdf_widths[code]
-  if not .1 <= width <= 1200 or abs(width-w*1000/units) > .002: raise ValueError()
+  if not .1 <= width <= 1500 or abs(width-w*1000/units) > .002: raise ValueError()
   glyph = known[original]
   box = None
-  if glyph:
+  if glyph and not (char==32 and glyph[:12]==b'\0\1'+b'\0'*10):
    contours,x0,y0,x1,y1 = unpack_from('>5h',glyph)
    if not contours or x0>=x1 or y0>=y1: raise ValueError()
    box = tuple(v/units for v in (min(x0,lsb),y0,x1+max(0,lsb-x0),y1))
@@ -379,9 +422,10 @@ def reportlab_face(name, read_font):
   desc = font['/FontDescriptor']
   if (set(desc) != {'/Type','/FontName','/Flags','/ItalicAngle','/Ascent','/Descent','/CapHeight','/StemV','/MissingWidth','/FontBBox','/FontFile2'}
       or desc['/Type'] != '/FontDescriptor' or desc['/FontName'] != font['/BaseFont']
-      or (desc['/Flags'],desc['/ItalicAngle']) != (flags,0)): return {}
+      or desc['/Flags'] != flags): return {}
   code_map = reportlab_unicode(font['/ToUnicode'],font['/BaseFont'][1:].encode())
   ref,gids = system_font(filename)
+  if desc['/ItalicAngle'] != unpack_from('>i',ref[0][b'post'],4)[0]/65536: return {}
   box = desc['/FontBBox']
   bbox = unpack_from('>4h',ref[0][b'head'],36)
   if not isinstance(box,list) or len(box) != 4 or any(abs(v-u*1000/ref[1]) > .002 for v,u in zip(box,bbox)): return {}
@@ -427,10 +471,10 @@ def unicode_map(data):
  return result
 
 
-def arial_glyphs(data, cmap, widths, default):
+def arial_glyphs(data, cmap, widths, default, filename):
  try:
   tables,units,glyphs,metrics = truetype(data)
-  (ref,ru,rg,rm),ascii_gids = system_font('arial.ttf')
+  (ref,ru,rg,rm),ascii_gids = system_font(filename)
   allowed = {b'OS/2',b'VDMX',b'cmap',b'cvt ',b'fpgm',b'gasp',b'glyf',b'hdmx',b'head',b'hhea',b'hmtx',b'loca',b'maxp',b'name',b'post',b'prep'}
   if (not set(tables) <= allowed or units != ru or tables[b'head'][16:20] != ref[b'head'][16:20]
       or any(tables.get(k) != ref.get(k) for k in (b'VDMX',b'cvt ',b'fpgm',b'gasp',b'post',b'prep'))): return None
@@ -529,31 +573,35 @@ def stroke_hits_ink(stroke, ink):
  return bool(xs) and x+(min(xs)+min(0,shift))*scale-.02 <= stroke[2] and x+(max(xs)+max(0,shift))*scale+.02 >= stroke[0]
 
 
+def chrome_font(a):
+ if (set(a) != {'/Type','/Subtype','/BaseFont','/Encoding','/DescendantFonts','/ToUnicode'} or a['/Type'] != '/Font'
+     or a['/Subtype'] != '/Type0' or a['/Encoding'] != '/Identity-H' or len(a['/DescendantFonts']) != 1): return None
+ match = re.fullmatch(r'/[A-Z]{6}\+(ArialMT|Arial-BoldMT)',a['/BaseFont'])
+ if not match: return None
+ cid = a['/DescendantFonts'][0]
+ if (set(cid) != {'/Type','/Subtype','/FontDescriptor','/BaseFont','/CIDToGIDMap','/CIDSystemInfo','/W','/DW'}
+     or cid['/Type'] != '/Font' or cid['/Subtype'] != '/CIDFontType2' or cid['/BaseFont'] != a['/BaseFont']
+     or cid['/CIDToGIDMap'] != '/Identity' or cid['/CIDSystemInfo'] != {'/Registry':'Adobe','/Ordering':'Identity','/Supplement':0}): return None
+ desc = cid['/FontDescriptor']
+ if (set(desc) != {'/Type','/FontName','/Flags','/Ascent','/Descent','/StemV','/CapHeight','/ItalicAngle','/FontBBox','/FontFile2'}
+     or desc['/Type'] != '/FontDescriptor' or desc['/FontName'] != a['/BaseFont'] or desc['/Flags'] != 4 or desc['/ItalicAngle'] != 0): return None
+ metrics = [desc[k] for k in ('/Ascent','/Descent','/StemV','/CapHeight')]
+ if (not isinstance(desc['/FontBBox'],list) or len(desc['/FontBBox']) != 4 or
+     any(not isinstance(v,(int,float)) or not -4096 <= v <= 4096 for v in metrics+desc['/FontBBox'])): return None
+ if not isinstance(desc['/FontFile2'],bytes) or not isinstance(a['/ToUnicode'],bytes): return None
+ if not isinstance(cid['/DW'],(int,float)) or not 0 <= cid['/DW'] <= 2000: return None
+ return arial_glyphs(desc['/FontFile2'],a['/ToUnicode'],cid_widths(cid['/W']),cid['/DW'],reportlab_faces[match[1]][0])
+
+
 def chrome_proof(raw,bounds,text,read_resources):
  if len(raw) > 128*1024 or b' W' not in raw and b'\nW' not in raw: return False
  try:
   fonts,states = read_resources()
-  if len(fonts) != 1: return False
-  name,a = next(iter(fonts.items()))
-  if (set(a) != {'/Type','/Subtype','/BaseFont','/Encoding','/DescendantFonts','/ToUnicode'} or a['/Type'] != '/Font'
-      or a['/Subtype'] != '/Type0' or a['/Encoding'] != '/Identity-H'
-      or not re.fullmatch(r'/[A-Z]{6}\+ArialMT',a['/BaseFont']) or len(a['/DescendantFonts']) != 1): return False
-  cid = a['/DescendantFonts'][0]
-  if (set(cid) != {'/Type','/Subtype','/FontDescriptor','/BaseFont','/CIDToGIDMap','/CIDSystemInfo','/W','/DW'}
-      or cid['/Type'] != '/Font' or cid['/Subtype'] != '/CIDFontType2' or cid['/BaseFont'] != a['/BaseFont']
-      or cid['/CIDToGIDMap'] != '/Identity' or cid['/CIDSystemInfo'] != {'/Registry':'Adobe','/Ordering':'Identity','/Supplement':0}): return False
-  desc = cid['/FontDescriptor']
-  if (set(desc) != {'/Type','/FontName','/Flags','/Ascent','/Descent','/StemV','/CapHeight','/ItalicAngle','/FontBBox','/FontFile2'}
-      or desc['/Type'] != '/FontDescriptor' or desc['/FontName'] != a['/BaseFont'] or desc['/Flags'] != 4 or desc['/ItalicAngle'] != 0): return False
-  metrics = [desc[k] for k in ('/Ascent','/Descent','/StemV','/CapHeight')]
-  if (not isinstance(desc['/FontBBox'],list) or len(desc['/FontBBox']) != 4 or
-      any(not isinstance(v,(int,float)) or not -4096 <= v <= 4096 for v in metrics+desc['/FontBBox'])): return False
-  if not isinstance(desc['/FontFile2'],bytes) or not isinstance(a['/ToUnicode'],bytes): return False
-  if not isinstance(cid['/DW'],(int,float)) or not 0 <= cid['/DW'] <= 2000: return False
-  proved = arial_glyphs(desc['/FontFile2'],a['/ToUnicode'],cid_widths(cid['/W']),cid['/DW'])
+  if not 1 <= len(fonts) <= 2: return False
+  proved = {name.encode():chrome_font(font) for name,font in fonts.items()}
   valid = {k.encode() for k,v in states.items() if set(v) <= {'/Type','/CA','/ca','/BM','/SMask'} and
            v.get('/CA',1) == 1 and v.get('/ca',1) == 1 and v.get('/BM','/Normal') == '/Normal' and v.get('/SMask','/None') == '/None'}
-  return bool(proved) and chrome_decoration(raw,bounds,text,{name.encode():proved},valid)
+  return all(proved.values()) and chrome_decoration(raw,bounds,text,proved,valid)
  except (AttributeError,IndexError,KeyError,OverflowError,RuntimeError,StopIteration,StructError,TypeError,ValueError): return False
 
 
@@ -574,14 +622,26 @@ def chrome_underlines(marks, rows, ink):
  return True
 
 
-def chrome_band(mark, rows):
- rect,holes,gray,before,points = mark
- x,y,r,t = rect
- left,baseline,_,_,box = rows[0]
+def chrome_bands(marks, rows):
+ occupied = set()
  # Descenders may extend below the pale band onto the white page.
- return (not holes and not before and not points and gray>=.85 and 4<=t-y<=24
-         and abs(x-left)<=.6 and y<baseline<t and x<=box[0] and r>=box[2] and t>=box[3]
-         and not any(touches(rect,row[4]) for row in rows[1:]))
+ for rect,holes,gray,before,points in marks:
+  x,y,r,t = rect
+  if holes or before or points or gray<.85 or not 4<=t-y<=24: return False
+  hit = [i for i,row in enumerate(rows) if touches(rect,row[4])]
+  if len(hit)!=1 or hit[0] in occupied: return False
+  left,baseline,_,_,box = rows[hit[0]]
+  if not (abs(x-left)<=.6 and y<baseline<t and x<=box[0] and r>=box[2] and t>=box[3]): return False
+  occupied.add(hit[0])
+ return 0 in occupied and (len(marks)==1 or not touches(marks[0][0],marks[1][0]))
+
+
+def chrome_title_rule(mark, rows, bounds):
+ (x,y,r,t),holes,gray,before,points = mark
+ return (len(rows)>=2 and not (holes or before or points) and gray<=.25 and .1<=t-y<=2
+         and abs(x-rows[0][0])<=.6 and 0<rows[0][1]-t<=4
+         and abs(x-bounds[0]-(bounds[2]-r))<=.02 and r>=max(row[4][2] for row in rows)
+         and rows[0][4][1]>t and all(row[4][3]<y for row in rows[1:]))
 
 
 def chrome_bevel(marks, rows):
@@ -602,15 +662,26 @@ def chrome_bevel(marks, rows):
 
 def chrome_grid(marks, rows):
  # Join filled border fragments along each axis, forming a closed lattice.
- across,down = {},{}
+ across,down,shaded = {},{},[]
  for rect,holes,gray,before,points in marks:
-  if holes or gray>.25 or before or points: return None
+  if holes or before or points: return None
   x,y,r,t = (round(v,5) for v in rect)
+  if gray>=.85 and not across and not down:
+   shaded.append(((x,y,r,t),gray))
+   continue
+  if gray>.25: return None
   if .1<=t-y<=2 and r-x>=6: across.setdefault((y,t),[]).append((x,r))
   elif .1<=r-x<=2 and t-y>=6: down.setdefault((x,r),[]).append((y,t))
   else: return None
  xs,ys = sorted(down),sorted(across)
  if not 3<=len(xs)<=5 or not 3<=len(ys)<=5: return None
+ if shaded:
+  # Chrome paints each header cell before its shared grid edges.
+  fills = sorted(rect for rect,_ in shaded)
+  if (len(fills)!=len(xs)-1 or len({gray for _,gray in shaded})!=1
+      or fills[0][0]!=xs[0][1] or not xs[-1][0]<=fills[-1][2]<=xs[-1][1]
+      or any((y,t)!=(ys[-2][0],ys[-1][0]) for _,y,_,t in fills)
+      or any(r!=x or not a<=r<=b for (_,_,r,_),(x,_,_,_),(a,b) in zip(fills,fills[1:],xs[1:-1]))): return None
  for axes,groups,other in ((xs,down,ys),(ys,across,xs)):
   if any(b-c<8 for (_,c),(b,_) in zip(axes,axes[1:])): return None
   for axis in axes:
@@ -623,13 +694,14 @@ def chrome_grid(marks, rows):
    if stop!=other[-1][1]: return None
  border = (xs[0][0],ys[0][0],xs[-1][1],ys[-1][1])
  possible = [(l,b,r,t) for (_,l),(r,_) in zip(xs,xs[1:]) for (_,b),(t,_) in zip(ys,ys[1:])]
+ edges = [rect for rect,*_ in marks[len(shaded):]]
  filled,start = set(),None
  for i,row in enumerate(rows):
   box = row[4]
   if box[1]>border[3] and start is None: continue
   if start is None: start=i
   matches = [k for k,cell in enumerate(possible) if contains(cell,box)]
-  if len(matches)!=1 or matches[0] in filled or any(touches(rect,box) for rect,*_ in marks): return None
+  if len(matches)!=1 or matches[0] in filled or any(touches(rect,box) for rect in edges): return None
   filled.add(matches[0])
  return start if start and len(filled)==len(possible) else None
 
@@ -710,7 +782,7 @@ def chrome_decoration(raw, bounds, text, fonts, states):
     if not contains(outer,hole) or hole[2]-hole[0] > 20 or hole[3]-hole[1] > 10 or len(holes) == 16: return False
     holes += (hole,)
    clip,pending,rects = outer,None,[]
-  elif op == b'f' and not bt and not n and len(marks)<24:
+  elif op == b'f' and not bt and not n and len(marks)<36:
    points = tuple(corners)
    if len(rects)==1 and not points: rect = rects.pop()
    elif not rects and len(points)==4:
@@ -768,11 +840,17 @@ def chrome_decoration(raw, bounds, text, fonts, states):
  extracted = [' '.join(s.split()) for s in text.splitlines() if s.strip()]
  visible = [' '.join(row[3].split()) for row in rows]
  grid = chrome_grid(marks,rows) if len(marks)>=6 else None
+ if grid is None and len(marks)>=10:
+  grid = chrome_grid(marks[4:],rows)
+  if grid is not None and (not chrome_bevel(marks[:4],rows[:grid])
+                           or min(m[0][1] for m in marks[:4])<=max(m[0][3] for m in marks[4:])):
+   grid = None
  if grid is not None:
   return chrome_grid_text(rows,visible,extracted,grid,text)
  if visible!=extracted or any(a[1]-b[1]<5 for a,b in zip(rows,rows[1:])): return False
- return ((len(marks)<=2 and chrome_underlines(marks,rows,ink))
-         or (len(marks)==1 and chrome_band(marks[0],rows))
+ return ((len(marks)<=3 and chrome_underlines(marks,rows,ink))
+         or (len(marks)<=2 and chrome_bands(marks,rows))
+         or (len(marks)==1 and chrome_title_rule(marks[0],rows,bounds))
          or chrome_bevel(marks,rows))
 
 
