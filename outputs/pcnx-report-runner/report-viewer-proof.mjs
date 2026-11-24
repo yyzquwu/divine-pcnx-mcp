@@ -120,6 +120,7 @@ function clearDocument({href,child,control,blockers,xlsx,format,target}){
 // viewer's reportTokenID is a value the chain's own token response returned. The printed
 // scope of the attachment is then required, as for any blank popup.
 const CHAIN=['formPresubmit','getReportDataOnSubmit','createReportSessionToken'];
+export const CLICK_CHAIN_MS=1000;
 const chainStep=url=>{
   if(!URL.canParse(url))return null;
   const name=new URL(url).pathname.split('/').pop();
@@ -309,11 +310,14 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     chain.responses.set(entry.step,session.send('Network.getResponseBody',{requestId})
       .then(({body,base64Encoded})=>base64Encoded?Buffer.from(body,'base64').toString('utf8'):body,()=>null));
   }
-  // In-click proof of the presubmit: the page marker, or exactly one presubmit whose
+  // Causal proof of the presubmit: the page marker (sent while the click dispatches), or
+  // exactly one presubmit whose resource-timing start lies at or after the accepted click and
+  // within CLICK_CHAIN_MS of the end of its dispatch. Live PCNX sends it about 70 ms after a
+  // 13 ms dispatch; a later chain is not attributed to the click and is refused.
   // resource-timing start lies inside the accepted click's dispatch window.
   const readEvidence=()=>bounded(async()=>dispatchEvidence?await dispatchEvidence.evaluate(f=>f()):null);
   const timedInClick=ev=>!!ev&&typeof ev.t0==='number'&&typeof ev.t1==='number'&&ev.starts.length===1&&
-    ev.starts[0]>=ev.t0&&ev.starts[0]<=ev.t1&&ev.matched<=1;
+    ev.starts[0]>=ev.t0&&ev.starts[0]<=ev.t1+CLICK_CHAIN_MS&&ev.matched<=1;
   const dispatchProven=async()=>!chain.outside&&(chain.inClick||timedInClick(await readEvidence()));
   // The viewer must carry the token that this click's own chain returned.
   const tokenBound=url=>bounded(async()=>{
@@ -337,7 +341,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
         out.page={opens:n(ev.opens),sends:n(ev.sends),fetches:n(ev.fetches),matched:n(ev.matched),wrapped:ev.wrapped===true,
           observer:ev.observer===true,t1_bubble:ev.t1_bubble===true,starts:Array.isArray(ev.starts)?ev.starts.length:0,
           dispatch_ms:ms(ev.t1-ev.t0),start_offset_ms:Array.isArray(ev.starts)&&ev.starts.length?ms(ev.starts[0]-ev.t0):null,
-          timed_in_click:timedInClick(ev)};
+          timed_in_window:timedInClick(ev)};
       }
     }catch{/* diagnostics only */}
     try{
@@ -462,7 +466,8 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
         const note=url=>{
           if(armed&&chainProof&&clicked&&presubmit(url))seen.matched++;
           if(!armed||!chainProof||!clicked||!presubmit(url))return;
-          emit(marker,accepted&&accepted.eventPhase!==0?'presubmit':'presubmit_outside');
+          // After the dispatch, the timing window decides; only an in-dispatch send is marked.
+          if(accepted&&accepted.eventPhase!==0)emit(marker,'presubmit');
         };
         const wrappedXOpen=function(method,url){seen.opens++;urls.set(this,String(url));return Reflect.apply(xOpen,this,arguments);};
         const wrappedXSend=function(){seen.sends++;note(urls.get(this));return Reflect.apply(xSend,this,arguments);};

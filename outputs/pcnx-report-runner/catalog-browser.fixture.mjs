@@ -57,7 +57,7 @@ export async function fixture(t,{report=spec,homeDelay=0,parallel=false,holdCont
      u.searchParams.set('reportTokenID',${processMode==='pcnx-chain-stale-token'?"'tok-stale-000000'":'t.reportTokenID'});
      w.location.href=u.href;})));})()`;
  // -captured modes send through a reference taken at page load, as a framework that caches native methods would.
- const chainOpen=processMode.endsWith('timer')?`setTimeout(()=>${chainRun},0)`:processMode==='pcnx-chain-double'?`${chainRun};${chainRun}`:chainRun;
+ const chainOpen=processMode.endsWith('timer')?`setTimeout(()=>${chainRun},1500)`:processMode.endsWith('deferred')?`setTimeout(()=>${chainRun},70)`:processMode==='pcnx-chain-double'?`${chainRun};${chainRun}`:chainRun;
  let tokens=0;
  const open=chainMode?chainOpen:staleListener?'releaseOld()':staleBlank?"pending=window.open('about:blank')":processMode.startsWith('blank')?
    `const popup=window.open('about:blank');setTimeout(()=>{popup.location.href=${JSON.stringify(viewer)};},80);`:processMode==='bound-blank'?

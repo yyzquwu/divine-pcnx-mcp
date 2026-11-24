@@ -187,7 +187,7 @@ test('catalog binds an asynchronous Process to its own session-token exchange an
     timeStamp:'synthetic-time',stackPointer:'synthetic-pointer',reportData:'synthetic-report'
   }},createReportSessionToken:{reportTokenID:'synthetic-token'}};
   // A continuation the click itself releases sends a new chain with the form's current values; the
-  // printed scope binds its content. One that a timer runs after the dispatch did not come from this click.
+  // printed scope binds its content. One that a timer runs well after the click's causal window did not come from this click.
   const expected={'current listener':['complete'],'continuation released by the click':['complete'],
     'owned blank':['failed','WORKER_REVIEW_REQUIRED','viewer_attempt_unverified'],
     'earlier continuation on a timer':['failed','WORKER_REVIEW_REQUIRED','viewer_process_unverified']};
@@ -225,7 +225,8 @@ test('catalog binds an asynchronous Process to its own session-token exchange an
       }
       if(mode==='earlier continuation on a timer'){
         let clicked=false;
-        const previous=setInterval(()=>{if(clicked){clearInterval(previous);complete();}},5);
+        // Runs well after the click's causal window.
+        const previous=setInterval(()=>{if(clicked){clearInterval(previous);setTimeout(complete,1500);}},5);
         release=()=>{clicked=true;};
       }
       window.run=release??(()=>complete(mode==='owned blank'?window.open('about:blank'):null));
@@ -262,9 +263,10 @@ test('catalog accepts the live PCNX Process chain and refuses stale, foreign or 
     ['viewer token the chain did not issue','pcnx-chain-stale-token',()=>scoped(),'viewer_attempt_unverified'],
     ['token request for another report form','pcnx-chain-other-form',()=>scoped(),'viewer_attempt_unverified'],
     ['two chains from one click','pcnx-chain-double',()=>scoped(),'viewer_attempt_unverified'],
-    ['chain sent after the click finished dispatching','pcnx-chain-timer',()=>scoped(),'viewer_process_unverified'],
+    ['chain sent well after the click','pcnx-chain-timer',()=>scoped(),'viewer_process_unverified'],
     ['live chain through a cached send, timed inside the click','pcnx-chain-captured',()=>scoped(),null],
-    ['cached-send chain run by a timer after the click','pcnx-chain-captured-timer',()=>scoped(),'viewer_process_unverified']
+    ['cached-send chain run by a timer after the click','pcnx-chain-captured-timer',()=>scoped(),'viewer_process_unverified'],
+    ['cached-send chain deferred briefly after the click, as live PCNX does','pcnx-chain-captured-deferred',()=>scoped(),null]
   ])await t.test(name,async t=>{
     const {r,ctx}=await runFixture(t,{processMode,download});
     let requested=0;
@@ -289,7 +291,7 @@ test('catalog accepts the live PCNX Process chain and refuses stale, foreign or 
     if(expected.startsWith('viewer_'))assert.equal(requested,0);
     if(expected==='viewer_attempt_unverified'||expected==='viewer_process_unverified'){
       assert.equal(job.report_failure.viewer_chain?.in_click,!processMode.endsWith('timer'));
-      if(processMode.endsWith('timer'))assert.equal(job.report_failure.viewer_chain?.page?.timed_in_click??false,false);
+      if(processMode.endsWith('timer'))assert.equal(job.report_failure.viewer_chain?.page?.timed_in_window??false,false);
     }
   });
 });
