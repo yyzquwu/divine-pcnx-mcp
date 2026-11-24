@@ -288,7 +288,10 @@ test('typed measurements, group numbers and timed activities stay distinct from 
   '0900 Morning Group','[2026] Annual Review','Counselor ID: 44','Medication Chart 12','Divine Healthcare Services 8900',
   '0800 Methadone Dosed','0800 Client signed in','Medication Given 0800','Next session Tuesday 0900','Accession ID: 123456',
   'Case Manager Smith 2231','Updated March 2024','Abstinent Since 2019','Days Supply: 30','Relapse Prevention 101',
-  'Bellflower CA 90706','Payer Member ID: 12345678']){
+  'Bellflower CA 90706','Payer Member ID: 12345678','12 Step Meeting','4 Children','30 Day Notice',
+  '1300 Art Therapy','0815 Snack','Pulse Oximetry: 98','Diastolic Pressure 80','Anxiety Score 6',
+  'Pain Score 4','Body Mass Index 23','Patient Health Questionnaire 6','Invoice ID: 4456',
+  'Service Start Time: 09:00 AM','Service End Time: 10:00 AM']){
   assert.equal(check(row),true,row);
   assert.equal(check(body,row,'Location: Office'),true,row);
  }
@@ -324,6 +327,25 @@ test('continuation headings verify the chart tuple beside independent episode fi
  assert.equal(check('BRAVO EXAMPLE (000999) Explanation UNKNOWN'),false);
  assert.equal(check('ALPHA EXAMPLE 000123 Episode Number: 2'),true);
  assert.equal(check('BRAVO EXAMPLE 000999 Episode Number: 2'),false);
+ for(const tail of ['', ' Episode 2', ' — Episode: Two', ' Room: 12']){
+  assert.equal(check('000123 EXAMPLE, ALPHA'+tail),true,tail);
+  assert.equal(check('000999 EXAMPLE, BRAVO'+tail),false,tail);
+ }
+ for(const tail of [' (continued)',' Female, 34',' IOP',' Primary Counselor: Synthetic Staff',' Program: Synthetic Site (1942)',
+  ' Episode: 2 Chart: 000123',' {000123}',' and EXAMPLE, ALPHA (000123)'])assert.equal(check(patient+tail),true,tail);
+ for(const tail of [' (continued)',' Dx: F11.20',' Unknown Annotation',' Hawthorne Outpatient']){
+  assert.equal(check('Narrative continues.','BRAVO EXAMPLE (000999)'+tail,'Further text.'),false,tail);
+ }
+ for(const tail of [' and BRAVO EXAMPLE (000999)',' / 999',' #999',' ID# 999',' Program: Synthetic Site [000999]',
+  ' Program: Synthetic Site PATID: 000999',' Program: Synthetic Site BRAVO, EXAMPLE 999',
+  ' Program: Synthetic Site / BRAVO EXAMPLE (000123)',' Program: Synthetic Site / 999']){
+  assert.equal(check('Narrative continues.',patient+tail,'Further text.'),false,tail);
+ }
+ assert.equal(check('Program: Synthetic Site PATID: 000999'),false);
+ assert.equal(check('DOB: 01/02/1988 Age: 38'),true);
+ assert.equal(check('DOB: 01/02/1988 Age: 38 MRN: 000999'),false);
+ assert.equal(check('Client reports that he moved from Fresno to','Los Angeles 2019','and has lived with family since then.'),true);
+ assert.equal(check('Client reports that he moved from Fresno to','BETA OTHER 999','and has lived with family since then.'),false);
  assert.equal(check('Episode Number: 2','Program: BRAVO EXAMPLE (000999)',
   'The note discusses BRAVO EXAMPLE (000999) in a quotation.'),true);
 });

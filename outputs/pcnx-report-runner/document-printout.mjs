@@ -1,7 +1,7 @@
 import {mkdir,writeFile,mkdtemp,copyFile,unlink,rmdir} from 'node:fs/promises';
 import {constants} from 'node:fs';
 import path from 'node:path';
-import {explicitPatientIdsMatch,guard,nameKey,patientIdFields,patientLabelIdentity,patientNameFields,printoutFieldAt,qualifiedIdentityRole,sameChartPatient,savedChartIdentityMatches,validPatid} from './documents.mjs';
+import {canon,explicitPatientIdsMatch,guard,nameKey,patientIdFields,patientLabelIdentity,patientNameFields,printoutFieldAt,qualifiedIdentityRole,sameChartPatient,savedChartIdentityMatches,validPatid} from './documents.mjs';
 import {ReportError,provider,dateText,openExportDialog,HOME_BLOCKERS} from './report.mjs';
 export {openExportDialog} from './report.mjs';
 import {setInquiryDates} from './inquiry.mjs';
@@ -78,13 +78,14 @@ const bracketId=String.raw`(?:\(\s*${bracketNumber}\s*\)|\[\s*${bracketNumber}\s
 const nativeTuple=new RegExp(String.raw`^${headingName}\s*${bracketId}(.*)$`,'iu');
 const labelledTuple=new RegExp(String.raw`^${headingName}\s+(PATID|MRN|Chart(?:\s+ID)?|(?:(?:Patient|Client)\s+)?ID)(?:\s*(?:#\s*[:=]?|[:=])\s*|\s+)(?:${bracketId}|(\d+)\b)(.*)$`,'iu');
 const bareTuple=new RegExp(String.raw`^${headingName}(?:\s*([#/:]|\s+No\.)\s*|\s+(?:[-–—]\s+)?)(\d+)\b(.*)$`,'iu');
-const numberFirstTuple=new RegExp(String.raw`^(?:${bracketId}|(\d+))\s+(?:[-–—]\s+)?${headingName}$`,'iu');
+const firstChartId=new RegExp(String.raw`^(?:${bracketId}|(\d+))\s+(?:[-–—]\s+)?`,'iu');
+const completeHeadingName=new RegExp(String.raw`^${headingName}$`,'iu');
 const wrappedHeadingId=/^(?:[([]\s*)?\d+\s*[)\]]/;
 const shortNameLabel=/^(?:Patient|Client)\s*[:=]$/i;
 const displayName=/^\p{Lu}[\p{L}\p{M}.'’-]*(?:[ ,]+\p{Lu}[\p{L}\p{M}.'’-]*)*$/u;
 const adjacentDob=new RegExp(String.raw`^DOB:\s*(?:${date})?$`,'i');
 const pageChrome=/^(?:PROGRESS NOTE PRINTOUT|PATIENT MEDICATIONS PRINTOUT)(?:\s+(?:[-–]\s+)?\(?continued\)?)?$/i;
-const pageNumberToken=String.raw`Page\s+\d+(?:\s*(?:of|\/)\s*\d+)?`;
+const pageNumberToken=String.raw`(?:Page|Pg\.?)\s+\d+(?:\s*(?:of|\/)\s*\d+)?`;
 const pageNumber=new RegExp(`^${pageNumberToken}$`,'i');
 const printedAt=new RegExp(String.raw`^Printed:\s*${date}(?:\s+${time})?$`,'iu');
 const countLabel=/^(?:(?:Treatment Plan )?Problem|(?:Group|Individual) Session|Episode|Goal|Objective|Intervention|Phase|Naltrexone|(?:Total )?(?:Units|Minutes|Hours)|(?:Urine|Blood|Saliva|Hair) (?:Drug|Toxicology) Screen|Drug Test|Urinalysis|(?:ASAM )?Dimension|Stage of Change|Level of Care|Group Counseling|Case Management|Crisis Intervention)$/i;
@@ -93,26 +94,37 @@ const staffCredential=/(?:[ ,]+(?:LMFT|LCSW|LPCC|LPC|RN|LVN|LPN|PsyD|Ph\.?D\.?|M
 const staffTitle=/^(?:Dr\.|Counselor|Signed by)\s+/i;
 const episodeLabel=String.raw`Episode\s+(?:Number|No\.?|ID|Status|Opened|Admit Date)`;
 const episodeSeparator=String.raw`(?:\s*(?:#\s*[:=]?|[:=])\s*|\s+)`;
-const careSetting=String.raw`Outpatient|Residential|Inpatient`;
-const episodeField=new RegExp(String.raw`^\(?(?:${episodeLabel}(?=$|[\s:.=#])|Ep(?:isode)?\s*[:=#])`,'i');
-const episodeIndex=String.raw`(?:All(?:\s+Episodes)?|\(\s*\d+\s*\)|\[\s*\d+\s*\]|\d+(?:\s+of\s+\d+)?)`;
-const episodeValue=String.raw`(?:Ep(?:isode(?:\s+(?:Number|No\.?|ID))?)?${episodeSeparator}${episodeIndex}(?:\s*\((?:${careSetting})\)|\s+OP)?|Episode\s+(?:Opened|Admit Date)${episodeSeparator}${date}|Episode\s+Status${episodeSeparator}(?:Open|Closed|Active|Inactive))`;
+const careSetting=String.raw`(?:Intensive )?Outpatient(?: Services| Program)?|Residential(?: \d\.\d)?|Inpatient|IOP|OP|ODF|OTP|RBH`;
+const episodeKey=String.raw`(?:Ep\.?|Epi\.?|Episodes?(?:\s+(?:Number|No\.?|ID))?)`;
+const episodeField=new RegExp(String.raw`^\(?(?:${episodeLabel}(?=$|[\s:.=#])|${episodeKey}(?=\s*(?:[:=#]|\d|One\b|Two\b|Three\b)))`,'i');
+const episodeIndex=String.raw`(?:All(?:\s+Episodes)?|One|Two|Three|\(\s*\d+\s*\)|\[\s*\d+\s*\]|\d+(?:\s+of\s+\d+)?)`;
+const statusValue=String.raw`Open|Closed|Active|Inactive`;
+const episodeValue=String.raw`(?:All Episodes|${episodeKey}${episodeSeparator}${episodeIndex}|Episode\s+(?:Opened|Admit Date)${episodeSeparator}${date}|Episode\s+Status${episodeSeparator}(?:${statusValue}))`;
 const episodeToken=String.raw`(?:\(${episodeValue}\)|${episodeValue})`;
 const annotationEnd=String.raw`(?=$|[\s.,;|])`;
 const episodeAnnotation=new RegExp(`^${episodeToken}${annotationEnd}`,'i');
 const episodeMetadata=new RegExp(String.raw`^(?:${episodeToken}|(?:${episodeLabel}|Episode)\s*[:=#])$`,'i');
-const headingAnnotation=new RegExp(String.raw`^(?:${pageNumberToken}|${episodeToken}|(?:[-–—]\s*)?(?:(?:Progress|Group|Individual) Note|Medication Review)(?:\s+Printout)?|(?:[-–—]\s*)?(?:(?:Active|Inactive)\s+)?(?:${careSetting})|Intake|Treatment Plan|(?:Group|Individual) Session|continued|cont\.?|(?:Female|Male)(?:\s+\d{1,3})?|\d{1,3}\s+yrs\.?|(?:Admit(?:ted| Date)?|Admission(?: Date)?|Printed)\s*[:=]\s*${date}(?:\s+${time})?|\*)${annotationEnd}`,'i');
+const headingAnnotation=new RegExp(String.raw`^(?:${pageNumberToken}|${episodeToken}|(?:(?:Progress|Group|Individual) Note|Medication Review)(?:\s+Printout)?|\(?(?:(?:Active|Inactive)\s+)?(?:${careSetting}|\p{L}+ Outpatient|\b${statusValue})\)?|Intake|Treatment Plan|(?:Group|Individual) Session|\(?(?:Continued from previous page|continued|cont(?:['’]d|\.))\)?|(?:Female|Male|[MF])(?:[, ]+\d{1,3})?|\d{1,3}\s+(?:yrs\.?|y/o)|(?:Day|Phase)\s+\d{1,3}|(?:LOC|ASAM)\s+\d\.\d|Counselor\s+\p{Lu}[\p{L}'’-]*|(?:(?:Admit(?:ted| Date)?|Admission(?: Date)?|Start|Opened|Discharge(?: Date)?|Seen|Printed)${episodeSeparator})?${date}(?:\s+${time})?|\*)${annotationEnd}`,'iu');
 const structuredHeadingTail=/^\p{Lu}[\p{L}\p{M} .\/-]{0,42}\s*[:=]/u;
 const headingLead=new RegExp(String.raw`^(?:(?:Name|Re|Chart|Patient)\s*[:=]\s*|${pageNumberToken}\s+)`,'i');
 const subjectLead=/^(?:Name|Chart|Patient)\s*[:=]/i;
-const headingField=/^(?:Counselor|Staff|Insurance|Medi-Cal|Unit|LOC|Level of Care)\s*[:=]/i;
-const residualChartField=new RegExp(String.raw`\bChart(?:\s+ID)?${episodeSeparator}\d+|\{\s*${bracketNumber}\s*\}|<\s*${bracketNumber}\s*>`,'iu');
-const postalNumber=/(?:\s+(?:AL|AK|AZ|AR|CA|CO|CT|DE|DC|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY)|,\s+California)\s+\d{5}(?:\s*[.,])?$/;
+const headingField=/^(?:(?:Primary )?Counselor|Staff|Case Manager|Therapist|Room|Bed|Diagnosis|Dx|Payer|Funding|Language|Allergies|Status|Site|Facility|LOS|Insurance|Medi-Cal|Unit|LOC|Level of Care)\s*[:=]/i;
+const chartLabel=String.raw`PATID(?:-EP)?|(?:Patient|Client|Member)\s+ID(?:\s+Number)?|ID|MRN(?:\s+No\.?)?|MR(?=\s*#)|Chart(?:\s+(?:ID|No\.?|Number))?|Medical Record(?: Number)?|Acct|Case`;
+const chartValue=new RegExp(String.raw`\b(${chartLabel})(?:\s*#\s*[:=]?\s*|\s*[:=]\s*|\s+(?=[([{<]?\s*\d))\s*(?:${bracketId}|(\d+(?:-\d+)?))(?![\p{L}\p{N}./-])`,'giu');
+const extraBracketId=new RegExp(bracketId,'gu');
+const tailNameLabel=/\b(?:(?:Patient|Client)\s+Name(?:\s*\((?:PATID|ID)\))?|Patient|Client)\s*[:=]\s*/giu;
+const joinedChartName=new RegExp(String.raw`(?:^|\s)(?:(?:and|aka|[-–—])\s+|[&/|]\s*)${headingName}(?=\s*(?:[([{<]|\b(?:${chartLabel})\b|$))`,'gu');
+const bareChartTail=/^(?:#\s*)?(\d+)(?=$|[\s,;|])/;
+const separatedChartNumber=/(?:^|\s)[/#|]\s*(\d+)(?=$|[\s,;|])/g;
+const namedNumberTail=/\b\p{Lu}[\p{L}\p{M}'’-]+,\s*\p{Lu}[\p{L}\p{M}'’-]+(?:\s+\p{Lu}[\p{L}\p{M}'’.-]*)?\s+(\d+)\s*$/u;
+const qualifiedProgramCode=new RegExp(String.raw`^Program(?: Completing Form)?\s*[:=]\s*[\p{L}\p{N} .+&'’-]+\s+\((?:[1-9]\d*)\)(?=$|\s+(?:${episodeKey}|\||;))`,'iu');
+const postalNumber=/(?:\s+(?:AL|AK|AZ|AR|CA|CO|CT|DE|DC|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY)|,\s+California)\s+\d{5}(?:-\d{4})?(?:\s*[.,])?$/;
 const streetName=/\s(?:Ave(?:nue)?|Street|Blvd|Boulevard|Rd|Road)\.?$/i;
-const phoneLine=/^(?:Phone|Telephone)\s*(?:[:=]\s*)?\(\d{3}\)[ -]*\d{3}[ -]\d{4}$/i;
+const phoneLine=/^(?:Phone|Telephone|Fax)\s*(?:[:=]\s*)?(?:\(\d{3}\)|\d{3})[ -]*\d{3}[ -]\d{4}$/i;
 const specimenRecord=String.raw`Specimen|Sample|Lab(?:oratory)?|(?:Lab )?Accession|Requisition|Test|Drug Test|UA|Urinalysis|Kit|Lot`;
 const medicationRecord=String.raw`Rx|Prescription|Order`;
-const nonChartIdRole=new RegExp(String.raw`^(?:${specimenRecord}|${medicationRecord}|Referral|CalOMS|Visit|Medicaid|Employee|Counselor|Staff Badge|Badge|Location|Medication|Pharmacy|Tax|Bed|Room|Batch|Case|Assessment|Diagnosis|Screening|Admission|Policy|Locker)$`,'i');
+const ancillaryRecord=String.raw`(?:Charge|Invoice|Billing|Ticket|Request|Message|Device|Cup|Panel|Result|Vendor|Plan|Goal|Signature|Template|Transaction|Receipt|Voucher|Booking|Inmate|Probation|CDCR|Parole|Bus Pass|Housing|Court Case)`;
+const nonChartIdRole=new RegExp(String.raw`^(?:${specimenRecord}|${medicationRecord}|${ancillaryRecord}|Referral|CalOMS|Visit|Medicaid|Employee|Counselor|Staff Badge|Badge|Location|Medication|Pharmacy|Tax|Bed|Room|Batch|Case|Assessment|Diagnosis|Screening|Admission|Policy|Locker)$`,'i');
 const administrativeNumber=new RegExp(String.raw`^(?:P\.?\s*O\.?\s+Box|Post Office Box|(?:${specimenRecord}|${medicationRecord}|Room|NPI|Auth(?:orization)?|Facility|Provider|Claim|Policy|Group|Referral|DEA|Clinic|Program|Certification|Contract|Form) (?:Number|No\.?)|(?:Program Code|Report Version|DMC Cert(?:ification)?|Reporting Unit|Legal Entity|Main Line|Prescriber NPI|Pharmacy Phone|Document Version|Lab Accession)|(?:Intensive )?(?:${careSetting}) Program)$`,'i');
 const officeLocation=/^[\p{L} -]+ (?:Office|Clinic|Site)$/iu;
 const providerNameKey=name=>name.replace(/,? INC\.?$/i,'').trim().toUpperCase();
@@ -127,6 +139,12 @@ const clockAction=new RegExp(`^(?:${[
  `(?:Group|Session) (?:starts?|began|ended)|Next Session(?: (?:${weekdays.join('|')}))?`
 ].join('|')})$`,'i');
 const timedObservation=(label,id)=>hhmm.test(id)&&(clockActivity.test(label)||clockAction.test(label));
+const scheduleLabel=/^(?:Snack|Chores|Recreation|Visitation|Curfew|Shower|Yoga|Transport|(?:Visiting|Quiet|Free|Phone) (?:Hours|Time)|(?:Smoke|Meal) Break|(?:Room|Counselor) Check(?: In)?|(?:Shift|Staff) Change|(?:Sign|Check) (?:In|Out)|(?:Wake|Bed|Dose|Arrival|Departure|Count) Time|Time Seen|(?:AA|NA|SMART|Twelve Step) Meeting|(?:Alcoholics|Narcotics) Anonymous|(?:Family|Therapist) Session|(?:Case|Medication) Management|(?:Doctor|Nurse) Visit|Art (?:Therapy|Group)|Drug Test|(?:Medication|Dosing) Line|(?:Vivitrol|Sublocade) Injection)$/i;
+const scheduleAction=/^(?:Client|Patient|Staff|Counselor|Nurse|Transport|Dinner)\s+(?:[\p{L}]+\s+)*?(?:Showered|Napped|Ate(?: Breakfast| Lunch| Dinner)?|Tested Negative|Took Medication|Met With Client|Checked Vitals|Arrived|Attended Group|Served)$/iu;
+const doseActivity=/^(?:Vivitrol|Naltrexone|Sublocade|Lorazepam)\s+(?:Dosed|Given|Administered)$/i;
+const scheduleNumber=(name,id)=>hhmm.test(id)&&(timedObservation(name,id)||scheduleLabel.test(name)||scheduleAction.test(name)||doseActivity.test(name));
+const unitsAfterNumber=/^(?:(?:Day|Hour|Minute|Week|Month|Year|Bedroom|Panel)\s+(?:Notice|Review|Break|Pass|Test|Cup|Supply|Program|Class|Session|Group|Sober|Apartment|Shift)|(?:Hours Community Service|Days Clean|Months Clean)|(?:Meals Provided|Urine Samples|Refills? Remaining|Tablets Daily|Strikes|Children))$/i;
+const countBeforeLabel=(label,id)=>/^[1-9]\d{0,2}$/.test(id)&&(unitsAfterNumber.test(label)||id==='12'&&/^Step (?:Meeting|Group|Study)$/i.test(label));
 const numericMeasurement=/^(?:(?:Heart|Pulse) Rate|Oxygen Saturation|Blood (?:Glucose|Sugar)|Temperature|Weight|(?:Pain|Risk|ASAM) Level|Craving Scale|Mood Rating|Urine Result|Breathalyzer (?:Reading|Result))$/i;
 const observationLabel=/^(?:(?:Resp(?:iratory|iration)? Rate|Pulse Ox|Blood (?:Oxygen|Alcohol)|Body (?:Weight|Temperature)|Fasting Glucose|Total Cholesterol|Systolic Pressure)|Fall Risk|Recovery Capital|(?:Depression|Craving|Fall Risk|Recovery Capital|PHQ|GAD|COWS|CIWA) Score|(?:Anxiety|Depression|Stress|Craving|Urge|Motivation|Energy) Level|(?:Mood|Pain) Scale|(?:Dimension|Severity) Rating)$/i;
 const numericDetail=new RegExp(`^(?:${[
@@ -140,22 +158,41 @@ const numericDetail=new RegExp(`^(?:${[
 const numberedGroup=/^(?:[\p{L} -]+ Group|Relapse Prevention|Seeking Safety|Anger Management|Group Therapy|Matrix (?:Session|Week|Model)|Life Skills|Parenting Class|Living In Balance|Early Recovery|Family Education|Coping Skills|(?:Short Term|Long Term|Treatment(?: Plan)?) Goal|Homework Assignment|Big Book|Curriculum Week|Workbook Page|Phase Two|Group Note|Step Study|Session|Module|Lesson|Topic|Week|Chapter)$/iu;
 const assignedStaff=/^(?:Case Manager|Counselor|Probation Officer)\s+\p{Lu}[\p{L}\p{M}.'’-]*(?:[ ,]+\p{Lu}[\p{L}\p{M}.'’-]*){0,2}$/u;
 const numberedField=/^(?:(?:[\p{L} -]+ )?Dose|Blood Pressure|CPT(?: Code)?|Sober Date|Date of Last Use|Session Length|Time (?:In|Out)|(?:(?:Family )?Group )?Room|(?:Bed|Unit|Case|Authorization|License|Session) Number|(?:Postal|Zip|Site) Code|Highway|(?:[\p{L} -]+ )?(?:Fax|Extension)|Tel|Medi-Cal CIN|Total Score|Form Version|Probation Officer(?: [\p{L} -]+)?)$/iu;
+const typedClinicalNumber=new RegExp(`^(?:${[
+ 'Pulse Oximetry|Resting Pulse|(?:Systolic|Diastolic) Pressure|Peak Flow|Body Mass Index|Patient Health Questionnaire|Resp(?:irations)?|BAC|Glucose Reading',
+ '(?:AUDIT|DAST|BAM|PCL|ACE|URICA|Columbia|Withdrawal|Readiness|Wellness|Anxiety|Pain|Mood|Credit) Score',
+ '(?:Appetite|Self|Importance|Urge|Anxiety|Pain|SUDS) Rating|(?:Insight|Confidence|Appetite|Distress|Readiness) Level|Sleep Quality|(?:Suicide|Relapse) Risk|Stress Scale|Readiness Ruler|SUDS',
+ '(?:Triggers Identified|Goals Met|(?:Sessions|Tablets|Quantity) (?:Remaining|Completed|Ordered)|Groups Attended|(?:Days|Weeks|Months|Years) (?:Present|Housed|Employed|Enrolled|Sober|Using)|Household Size)',
+ 'Cigarettes Daily|Phone Calls|Collateral Contacts|Negative Tests|(?:Treatment|Program) Day|Phase Level|Service Units|Attendance Count|Steps Walked|Calories Consumed',
+ 'Pill Count|Milligrams Daily|Doses Missed|Missed Doses|Take Homes|Dispense Quantity|Supply Days|Active Medications|Naloxone Kits'
+].join('|')})$`,'i');
+const structuredRecordNumber=new RegExp(`^(?:${ancillaryRecord}|NDC|Bottle|Refill|Fill|Pharmacy|Apartment|Agency|Document|Control|Reference|Docket|Confirmation|Tracking|Account) (?:Number|No\\.?)$`,'i');
+const administrativeField=/^(?:Pharmacy NPI|(?:Facility|Location) Code|Cost Center|(?:DHCS|DMC) (?:License|Number)|Fiscal Period|Print Job|Service Area|Requested By|(?:DHCS|SAPC) Form|Template Version|Avatar Release|Form Revision)$/i;
+const narrativeAmount=/^(?:Rent (?:Due|Owed)|Bail Amount|Court Fees|Restitution Owed|Monthly Benefit|General Relief|(?:Food Stamps|Calfresh Benefits|SSI Income)|Savings Balance|Car Payment|Weekly Wage|Suite)$/i;
+const curriculumTitle=/^(?:(?:Recovery|Cognitive|Coping) Skills|Moral Reconation|Helping Women Recover|Wellness Recovery|Problem Statement|Treatment Objective|Action Step|Discharge Criteria|Daily Reflection|Twelve Steps|Thinking Errors|Incident Report|Grievance|Random Screen|Just For Today|Staying Sober|Client Strength|Recovery Milestone|Recovery Dynamics|Celebrate Recovery|SMART Recovery|MRT Step|Thinking For A Change|Healthy Relationships|Family Night|Matrix Early Recovery|(?:Relapse Prevention|Anger Management|DUI|Parenting|Seeking Safety) (?:Session|Week|Topic|Class))$/i;
+const numberedMedication=/^(?:Vivitrol|Sublocade) Injection$/i;
 const narrativeName=/\b(?:has been|have been|was|were|diagnosed|attended|discussed|reported|reviewed|developed|said|spoke|stated)\b|\b(?:since|during|from|at|in|on|of|until)$/iu;
 const monthName=/\b(?:January|February|March|April|May|June|July|August|September|October|November|December)$/i;
 const reportYear=(name,id)=>yearNumber.test(id)&&(/^(?:(?:Fiscal|Calendar) Year|Year|(?:Annual|Semiannual|Quarterly) Review|Annual Update|Treatment Plan|Copyright(?: Netsmart)?|Revised|Rev\.?|Version|Netsmart Technologies)$/i.test(name)||
  /^(?:(?:Form )?Revised|Rev\.?|Updated|Effective) \S+$/i.test(name)&&monthName.test(name));
 const narrativeYear=(name,id)=>yearNumber.test(id)&&(/^(?:(?:Abstinent|Clean(?: and sober)?|Sober)(?: (?:since|through))?|Since|Sobriety Date|Last Use|Narcotics Anonymous)$/i.test(name)||
  /^(?:(?:(?:Abstinent|Clean|Sober) )?Since|Graduated) \S+$/i.test(name)&&monthName.test(name));
+const calendarContext=(name,id)=>yearNumber.test(id)&&(
+ /^(?:\p{L}+ Since|Released From Jail|Graduated High School|Moved Here|High School|(?:First|Last) (?:Use|Relapse|Overdose)|Sober Anniversary|(?:Alcoholics|Cocaine) Anonymous|Celebrate Recovery|Drug Court|Biennial Review)$/iu.test(name)||
+ monthName.test(name)&&/^(?:Printed|Approved|Reviewed|Issued|Released|Paroled|Arrested|Married|Enrolled|Discharged|Relapsed) \p{L}+$/iu.test(name));
 const nameParticle=/ (?:(?:d[aeiou]|del|della|la|le|van|von|der|den) )+/g;
 const pageField=new RegExp(String.raw`^(?:Parameters Selected|Provider(?: Name)?|Program(?: Completing Form)?|DOB|Date of Birth|${clinicalField})\b${fieldSeparator}`,'iu');
 const pageDate=new RegExp(String.raw`^(?:${clinicalField})\b${fieldSeparator}`,'iu');
 const noteLabels=String.raw`Note Type|Service Type|(?:Rendering )?Provider Name|Program(?: Completing Form)?|(?:Service )?(?:Start|End) Time|Location|Duration|CPT Code`;
 const noteField=new RegExp(`^(${noteLabels})\\s*[:=]\\s*(.*)$`,'i');
+const printedClockField=new RegExp(String.raw`^(?:Service )?(?:Start|End) Time\s*[:=]\s*${time}$`,'i');
 const printedNoteLabel=new RegExp(String.raw`(?:^|[ \t]+)(${noteLabels}|${clinicalField}|(?:Patient|Client) Name(?: \(PATID\))?|Episode(?: Number)?|DOB|(?:Final|Draft) - Electronically Signed)[ \t]*[:=]`,'gi');
 const demographicSeparator=String.raw`(?:\s*[:=]\s*|\s+)`;
 const demographicValue=String.raw`(?:(?:DOB|Date of Birth)${demographicSeparator}\(?${date}\)?|Age${demographicSeparator}\(?\d{1,3}\)?|(?:Phone|Telephone)${demographicSeparator}\(?\d{3}\)?[ -]*\d{3}[ -]\d{4}|(?:Sex|Gender)${demographicSeparator}(?:Female|Male|F|M|X|Unknown))`;
 const patientDemographic=new RegExp(String.raw`^\(?(?:(?:DOB|Date of Birth|Age|Phone|Telephone|Sex|Gender)\s*[:=]|${demographicValue}(?=$|[\s,;|)]))`,'i');
 const demographicPrefix=new RegExp(String.raw`^\(?${demographicValue}\)?[\s,;|]+`,'i');
+const demographicAnnotation=new RegExp(String.raw`^(?:(?:DOB|Date of Birth)${demographicSeparator}(?:\(${date}\)|${date})(?:\s+\(\d{1,3}\))?|Age${demographicSeparator}(?:\(\d{1,3}\)|\d{1,3})(?:\s+(?:yrs\.?|y/o))?|\(?${demographicValue}\)?)${annotationEnd}`,'i');
+const demographicsInTail=new RegExp(String.raw`(?:^|[\s,;|]+)${demographicAnnotation.source.slice(1)}`,'gi');
 const standaloneDate=new RegExp(String.raw`^\(?${date}\)?$`);
 const otherHeaderId=/^(?:Encounter|Episode|Payer Member|Insurance|Program|Staff|Provider|Site|Facility|Document|Note|Form|Report|Appointment|Group|Session|Authorization|Claim|Record|Treatment Plan|User) ID(?:\s*[:=#]|\s+(?=\d))/i;
 const pageSection=/^Clinical Documentation(?:\s+[-–]\s+continued)?$/i;
@@ -163,10 +200,64 @@ const pageFurniture=line=>line===provider||pageChrome.test(line)||pageNumber.tes
 const formField=line=>!rescheduledDos.test(line)&&(pageField.test(line)||noteField.test(line)||patientDemographic.test(line)||episodeMetadata.test(line)||otherHeaderId.test(line)||patientIdFields(line,true)[0]?.index===0);
 const pageLines=page=>[...page.matchAll(/[^\r\n]+/g)].map(m=>({at:m.index,line:m[0].trim().replace(/[^\S\r\n]+/g,' ')})).filter(l=>l.line);
 function headingTail(value){
- const tail=value.replace(/^[\s.,;|]+/,'');
- // Dash, slash and colon can separate a complete chart tuple from an episode.
- const field=tail.replace(/^[\s:/\p{Pd}−]+/u,'');
- return episodeField.test(field)||episodeAnnotation.test(field)?field:tail;
+ const tail=value.trim(),field=tail.replace(/^[\s.,;|:/~•\p{Pd}−]+/u,'');
+ return headingAnnotation.test(field)||demographicAnnotation.test(field)||headingField.test(field)||formField(field)||bareChartTail.test(field)?field:tail.replace(/^[\s.,;]+/,'');
+}
+function stripHeadingAnnotations(rest){
+ let tail=headingTail(rest), annotated=false;
+ const first=tail;
+ while(headingAnnotation.test(tail)||demographicAnnotation.test(tail)){
+  const stripped=tail.replace(headingAnnotation,'');
+  tail=headingTail(stripped===tail?tail.replace(demographicAnnotation,''):stripped);
+  annotated=true;
+ }
+ return {tail,annotated,episode:episodeField.test(first)||episodeAnnotation.test(first)};
+}
+const chartValueId=match=>match.slice(2).find(Boolean);
+const agreesWithChart=(value,id)=>validPatid(value)&&validPatid(id)&&canon(value)===canon(id);
+function tailChartEvidence(tail,name,id,labelsOnly=false){
+ if(!tail)return {present:false,conflict:false};
+ const afterProgram=tail.replace(qualifiedProgramCode,' ');
+ const content=(afterProgram===tail?tail:stripHeadingAnnotations(afterProgram).tail).replace(demographicsInTail,' ').trim();
+ const administrative=content.match(otherHeaderId);
+ const labels=[...content.matchAll(chartValue)].filter(m=>{
+  const prior=content.slice(0,m.index).trim();
+  return !(labelsOnly&&!prior||administrative&&m.index<administrative[0].length)&&
+   !qualifiedIdentityRole(prior)&&!/^(?:Payer Member|Staff|Counselor)$/i.test(prior);
+ });
+ const names=[...content.matchAll(tailNameLabel)].filter(m=>!labelsOnly||m.index>0)
+  .map(m=>patientLabelIdentity(content.slice(m.index+m[0].length)));
+ const labelledConflict=labels.some(m=>{
+  const value=chartValueId(m);
+  return !agreesWithChart(/-EP$/i.test(m[1])&&/^\d+-\d+$/.test(value)?value.split('-')[0]:value,id);
+ })||names.some(value=>!sameChartPatient(value,{name,patid:id}));
+ if(labelsOnly)return {conflict:labelledConflict};
+ const bare=content.match(bareChartTail)??content.match(namedNumberTail);
+ const brackets=[...content.matchAll(extraBracketId)];
+ const joinedNames=[...content.matchAll(joinedChartName)].map(m=>m[1].trim());
+ const looseNumbers=[...content.matchAll(separatedChartNumber)].map(m=>m[1]);
+ const commaName=content.match(/(\p{Lu}[\p{L}\p{M}'’-]+,\s*\p{Lu}[\p{L}\p{M}'’-]+)(?=\s+(?:[([{<]|\d)|$)/u)?.[1];
+ const standaloneName=content.split(/\s*[([{<]/,1)[0].trim();
+ const repeat=!!brackets.length&&displayName.test(standaloneName.replace(nameParticle,' '));
+ const conflict=labelledConflict||
+  brackets.some(m=>!labels.some(label=>label.index<=m.index&&m.index<label.index+label[0].length)&&!agreesWithChart(m.slice(1).find(Boolean),id))||
+  joinedNames.some(value=>displayName.test(value.replace(nameParticle,' '))&&nameKey(value)!==nameKey(name))||
+  looseNumbers.some(value=>!agreesWithChart(value,id))||
+  !!bare&&!agreesWithChart(bare[1],id)||!!commaName&&nameKey(commaName)!==nameKey(name)||
+  repeat&&nameKey(standaloneName)!==nameKey(name);
+ return {present:!!(labels.length||names.length||brackets.length||joinedNames.length||looseNumbers.length||bare||commaName),conflict};
+}
+function numberFirstHeading(candidate){
+ const prefix=candidate.match(firstChartId);
+ if(!prefix)return null;
+ const namePart=candidate.slice(prefix[0].length),id=prefix.slice(1).find(Boolean);
+ for(const delimiter of namePart.matchAll(/\s+/g)){
+  const name=namePart.slice(0,delimiter.index),rest=namePart.slice(delimiter.index),tail=headingTail(rest);
+  if(displayName.test(name.replace(nameParticle,' '))&&(episodeField.test(tail)||headingAnnotation.test(tail)||
+   demographicAnnotation.test(tail)||headingField.test(tail)||formField(tail)))return {name,id,rest,plain:prefix[0].startsWith(id)};
+ }
+ const name=namePart.match(completeHeadingName)?.[1];
+ return name?{name,id,rest:'',plain:prefix[0].startsWith(id)}:null;
 }
 function chartTuple(line,headingPosition=false){
  let candidate=line,explicitSubject=false;
@@ -175,40 +266,39 @@ function chartTuple(line,headingPosition=false){
   else{explicitSubject||=subjectLead.test(candidate);candidate=candidate.replace(headingLead,'');}
  }
  const labelled=candidate.match(labelledTuple),native=labelled?null:candidate.match(nativeTuple);
- const bare=labelled||native?null:candidate.match(bareTuple),first=labelled||native||bare?null:candidate.match(numberFirstTuple);
+ const first=numberFirstHeading(candidate),bare=labelled||native||first?null:candidate.match(bareTuple);
  const tuple=labelled??native??bare??first;
  if(!tuple)return null;
- const name=(first?first.at(-1):tuple[1]).replace(/,\s*$/,''),label=labelled?.[2];
- const id=first?first.slice(1,-1).find(Boolean):bare?bare[3]:tuple.slice(label?3:2,-1).find(Boolean),rest=first?'':tuple.at(-1);
+ const name=(first?.name??tuple[1]).replace(/,\s*$/,''),label=labelled?.[2];
+ const id=first?.id??(bare?bare[3]:tuple.slice(label?3:2,-1).find(Boolean)),rest=first?.rest??tuple.at(-1);
+ const named=displayName.test(name.replace(nameParticle,' '));
+ if(labelled&&!explicitSubject&&!named)return null;
  if(first){
-  if(!explicitSubject&&(reportYear(name,id)||first[0].startsWith(id)&&(timedObservation(name,id)||streetName.test(name))))return null;
-  if(!explicitSubject&&first[0].startsWith(id)&&!name.includes(',')&&!/^0\d{3,}$/.test(id)&&
-   !displayName.test(name.replace(nameParticle,' ')))return null;
+  const ordinary=!rest&&first.plain&&(scheduleNumber(name,id)||streetName.test(name)||countBeforeLabel(name,id));
+  if(!explicitSubject&&(ordinary||reportYear(name,id)||first.plain&&!displayName.test(name.replace(nameParticle,' '))))return null;
  }
- let tail=headingTail(rest);
- const annotated=headingAnnotation.test(tail);
- let episode=false;
- while(headingAnnotation.test(tail)){
-  episode||=episodeField.test(tail)||episodeAnnotation.test(tail);
-  tail=headingTail(tail.replace(headingAnnotation,''));
- }
+ const {tail,annotated,episode}=stripHeadingAnnotations(rest);
+ const evidence=tailChartEvidence(tail,name,id);
  const unresolvedEpisode=episodeField.test(tail);
- const knownTail=!tail||!unresolvedEpisode&&(formField(tail)||headingField.test(tail)||standaloneDate.test(tail)||wrappedHeadingId.test(tail));
- const subjectTuple=!!(native||labelled)||!!bare&&headingPosition;
+ const knownTail=!tail||!unresolvedEpisode&&(formField(tail)||headingField.test(tail)||standaloneDate.test(tail)||evidence.present);
  // Keep the chart tuple when a header-like suffix needs attended review.
- const namedHeading=native&&displayName.test(name.replace(nameParticle,' '));
- const ambiguous=!!(subjectTuple&&(residualChartField.test(tail)||!knownTail&&(episode||unresolvedEpisode||
-  headingPosition&&(namedHeading||structuredHeadingTail.test(tail)))));
+ const namedHeading=(native||first)&&named;
+ const narrativeSuffix=/^(?:was|were|has|had|said|stated|reported|asked|in|at|with|for|to)\b/.test(tail);
+ const ambiguous=evidence.conflict||!knownTail&&(episode||unresolvedEpisode||
+  namedHeading&&(headingPosition||!narrativeSuffix)||!!labelled||headingPosition&&structuredHeadingTail.test(tail));
  if(!knownTail&&!ambiguous)return null;
- const subjectField=explicitSubject||patientDemographic.test(tail)||standaloneDate.test(tail)||patientIdFields(tail,true)[0]?.index===0;
- return {heading:`${name} (${id})${tail?' '+tail:''}`,name,id,bare:!!bare,marker:bare?.[2]?.trim(),labelled:label,subjectField,context:annotated||subjectField||!!tail,ambiguous};
+ const subjectField=explicitSubject||patientDemographic.test(headingTail(rest))||standaloneDate.test(tail)||patientIdFields(tail,true)[0]?.index===0;
+ return {heading:`${name} (${id})`,name,id,bare:!!bare,marker:bare?.[2]?.trim(),labelled:label,subjectField,context:annotated||subjectField||!!tail,ambiguous};
 }
-function patientHeading(line,headingPosition=false,previous=''){
- if(episodeField.test(line)||episodeMetadata.test(line)||otherHeaderId.test(line)||phoneLine.test(line)||patientIdFields(line,true)[0]?.index===0)return null;
+function patientHeading(line,headingPosition=false,previous='',next=''){
+ if(episodeField.test(line)||episodeMetadata.test(line)||otherHeaderId.test(line)||phoneLine.test(line)||printedClockField.test(line)||pageDate.test(line)||
+  /^(?:Final|Draft) - Electronically Signed:/i.test(line)||
+  patientIdFields(line,true)[0]?.index===0)return null;
+ if(patientDemographic.test(line)&&!stripHeadingAnnotations(line).tail)return null;
  const tuple=chartTuple(line,headingPosition);
  if(!tuple)return null;
  const {heading,name,id,bare,marker,labelled,subjectField,context,ambiguous}=tuple;
- if(labelled&&!subjectField&&(qualifiedIdentityRole(name)||/^ID$/i.test(labelled)&&nonChartIdRole.test(name)||
+ if(labelled&&!subjectField&&!ambiguous&&(qualifiedIdentityRole(name)||/^ID$/i.test(labelled)&&nonChartIdRole.test(name)||
   /^Chart$/i.test(labelled)&&/^Medication$/i.test(name)))return null;
  const person=name.replace(nameParticle,' ').replace(/[ ,]+\d{1,2}(?:st|nd|rd|th)$/i,'');
  const staff=person.replace(staffTitle,'').replace(staffCredential,''),words=person.split(/[ ,]+/);
@@ -219,14 +309,17 @@ function patientHeading(line,headingPosition=false,previous=''){
   const california=/ CA$/i.test(name)&&/^9[0-6]\d{3}$/.test(id);
   const address=!marker&&(words.length>=3||name.includes(',')||california)&&postalNumber.test(line);
   const plain=!context&&(!marker||marker===':');
-  const observation=plain&&/^(?:0|[1-9]\d{0,2})$/.test(id)&&observationLabel.test(name);
-  const yearAfterPlace=plain&&!marker&&yearNumber.test(id)&&/[.!?]$/.test(line)&&
-   / (?:College|University|School)$/i.test(name)&&/\b(?:Client|Patient)\b.+\b(?:at|from)\s*$/i.test(previous);
-  const curriculum=!context&&(!marker||marker==='#'||marker==='/'||/^No\.$/i.test(marker))&&numberedGroup.test(name);
+  const observation=plain&&(/^(?:0|[1-9]\d{0,2})$/.test(id)&&observationLabel.test(name)||/^(?:0|[1-9]\d{0,3})$/.test(id)&&typedClinicalNumber.test(name));
+  const joinedPlace=/\b(?:moved|relocated|transferred)\b.+\bto\s*$/i.test(previous)&&/^(?:and|where|before|after)\s+\p{Ll}/u.test(next);
+  const yearAfterPlace=plain&&!marker&&yearNumber.test(id)&&/\b(?:Client|Patient)\b/i.test(previous)&&
+   (joinedPlace||/[.!?]$/.test(line)&&/ (?:College|University|School)$/i.test(name)&&/\b(?:at|from)\s*$/i.test(previous));
+  const curriculum=!context&&(!marker||marker==='#'||marker==='/'||/^No\.$/i.test(marker))&&
+   (numberedGroup.test(name)||curriculumTitle.test(name)||marker==='#'&&numberedMedication.test(name));
   const otherNumber=numberedField.test(name)||administrativeNumber.test(name)||numericMeasurement.test(name)||numericDetail.test(name)||
-   observation||plain&&(reportYear(name,id)||narrativeYear(name,id)||assignedStaff.test(name)||timedObservation(name,id))||yearAfterPlace||
+   observation||plain&&(reportYear(name,id)||narrativeYear(name,id)||calendarContext(name,id)||assignedStaff.test(name)||scheduleNumber(name,id)||
+    structuredRecordNumber.test(name)||administrativeField.test(name)||narrativeAmount.test(name))||yearAfterPlace||
    providerNameKey(name)===providerLabel||headingPosition&&officeLocation.test(name)||curriculum;
-  if(!validPatid(id)||!subjectField&&!ambiguous&&(otherNumber||address))return null;
+  if(!validPatid(id)||!subjectField&&(address||!ambiguous&&otherNumber))return null;
   // A standalone full name with a plausible chart number can be a heading
   // within the body as well as in the opening block of a page.
   const namedId=words.length>=2&&words.length<=4&&displayName.test(person);
@@ -235,7 +328,8 @@ function patientHeading(line,headingPosition=false,previous=''){
   if(!subjectField&&(!chartNumber&&(!headingPosition||narrative||/^\d{4}$/.test(id)&&monthName.test(name))||
    !context&&(words.length<2||!marker&&id.length<3)))return null;
  }
- return displayName.test(person)||(labelled||context||id.length>=4)&&words.length<=5?{heading,ambiguous}:null;
+ return displayName.test(person)||(labelled||context||id.length>=4)&&words.length<=5?
+  {heading,name,id,ambiguous:ambiguous||!validPatid(id)}:null;
 }
 const wrappedHeading=(line,next,headingPosition)=>wrappedHeadingId.test(next)?patientHeading(line+' '+next,headingPosition):null;
 function pageHeadings(page){
@@ -246,7 +340,7 @@ function pageHeadings(page){
   const {at,line}=lines[i];
   const next=lines[i+1]?.line??'';
   const headingPosition=leading||formField(next);
-  const standalone=patientHeading(line,headingPosition,lines[i-1]?.line),wrapped=!standalone&&wrappedHeading(line,next,headingPosition);
+  const standalone=patientHeading(line,headingPosition,lines[i-1]?.line,next),wrapped=!standalone&&wrappedHeading(line,next,headingPosition);
   const patient=standalone||wrapped,after=i+(wrapped?2:1);
   if(patient){
    let introduction=false;
@@ -270,17 +364,22 @@ function printedPatients(page){
   // Some extracts place the DOB label between a patient label and its value.
   while(next<lines.length&&(!patient||adjacentDob.test(patient)))patient=lines[next++].trim();
   if(adjacentDob.test(patient))patient='';
-  const first=patient;
+  const first=patient,heading=patientHeading(first,true);
+  let continuationConflict=false;
   while(next<lines.length){
    const line=lines[next].trim();
-   if(!identityContinuation.test(line)&&patientIdFields(line)[0]?.index!==0)break;
-   patient+='\n'+line;next++;
+   if(!identityContinuation.test(line)&&!patientDemographic.test(line)&&patientIdFields(line)[0]?.index!==0)break;
+   const {tail,annotated}=stripHeadingAnnotations(line);
+   if(heading&&annotated){
+    continuationConflict||=tailChartEvidence(tail,heading.name,heading.id).conflict||
+     !explicitPatientIdsMatch(tail,heading.id);
+   }else patient+='\n'+line;
+   next++;
   }
   // Bare Client/Patient labels also introduce quoted speech in note bodies.
-  const heading=patientHeading(first,true);
   if(shortNameLabel.test(m[0])&&patient&&!displayName.test(first.split(/[([]/,1)[0].trim())&&
    !heading&&!patientIdFields(patient).length)return [];
-  return [{at:m.index,patient:heading?heading.heading+patient.slice(first.length):patient,nameOnly:!m[0].includes('('),ambiguous:heading?.ambiguous}];
+  return [{at:m.index,patient:heading?heading.heading+patient.slice(first.length):patient,nameOnly:!m[0].includes('('),ambiguous:heading?.ambiguous||continuationConflict}];
  });
 }
 const parameterRange=new RegExp(String.raw`Parameters Selected:\s*Patient:\s*([^\r\n]+?(?:\r?\n[ \t]*[([][^\r\n]+?)?),\s*Date Range:\s*(${date})\s*[-\p{Pd}−]\s*(${date})(?![\d/])([^\r\n]*)`,'giu');
@@ -313,7 +412,10 @@ export function verifyPrintout(pages,v,identity){
   const next=Math.min(patientNameFields(value)[0]?.index??value.length,patientIdFields(value)[0]?.index??value.length);
   return value.slice(0,next).trim();
  });
- const pageIdentity=pages.every(({text})=>explicitPatientIdsMatch(text,identity.patid)&&pageHeadings(text).every(({heading,ambiguous})=>!ambiguous&&matchingPatient(heading,identity)));
+ const pageIdentity=pages.every(({text})=>explicitPatientIdsMatch(text,identity.patid)&&
+  pageLines(text).every(({line})=>!(formField(line)||headingField.test(line))||
+   !tailChartEvidence(line,identity.name,identity.patid,true).conflict)&&
+  pageHeadings(text).every(({heading,ambiguous})=>!ambiguous&&matchingPatient(heading,identity)));
  const inspectable=pages.every(({text,coverage})=>text.trim()?coverage===undefined||coverage==='text':coverage==='blank');
  const identity_ok=inspectable&&parameterPatient&&printed.some(p=>p.matches)&&printed.every(p=>p.matches||p.supplemental)&&pageIdentity&&providers.length>0&&providers.every(s=>s===provider)&&['Progress Note Printout','Patient Medications Printout'].includes(v.form)&&text.split(/\r?\n/).some(line=>line.trim()===v.form.toUpperCase());
  const field=dateField(v.form),ranges_ok=completeParams&&params.every(p=>parameterRangeAgrees(p,field,v));
@@ -448,7 +550,9 @@ function noteStarts(pages,field){
 // A wrapped provider can be the last labelled field before narrative begins.
 // Each name component starts with a capital or is a single printed initial.
 const providerNamePart=String.raw`(?:\p{Lu}[\p{L}\p{M}'’-]+|\p{Lu}\.?)`;
-const printedProviderName=new RegExp(`^${providerNamePart}(?:,? +${providerNamePart}){1,5}$`,'u');
+const providerParticle=String.raw`(?:d[aeiou]|del|della|la|le|van|von|der|den|di|bin|al)`;
+const printedProviderName=new RegExp(String.raw`^(?:Dr\.\s+)?${providerNamePart}(?:,? +(?:(?:${providerParticle}) +)*${providerNamePart}){1,5}$`,'u');
+const providerNarrativeHeading=/^(?:(?:Client|Patient)\b|(?:Progress|Data)\b.*\b(?:Goals|Plan)$|(?:Relapse Prevention Group|Individual Session|Session Summary|Mental Status Exam|Subjective)$)/i;
 export function describePrintout(pages,form,sha){
  const field=dateField(form),starts=noteStarts(pages,field);
  if(!starts)return null;
@@ -469,10 +573,11 @@ export function describePrintout(pages,form,sha){
      if(!val&&labels.length===1&&noteField.test(line.trim())){
       const below=rows[row+1]?.trim()??'';
       const clockField=/^(?:service )?(?:start|end) time$/.test(key),following=rows[row+2]?.trim()??'';
-      const providerValue=key==='provider name'&&printedProviderName.test(below);
+      const providerValue=key==='provider name'&&!providerNarrativeHeading.test(below)&&printedProviderName.test(below);
       const isolatedValue=clockField ? /^\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?$/i.test(below)
        : !!below&&!pageFurniture(below)&&!formField(below)&&!patientHeading(below,true)&&
-         (providerValue||(!/[:=!?]|[.;]$/.test(below)&&(formField(following)||/^(?:Final|Draft) - Electronically Signed:/i.test(following))));
+         (providerValue||(key!=='provider name'||!providerNarrativeHeading.test(below))&&
+          (!/[:=!?]|[.;]$/.test(below)&&(formField(following)||/^(?:Final|Draft) - Electronically Signed:/i.test(following))));
       if(isolatedValue)val=below;
      }
      if(!fields.has(key))fields.set(key,val);
