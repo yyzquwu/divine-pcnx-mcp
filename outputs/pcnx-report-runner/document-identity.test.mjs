@@ -393,6 +393,35 @@ test('clinical fields next to chart evidence retain their role',()=>{
   assert.equal(body(row),false,row);
  }
 });
+test('visible columns separate chart subjects, typed annotations, and secondary identifiers',()=>{
+ const first=[v.form.toUpperCase(),params,'Provider: '+provider,'Patient Name (PATID): '+patient,
+  'Date of Service: 07/08/2026','The fictional note began.'].join('\n');
+ const banner='Clinical Documentation - continued',continued='The fictional note continued.';
+ const check=(...rows)=>verifyPrintout([{text:first},{text:rows.join('\n')}],v,identity).identity_ok;
+ const afterPatient=(row)=>verifyPrintout([{text:first.replace('Date of Service:',row+'\nDate of Service:')}],v,identity).identity_ok;
+ for(const [own,other] of [['000123 Alpha Example','9 Beta Other'],['[000123] EXAMPLE, ALPHA','[000999] OTHER, BETA'],
+  ['(000123) EXAMPLE, ALPHA','(000999) OTHER, BETA'],[patient,'OTHER, BETA (000999)']]){
+  for(const tail of ['Recovery Bridge Housing','Episode: 2 - Recovery Bridge Housing','Treatment Team: Synthetic Staff','(page 2)']){
+   assert.equal(check(banner,own+'   '+tail,continued),true,own+' '+tail);
+   assert.equal(check(banner,other+'   '+tail,continued),false,other+' '+tail);
+   assert.equal(check(continued,other+'   '+tail,continued),false,other+' '+tail);
+  }
+ }
+ for(const row of ['Pulse Oximetry: 98 and stable','AUDIT Score: 12 / moderate risk','Wake Time 0630 and breakfast',
+  'Harbor UCLA 2023 and has not returned since.','Rent Paid 950','2 Week Follow Up','1400 Gym',
+  '000123 Alpha Example see prior page','(000123)Alpha Example see prior page','Chart: [000123]'])
+  assert.equal(check(row,continued),true,row);
+ for(const row of ['Chart: 9','Chart: (9)','Chart: [000999]','OTHER, BETA; 9','OTHER, BETA Medical Record Number 900002',
+  'OTHER, BETA (000999) was seen today.','AUDIT Score: 12 | PATID: 9','AUDIT Score: 12 / 9',
+  patient+'   Bed: 4 Beta Other 9',patient+'   Bed: 4 Beta Other 9 appears here.',patient+'   Program: 1200 Synthetic Ave (900002)',
+  patient+'   Episode: 2 - 9','9 Beta Other   Unfamiliar title','9 Beta Other review on next page',
+  '(9)Beta Other see prior page','90 Day Holder'])
+  assert.equal(check(continued,row,continued),false,row);
+ for(const row of ['Episode: 2 Chart 9','Episode: 2 - 9','duplicate chart 9','Roommate: OTHER, BETA (000999)',
+  '; OTHER, BETA (000999)','Page 2 000999'])assert.equal(afterPatient(row),false,row);
+ assert.equal(afterPatient('Episode: 2 Chart 000123'),true);
+ assert.equal(check('The note discussed OTHER, BETA (000999) as a narrative reference.',continued),true);
+});
 test('printed parameter ranges include contiguous intervals and stop at independent details',()=>{
  const check=(...rows)=>verifyPrintout([{text:[v.form.toUpperCase(),params,...rows,'Provider: '+provider,
   'Patient Name (PATID): '+patient,'Date of Service: 07/08/2026'].join('\n')}],v,identity).dates_ok;
