@@ -369,6 +369,30 @@ test('continuation headings verify the chart tuple beside independent episode fi
  assert.equal(check('Episode Number: 2','Program: BRAVO EXAMPLE (000999)',
   'The note discusses BRAVO EXAMPLE (000999) in a quotation.'),true);
 });
+test('clinical fields next to chart evidence retain their role',()=>{
+ const first=[v.form.toUpperCase(),params,'Provider: '+provider,'Patient Name (PATID): '+patient,
+  'Date of Service: 07/08/2026','The fictional patient attends meetings at'].join('\n');
+ const check=(...rows)=>verifyPrintout([{text:first},{text:rows.join('\n')}],v,identity).identity_ok;
+ for(const row of ['Status: Active   Episode ID: 2','Insurance: Medi-Cal   Member ID: 123456789',
+  'Payer: L.A. Care   Member ID: 123456789','Staff: SMITH, JOHN   ID: 4412',
+  'Location: Office   Client Name: EXAMPLE, ALPHA','Service Type: Collateral   Client: Not present',
+  patient+' Counselor: SMITH, JOHN',patient+' Site: Hawthorne, CA',
+  'Alcoholics Anonymous 2019 and attends weekly.','12 Step Meeting','2 Weeks Sober','3 Daughters',
+  '0800 Vitals Taken','0900 Client Left Facility']){
+  assert.equal(check(row,'The fictional note continued.'),true,row);
+ }
+ const body=(row)=>check('The fictional note began.',row,'The fictional note continued.');
+ for(const tail of ['attended group today.','Hawthorne Clinic','Long Beach, CA 90805','Room #12','Session 2 / 12','Day 45 of 90']){
+  assert.equal(body(patient+' '+tail),true,tail);
+  assert.equal(body('BRAVO EXAMPLE (000999) '+tail),false,tail);
+ }
+ for(const row of ['Insurance: Medi-Cal   Patient ID: 9','Location: Office   Client Name: EXAMPLE, BRAVO',
+  'Staff: SMITH, JOHN   PATID: 9','Location: Office   ID: 9',
+  patient+' Counselor: SMITH, JOHN | PATID: 9',patient+' / 9',patient+' #9',
+  patient+' / BRAVO EXAMPLE',patient+' Unassigned value 9','#000999 Bravo Example']){
+  assert.equal(body(row),false,row);
+ }
+});
 test('printed parameter ranges include contiguous intervals and stop at independent details',()=>{
  const check=(...rows)=>verifyPrintout([{text:[v.form.toUpperCase(),params,...rows,'Provider: '+provider,
   'Patient Name (PATID): '+patient,'Date of Service: 07/08/2026'].join('\n')}],v,identity).dates_ok;
