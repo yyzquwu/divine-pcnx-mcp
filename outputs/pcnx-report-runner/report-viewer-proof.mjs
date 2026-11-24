@@ -156,6 +156,8 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
   const chain={before:0,steps:[],inClick:false,outside:false,foreign:false,order:false,
     bodies:new Map(),responses:new Map()};
   let asyncOpen=false;
+  // Which admission sub-check held the viewer (diagnostics only).
+  const attemptCheck={viewer_requests:0};
   let contexts=workerViewers.get(r);
   if(!contexts)workerViewers.set(r,contexts=new WeakMap());
   if(!contexts.has(ctx))contexts.set(ctx,{pages:new Set(),watchers:new Set()});
@@ -205,6 +207,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     // The first popup request can arrive before Playwright creates its frame.
     // An extra root viewer request before control admission makes it ambiguous.
     if(!frames&&!req.redirectedFrom()&&VIEWER_URL.test(req.url())){
+      attemptCheck.viewer_requests++;
       if(viewerRequest)refuse('viewer_attempt_unverified');
       else viewerRequest=req;
     }
@@ -333,7 +336,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
   });
   const chainShape=async()=>{
     const out={before:chain.before,steps:chain.steps.length,in_click:chain.inClick,outside:chain.outside,foreign:chain.foreign,
-      order:chain.order,async_open:asyncOpen,blank_open:openedUrl!==undefined&&blank(openedUrl)};
+      order:chain.order,async_open:asyncOpen,blank_open:openedUrl!==undefined&&blank(openedUrl),admission:{...attemptCheck}};
     try{
       const ev=await readEvidence();
       if(ev&&typeof ev==='object'){
@@ -365,6 +368,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
         out.viewer_params=[...q.keys()].slice(0,8).map(k=>k.replace(/[^\w]/g,'').slice(0,40));
         out.viewer_token_issued=typeof responses[2]==='string'&&leaves(parsed(responses[2])??responses[2]).has(q.get('reportTokenID')??'');
         out.viewer_guid_in_chain=bodies.some(b=>parsed(b)?.statelessGuid===q.get('statelessGuid'));
+        out.viewer_guid_every_step=bodies.map(b=>parsed(b)?.statelessGuid).filter(g=>g!==undefined).every(g=>g===q.get('statelessGuid'));
       }
     }catch{/* diagnostics only */}
     return out;
@@ -575,8 +579,11 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     if(asyncOpen&&!await dispatchProven()){refuse('viewer_process_unverified');return null;}
     const destined=asyncOpen?(blank(openedUrl)||openedUrl===href)&&await tokenBound(href):
       blank(openedUrl)?blankDestination===href:openedUrl===href;
-    if(viewerRequest?.url()!==href||!destined||
-      !await bounded(async()=>viewerRequest.frame()===p.mainFrame()&&!!await viewerRequest.response())||!popupCurrent(p)){
+    const requestFrame=await bounded(async()=>viewerRequest.frame()===p.mainFrame()),requestAnswered=await bounded(async()=>!!await viewerRequest.response());
+    Object.assign(attemptCheck,{request_present:!!viewerRequest,request_url_matches:viewerRequest?.url()===href,destined,
+      request_main_frame:requestFrame,request_answered:requestAnswered,popup_current:popupCurrent(p),
+      href_token_issued:asyncOpen?await tokenBound(href):null});
+    if(viewerRequest?.url()!==href||!destined||!requestFrame||!requestAnswered||!popupCurrent(p)){
       refuse('viewer_attempt_unverified');return null;
     }
     const start=performance.now(),holder=await wait(p.waitForSelector('iframe#Viewer',{state:'visible',timeout}));

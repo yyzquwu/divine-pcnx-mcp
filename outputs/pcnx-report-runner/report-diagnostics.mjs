@@ -41,6 +41,9 @@ function chainShape(c){
  o.before=n(c.before);o.steps=n(c.steps);
  for(const k of ['in_click','outside','foreign','order','async_open','blank_open','viewer_token_issued','viewer_guid_in_chain'])if(typeof c[k]==='boolean')o[k]=c[k];
  if(Array.isArray(c.viewer_params))o.viewer_params=keyNames(c.viewer_params);
+ if(obj(c.admission)){const x=c.admission;o.admission={viewer_requests:n(x.viewer_requests)};
+  for(const k of ['request_present','request_url_matches','destined','request_main_frame','request_answered','popup_current','href_token_issued'])if(typeof x[k]==='boolean')o.admission[k]=x[k];}
+ if(typeof c.viewer_guid_every_step==='boolean')o.viewer_guid_every_step=c.viewer_guid_every_step;
  if(obj(c.page)){const p=c.page,ms=x=>Number.isSafeInteger(x)?Math.max(-600000,Math.min(600000,x)):null;o.page={};
   for(const k of ['opens','sends','fetches','matched','starts'])o.page[k]=n(p[k]);
   for(const k of ['wrapped','observer','t1_bubble','timed_in_window'])if(typeof p[k]==='boolean')o.page[k]=p[k];
