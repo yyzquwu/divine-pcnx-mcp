@@ -482,7 +482,8 @@ async function publish(f,j,bytes,{metaFilters=j.filters,proof=catalogCaptureProo
   const file=fileFor(f,j);
   const data=await stageCatalog(file,partial=>writeFile(partial,bytes));
   const result={name:path.basename(file),bytes:bytes.length,format:j.filters.format,empty:false,...(j.filters.format==='csv'?{records}:{}),
-    ...(patientScope&&{patient_scope:patientScope})};
+    ...(patientScope&&{patient_scope:patientScope}),
+    ...(patientScope&&proof===catalogProofFor(j.filters.report)&&{patient_scope_proof:proof})};
   await publishCatalog(file,data,{...j.filters,...result,provider,generated_at:at()},{id:j.id,attempt:jobAttempt(j),filters:metaFilters,result,proof:proof??undefined});
   return file;
 }
@@ -909,6 +910,7 @@ test('County and Aid Code current receipt binds the viewer and attachment withou
   try {
     for(const [name,version,scope,bytes=source] of [
       ['current',proof,good], ['old',catalogCaptureProof,undefined], ['removed',proof,undefined],
+      ['historical v3','owned-report-export-v3-county-selector',good],
       ['unproved',proof,{viewer:'omitted',attachment:'omitted'}], ['wrong attachment',proof,{viewer:'all',attachment:'all'}],
       ['legacy carrying a new claim',catalogCaptureProof,good],
       ['attachment proved',proof,{viewer:'omitted',attachment:'all'},explicit],
@@ -939,6 +941,8 @@ test('County and Aid Code current receipt binds the viewer and attachment withou
           assert.equal(recovered.state,'complete',JSON.stringify({name,code:recovered.code}));
           assert.deepEqual(recovered.result.patient_scope,scope);
           assert.deepEqual(batch.patient_scope,scope);
+          assert.equal(recovered.result.patient_scope_proof,proof);
+          assert.equal(batch.patient_scope_proof,proof);
         }else{
           assert.equal(recovered.code,name==='unrecognized field'?'REPORT_MISMATCH':catalogEvidenceCode,name);
           assert.equal(batch,null,name);
@@ -1089,7 +1093,7 @@ test('County and Aid Code captures the packaged From header and verifies each sa
 test('Discharge Reason Excel recovery requires current patient scope and serves the original workbook', async t=>{
   const f=await fixture(t), seed=f.open();
   const filters={report:'discharge-reason',start_date:'2026-09-01',end_date:'2026-09-21',programs:['ALL'],format:'xlsx'};
-  const current=job(randomUUID(),filters), conflict=job(randomUUID(),filters), legacy=job(randomUUID(),filters);
+  const current=job(randomUUID(),filters), conflict=job(randomUUID(),filters), legacy=job(randomUUID(),filters), completedV3=job(randomUUID(),filters);
   const book=selector=>{
     const rows=[['Discharge Reason Report'],[`Parameters Selected: ${selector}, 9/1/2026 to 9/21/2026`],
       ['PATID','Patient Name','Program','Date of Discharge','Discharge Reason'],
@@ -1103,7 +1107,11 @@ test('Discharge Reason Excel recovery requires current patient scope and serves 
     const proof=catalogProofFor(filters.report);
     await publish(f,current,bytes,{proof,patientScope:scope});
     await publish(f,conflict,narrowed,{proof,patientScope:scope});
-    await publish(f,legacy,bytes);
+    const earlier='owned-report-export-v3-discharge-selector';
+    await publish(f,legacy,bytes,{proof:earlier,patientScope:scope});
+    const original=await publish(f,completedV3,bytes,{proof:earlier,patientScope:scope});
+    const {catalog_capture}=JSON.parse(await readFile(original+'.json','utf8'));
+    seed.save({...completedV3,state:'complete',result:{...catalog_capture.result,sha256:catalog_capture.sha256}});
     for(const pending of [current,conflict,legacy]) seed.save(pending);
   }finally{seed.close();}
   const fake=syntheticRunner(),{app}=await f.launch(fake.runner);
@@ -1113,7 +1121,12 @@ test('Discharge Reason Excel recovery requires current patient scope and serves 
     const get=id=>fetch(`${app.base}/api/jobs/${id}/download`,{headers:{'X-PCNX-Token':app.token}});
     const response=await get(current.id);
     assert.equal(response.status,200);
+    assert.equal(response.headers.get('X-PCNX-Patient-Scope-Review'),null);
     assert.deepEqual(Buffer.from(await response.arrayBuffer()),bytes);
+    const historical=await get(completedV3.id);
+    assert.equal(historical.status,200);
+    assert.equal(historical.headers.get('X-PCNX-Patient-Scope-Review'),'required');
+    assert.deepEqual(Buffer.from(await historical.arrayBuffer()),bytes);
     assert.equal(app.store.job(conflict.id).code,'REPORT_MISMATCH');
     assert.equal((await get(conflict.id)).status,409);
     assert.equal(app.store.job(legacy.id).code,catalogEvidenceCode);
@@ -1141,18 +1154,22 @@ test('patient-scope archive eligibility stays consistent across restart and reco
         [['00123','Fictional Person','DIVI Synthetic','9/4/2026','Completed'],
           ['00123','Fictional Person','DIVI Synthetic','9/7/2026','Completed']];
       const bytes=selector=>csv(columns,rows,`${aid?'':'Discharge Reason Report\r\n'}"Parameters Selected: ${selector?selector+', ':''}${range}"`);
-      for(const [selector,downloadStatus] of [['PATID: 00123',502],['',200],['PATID: All',200]]){
+      for(const [selector,downloadStatus,earlier] of [['PATID: 00123',502],['',200],['PATID: All',200],
+        ['',200,aid?'owned-report-export-v3-county-selector':'owned-report-export-v3-discharge-selector']]){
         const old=job(randomUUID(),filters),original=bytes(selector),file=fileFor(f,old),sha256=createHash('sha256').update(original).digest('hex');
-        await writeFile(file,original);
+        if(earlier)await publish(f,old,original,{proof:earlier,records:2,patientScope});
+        else await writeFile(file,original);
         // Already committed by an older importer. An explicit attachment value
         // cannot reconstruct the missing historical viewer evidence.
         const b={id:old.id,report:filters.report,filters,columns,records:2,unique_clients:1,generated_at:at(),source_file:file,sha256};
+        if(earlier)b.patient_scope=patientScope;
         seed.stmt('INSERT INTO batches VALUES (?,?,?,?,?)').run(b.id,b.report,key(filters),b.generated_at,JSON.stringify(b));
         for(const [seq,row] of rows.entries()){
           const detail=Object.fromEntries(columns.map((column,i)=>[column,row[i]]));
           seed.stmt('INSERT INTO rows VALUES (?,?,?,?,?,?,?,?)').run(b.id,seq,'00123','',row[3],'',null,JSON.stringify(detail));
         }
-        seed.save({...old,state:'complete',finished_at:at(),result:{name:path.basename(file),format:'csv',records:2,snapshot_id:b.id,sha256}});
+        seed.save({...old,state:'complete',finished_at:at(),result:{name:path.basename(file),format:'csv',records:2,snapshot_id:b.id,sha256,
+          ...(earlier&&{patient_scope:patientScope})}});
         samples.push({old,original,downloadStatus,aid});
       }
     }
@@ -1194,10 +1211,13 @@ test('patient-scope archive eligibility stays consistent across restart and reco
         assert.equal(archived.status,409,phase);
         assert.equal(archived.data.code,'PATIENT_SCOPE_REVIEW_REQUIRED');
         assert.equal(archived.data.rows,undefined);
-        assert.equal((await request(endpoint)).data.patient_scope_status,'unresolved');
+        const status=(await request(endpoint)).data;
+        assert.equal(status.patient_scope_status,'unresolved');
+        assert.equal(status.result.patient_scope,undefined);
         assert.equal((await request('/api/jobs/read',{ids:[old.id]})).data.jobs[0].patient_scope_status,'unresolved');
         const metadata=await request(endpoint+'/export');
         assert.equal(metadata.data.patient_scope_status,'unresolved');
+        assert.equal(metadata.data.result.patient_scope,undefined);
         assert.equal(metadata.data.file,undefined);
         const response=await fetch(app.base+endpoint+'/download',{headers:{'X-PCNX-Token':app.token}});
         assert.equal(response.status,downloadStatus,phase);
@@ -1240,7 +1260,7 @@ test('patient-scope archive eligibility stays consistent across restart and reco
         }
       }
       assert.equal(fake.state.runs.length,phase==='first start'?2:0);
-      assert.equal(app.store.stmt('SELECT count(*) n FROM rows').get().n,phase==='first start'?12:16);
+      assert.equal(app.store.stmt('SELECT count(*) n FROM rows').get().n,samples.length*2+(phase==='first start'?0:4));
     }finally{await app.close();}
   }
 });

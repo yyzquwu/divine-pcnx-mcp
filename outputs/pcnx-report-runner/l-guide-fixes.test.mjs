@@ -181,9 +181,10 @@ async function ingest(store,dir,report,columns,rows,extra={}){
   if(report==='discharge-reason'){
     const {catalogProofFor,jobAttempt,stageCatalog,publishCatalog}=await import('./catalog-evidence.mjs');
     const patient_scope={viewer:'all',attachment:'omitted'};
-    j.result.patient_scope=patient_scope;
+    const patient_scope_proof=catalogProofFor(report);
+    Object.assign(j.result,{patient_scope,patient_scope_proof});
     const bytes=await stageCatalog(file,Buffer.from(csv));
-    await publishCatalog(file,bytes,{...meta,patient_scope},{id,attempt:jobAttempt(j),filters:f,result:j.result,proof:catalogProofFor(report)});
+    await publishCatalog(file,bytes,{...meta,patient_scope,patient_scope_proof},{id,attempt:jobAttempt(j),filters:f,result:j.result,proof:patient_scope_proof});
   }else{
     const {writeFile}=await import('node:fs/promises');
     await writeFile(file,csv);

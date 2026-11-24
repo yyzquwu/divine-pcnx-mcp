@@ -1205,6 +1205,10 @@ export class Runner {
           throw Object.assign(new ReportError('REPORT_MISMATCH', 'The report header did not confirm the requested date range and basis.', 502),
             {worker_review_required:true,review_reason:'catalog_result_mismatch'});
         }
+        if(hasCatalogPatientScope(spec.id)&&h.patient_scope_regions_checked!==true) {
+          throw Object.assign(new ReportError('REPORT_MISMATCH', 'The report viewer did not confirm all header and footer scopes.', 502),
+            {worker_review_required:true,review_reason:'catalog_result_scope_unverified'});
+        }
       }
       mark('report_render_ms','Opening report export options');
       stage='report_export_options';
@@ -1254,7 +1258,7 @@ export class Runner {
       const warnings = scope && (scope.before_start || scope.after_end || scope.missing_or_unreadable || scope.unavailable) ? ['PCNX returned dates outside the requested range or dates that could not be checked. All source records are preserved; review date_scope before reconciliation.'] : [];
       result = { name, bytes, empty: csv ? csv.empty : empty, ...(csv ? { records: csv.records, header_row: csv.header < 0 ? null : csv.header + 1, charset: csv.charset, ...(spec.status ? { source_batch_status: csv.source_batch_status, empty_marker: csv.empty_marker } : {}) } : {}), format: v.format, date_basis: spec.date_bases?.[v.date_basis] || spec.date_basis, ...(spec.status ? { batch_status: spec.status } : {}), programs: spec.agency_wide ? ['ALL'] : all ? live : v.programs };
       if (spec.id === 'county-aid-code') warnings.push('Eligibility Period, not request dates or 271 Posted Date, defines coverage. Missing responses do not establish ineligibility.');
-      if (patientScope) result.patient_scope = patientScope;
+      if (patientScope) Object.assign(result,{patient_scope:patientScope,patient_scope_proof:catalogProofFor(v.report)});
       if (spec.id === 'financial-eligibility-change') warnings.push('Financial eligibility audit entries include previous values and open-ended setup dates. They do not independently establish monthly Medi-Cal eligibility.');
       if (spec.history) {
         warnings.push(spec.purpose);

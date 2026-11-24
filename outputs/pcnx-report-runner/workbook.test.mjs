@@ -325,8 +325,11 @@ const csvRows = rows => Buffer.from(rows.map(row => row?.map(value => `"${value}
 const workbookRows = (rows, merges=[]) => {
   const rowXml = rows.map((row, index) => {
     const n = index + 1;
-    const cells = row?.map((value, col) => value &&
-      `<c r="${String.fromCharCode(65 + col)}${n}" t="inlineStr"><is><t>${value.replaceAll('&','&amp;').replaceAll('<','&lt;')}</t></is></c>`).join('');
+    const cells = row?.map((value, col) => {
+      const ref = String.fromCharCode(65 + col) + n;
+      if (value instanceof Date) return `<c r="${ref}" t="d"><v>${value.toISOString().slice(0,19)}</v></c>`;
+      return value && `<c r="${ref}" t="inlineStr"><is><t>${value.replaceAll('&','&amp;').replaceAll('<','&lt;')}</t></is></c>`;
+    }).join('');
     return cells ? `<row r="${n}">${cells}</row>` : '';
   }).join('');
   const mergeXml = merges.length ? `<mergeCells>${merges.map(ref => `<mergeCell ref="${ref}"/>`).join('')}</mergeCells>` : '';
@@ -371,6 +374,33 @@ test('County and Aid Code binds the returned patient selector independently of i
     }
     await assert.rejects(verify(line('N/A'),['Client Number:','00123']),{code:'REPORT_MISMATCH'},format);
     await assert.rejects(verify([envelope,provider,range],['Lookup Token: 00123']),{code:'REPORT_MISMATCH'},format);
+  }
+});
+
+test('County and Progress Note Status reject inconsistent individual report dates outside the detail grid', async () => {
+  const windows=[
+    ['county-aid-code','County and Aid Code Report','Parameters Selected: PATID: All, Provider: DIVINE HEALTHCARE SERVICES, INC., From: 1/1/2026 to 7/31/2026',
+      ['Patid-Ep','271 Posted Date','Eligibility Period','Eligibilty Info'],
+      ['00123-1','12/31/2025','12/01/2025 - 12/31/2025','Active Coverage']],
+    ['progress-note-status','Progress Note Status Report','Date Range: 1/1/2026 to 7/31/2026',
+      ['Patient ID','Patient Name','Date of Service','Status'],['00123','Synthetic Person','1/2/2026','Final']]
+  ];
+  for (const [report,title,heading,columns,detail] of windows) for (const [format,encode] of [['csv',csvRows],['xlsx',workbookRows]]) {
+    const filters={report,start_date:'2026-01-01',end_date:'2026-07-31',programs:['ALL'],format};
+    const verify=(metadata=[],footer=[])=>inspectCatalogResult(encode([[title],[heading],...metadata,columns,detail,...footer]),filters);
+    await verify([['Starts:','1/1/2026'],['ending 7/31/2026'],['Printed: 11/23/2026']]);
+    for (const text of ['ending 12/31/2026','since 1/1/2025','effective 1/1/2025','Starts: 1/1/2025',
+      'Start: 1/1/2025','started 1/1/2025','commencing 1/1/2025','Starting Date: 1/1/2025']) {
+      await assert.rejects(verify([[text]]),{code:'REPORT_MISMATCH'},`${report} ${format} ${text}`);
+    }
+    await assert.rejects(verify([['Starts:'],[],['1/1/2025']]),{code:'REPORT_MISMATCH'},`${report} ${format}`);
+    await assert.rejects(verify([], [['Ending:','12/31/2026']]),{code:'REPORT_MISMATCH'},`${report} ${format} footer`);
+    if(format==='xlsx'){
+      await verify([['Starts:'],[new Date('2026-01-01T00:00:00Z')]]);
+      for (const date of ['2025-01-01T00:00:00Z','2026-01-01T12:00:00Z'])
+        await assert.rejects(verify([['Starts:'],[new Date(date)]]),{code:'REPORT_MISMATCH'},`${report} native ${date}`);
+    }
+    if(report==='county-aid-code')assert.equal((await verify()).patientSelector,'all');
   }
 });
 

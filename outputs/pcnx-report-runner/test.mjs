@@ -170,7 +170,7 @@ test('eligibility export is agency-wide and preserves patient-episode identifier
   const dir=await tempDir('eligibility-'),file=path.join(dir,'source.csv');
   const store=new Store(path.join(dir,'test.sqlite'));
   try {
-    const result={name:'source.csv',records:3,format:'csv',patient_scope:{viewer:'all',attachment:'all'}};
+    const result={name:'source.csv',records:3,format:'csv',patient_scope:{viewer:'all',attachment:'all'},patient_scope_proof:catalogProofFor(f.report)};
     const job={id:'synthetic-eligibility',filters:f,result,attempts:1,last_started_at:new Date().toISOString()};
     const data=await stageCatalog(file,Buffer.from(csv));
     await publishCatalog(file,data,{...f,...result,provider,generated_at:new Date().toISOString()},

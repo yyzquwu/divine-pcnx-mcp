@@ -10,7 +10,7 @@ import { csvUnavailable, maxCsvBytes } from './catalog-validation.mjs';
 import { histId, histPid, entries, quality } from './history.mjs';
 import {chartRequestId} from './document-preflight.mjs';
 import {derivedValue, fallbackSql} from './derived-columns.mjs';
-import {jobAttempt,catalogCaptureProof,catalogProofFor,catalogEvidenceCode,catalogEvidenceMessage,catalogMetadataMatches,catalogResultScope,readCatalogMetadata,archivedPatientScopeProved,patientScopeProved,patientScopeReviewCode,patientScopeReviewMessage} from './catalog-evidence.mjs';
+import {jobAttempt,catalogCaptureProof,catalogProofFor,catalogEvidenceCode,catalogEvidenceMessage,catalogMetadataMatches,catalogResultScope,readCatalogMetadata,archivedPatientScopeProved,currentPatientScopeProved,patientScopeReviewCode,patientScopeReviewMessage} from './catalog-evidence.mjs';
 
 export const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
 export const key = f => JSON.stringify(Object.fromEntries(Object.keys(f).sort().map(k=>[k,k==='programs'?[...f[k]].sort():f[k]])));
@@ -193,7 +193,8 @@ export class Store {
   savedPatientScopeStatus(job,batch) {
     if(job?.state!=='complete'||!hasCatalogPatientScope(job.filters?.report))return undefined;
     if(batch===undefined&&job.filters.format==='csv')batch=this.batch(job.id);
-    const verified=job.filters.format==='csv'?batch&&archivedPatientScopeProved(job,batch):patientScopeProved(job.result?.patient_scope);
+    const verified=job.filters.format==='csv'?batch&&archivedPatientScopeProved(job,batch):
+      currentPatientScopeProved(job.filters.report,job.result)&&/^[a-f0-9]{64}$/.test(job.result.sha256);
     return verified?'verified_all_patients':'unresolved';
   }
   pending(f) { const r=this.stmt("SELECT d FROM jobs WHERE k=? AND state IN ('queued','running','waiting_sign_in') ORDER BY rowid LIMIT 1").get(key(f)); return r ? JSON.parse(r.d) : undefined; }
@@ -218,7 +219,7 @@ export class Store {
     const failed = attempt && ['failed','waiting_sign_in'].includes(attempt.state) && attempt.id !== b.id;
     let patientScope;
     if(hasCatalogPatientScope(b.report))patientScope=this.snapshotEligible(b)?{patient_scope_status:'verified_all_patients'}:
-      {patient_scope_status:'unresolved',patient_scope:undefined,source_file:undefined};
+      {patient_scope_status:'unresolved',patient_scope:undefined,patient_scope_proof:undefined,source_file:undefined};
     return { ...b, ...patientScope, age_minutes: Math.round((Date.now() - Date.parse(b.generated_at)) / 60000), stale: Date.now() - Date.parse(b.generated_at) > 86400000 || !!failed, last_refresh: attempt ? { id: attempt.id, state: attempt.state, code: attempt.code, message: attempt.message } : null };
   }
   async ingest(j, dir, evidence) {
@@ -260,7 +261,7 @@ export class Store {
     const data = csv.dataRows.map(r => Object.fromEntries(h.map((k,i) => [k, r[i]])));
     if (spec.history && data.some(r=>spec.agency_wide ? norm(r.Provider)!==provider : j.filters.programs[0]!=='ALL'&&!j.filters.programs.includes(norm(r.Program)))) err('IMPORT_INVALID','History provider or site identity differs from the request.',502);
     const b = { id: j.id, report: j.filters.report, filters: j.filters, generated_at: meta.generated_at, imported_at: now(), coverage_start: meta.start_date, coverage_end: meta.end_date, date_basis: meta.date_basis, programs: meta.programs, records: data.length, unique_clients: new Set(csv.dataRows.map(pid)).size, columns: h, sha256, source_file: f, warnings: meta.warnings || [], empty: csv.empty, interpretation: j.filters.report === 'census' ? 'PCNX admission records; Active is not confirmed housing occupancy.' : 'Source report records; preserve service, site and episode distinctions.' };
-    if(j.result.patient_scope)b.patient_scope=j.result.patient_scope;
+    if(j.result.patient_scope)Object.assign(b,{patient_scope:j.result.patient_scope,patient_scope_proof:j.result.patient_scope_proof});
     if (spec.history) Object.assign(b,{date_scope:meta.date_scope,quality:quality(spec.id,data),source_layout:csv.source_layout,omitted_fields:csv.omitted_fields,available_programs:meta.available_programs,program_selection:meta.program_selection,interpretation:spec.purpose});
     this.db.exec('BEGIN IMMEDIATE');
     try {
