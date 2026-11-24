@@ -261,27 +261,78 @@ c.save()`,file],opts);
  assert.deepEqual((await read(file,'--inspect')).map(p=>p.coverage),expected);
 });
 
-test('both PDF backends verify the ReportLab Arial subset beside a clear rule',async t=>{
- const dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-pdf-embedded-arial-'));
+test('both PDF backends prove wrapped and partially empty row-ruled tables',async t=>{
+ const dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-pdf-wrapped-table-'));
  t.after(()=>clean(dir));
  const file=path.join(dir,'synthetic.pdf');
- await run(py,['-c',`import os,sys
-from pathlib import Path
-import reportlab
-from reportlab.pdfbase import pdfmetrics
-from reportlab.pdfbase.ttfonts import TTFont
+ await run(py,['-c',`import sys
 from reportlab.pdfgen.canvas import Canvas
-pdfmetrics.registerFont(TTFont('ArialSynthetic',str(Path(os.environ['SystemRoot'])/'Fonts'/'arial.ttf')))
-pdfmetrics.registerFont(TTFont('VeraSynthetic',str(Path(reportlab.__file__).parent/'fonts'/'Vera.ttf')))
-c=Canvas(sys.argv[1],pageCompression=1)
-for font,y in (('ArialSynthetic',712),('ArialSynthetic',702),('VeraSynthetic',712)):
- c.setFont(font,10); c.drawString(54,720,'SYNTHETIC TITLE'); c.drawString(54,702,'Synthetic note body.')
- c.setLineWidth(.5); c.line(54,y,558,y); c.showPage()
+c=Canvas(sys.argv[1])
+for variant in ('clear','overlap','two-empty'):
+ c.setFont('Helvetica',10)
+ c.drawString(78,668,'Field'); c.drawString(240,668,'Value')
+ c.drawString(78,644,'Comment')
+ if variant != 'two-empty':
+  text=c.beginText(240,650)
+  text.setLeading(12)
+  text.textLines(['Synthetic note', 'continued here'])
+  c.drawText(text)
+ c.drawString(78,620,'Location'); c.drawString(240,620,'Office')
+ c.drawString(78,602,'Duration')
+ for y in (594,612,638 if variant=='overlap' else 630,660,678):
+  c.setLineWidth(1 if y==660 else .5); c.line(72,y,480,y)
+ c.showPage()
 c.save()`,file],opts);
  const expected=['text','uninspectable','uninspectable'];
  const primary=JSON.parse((await run(pdfPython(),[script,file,'--inspect'],opts)).stdout.trim().slice('PCNX_PDF_JSON='.length));
  assert.deepEqual(primary.map(p=>p.coverage),expected);
  assert.deepEqual((await read(file,'--inspect')).map(p=>p.coverage),expected);
+});
+
+test('both PDF backends verify matching ReportLab TrueType subsets beside a clear rule',async t=>{
+ const dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-pdf-embedded-arial-'));
+ t.after(()=>clean(dir));
+ const file=path.join(dir,'synthetic.pdf'),mismatch=path.join(dir,'mismatched-map.pdf');
+ const generated=await run(py,['-c',`import json,os,sys
+from pathlib import Path
+import reportlab
+from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, NameObject
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.pdfgen.canvas import Canvas
+fonts=Path(os.environ['SystemRoot'])/'Fonts'
+pdfmetrics.registerFont(TTFont('ArialSynthetic',str(fonts/'arial.ttf')))
+pdfmetrics.registerFont(TTFont('VeraSynthetic',str(Path(reportlab.__file__).parent/'fonts'/'Vera.ttf')))
+cases=[('ArialSynthetic',712,'Narrative for Jos\\u00e9 N\\u00fa\\u00f1ez.','text'),
+       ('ArialSynthetic',702,'Narrative for Jos\\u00e9 N\\u00fa\\u00f1ez.','uninspectable'),
+       ('VeraSynthetic',712,'Synthetic note body.','uninspectable')]
+for face,filename in (('ArialBoldSynthetic','arialbd.ttf'),('TimesSynthetic','times.ttf'),('CalibriSynthetic','calibri.ttf')):
+ if (fonts/filename).is_file():
+  pdfmetrics.registerFont(TTFont(face,str(fonts/filename)))
+  cases.append((face,712,'Synthetic note body.','text'))
+c=Canvas(sys.argv[1],pageCompression=1)
+for font,y,body,_ in cases:
+ c.setFont(font,10); c.drawString(54,720,'SYNTHETIC TITLE'); c.drawString(54,702,body)
+ c.setLineWidth(.5); c.line(54,y,558,y); c.showPage()
+c.save()
+with PdfWriter() as w:
+ w.append(sys.argv[1],pages=[0])
+ font=w.pages[0]['/Resources']['/Font']['/F2+0']
+ cmap=font['/ToUnicode'].get_data()
+ altered=cmap.replace(b'<01> <00E9>', b'<01> <00EA>')
+ assert altered!=cmap
+ stream=DecodedStreamObject(); stream.set_data(altered)
+ font[NameObject('/ToUnicode')]=w._add_object(stream)
+ w.write(sys.argv[2])
+print(json.dumps([v for *_,v in cases]))`,file,mismatch],opts);
+ const expected=JSON.parse(generated.stdout);
+ const primary=JSON.parse((await run(pdfPython(),[script,file,'--inspect'],opts)).stdout.trim().slice('PCNX_PDF_JSON='.length));
+ assert.deepEqual(primary.map(p=>p.coverage),expected);
+ assert.deepEqual((await read(file,'--inspect')).map(p=>p.coverage),expected);
+ const bad=JSON.parse((await run(pdfPython(),[script,mismatch,'--inspect'],opts)).stdout.trim().slice('PCNX_PDF_JSON='.length));
+ assert.deepEqual(bad.map(p=>p.coverage),['uninspectable']);
+ assert.deepEqual((await read(mismatch,'--inspect')).map(p=>p.coverage),['uninspectable']);
 });
 
 test('both PDF backends prove Chrome underlines with skip-ink clearance',async t=>{

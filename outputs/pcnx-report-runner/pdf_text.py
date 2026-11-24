@@ -114,31 +114,65 @@ def margin_rule(kind, rect, body, bounds):
  return False
 
 
-def ruled_rows(marks, rows, grid, dashed):
- # A table without vertical rules needs repeated column origins and text
- # inside every row. The stroke clearance check still runs for each rule.
- groups = {}
- for seq,kind,(x,y,r,_),half in marks:
-  if kind == 'line' and seq not in grid and seq not in dashed:
-   groups.setdefault((x,r,half),[]).append((y,seq))
- candidates = [(span,rules) for span,rules in groups.items() if len(rules) >= 3]
- if len(candidates) != 1: return set()
- (x,r,_),rules = candidates[0]
- if len(rules) > 16: return set()
- rules.sort()
- ys = [y for y,_ in rules]
- step = ys[1]-ys[0]
- if step < 12 or any(abs(b-a-step) > .01 for a,b in zip(ys,ys[1:])): return set()
- cols = None
- for a,b in zip(ys,ys[1:]):
-  band = (x,a,r,b)
-  cells = sorted((left,box) for _,left,_,box in rows if touches(band,box))
-  if not 2 <= len(cells) <= 8 or cells[0][0]-x > 12 or any(not contains(band,box) for _,box in cells): return set()
-  if any(left[2] >= right[0] for (_,left),(_,right) in zip(cells,cells[1:])): return set()
-  origins = [left for left,_ in cells]
-  if cols is not None and origins != cols: return set()
-  cols = origins
- return {seq for _,seq in rules}
+def ruled_cells(bands, left, right):
+ if len(bands) < 2: return False
+ origins = sorted(bands[0])
+ if not 2 <= len(origins) <= 12 or not 0 <= origins[0]-left <= 12: return False
+ edges = dict(zip(origins,origins[1:]+[right]))
+ blanks, complete = 0,False
+ for i,cells in enumerate(bands):
+  if cells.keys()-edges.keys() or origins[0] not in cells: return False
+  blanks += len(origins)-len(cells)
+  complete |= i > 0 and len(cells) == len(origins)
+  prior_right = left
+  for x,boxes in sorted(cells.items()):
+   boxes.sort(key=lambda box:box[1])
+   if (len(boxes) > 2 or any(b[0] <= prior_right or b[2] >= edges[x] for b in boxes)
+       or len(boxes)==2 and (i==0 or boxes[0][3] >= boxes[1][1])): return False
+   prior_right = max(box[2] for box in boxes)
+ return blanks <= 1 and complete
+
+
+def ruled_rows(marks, rows, dashed):
+ # Match each solid rule to populated bands with common column origins.
+ # Short empty gaps separate tables. A single full-height edge is optional.
+ groups, verticals = {},[]
+ for seq,kind,(x,y,r,t),_ in marks:
+  if kind == 'vertical': verticals.append((seq,x,y,t))
+  elif kind == 'line' and seq not in dashed: groups.setdefault((x,r),[]).append((y,seq))
+ candidates = [(span,rules) for span,rules in groups.items() if 3 <= len(rules) <= 40]
+ if len(candidates) > 4: return set()
+ proved = set()
+ for (x,r),rules in candidates:
+  rules.sort(reverse=True)
+  bands,tables = [],[]
+  start = rules[0][0]
+  for (top,_),(bottom,_) in zip(rules,rules[1:]):
+   band = (x,bottom,r,top)
+   cells = {}
+   for _,left,_,box in rows:
+    if touches(band,box): cells.setdefault(left,[]).append(box)
+   if not cells and 6 <= top-bottom < 12 and bands:
+    tables.append((top,start,bands))
+    start,bands = bottom,[]
+    continue
+   if not 12 <= top-bottom <= 48 or not cells or any(not contains(band,b) for v in cells.values() for b in v): break
+   bands.append(cells)
+  else:
+   tables.append((rules[-1][0],start,bands))
+   edges = set()
+   if len(tables) > 4: continue
+   for bottom,top,bands in tables:
+    if not ruled_cells(bands,x,r): break
+    crossing = [(seq,l,b,t) for seq,l,b,t in verticals if x <= l <= r and max(b,bottom) <= min(t,top)]
+    if crossing:
+     seq,l,b,t = crossing[0]
+     if len(crossing)!=1 or l not in (x,r) or (b,t)!=(bottom,top): break
+     edges.add(seq)
+   else:
+    proved.update(seq for _,seq in rules)
+    proved.update(edges)
+ return proved
 
 
 def truetype(data):
@@ -164,10 +198,10 @@ def truetype(data):
  return tables,units,glyphs,widths
 
 
-@lru_cache(maxsize=1)
-def system_arial():
+@lru_cache(maxsize=4)
+def system_font(filename):
  if sys.platform != 'win32': raise ValueError()
- with (Path(os.environ.get('SystemRoot',r'C:\Windows'))/'Fonts'/'arial.ttf').open('rb') as font:
+ with (Path(os.environ.get('SystemRoot',r'C:\Windows'))/'Fonts'/filename).open('rb') as font:
   reference = truetype(font.read(4*1024*1024+1))
  cmap = reference[0][b'cmap']
  count, = unpack_from('>H',cmap,2)
@@ -180,14 +214,13 @@ def system_arial():
  starts = unpack_from('>'+str(seg)+'H',cm,16+2*seg)
  deltas = unpack_from('>'+str(seg)+'h',cm,16+4*seg)
  result = {}
- for char in range(32,127):
+ for char in (*range(32,127),*range(192,256)):
   i = bisect_right(ends,char-1)
-  if i >= seg or char < starts[i]: raise ValueError()
+  if i >= seg or char < starts[i]: continue
   base = 16+6*seg+2*i
   off, = unpack_from('>H',cm,base)
   glyph = unpack_from('>H',cm,base+off+2*(char-starts[i]))[0] if off else char
-  if not glyph: raise ValueError()
-  result[char] = (glyph+deltas[i]) & 65535
+  if glyph: result[char] = (glyph+deltas[i]) & 65535
  return reference,result
 
 
@@ -203,52 +236,123 @@ def bounded_font_stream(data, flt, length):
  return data
 
 
+reportlab_faces = {'ArialMT':('arial.ttf',4), 'Arial-BoldMT':('arialbd.ttf',262148),
+                   'TimesNewRomanPSMT':('times.ttf',4), 'Calibri':('calibri.ttf',4)}
+
+
+def reportlab_unicode(data, name):
+ # ReportLab uses 128 one-byte entries. It can assign accents to control
+ # codes, whose meaning must be checked against the embedded outline.
+ if not isinstance(data,bytes) or len(data) > 8192: raise ValueError()
+ header = [b'/CIDInit /ProcSet findresource begin',b'12 dict begin',b'begincmap',b'/CIDSystemInfo',
+           b'<< /Registry ('+name+b')',b'/Ordering ('+name+b')',b'/Supplement 0',b'>> def',
+           b'/CMapName /'+name+b' def',b'/CMapType 2 def',b'1 begincodespacerange',
+           b'<00> <7F>',b'endcodespacerange',b'128 beginbfchar']
+ lines = data.splitlines()
+ if (len(lines)!=len(header)+133 or lines[:len(header)]!=header or
+     lines[-5:]!=[b'endbfchar',b'endcmap',b'CMapName currentdict /CMap defineresource pop',b'end',b'end']): raise ValueError()
+ result = {}
+ for code,line in enumerate(lines[len(header):-5]):
+  match = re.fullmatch(rb'<([0-9A-F]{2})> <([0-9A-F]{4})>',line)
+  if not match or int(match[1],16)!=code: raise ValueError()
+  char = int(match[2],16)
+  if code >= 32:
+   if code != char: raise ValueError()
+   if code < 127: result[code] = char
+  elif char:
+   if not 192 <= char <= 255 or char in (215,247): raise ValueError()
+   result[code] = char
+ if len(set(result.values())) != len(result): raise ValueError()
+ return result
+
+
+def component_offsets(glyph):
+ if not glyph or unpack_from('>h',glyph)[0] >= 0: return
+ offset = 10
+ for _ in range(32):
+  flags,_ = unpack_from('>HH',glyph,offset)
+  yield offset+2
+  offset += 4+(4 if flags&1 else 2)+(2 if flags&8 else 4 if flags&64 else 8 if flags&128 else 0)
+  if not flags&32: return
+ raise ValueError()
+
+
+def subset_geometry(subset, reference, code_map, gids, pdf_widths):
+ tabs,units,glyphs,metrics = subset
+ ref,ru,known,km = reference
+ count = len(glyphs)
+ if not 96 <= count <= 160: raise ValueError()
+ exact = {b'OS/2',b'cvt ',b'fpgm',b'name',b'post',b'prep'}
+ if (set(tabs) != exact|{b'cmap',b'glyf',b'head',b'hhea',b'hmtx',b'loca',b'maxp'}
+     or any(tabs[k]!=ref[k] for k in exact) or units != ru
+     or tabs[b'head'] != ref[b'head'][:8]+tabs[b'head'][8:12]+ref[b'head'][12:50]+b'\0\0'+ref[b'head'][52:]
+     or len(tabs[b'hhea']) != 36 or tabs[b'hhea'][:34] != ref[b'hhea'][:34]
+     or tabs[b'maxp'] != ref[b'maxp'][:4]+pack('>H',count)+ref[b'maxp'][6:]):
+  raise ValueError()
+ cmap = tabs[b'cmap']
+ if len(cmap) != 278 or cmap[:22] != pack('>4HI5H',0,1,1,0,12,6,266,0,0,128): raise ValueError()
+ mapping = unpack_from('>128H',cmap,22)
+ if any(gid >= count for gid in mapping): raise ValueError()
+ verified = {}
+
+ def prove(gid, original, depth=0):
+  if depth > 8 or metrics[gid] != km[original]: raise ValueError()
+  if gid in verified:
+   if verified[gid] != original: raise ValueError()
+   return
+  source,embedded = known[original],glyphs[gid]
+  expected = bytearray(source)
+  for offset in component_offsets(source):
+   new, = unpack_from('>H',embedded,offset)
+   old, = unpack_from('>H',source,offset)
+   prove(new,old,depth+1)
+   expected[offset:offset+2] = pack('>H',new)
+  if embedded != expected+b'\0'*((-len(expected))%4): raise ValueError()
+  verified[gid] = original
+
+ prove(0,0)
+ result = {}
+ for code,char in code_map.items():
+  original,gid = gids[char],mapping[code]
+  if not gid: raise ValueError()
+  prove(gid,original)
+  w,lsb = metrics[gid]
+  width = pdf_widths[code]
+  if not .1 <= width <= 1200 or abs(width-w*1000/units) > .002: raise ValueError()
+  glyph = known[original]
+  box = None
+  if glyph:
+   contours,x0,y0,x1,y1 = unpack_from('>5h',glyph)
+   if not contours or x0>=x1 or y0>=y1: raise ValueError()
+   box = tuple(v/units for v in (min(x0,lsb),y0,x1+max(0,lsb-x0),y1))
+  elif char != 32: raise ValueError()
+  result[code] = (width/1000,box)
+ return result
+
+
 def reportlab_font(raw, read_font):
- # ReportLab's simple symbolic Arial subset remaps printable ASCII to
- # consecutive GIDs. Prove both the visible glyphs and the extraction map.
+ # Verify the outline and encoding before using an embedded font's geometry.
  if len(raw) > 1024*1024 or b'+0' not in raw: return {}
  try:
   name, = set(re.findall(rb'/F[0-9]{1,3}\+0(?=\s+[0-9.]+\s+Tf\b)',raw))
   font = read_font(name.decode())
   if (set(font) != {'/Type','/Subtype','/BaseFont','/Name','/FirstChar','/LastChar','/Widths','/FontDescriptor','/ToUnicode'}
       or font['/Type'] != '/Font' or font['/Subtype'] != '/TrueType' or font['/Name'] != name.decode()
-      or not re.fullmatch(r'/[A-Z]{6}\+ArialMT',font['/BaseFont'])
       or (font['/FirstChar'],font['/LastChar']) != (0,127) or len(font['/Widths']) != 128): return {}
+  match = re.fullmatch(r'/[A-Z]{6}\+([A-Za-z-]+)',font['/BaseFont'])
+  if not match or match[1] not in reportlab_faces: return {}
+  filename,flags = reportlab_faces[match[1]]
   desc = font['/FontDescriptor']
   if (set(desc) != {'/Type','/FontName','/Flags','/ItalicAngle','/Ascent','/Descent','/CapHeight','/StemV','/MissingWidth','/FontBBox','/FontFile2'}
       or desc['/Type'] != '/FontDescriptor' or desc['/FontName'] != font['/BaseFont']
-      or (desc['/Flags'],desc['/ItalicAngle']) != (4,0)): return {}
-  name_str = font['/BaseFont'][1:].encode()
-  header = [b'/CIDInit /ProcSet findresource begin',b'12 dict begin',b'begincmap',b'/CIDSystemInfo',
-            b'<< /Registry ('+name_str+b')',b'/Ordering ('+name_str+b')',b'/Supplement 0',b'>> def',
-            b'/CMapName /'+name_str+b' def',b'/CMapType 2 def',b'1 begincodespacerange',
-            b'<00> <7F>',b'endcodespacerange',b'128 beginbfchar']
-  cmap = [f'<{i:02X}> <{i if i>=32 else 0:04X}>'.encode() for i in range(128)]
-  if font['/ToUnicode'].splitlines() != header+cmap+[b'endbfchar',b'endcmap',b'CMapName currentdict /CMap defineresource pop',b'end',b'end']: return {}
-  tabs,units,glyphs,metrics = truetype(desc['/FontFile2'])
-  (ref,ru,known,km),ascii_gids = system_arial()
-  exact = {b'OS/2',b'cvt ',b'fpgm',b'name',b'post',b'prep'}
-  if (set(tabs) != exact|{b'cmap',b'glyf',b'head',b'hhea',b'hmtx',b'loca',b'maxp'}
-      or any(tabs[k]!=ref[k] for k in exact) or units != ru or len(glyphs) != 96
-      or tabs[b'head'] != ref[b'head'][:8]+tabs[b'head'][8:12]+ref[b'head'][12:50]+b'\0\0'+ref[b'head'][52:]
-      or tabs[b'hhea'] != ref[b'hhea'][:34]+pack('>H',96) or tabs[b'maxp'] != ref[b'maxp'][:4]+pack('>H',96)+ref[b'maxp'][6:]): return {}
-  # One Mac Roman format-6 subtable, unused control codes map to .notdef.
-  if tabs[b'cmap'] != pack('>4HI5H128H',0,1,1,0,12,6,266,0,0,128,*([0]*32),*range(1,96),0): return {}
-  bbox = unpack_from('>4h',ref[b'head'],36)
-  if not isinstance(desc['/FontBBox'],list) or len(desc['/FontBBox']) != 4 or any(abs(v-u*1000/units) > .002 for v,u in zip(desc['/FontBBox'],bbox)): return {}
-  widths = font['/Widths'][32:127]
-  for i,gid in enumerate([0]+list(ascii_gids.values())):
-   glyph = known[gid]
-   if glyphs[i] != glyph+b'\0'*((-len(glyph))%4) or metrics[i]!=km[gid]: return {}
-   if not i: continue
-   w,lsb = metrics[i]
-   if not .1 <= widths[i-1] <= 1200 or abs(widths[i-1]-w*1000/units) > .002: return {}
-   if glyph:
-    contours,x0,y0,x1,y1 = unpack_from('>5h',glyph)
-    if (contours <= 0 or min(x0,lsb)/units < -.24 or y0/units < -.31
-        or (x1+max(0,lsb-x0))/units-widths[i-1]/1000 > .24 or y1/units > .85): return {}
-   elif i != 1: return {}
-  return {name:(tuple(widths),False)}
+      or (desc['/Flags'],desc['/ItalicAngle']) != (flags,0)): return {}
+  code_map = reportlab_unicode(font['/ToUnicode'],font['/BaseFont'][1:].encode())
+  ref,gids = system_font(filename)
+  box = desc['/FontBBox']
+  bbox = unpack_from('>4h',ref[0][b'head'],36)
+  if not isinstance(box,list) or len(box) != 4 or any(abs(v-u*1000/ref[1]) > .002 for v,u in zip(box,bbox)): return {}
+  glyphs = subset_geometry(truetype(desc['/FontFile2']),ref,code_map,gids,font['/Widths'])
+  return {name:(glyphs,False)}
  except (AttributeError,IndexError,KeyError,OverflowError,OSError,RuntimeError,StructError,TypeError,ValueError,ZlibError): return {}
 
 
@@ -284,7 +388,7 @@ def unicode_map(data):
 def arial_glyphs(data, cmap, widths, default):
  try:
   tables,units,glyphs,metrics = truetype(data)
-  (ref,ru,rg,rm),ascii_gids = system_arial()
+  (ref,ru,rg,rm),ascii_gids = system_font('arial.ttf')
   allowed = {b'OS/2',b'VDMX',b'cmap',b'cvt ',b'fpgm',b'gasp',b'glyf',b'hdmx',b'head',b'hhea',b'hmtx',b'loca',b'maxp',b'name',b'post',b'prep'}
   if (not set(tables) <= allowed or units != ru or tables[b'head'][16:20] != ref[b'head'][16:20]
       or any(tables.get(k) != ref.get(k) for k in (b'VDMX',b'cvt ',b'fpgm',b'gasp',b'post',b'prep'))): return None
@@ -510,6 +614,35 @@ def chrome_underline(raw, bounds, text, fonts, states):
  return bool(strips) and not any(stroke_hits_ink((a,y,b,t),glyph) for a,b in strips for glyph in ink)
 
 
+def text_box(s, font, x, y, size, pad):
+ face, latin = font
+ if isinstance(face,dict):
+  extent, cursor = None, x
+  for code in s:
+   if code not in face: return None
+   width,ink = face[code]
+   if ink:
+    l,b,r,t = ink
+    bounds = (cursor+l*size,y+b*size,cursor+r*size,y+t*size)
+    if extent is None: extent = bounds
+    else: extent = tuple(f(a,b) for f,a,b in zip((min,min,max,max),extent,bounds))
+   cursor += width*size
+  return tuple(v+d for v,d in zip(extent,(-.02,-.02,.02,.02))) if extent else None
+ if not s.strip() or any(not (32 <= c <= 126 or latin and 192 <= c <= 255 and c not in (215,247)) for c in s): return None
+ widths = advances[face] if latin else standard_advances.get(face,advances[face])
+ # Accented widths are bounded by 1.2 em, or by Courier's fixed advance.
+ high_width = 600 if widths is courier else 1200
+ advance = sum(widths[c-32] if c < 127 else high_width for c in s)*size/1000
+ plain = face == 'Helvetica' and s.isascii()
+ descent = .31
+ if plain:
+  descent = .035 if re.fullmatch(rb'[A-PR-Z ]+',s) else .17 if re.fullmatch(rb'[A-PR-Za-fh-ik-or-xz0-9 .,:!]+',s) else .28
+ side = .12 if plain else .24
+ # Helvetica WinAnsi outlines peak below 0.79 em, including Arial substitution.
+ rise = .81 if plain and latin else .85 if s.isascii() else 1.05
+ return (x-side*size-pad,y-descent*size-pad,x+advance+side*size+pad,y+rise*size+pad)
+
+
 def decorations(raw, bounds, fonts):
  # Prove a restricted paint program in page coordinates. Any other operators, fonts,
  # paths, transparency, clipping or paint order require review on a decorated page.
@@ -539,43 +672,26 @@ def decorations(raw, bounds, fonts):
    tx,ty = tx+a[4],ty+a[5]
    shifts += bool(a[4] or a[5])
    if shifts > 8 or max(abs(tx),abs(ty),abs(a[4]),abs(a[5])) > 8192: return False
-  elif op == b'BT' and not n and not bt and not path: bt, pos = True, None
+  elif op == b'BT' and not n and not bt and not path: bt,pos,shown,prior_box = True,None,False,None
   elif op == b'ET' and not n and bt: bt = False
   elif op == b'Tf' and bt and n == 2 and a[0] in fonts and isinstance(a[1], float) and 4 <= a[1] <= 36:
    font, size = fonts[a[0]], a[1]
   elif op == b'TL' and bt and n == 1 and nums and 0 <= a[0] <= 72: leading = a[0]
-  elif op == b'Tm' and bt and n == 6 and nums and a[:4] == [1,0,0,1]: pos = a[4:]
-  elif op == b'T*' and bt and not n and pos is not None: pos[1] -= leading
-  elif op in (b'Tj', b'TJ') and bt and pos is not None and size and n == 1 and isinstance(a[0], bytes) and fill <= .4:
+  elif op == b'Tm' and bt and n == 6 and nums and a[:4] == [1,0,0,1]: pos,shown,prior_box = a[4:],False,None
+  elif op == b'T*' and bt and not n and pos is not None:
+   pos[1] -= leading
+   if leading > 0: shown = False
+  elif op in (b'Tj', b'TJ') and bt and pos is not None and not shown and size and n == 1 and isinstance(a[0], bytes) and fill <= .4:
    pale_text |= fill > .35
    value = a[0][1:-1].strip() if op == b'TJ' and a[0].startswith(b'[') else a[0] if op == b'Tj' else b''
    if not re.fullmatch(literal, value): return False
    try: s = bytes.fromhex(value[1:-1].decode()) if value.startswith(b'<') else re.sub(escape, literal_byte, value[1:-1])
    except ValueError: return False
-   face, latin = font
-   if not s.strip() or any(not (32 <= c <= 126 or latin and 192 <= c <= 255 and c not in (215,247)) for c in s): return False
    x,y = pos[0]+tx,pos[1]+ty
-   widths = advances[face] if isinstance(face,str) else face
-   if not latin and isinstance(face,str): widths = standard_advances.get(face,widths)
-   # Accented widths are conservatively bounded by 1.2 em, or by Courier's fixed advance.
-   high_width = 600 if widths is courier else 1200
-   advance = sum(widths[c-32] if c < 127 else high_width for c in s)*size/1000
-   # The restricted Helvetica sets exclude descending letters. The wider
-   # set includes comma (0.149 em below baseline), so needs more clearance.
-   plain = face == 'Helvetica' and s.isascii()
-   descent = .31
-   if plain:
-    descent = .035 if re.fullmatch(rb'[A-PR-Z ]+',s) else .17 if re.fullmatch(rb'[A-PR-Za-fh-ik-or-xz0-9 .,:!]+',s) else .28
-   side = .12 if plain else .24
-   # The tested Helvetica WinAnsi outlines peak below 0.79 em (including
-   # Arial substitution). The other core faces and accents keep wider bounds.
-   rise = .81 if plain and latin else .85 if s.isascii() else 1.05
-   # Allow for renderer rounding through the bounded translation stack.
-   pad = .02 if shifts else 0
-   box = (x-side*size-pad, y-descent*size-pad, x+advance+side*size+pad, y+rise*size+pad)
-   if not contains(bounds, box): return False
+   box = text_box(s,font,x,y,size,.02 if shifts else 0)
+   if not box or not contains(bounds,box) or prior_box and touches(box,prior_box): return False
    rows.append((i, x, y, box))
-   pos = None  # A second show needs an explicit text matrix.
+   shown,prior_box = True,box
   elif op == b'T*' and bt and not n: pass  # Trailing T* before ET (ReportLab).
   elif op in (b'G', b'g', b'RG', b'rg') and not bt and nums and n == (1 if len(op) == 1 else 3) and 0 <= min(a) <= max(a) <= 1:
    if op.isupper(): stroke = min(a)
@@ -627,9 +743,10 @@ def decorations(raw, bounds, fonts):
   else: return False
  if end != len(raw) or args or stack or bt or path or not rows or not marks or (pale_text and shaded_fill): return False
 
- grid = grid_lines(marks,rows)
+ ruled = ruled_rows(marks,rows,dashed_marks)
+ grid = grid_lines([m for m in marks if m[0] not in ruled],rows)
  if grid is None or grid & dashed_marks: return False
- grid.update(ruled_rows(marks,rows,grid,dashed_marks))
+ grid.update(ruled)
  boxes = [box for _,_,_,box in rows]
  body = tuple(f(b[i] for b in boxes) for i,f in enumerate((min,min,max,max)))
  multiple_rows = len({base for _,_,base,_ in rows}) > 1
