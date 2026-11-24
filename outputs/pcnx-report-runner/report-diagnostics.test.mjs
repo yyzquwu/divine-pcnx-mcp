@@ -95,3 +95,15 @@ test('filter mismatch diagnostics keep only the two report date fields and MM/DD
  assert.deepEqual(reportFailure({mismatch:{field:'start_date',expected:'11/19/2026',observed:privateText}}).mismatch,{field:'start_date',expected:'11/19/2026',observed:null});
 });
 
+
+test('the Process chain shape survives being shaped again when the job is stored', () => {
+  const raw = { viewer_chain: { steps: 3, async_open: true, admission: { controls: 'surface', destined: true,
+    surface: { current: false, frames: ['c4', 'clear', 'Patient text'] }, frame_urls: ['viewer', 'blank', 'https://example.invalid/x'] },
+    page: { matched: 1, timed_in_window: true, start_offset_ms: 61 } } };
+  const once = reportFailure(raw), twice = reportFailure(once);
+  assert.deepEqual(twice.viewer_chain, once.viewer_chain);
+  assert.equal(twice.viewer_chain.controls, 'surface');
+  assert.deepEqual(twice.viewer_chain.surface.frames, ['c4', 'clear', 'other']);
+  assert.deepEqual(twice.viewer_chain.frame_urls, ['viewer', 'blank', 'other']);
+  assert.equal(twice.viewer_chain.page.start_offset_ms, 61);
+});

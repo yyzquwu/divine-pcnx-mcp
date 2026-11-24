@@ -45,10 +45,12 @@ function chainShape(c){
   for(const k of ['request_present','request_url_matches','destined','request_main_frame','request_answered','popup_current','href_token_issued'])if(typeof x[k]==='boolean')o.admission[k]=x[k];}
  for(const k of ['step_guid_matches_viewer','step_guid_matches_previous','step_guid_issued_by_previous','chain_links'])
   if(Array.isArray(c[k]))o[k]=c[k].slice(0,3).map(x=>typeof x==='boolean'?x:null);
- if(obj(c.admission)&&obj(c.admission.surface)){const x=c.admission.surface;o.surface={current:x.current===true,opener:x.opener===true,shadow:x.shadow===true,selects:n(x.selects),sections:n(x.sections),live_frames:n(x.live_frames),known_frames:n(x.known_frames),frames_same:x.frames_same===true,
+ // Applied again to an already shaped failure: read each field from admission or from the top level.
+ const A={...c,...(obj(c.admission)?c.admission:{})};
+ if(obj(A.surface)){const x=A.surface;o.surface={current:x.current===true,opener:x.opener===true,shadow:x.shadow===true,selects:n(x.selects),sections:n(x.sections),live_frames:n(x.live_frames),known_frames:n(x.known_frames),frames_same:x.frames_same===true,
   frames:Array.isArray(x.frames)?x.frames.slice(0,4).map(v=>typeof v==='string'&&/^[a-z0-9_]{1,24}$/.test(v)?v:'other'):[]};}
- if(obj(c.admission)&&Array.isArray(c.admission.frame_urls))o.frame_urls=c.admission.frame_urls.slice(0,4).map(v=>['viewer','blank','unparsable','pcnx','other_https','other'].includes(v)?v:'other');
- if(obj(c.admission)){const x=c.admission;o.content_frame=x.content_frame===true;o.control_children=n(x.control_children);o.viewer_frames=n(x.viewer_frames);
+ if(Array.isArray(A.frame_urls))o.frame_urls=A.frame_urls.slice(0,4).map(v=>['viewer','blank','unparsable','pcnx','other_https','other'].includes(v)?v:'other');
+ {const x=A;o.content_frame=x.content_frame===true;o.control_children=n(x.control_children);o.viewer_frames=n(x.viewer_frames);
   if(['bind','selector','content_frame','no_control_frame','export_button','parent_check','past_parent','content_load','requests','surface'].includes(x.controls))o.controls=x.controls;
   if(['timeout','interrupted','other'].includes(x.controls_error))o.controls_error=x.controls_error;
   if(typeof x.reason_at_exit==='string'&&/^[a-z_]{1,40}$/.test(x.reason_at_exit))o.reason_at_exit=x.reason_at_exit;
