@@ -430,6 +430,34 @@ test('printed parameter ranges include contiguous intervals and stop at independ
  for(const rows of [['Printed: 11/23/2026 9:15 AM','Visit history','7/10/2026 - 7/11/2026'],
   ['7/10/2026 synthetic follow-up entry.'],['and 2 other entries followed.']])assert.equal(check(...rows),true,rows.join('\n'));
 });
+test('stacked chart fields bind by caption and keep unresolved values on review',()=>{
+ const name='ALPHA EXAMPLE',id='000123';
+ for(const [form,dateLabel] of [['Progress Note Printout','Date of Service'],['Patient Medications Printout','Medication Review Date']]){
+  const head=[form.toUpperCase(),params,'Provider: '+provider];
+  const date=dateLabel+': 07/08/2026';
+  const body=['Treatment Team: East','The synthetic note continued.','Final - Electronically Signed: 07/08/2026; 09:00 AM Date/Time: SYNTHETIC SIGNER'];
+  const first=[...head,'Patient Name (PATID): '+patient,date].join('\n');
+  const check=(layout)=>verifyPrintout([{text:first},{text:['Clinical Documentation - continued',...layout,...body].join('\n')}],
+   {...v,form},identity).identity_ok;
+  for(const layout of [
+   ['Chart Number',id,'Client Name',name],['Client Name:',name,'Chart ID:',`[${id}]`],
+   ['Chart Number   Client Name',id,name],['Client Name | Chart Number',name+'   '+id],
+   ['Chart Number Client Name',id+'   '+name],['Chart Number','Client Name',id,name],[id,'EXAMPLE, ALPHA']
+  ]){
+   assert.equal(check(layout),true,layout.join(' / '));
+   const only=[...head,...layout,date,...body].join('\n');
+   assert.equal(verifyPrintout([{text:only}],{...v,form},identity).identity_ok,true,layout.join(' / '));
+  }
+  for(const layout of [
+   ['Chart Number','000999','Client Name',name],['Chart Number',id,'Client Name','BRAVO EXAMPLE'],
+   ['Chart Number   Client Name','000999','BRAVO EXAMPLE'],['Client Name   Chart Number',id,name],
+   ['Chart Number   Client Name', id],['Chart Number','Client Name',name],['Chart NumberClient Name','9BRAVO EXAMPLE'],
+   ['Chart Number   Chart ID',id,id],['Client Name   Chart Number',name,'(9)'],
+   ['Chart Number',id,'Client Name',''],['Chart Number',id,'Client Name',name,'Chart ID','9'],
+   ['000999','EXAMPLE, BRAVO']
+  ])assert.equal(check(layout),false,layout.join(' / '));
+ }
+});
 test('catalogued patient fields distinguish chart IDs, episode suffixes and qualified IDs',()=>{
  const text=[v.form.toUpperCase(),params,'Provider: '+provider,'Patient Name (PATID): '+patient,'Date of Service: 07/08/2026','Note: Synthetic narrative.'].join('\n');
  const check=extra=>verifyPrintout([{text},{text:extra}],v,identity).identity_ok;

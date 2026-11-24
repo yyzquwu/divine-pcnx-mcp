@@ -118,8 +118,25 @@ async function savedPrintoutPages(store,dir,id,d,result,cachedProof){
  if(sha256!==d.pdf.sha256||d.pdf.bytes!==undefined&&bytes!==d.pdf.bytes||
   result.pdf&&(result.pdf.sha256!==sha256||result.pdf.bytes!==undefined&&result.pdf.bytes!==bytes))throw changed();
  const review=message=>new ReportError('DOCUMENT_IDENTITY_REVIEW',message+' The original PDF is retained privately.',409);
- // PDF readers can use different line endings or terminate a page with a newline.
- const textDigest=text=>hash(JSON.stringify(text.replace(/\r\n?/g,'\n').replace(/\n+$/,'')));
+ // A fallback reader may indent a cell or add a final newline. Keep the
+ // interior whitespace, blank rows, line order, and physical pages intact.
+ const textDigest=text=>hash(text);
+ const edgeDigest=text=>hash(text.replace(/\r\n?/g,'\n').replace(/^[ \t]+|[ \t]+$/gm,'').replace(/\n+$/,''));
+ const scope={form:d.form,start_date:d.request.start_date,end_date:d.request.end_date};
+ const meaning=pages=>{
+  const verification=verifyPrintout(pages,scope,d.identity);
+  if(!verification.identity_ok||!verification.dates_ok||!verification.parameters_verified||verification.empty_marker)return null;
+  const documents=describePrintout(pages,d.form,sha256);
+  if(!documents?.length)return null;
+  const spans=documents.map(({document_ref,...note})=>{
+   const cut=document_ref.split('@')[1];
+   // A changed character offset is harmless only if the cut stays on the
+   // exact same extracted row of the same physical page.
+   const startRow=cut===undefined?0:pages[note.first_page-1].text.slice(0,Number(cut)).split(/\r\n?|\n/).length-1;
+   return {startRow,...note};
+  });
+  return hash(JSON.stringify([scope,canon(d.identity.patid),nameKey(d.identity.name),verification,spans]));
+ };
  let proofs=savedPrintoutProofs.get(store);
  if(!proofs){proofs=new Map();savedPrintoutProofs.set(store,proofs);}
  // A queued cached read holds the completed proof for result.pdf.sha256.
@@ -128,7 +145,8 @@ async function savedPrintoutPages(store,dir,id,d,result,cachedProof){
  if(!inspection){
   // Readers of the same bytes share extraction. Only digests and coverage are cached.
   inspection=inspectPrintout(data,()=>new ReportError('PDF_TEXT_UNAVAILABLE','Saved PDF page text and graphical coverage could not be inspected. The original is retained privately.',409)).then(pages=>{
-   return pages.map(({text,coverage})=>({textSha256:textDigest(text),coverage}));
+   return Object.assign(pages.map(({page,text,coverage})=>({page,textSha256:textDigest(text),edgeSha256:edgeDigest(text),coverage})),
+    {meaning:meaning(pages)});
   });
   if(proofs.size>=maxSavedPrintoutProofs)proofs.delete(proofs.keys().next().value);
   proofs.set(sha256,inspection);
@@ -138,9 +156,13 @@ async function savedPrintoutPages(store,dir,id,d,result,cachedProof){
  catch(error){if(proofs.get(sha256)===inspection)proofs.delete(sha256);throw error;}
  if(proofs.get(sha256)===inspection)proofs.set(sha256,proof);
  if(proof.some(p=>p.coverage==='uninspectable'))throw review('A saved PDF page contains content whose identity and dates require visual review.');
- if(proof.length!==d.pages.length||d.pages.some(({text,coverage},i)=>textDigest(text)!==proof[i].textSha256||coverage!==undefined&&coverage!==proof[i].coverage))
+ if(proof.length!==d.pages.length||d.pages.some(({page,text,coverage},i)=>page!==proof[i].page||
+  edgeDigest(text)!==proof[i].edgeSha256||coverage!==undefined&&coverage!==proof[i].coverage))
   throw review('Saved page text, count or coverage conflicts with the original PDF.');
- return d.pages.map(({page,text},i)=>({page,text,coverage:proof[i].coverage}));
+ const pages=d.pages.map(({page,text},i)=>({page,text,coverage:proof[i].coverage}));
+ if(d.pages.some(({text},i)=>textDigest(text)!==proof[i].textSha256)&&(!proof.meaning||proof.meaning!==meaning(pages)))
+  throw review('Saved page identity, dates, signatures or note boundaries disagree with the original PDF.');
+ return pages;
 }
 
 export async function readDocuments(store,dir,v){

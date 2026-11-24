@@ -71,6 +71,18 @@ test('a complete final signature can close a note before another date on the sam
   'Date of Service: 10/02/2026'].join('\n')}];
  assert.throws(()=>pagePrintoutMetadata({form,pdf,pages:ambiguous}),{code:'DOCUMENT_IDENTITY_REVIEW'});
 });
+test('provider fields retain printed surname forms and exclude following note headings',()=>{
+ for(const form of ['Progress Note Printout','Patient Medications Printout']){
+  const field=form==='Progress Note Printout'?'Date of Service':'Medication Review Date';
+  const read=rows=>pagePrintoutMetadata({form,pdf:{sha256:sha},
+   pages:[{text:[field+': 10/01/2026','Provider Name:',...rows].join('\n')}]}).documents[0];
+  for(const value of ['Sample McDonald Jr.','Sample St. James','Sample de los Santos','Sample Staff (Counselor)'])
+   assert.equal(read([value,'The client discussed the visit.']).provider_name,value);
+  for(const layout of [[],[''],['Case Management Note','The client attended.'],
+   ['Treatment Plan Review','Service Type: Counseling'],['The client discussed the visit.','Service Type: Counseling']])
+   assert.equal(read(layout).provider_name,null,layout.join(' / '));
+ }
+});
 
 test('metadata never duplicates narratives and oversized values are explicitly bounded',()=>{
  const d=source();d.documents[0].text='A narrative that must not repeat.';d.documents[0].raw={body:'Private source text'};d.documents[0].site='x'.repeat(1000);

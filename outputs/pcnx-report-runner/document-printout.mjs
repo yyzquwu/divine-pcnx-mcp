@@ -476,6 +476,54 @@ function wrappedHeading(line,next,headingPosition){
  const independent=numberFirstHeading(next);
  return independent&&!headingAnnotation.test(independent.name)?null:patientHeading(line+' '+next,headingPosition);
 }
+const stackedCaption=/((?:Patient|Client) Name|Chart(?: Number| No\.?| ID)?|(?:Patient|Client) ID(?: Number)?|PATID|MRN|Medical Record Number)\s*([:=#])?/gi;
+const stackedId=/^(?:#\s*)?(\d{1,12})$/;
+const stackedBracket=new RegExp('^'+bracketId+'$','iu');
+const stackedIdValue=value=>value.match(stackedId)?.[1]??value.match(stackedBracket)?.slice(1).find(Boolean);
+const stackedName=value=>displayName.test(value.replace(/[^\S\r\n]+/g,' ').replace(nameParticle,' '))?value:null;
+function chartCaptions(raw){
+ const labels=[...raw.matchAll(stackedCaption)];
+ if(!labels.length||raw.replace(stackedCaption,'').replace(/[|;\s]/g,''))return [];
+ return labels.map(([,field,mark])=>({key:/name$/i.test(field)?'name':'id',mark}));
+}
+function stackedChart(lines,i,headingPosition){
+ const {raw}=lines[i],next=lines[i+1]?.raw??'',labels=chartCaptions(raw);
+ const later=lines[i+2]?.raw??'';
+ if(!labels.length){
+  const id=headingPosition&&stackedIdValue(raw),name=id&&next.includes(',')&&stackedName(next);
+  return name?{stacked:true,id,name,end:i+2}:null;
+ }
+ const result={stacked:true,end:i+1};
+ const set=(key,value)=>{
+  const parsed=key==='id'?stackedIdValue(value):stackedName(value);
+  if(!parsed||Object.hasOwn(result,key))result.ambiguous=true;
+  else result[key]=parsed;
+ };
+ const nextLabels=chartCaptions(next);
+ const paired=labels.length===2?labels:labels.length===1&&nextLabels.length===1?[...labels,...nextLabels]:null;
+ if(paired){
+  const firstValue=i+(labels.length===2?1:2),first=lines[firstValue]?.raw??'';
+  const cells=first.split(columnBoundary).map(value=>value.trim());
+  const values=cells.length===1?[first,lines[firstValue+1]?.raw??'']:cells;
+  if(values.length!==2)return {...result,ambiguous:true};
+  paired.forEach(({key},j)=>set(key,values[j]));
+  result.end=firstValue+(cells.length===1?2:1);
+  return result;
+ }
+ if(labels.length!==1)return {...result,ambiguous:true};
+ const [label]=labels,after=chartCaptions(later);
+ // Ordinary "Client Name:" print fields can contain a native tuple or
+ // demographics across lines. Keep the existing parser for those fields.
+ if(label.key==='name'&&(/^\(\s*(?:PATID|ID)\s*\)\s*[:=]?$/i.test(next)||
+  label.mark&&!after.some(other=>other.key==='id')))return null;
+ set(label.key,next);
+ result.end=i+2;
+ if(after.length===1){
+  set(after[0].key,lines[i+3]?.raw??'');
+  result.end=i+4;
+ }else if(after.length>1||chartCaptions(next).length)result.ambiguous=true;
+ return result;
+}
 function pageHeadings(page){
  const headings=[];
  const lines=pageLines(page);
@@ -484,17 +532,18 @@ function pageHeadings(page){
   const {at,line,raw}=lines[i];
   const next=lines[i+1]?.line??'';
   const headingPosition=leading||formField(next);
-  const standalone=patientHeading(raw,headingPosition,lines[i-1]?.line,next),wrapped=!standalone&&wrappedHeading(line,next,headingPosition);
-  const patient=standalone||wrapped,after=i+(wrapped?2:1);
+  const stacked=stackedChart(lines,i,headingPosition);
+  const standalone=stacked||patientHeading(raw,headingPosition,lines[i-1]?.line,next),wrapped=!standalone&&wrappedHeading(line,next,headingPosition);
+  const patient=standalone||wrapped,after=stacked?.end??i+(wrapped?2:1);
   if(patient){
    let introduction=false;
    for(let j=after;j<lines.length&&formField(lines[j].line);j++){
     if(pageDate.test(lines[j].line)||/^Note Type\s*[:=]/i.test(lines[j].line)){introduction=true;break;}
    }
-   headings.push({at,...patient,introduction});
+   headings.push({at,...patient,endAt:lines[after]?.at??page.length,introduction});
   }
   if(!pageFurniture(line)&&!formField(line))leading=false;
-  if(wrapped)i++;
+  if(stacked||wrapped)i=after-1;
  }
  return headings;
 }
@@ -510,8 +559,9 @@ function printedAdditionalChartConflicts(page,identity){
   return headerAnnotation&&tailChartEvidence(tail,identity.name,identity.patid).conflict;
  });
 }
-function printedPatients(page){
- const labels=patientNameFields(page,true).filter(m=>!/Parameters Selected:\s*$/i.test(page.slice(Math.max(0,m.index-100),m.index)));
+function printedPatients(page,headings){
+ const labels=patientNameFields(page,true).filter(m=>!/Parameters Selected:\s*$/i.test(page.slice(Math.max(0,m.index-100),m.index))&&
+  !headings.some(h=>h.stacked&&m.index>=h.at&&m.index<h.endAt));
  // Return one value per label, including empty values. A later patient
  // label cannot supply a missing value for the preceding label.
  return labels.flatMap((m,i)=>{
@@ -559,7 +609,8 @@ export function verifyPrintout(pages,v,identity){
  const params=pages.flatMap(({text})=>[...text.matchAll(parameterRange)].map(match=>({match,text})));
  const completeParams=params.length>0&&params.length===[...text.matchAll(/Parameters Selected:/gi)].length;
  const parameterPatient=completeParams&&params.every(({match})=>matchingPatient(match[1],identity));
- const printed=pages.flatMap(p=>printedPatients(p.text)).map(({patient,nameOnly,ambiguous})=>({
+ const headings=pages.map(p=>pageHeadings(p.text));
+ const printed=pages.flatMap((p,i)=>printedPatients(p.text,headings[i])).map(({patient,nameOnly,ambiguous})=>({
   matches:!ambiguous&&matchingPatient(patient,identity),
   supplemental:!ambiguous&&nameOnly&&displayName.test(patient)&&nameKey(patient)===nameKey(identity.name)
  }));
@@ -568,12 +619,16 @@ export function verifyPrintout(pages,v,identity){
   const next=Math.min(patientNameFields(value)[0]?.index??value.length,patientIdFields(value)[0]?.index??value.length);
   return value.slice(0,next).trim();
  });
- const pageIdentity=pages.every(({text})=>printedChartIdsMatch(text,identity.patid)&&!printedAdditionalChartConflicts(text,identity)&&
+ const headingMatches=h=>!h.ambiguous&&(h.stacked?
+  (h.id===undefined||agreesWithChart(h.id,identity.patid))&&(h.name===undefined||nameKey(h.name)===nameKey(identity.name)):
+  matchingPatient(h.heading,identity));
+ const fullStacked=headings.some(page=>page.some(h=>h.stacked&&h.name&&h.id&&headingMatches(h)));
+ const pageIdentity=pages.every(({text},i)=>printedChartIdsMatch(text,identity.patid)&&!printedAdditionalChartConflicts(text,identity)&&
   pageLines(text).every(({line,raw})=>!(formField(line)||headingField.test(line))||
    !tailChartEvidence(raw,identity.name,identity.patid,true).conflict)&&
-  pageHeadings(text).every(({heading,ambiguous})=>!ambiguous&&matchingPatient(heading,identity)));
+  headings[i].every(headingMatches));
  const inspectable=pages.every(({text,coverage})=>text.trim()?coverage===undefined||coverage==='text':coverage==='blank');
- const identity_ok=inspectable&&parameterPatient&&printed.some(p=>p.matches)&&printed.every(p=>p.matches||p.supplemental)&&pageIdentity&&providers.length>0&&providers.every(s=>s===provider)&&['Progress Note Printout','Patient Medications Printout'].includes(v.form)&&text.split(/\r?\n/).some(line=>line.trim()===v.form.toUpperCase());
+ const identity_ok=inspectable&&parameterPatient&&(fullStacked||printed.some(p=>p.matches))&&printed.every(p=>p.matches||p.supplemental)&&pageIdentity&&providers.length>0&&providers.every(s=>s===provider)&&['Progress Note Printout','Patient Medications Printout'].includes(v.form)&&text.split(/\r?\n/).some(line=>line.trim()===v.form.toUpperCase());
  const field=dateField(v.form),ranges_ok=completeParams&&params.every(p=>parameterRangeAgrees(p,field,v));
  const dates=pages.flatMap(p=>clinicalDateFields(p.text,field)).map(({day})=>day&&iso(day));
  const dates_ok=inspectable&&ranges_ok&&dates.length>0&&dates.every(d=>d!==null&&Number.isFinite(Date.parse(d))&&new Date(d).toISOString().slice(0,10)===d&&d>=v.start_date&&d<=v.end_date);
@@ -599,6 +654,12 @@ function preamble(text,datesOnly=false){
  const lines=pageLines(text);
  for(let i=0;i<lines.length;i++){
   const {line}=lines[i],next=lines[i+1]?.line??'';
+  const stacked=stackedChart(lines,i,i===0||lines.slice(0,i).every(({line})=>pageFurniture(line)));
+  if(stacked){
+   if(stacked.ambiguous)return false;
+   i=stacked.end-1;
+   continue;
+  }
   if(notePreamble(line)&&(!datesOnly||!noteField.test(line)))continue;
   const heading=wrappedHeading(line,next,true);
   if(!heading||heading.ambiguous)return false;
@@ -607,7 +668,7 @@ function preamble(text,datesOnly=false){
  return true;
 }
 function noteHeaders(text){
- const native=pageHeadings(text).filter(h=>!h.ambiguous),labelled=printedPatients(text)
+ const headings=pageHeadings(text),native=headings.filter(h=>!h.ambiguous&&(!h.stacked||h.name&&h.id)),labelled=printedPatients(text,headings)
   .filter(h=>!h.ambiguous&&patientLabelIdentity(h.patient)&&!text.slice(lineStart(text,h.at),h.at).trim())
   .map(h=>({at:lineStart(text,h.at),introduction:true}));
  return [...native,...labelled].sort((a,b)=>a.at-b.at);
@@ -705,10 +766,13 @@ function noteStarts(pages,field){
 }
 // A wrapped provider can be the last labelled field before narrative begins.
 // Each name component starts with a capital or is a single printed initial.
-const providerNamePart=String.raw`(?:\p{Lu}[\p{L}\p{M}'’-]+|\p{Lu}\.?)`;
-const providerParticle=String.raw`(?:d[aeiou]|del|della|la|le|van|von|der|den|di|bin|al)`;
-const printedProviderName=new RegExp(String.raw`^(?:Dr\.\s+)?${providerNamePart}(?:,? +(?:(?:${providerParticle}) +)*${providerNamePart}){1,5}$`,'u');
-const providerNarrativeHeading=/^(?:(?:Client|Patient)\b|(?:Progress|Data)\b.*\b(?:Goals|Plan)$|(?:Relapse Prevention Group|Individual Session|Session Summary|Mental Status Exam|Subjective)$)/i;
+const providerNamePart=String.raw`(?:St\.|\p{Lu}[\p{L}\p{M}'’-]+|\p{Lu}\.?)`;
+const providerParticle=String.raw`(?:d[aeiou]|del|della|la|las|le|los|van|von|der|den|di|bin|al)`;
+const providerSuffix=String.raw`(?:Jr\.?|Sr\.?|II|III|IV|V)`;
+const printedProviderName=new RegExp(String.raw`^(?:Dr\.\s+)?${providerNamePart}(?:,? +(?:${providerParticle} +)*${providerNamePart}){1,5}(?:,? +${providerSuffix})?$`,'u');
+const providerNarrativeHeading=/^(?:(?:Client|Patient)\b|(?:Progress|Data)\b.*\b(?:Goals|Plan)$|Check In$|Subjective$|Relapse Prevention Group$|.*\b(?:Note|Assessment|Review|Summary|Education|Observations|Update|Intervention|Session|Counseling|Exam|Problem|Observed|Collected)$)/i;
+const qualifiedProviderValue=/\s+\((?:Counselor|Clinician|Provider|Therapist|Prescriber|\d{4,12})\)$/i;
+const wrappedProviderValue=value=>!providerNarrativeHeading.test(value)&&printedProviderName.test(value.replace(qualifiedProviderValue,''));
 export function describePrintout(pages,form,sha){
  const field=dateField(form),starts=noteStarts(pages,field);
  if(!starts)return null;
@@ -729,11 +793,11 @@ export function describePrintout(pages,form,sha){
      if(!val&&labels.length===1&&noteField.test(line.trim())){
       const below=rows[row+1]?.trim()??'';
       const clockField=/^(?:service )?(?:start|end) time$/.test(key),following=rows[row+2]?.trim()??'';
-      const providerValue=key==='provider name'&&!providerNarrativeHeading.test(below)&&printedProviderName.test(below);
+      const providerValue=key==='provider name'&&wrappedProviderValue(below);
       const isolatedValue=clockField ? /^\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?$/i.test(below)
-       : !!below&&!pageFurniture(below)&&!formField(below)&&!patientHeading(below,true)&&
-         (providerValue||(key!=='provider name'||!providerNarrativeHeading.test(below))&&
-          (!/[:=!?]|[.;]$/.test(below)&&(formField(following)||/^(?:Final|Draft) - Electronically Signed:/i.test(following))));
+       : !!below&&!pageFurniture(below)&&!formField(below)&&
+         (key==='provider name'?providerValue:!patientHeading(below,true)&&
+          !/[:=!?]|[.;]$/.test(below)&&(formField(following)||/^(?:Final|Draft) - Electronically Signed:/i.test(following)));
       if(isolatedValue)val=below;
      }
      if(!fields.has(key))fields.set(key,val);
