@@ -2,7 +2,8 @@ import io,json,os,re,sys
 from bisect import bisect_right
 from functools import lru_cache
 from pathlib import Path
-from struct import iter_unpack,unpack_from,error as StructError
+from struct import iter_unpack,pack,unpack_from,error as StructError
+from zlib import decompressobj,error as ZlibError
 src = sys.argv[1]
 check = '--inspect' in sys.argv[2:]
 if check:
@@ -28,7 +29,7 @@ advances = {'Helvetica': helvetica,
                  333,444,500,444,500,444,333,500,500,278,278,500,278,778,500,500,500,500,333,389,278,500,500,722,500,500,444,480,200,480,541)}
 courier = (600,)*95
 advances.update({'Helvetica-Oblique': helvetica, 'Helvetica-BoldOblique': advances['Helvetica-Bold'],
- 'Courier': courier, 'Courier-Bold': courier, 'Courier-Oblique': courier,
+ 'Courier': courier, 'Courier-Bold': courier, 'Courier-Oblique': courier, 'Courier-BoldOblique': courier,
  'Times-Bold': (250,333,555,500,500,1000,833,278,333,333,500,570,250,333,250,278,500,500,500,500,500,500,500,500,500,500,333,333,570,570,570,500,
                 930,722,667,722,722,667,611,778,778,389,500,778,667,944,722,778,611,778,722,556,667,722,722,1000,722,722,667,333,278,333,581,500,
                 333,500,556,444,556,444,333,500,556,278,333,556,278,833,556,500,556,556,444,389,333,556,500,722,500,500,444,394,220,394,520),
@@ -53,7 +54,7 @@ number = rb'[+-]?(?:\d{1,8}(?:\.\d{0,8})?|\.\d{1,8})'
 operand = re.compile(number)
 dash_pair = number+space+rb'+'+number
 dash_pattern = dash_pair+rb'(?:'+space+rb'+'+dash_pair+rb')?'
-token = re.compile(space+rb'+|%[^\r\n]*|\['+space+rb'*(?:'+literal+rb'|'+dash_pattern+rb')?'+space+rb'*\]|'+literal+rb'|/\w+|[+\-.0-9]+|[A-Za-z][A-Za-z*]*')
+token = re.compile(space+rb'+|%[^\r\n]*|\['+space+rb'*(?:'+literal+rb'|'+dash_pattern+rb')?'+space+rb'*\]|'+literal+rb'|/\w+(?:\+[0-9]{1,2})?|[+\-.0-9]+|[A-Za-z][A-Za-z*]*')
 
 
 def contains(a, b):
@@ -113,6 +114,33 @@ def margin_rule(kind, rect, body, bounds):
  return False
 
 
+def ruled_rows(marks, rows, grid, dashed):
+ # A table without vertical rules needs repeated column origins and text
+ # inside every row. The stroke clearance check still runs for each rule.
+ groups = {}
+ for seq,kind,(x,y,r,_),half in marks:
+  if kind == 'line' and seq not in grid and seq not in dashed:
+   groups.setdefault((x,r,half),[]).append((y,seq))
+ candidates = [(span,rules) for span,rules in groups.items() if len(rules) >= 3]
+ if len(candidates) != 1: return set()
+ (x,r,_),rules = candidates[0]
+ if len(rules) > 16: return set()
+ rules.sort()
+ ys = [y for y,_ in rules]
+ step = ys[1]-ys[0]
+ if step < 12 or any(abs(b-a-step) > .01 for a,b in zip(ys,ys[1:])): return set()
+ cols = None
+ for a,b in zip(ys,ys[1:]):
+  band = (x,a,r,b)
+  cells = sorted((left,box) for _,left,_,box in rows if touches(band,box))
+  if not 2 <= len(cells) <= 8 or cells[0][0]-x > 12 or any(not contains(band,box) for _,box in cells): return set()
+  if any(left[2] >= right[0] for (_,left),(_,right) in zip(cells,cells[1:])): return set()
+  origins = [left for left,_ in cells]
+  if cols is not None and origins != cols: return set()
+  cols = origins
+ return {seq for _,seq in rules}
+
+
 def truetype(data):
  if not data.startswith(b'\0\1\0\0') or len(data) > 4*1024*1024: raise ValueError()
  count, = unpack_from('>H',data,4)
@@ -161,6 +189,67 @@ def system_arial():
   if not glyph: raise ValueError()
   result[char] = (glyph+deltas[i]) & 65535
  return reference,result
+
+
+def bounded_font_stream(data, flt, length):
+ limit = 128*1024
+ if len(data) > limit or length is not None and not 0 < length <= limit: raise ValueError()
+ if flt is not None:
+  if flt not in ('/FlateDecode',['/FlateDecode']): raise ValueError()
+  z = decompressobj()
+  data = z.decompress(data,limit+1)
+  if len(data) > limit or not z.eof or z.unused_data: raise ValueError()
+ if length is not None and len(data) != length: raise ValueError()
+ return data
+
+
+def reportlab_font(raw, read_font):
+ # ReportLab's simple symbolic Arial subset remaps printable ASCII to
+ # consecutive GIDs. Prove both the visible glyphs and the extraction map.
+ if len(raw) > 1024*1024 or b'+0' not in raw: return {}
+ try:
+  name, = set(re.findall(rb'/F[0-9]{1,3}\+0(?=\s+[0-9.]+\s+Tf\b)',raw))
+  font = read_font(name.decode())
+  if (set(font) != {'/Type','/Subtype','/BaseFont','/Name','/FirstChar','/LastChar','/Widths','/FontDescriptor','/ToUnicode'}
+      or font['/Type'] != '/Font' or font['/Subtype'] != '/TrueType' or font['/Name'] != name.decode()
+      or not re.fullmatch(r'/[A-Z]{6}\+ArialMT',font['/BaseFont'])
+      or (font['/FirstChar'],font['/LastChar']) != (0,127) or len(font['/Widths']) != 128): return {}
+  desc = font['/FontDescriptor']
+  if (set(desc) != {'/Type','/FontName','/Flags','/ItalicAngle','/Ascent','/Descent','/CapHeight','/StemV','/MissingWidth','/FontBBox','/FontFile2'}
+      or desc['/Type'] != '/FontDescriptor' or desc['/FontName'] != font['/BaseFont']
+      or (desc['/Flags'],desc['/ItalicAngle']) != (4,0)): return {}
+  name_str = font['/BaseFont'][1:].encode()
+  header = [b'/CIDInit /ProcSet findresource begin',b'12 dict begin',b'begincmap',b'/CIDSystemInfo',
+            b'<< /Registry ('+name_str+b')',b'/Ordering ('+name_str+b')',b'/Supplement 0',b'>> def',
+            b'/CMapName /'+name_str+b' def',b'/CMapType 2 def',b'1 begincodespacerange',
+            b'<00> <7F>',b'endcodespacerange',b'128 beginbfchar']
+  cmap = [f'<{i:02X}> <{i if i>=32 else 0:04X}>'.encode() for i in range(128)]
+  if font['/ToUnicode'].splitlines() != header+cmap+[b'endbfchar',b'endcmap',b'CMapName currentdict /CMap defineresource pop',b'end',b'end']: return {}
+  tabs,units,glyphs,metrics = truetype(desc['/FontFile2'])
+  (ref,ru,known,km),ascii_gids = system_arial()
+  exact = {b'OS/2',b'cvt ',b'fpgm',b'name',b'post',b'prep'}
+  if (set(tabs) != exact|{b'cmap',b'glyf',b'head',b'hhea',b'hmtx',b'loca',b'maxp'}
+      or any(tabs[k]!=ref[k] for k in exact) or units != ru or len(glyphs) != 96
+      or tabs[b'head'] != ref[b'head'][:8]+tabs[b'head'][8:12]+ref[b'head'][12:50]+b'\0\0'+ref[b'head'][52:]
+      or tabs[b'hhea'] != ref[b'hhea'][:34]+pack('>H',96) or tabs[b'maxp'] != ref[b'maxp'][:4]+pack('>H',96)+ref[b'maxp'][6:]): return {}
+  # One Mac Roman format-6 subtable, unused control codes map to .notdef.
+  if tabs[b'cmap'] != pack('>4HI5H128H',0,1,1,0,12,6,266,0,0,128,*([0]*32),*range(1,96),0): return {}
+  bbox = unpack_from('>4h',ref[b'head'],36)
+  if not isinstance(desc['/FontBBox'],list) or len(desc['/FontBBox']) != 4 or any(abs(v-u*1000/units) > .002 for v,u in zip(desc['/FontBBox'],bbox)): return {}
+  widths = font['/Widths'][32:127]
+  for i,gid in enumerate([0]+list(ascii_gids.values())):
+   glyph = known[gid]
+   if glyphs[i] != glyph+b'\0'*((-len(glyph))%4) or metrics[i]!=km[gid]: return {}
+   if not i: continue
+   w,lsb = metrics[i]
+   if not .1 <= widths[i-1] <= 1200 or abs(widths[i-1]-w*1000/units) > .002: return {}
+   if glyph:
+    contours,x0,y0,x1,y1 = unpack_from('>5h',glyph)
+    if (contours <= 0 or min(x0,lsb)/units < -.24 or y0/units < -.31
+        or (x1+max(0,lsb-x0))/units-widths[i-1]/1000 > .24 or y1/units > .85): return {}
+   elif i != 1: return {}
+  return {name:(tuple(widths),False)}
+ except (AttributeError,IndexError,KeyError,OverflowError,OSError,RuntimeError,StructError,TypeError,ValueError,ZlibError): return {}
 
 
 def unicode_map(data):
@@ -466,8 +555,8 @@ def decorations(raw, bounds, fonts):
    face, latin = font
    if not s.strip() or any(not (32 <= c <= 126 or latin and 192 <= c <= 255 and c not in (215,247)) for c in s): return False
    x,y = pos[0]+tx,pos[1]+ty
-   widths = advances[face]
-   if not latin: widths = standard_advances.get(face,widths)
+   widths = advances[face] if isinstance(face,str) else face
+   if not latin and isinstance(face,str): widths = standard_advances.get(face,widths)
    # Accented widths are conservatively bounded by 1.2 em, or by Courier's fixed advance.
    high_width = 600 if widths is courier else 1200
    advance = sum(widths[c-32] if c < 127 else high_width for c in s)*size/1000
@@ -540,6 +629,7 @@ def decorations(raw, bounds, fonts):
 
  grid = grid_lines(marks,rows)
  if grid is None or grid & dashed_marks: return False
+ grid.update(ruled_rows(marks,rows,grid,dashed_marks))
  boxes = [box for _,_,_,box in rows]
  body = tuple(f(b[i] for b in boxes) for i,f in enumerate((min,min,max,max)))
  multiple_rows = len({base for _,_,base,_ in rows}) > 1
@@ -586,6 +676,12 @@ def decorations(raw, bounds, fonts):
  return True
 
 
+def proved_decoration(raw, bounds, fonts, read_font):
+ if decorations(raw,bounds,fonts): return True
+ extra = reportlab_font(raw,read_font)
+ return bool(extra) and decorations(raw,bounds,{**fonts,**extra})
+
+
 def fallback_opaque(stream, resources, has_text, depth=0, state=(False,False,0)):
  from pypdf.generic import ContentStream
  if depth >= 24:
@@ -623,12 +719,16 @@ except ModuleNotFoundError as e:
  from pypdf.generic import StreamObject
  d = PdfReader(io.BytesIO(data) if data is not None else src).pages
  read = lambda p: p.extract_text() or ''
- def font_value(v,depth=0):
-  if depth > 6: raise ValueError()
+ def font_value(v,depth=0,budget=None):
+  if depth > 6 or budget is not None and budget[0] <= 0: raise ValueError()
+  if budget is not None: budget[0] -= 1
   v = v.get_object()
-  if isinstance(v,StreamObject): return v.get_data()
-  if isinstance(v,dict) and len(v) <= 16: return {str(k):font_value(o,depth+1) for k,o in v.items()}
-  if isinstance(v,list) and len(v) <= 256: return [font_value(o,depth+1) for o in v]
+  if isinstance(v,StreamObject):
+   if budget is None: return v.get_data()
+   if not set(v) <= {'/Length','/Length1','/Filter'}: raise ValueError()
+   return bounded_font_stream(v._data,v.get('/Filter'),v.get('/Length1'))
+  if isinstance(v,dict) and len(v) <= 16: return {str(k):font_value(o,depth+1,budget) for k,o in v.items()}
+  if isinstance(v,list) and len(v) <= 256: return [font_value(o,depth+1,budget) for o in v]
   if isinstance(v,(int,float,str)): return v
   raise ValueError()
  def invisible(a):
@@ -654,7 +754,7 @@ except ModuleNotFoundError as e:
            if (face := (a := obj.get_object()).get('/BaseFont','')[1:]) in advances and a.get('/Subtype') == '/Type1'
            and all(k[1:] in font_keys for k in a) and a.get('/Encoding') in (None, '/WinAnsiEncoding', '/StandardEncoding')}
   bounds = tuple(map(float,p.mediabox))
-  return not (decorations(raw,bounds,fonts) or chrome_proof(raw,bounds,text,lambda:
+  return not (proved_decoration(raw,bounds,fonts,lambda name: font_value(resources['/Font'][name],budget=[256])) or chrome_proof(raw,bounds,text,lambda:
       (font_value(resources['/Font']),font_value(resources['/ExtGState']))))
 else:
  f.TOOLS.mupdf_display_errors(False);f.TOOLS.mupdf_display_warnings(False)
@@ -664,21 +764,28 @@ else:
   native_pdf = m.pdf_document_from_fz_document(d.this)
  def keys(obj):
   return {m.pdf_to_name(m.pdf_dict_get_key(obj,i)) for i in range(m.pdf_dict_len(obj))}
- def font_value(obj,depth=0):
-  if depth > 6: raise ValueError()
-  if m.pdf_is_stream(obj): return d.xref_stream(m.pdf_to_num(obj))
+ def font_value(obj,depth=0,budget=None):
+  if depth > 6 or budget is not None and budget[0] <= 0: raise ValueError()
+  if budget is not None: budget[0] -= 1
+  if m.pdf_is_stream(obj):
+   x = m.pdf_to_num(obj)
+   if budget is None: return d.xref_stream(x)
+   if not keys(obj) <= {'Length','Length1','Filter'}: raise ValueError()
+   flt,length = m.pdf_dict_gets(obj,'Filter'),m.pdf_dict_gets(obj,'Length1')
+   if m.pdf_is_array(flt) and m.pdf_array_len(flt) == 1: flt = m.pdf_array_get(flt,0)
+   return bounded_font_stream(d.xref_stream_raw(x),None if m.pdf_is_null(flt) else '/'+m.pdf_to_name(flt),
+                              None if m.pdf_is_null(length) else m.pdf_to_int(length))
   if m.pdf_is_dict(obj) and m.pdf_dict_len(obj) <= 16:
-   return {'/'+k:font_value(m.pdf_dict_gets(obj,k),depth+1) for k in keys(obj)}
-  if m.pdf_is_array(obj) and m.pdf_array_len(obj) <= 256: return [font_value(m.pdf_array_get(obj,i),depth+1) for i in range(m.pdf_array_len(obj))]
+   return {'/'+k:font_value(m.pdf_dict_gets(obj,k),depth+1,budget) for k in keys(obj)}
+  if m.pdf_is_array(obj) and m.pdf_array_len(obj) <= 256: return [font_value(m.pdf_array_get(obj,i),depth+1,budget) for i in range(m.pdf_array_len(obj))]
   if m.pdf_is_name(obj): return '/'+m.pdf_to_name(obj)
   if m.pdf_is_int(obj): return m.pdf_to_int(obj)
   if m.pdf_is_real(obj): return m.pdf_to_real(obj)
   if m.pdf_is_string(obj): return m.pdf_to_text_string(obj)
   raise ValueError()
- def chrome_resources(p):
+ def resources_for(p):
   obj = m.pdf_lookup_page_obj(native_pdf,p.number)
-  res = m.pdf_dict_get_inheritable(obj,m.pdf_new_name('Resources'))
-  return font_value(m.pdf_dict_gets(res,'Font')),font_value(m.pdf_dict_gets(res,'ExtGState'))
+  return m.pdf_dict_get_inheritable(obj,m.pdf_new_name('Resources'))
  def unsafe_states(p):
   page = m.pdf_lookup_page_obj(native_pdf, p.number)
   resources = [m.pdf_dict_get_inheritable(page, m.pdf_new_name('Resources'))]
@@ -720,7 +827,10 @@ else:
            and set(d.xref_get_keys(x)) <= font_keys and (enc := d.xref_get_key(x,'Encoding')) in
            (('null','null'),('name','/WinAnsiEncoding'),('name','/StandardEncoding'))}
   raw,bounds = p.read_contents(),tuple(p.mediabox)
-  return not (decorations(raw,bounds,names) or chrome_proof(raw,bounds,text,lambda: chrome_resources(p)))
+  res = resources_for(p)
+  fonts_obj = m.pdf_dict_gets(res,'Font')
+  return not (proved_decoration(raw,bounds,names,lambda name: font_value(m.pdf_dict_gets(fonts_obj,name[1:]),budget=[256]))
+              or chrome_proof(raw,bounds,text,lambda: (font_value(fonts_obj),font_value(m.pdf_dict_gets(res,'ExtGState')))))
 
 
 def page_data(i, p):
