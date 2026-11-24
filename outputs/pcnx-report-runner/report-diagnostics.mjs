@@ -48,7 +48,9 @@ function chainShape(c){
  if(obj(c.admission)&&obj(c.admission.surface)){const x=c.admission.surface;o.surface={current:x.current===true,opener:x.opener===true,shadow:x.shadow===true,selects:n(x.selects),sections:n(x.sections),live_frames:n(x.live_frames),known_frames:n(x.known_frames),frames_same:x.frames_same===true,
   frames:Array.isArray(x.frames)?x.frames.slice(0,4).map(v=>typeof v==='string'&&/^[a-z0-9_]{1,24}$/.test(v)?v:'other'):[]};}
  if(obj(c.admission)&&Array.isArray(c.admission.frame_urls))o.frame_urls=c.admission.frame_urls.slice(0,4).map(v=>['viewer','blank','unparsable','pcnx','other_https','other'].includes(v)?v:'other');
- if(obj(c.admission)){o.content_frame=c.admission.content_frame===true;o.control_children=n(c.admission.control_children);}
+ if(obj(c.admission)){const x=c.admission;o.content_frame=x.content_frame===true;o.control_children=n(x.control_children);o.viewer_frames=n(x.viewer_frames);
+  if(['no_control_frame','parent_check','past_parent'].includes(x.controls))o.controls=x.controls;
+  for(const k of ['control_parent_main','control_parent_null'])if(typeof x[k]==='boolean')o[k]=x[k];}
  if(typeof c.viewer_guid_every_step==='boolean')o.viewer_guid_every_step=c.viewer_guid_every_step;
  if(obj(c.page)){const p=c.page,ms=x=>Number.isSafeInteger(x)?Math.max(-600000,Math.min(600000,x)):null;o.page={};
   for(const k of ['opens','sends','fetches','matched','starts'])o.page[k]=n(p[k]);

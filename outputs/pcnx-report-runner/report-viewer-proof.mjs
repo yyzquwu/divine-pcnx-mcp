@@ -618,12 +618,15 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
       refuse('viewer_attempt_unverified');return null;
     }
     const start=performance.now(),holder=await wait(p.waitForSelector('iframe#Viewer',{state:'visible',timeout}));
-    try{control=await holder.contentFrame();if(!control)return null;navigation(control);}
+    try{control=await holder.contentFrame();if(!control){attemptCheck.controls='no_control_frame';return null;}navigation(control);}
     finally{await holder.dispose();}
     const remaining=()=>Math.max(1,timeout-(performance.now()-start));
     await wait(control.getByRole('button',{name:'Export',exact:true}).waitFor({state:'visible',timeout:remaining()}));
     const main=p.mainFrame(),content=control.childFrames()[0];
+    attemptCheck.controls='parent_check';attemptCheck.control_parent_main=control.parentFrame()===main;attemptCheck.control_parent_null=control.parentFrame()===null;
+    attemptCheck.viewer_frames=viewer.frames().length;attemptCheck.control_children=control.childFrames().length;
     if(control.parentFrame()!==main)return null;
+    attemptCheck.controls='past_parent';
     if(content&&blank(content.url()))await wait(content.waitForURL(url=>url.origin===viewerOrigin,{waitUntil:'domcontentloaded',timeout:remaining()}));
     if(content)await wait(content.waitForLoadState('domcontentloaded',{timeout:remaining()}));
     frames=[main,control,...(content?[content]:[])];urls=frames.map(f=>f.url());
