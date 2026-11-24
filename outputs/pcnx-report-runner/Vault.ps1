@@ -60,6 +60,10 @@ function Invoke-Vault([string]$Mode,[string]$Path,[string]$raw) {
 if ($Mode -eq 'worker') {
     $dir = [IO.Path]::GetFullPath($Path)
     while ($null -ne ($line = [Console]::In.ReadLine())) {
+        if ($line -ceq '{"mode":"ready"}') {
+            [Console]::Out.WriteLine('{"ok":true,"raw":"true"}')
+            continue
+        }
         $request = $null
         $result = $null
         try {
