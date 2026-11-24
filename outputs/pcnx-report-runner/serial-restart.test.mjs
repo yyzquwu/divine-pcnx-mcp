@@ -1584,7 +1584,8 @@ test('observed invalid, mismatched and rejected imports leave prior CSV data and
     }
     const source=code?duplicate:csv;
     const file=await publish(f,current,source);
-    return {name:path.basename(file),bytes:source.length,format:'csv',empty:false,records:1};
+    const meta=JSON.parse(await readFile(file+'.json','utf8'));
+    return meta.catalog_capture.result;
   };
   const run=()=>api.app.queue.wait(api.app.queue.submit(filters).id);
   const first=await run(),before=api.app.store.batch(first.id);

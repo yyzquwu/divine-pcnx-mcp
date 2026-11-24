@@ -9,6 +9,7 @@ import { Worker } from 'node:worker_threads';
 import { promisify } from 'node:util';
 import { admitValidation,closeIdleCatalogValidator,downloadAdmission,MiB } from './catalog-validation.mjs';
 import { inspectCatalogFile,inspectCatalogResult,provider } from './report.mjs';
+import { attachmentDateProof,catalogProofFor,jobAttempt,publishCatalog,stageCatalog } from './catalog-evidence.mjs';
 import { createServer } from './server.mjs';
 
 const filters={report:'progress-note-status',start_date:'2026-10-01',end_date:'2026-10-02',programs:['ALL'],format:'csv'};
@@ -184,10 +185,14 @@ test('normal compact download and queue ingestion keep captured bytes, then shut
   const out=await mkdtemp(path.join(tmpdir(),'pcnx-validator-test-')),bytes=source(),name='synthetic.csv';
   let app;
   t.after(async()=>{await app?.close({forceWorkerReview:true});await closeIdleCatalogValidator();await rm(out,{recursive:true,force:true});});
-  const runner={status:async()=>({state:'ready'}),close:async()=>{},run:async(f)=>{
-    const result={name,bytes:bytes.length,format:'csv',records:1,programs:f.programs};
-    await writeFile(path.join(out,name),bytes);
-    await writeFile(path.join(out,name+'.json'),JSON.stringify({...f,...result,provider,generated_at:new Date().toISOString()}));
+  const runner={status:async()=>({state:'ready'}),close:async()=>{},run:async(f,id)=>{
+    const file=path.join(out,name),proof=catalogProofFor(f.report);
+    const data=await stageCatalog(file,partial=>writeFile(partial,bytes));
+    const checked=await inspectCatalogResult(data,f);
+    const result={name,bytes:data.length,format:'csv',records:checked.csv.records,empty:false,programs:f.programs,
+      sha256:checked.sha256,date_scope_proof:proof,attachment_date_proof:attachmentDateProof};
+    await publishCatalog(file,data,{...f,...result,provider,generated_at:new Date().toISOString()},
+      {id,attempt:jobAttempt(app.store.job(id)),filters:f,proof,result});
     return result;
   }};
   app=await createServer({port:0,stateDir:out,downloads:out,runner,browserWorkers:1,alertWebhook:'',

@@ -762,6 +762,11 @@ export function inspectCatalogParameters(source, spec, v, { provider, programs, 
       for (const { label, value } of printedFields(metadata, bare, inline, plainBasis, dateName, patientNames, spec, true)) {
         if (workbook && value.includes(workbookFormulaValue)) return { matches: false };
         if (catalogBoundLabel.test(label) && exclusiveBound.test(label)) return { matches: false };
+        if (label === 'from' && rangeHeading && hasCatalogInterval(value)) {
+          if (!dateParameterMatches('date range', catalogDateValue(value, spec), spec, v)) return { matches: false };
+          start = end = true;
+          continue;
+        }
         if (catalogBoundLabel.test(label) && (!dateName.test(label) || label === 'from' && !hasCatalogInterval(value))) {
           // A secondary endpoint can contradict a report window. It does
           // not count as proof that the report selected the requested dates.
