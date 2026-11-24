@@ -1,6 +1,6 @@
 import { validate, ReportError } from './report.mjs';
 import { reportById } from './catalog.mjs';
-import { attachmentDateIssue, attachmentDatePending } from './catalog-evidence.mjs';
+import { attachmentDateIssue, attachmentDatePending, attachmentDateExhausted } from './catalog-evidence.mjs';
 import { key } from './store.mjs';
 import { patientReports } from './patient-data.mjs';
 import {exportWindows} from './export-policy.mjs';
@@ -32,7 +32,7 @@ export function sourceReadiness(store, v) {
     for (const row of store.stmt('SELECT id,d FROM batches WHERE k=? ORDER BY at DESC,rowid DESC').iterate(k)) {
       const candidate = JSON.parse(row.d);
       const issue=store.snapshotScopeIssue(candidate);
-      const reason = issue ? (issue===attachmentDateIssue?'attachment_date_unresolved':issue===attachmentDatePending?'attachment_date_pending':issue.code==='DATE_SCOPE_REVIEW_REQUIRED'?'date_scope_unresolved':'patient_scope_unresolved') :
+      const reason = issue ? (issue===attachmentDateIssue?'attachment_date_unresolved':issue===attachmentDatePending?'attachment_date_pending':issue===attachmentDateExhausted?'attachment_date_validation_exhausted':issue.code==='DATE_SCOPE_REVIEW_REQUIRED'?'date_scope_unresolved':'patient_scope_unresolved') :
         spec.history && !obj(candidate.quality) ? 'history_quality_unavailable' : null;
       if (reason) {
         if (!unvalidated_snapshot_id) { unvalidated_snapshot_id=row.id; unvalidated_reason=reason; unvalidated_code=issue?.code; }

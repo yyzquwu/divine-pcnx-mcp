@@ -14,24 +14,25 @@ export const catalogEvidenceMessage = 'Saved catalog evidence requires review. T
 export const patientScopeReviewCode = 'PATIENT_SCOPE_REVIEW_REQUIRED';
 export const patientScopeReviewMessage = 'This snapshot has no verified all-patient selection. Refresh the report for validated rows.';
 export const hasCatalogPeriodScope = report => report==='progress-note-status';
-export const catalogViewerProofRevision = 7;
-export const attachmentDateProof = 'catalog-attachment-dates-v3';
+export const catalogViewerProofRevision = 8;
+export const attachmentDateProof = 'catalog-attachment-dates-v4';
 export const historicalAttachmentDateProof = 'catalog-attachment-dates-v1';
-export const isHistoricalAttachmentDateProof = proof => proof===historicalAttachmentDateProof||proof==='catalog-attachment-dates-v2';
+export const isHistoricalAttachmentDateProof = proof => proof===historicalAttachmentDateProof||['catalog-attachment-dates-v2','catalog-attachment-dates-v3'].includes(proof);
 export const attachmentDatePending = {code:'ATTACHMENT_DATE_VALIDATION_PENDING',message:'The saved attachment date check is pending. Retry after verification.'};
+export const attachmentDateExhausted = {code:'ATTACHMENT_DATE_VALIDATION_RETRY_EXHAUSTED',message:'The saved attachment could not be checked after repeated verifier errors. Refresh the report for validated rows.'};
 export const attachmentDateIssue = {code:'ATTACHMENT_DATE_REVIEW_REQUIRED',message:'This snapshot has no verified attachment date bounds. Refresh the report for validated rows.'};
 export const catalogScopeIssue = report => hasCatalogPeriodScope(report) ?
   {code:'DATE_SCOPE_REVIEW_REQUIRED',message:'This snapshot has no verified report period. Refresh the report for validated rows.'} :
   {code:patientScopeReviewCode,message:patientScopeReviewMessage};
 export const catalogCaptureProof = 'owned-report-export-v2';
 const previousCaptureProof = 'owned-report-export-v1';
-const countyCaptureProof = 'owned-report-export-v7-county-selector';
-const dischargeCaptureProof = 'owned-report-export-v7-discharge-selector';
-const progressPeriodProof = 'owned-report-export-v7-progress-note-period';
-const historicalPeriodProofs = ['owned-report-export-v5-progress-note-period','owned-report-export-v6-progress-note-period'];
+const countyCaptureProof = 'owned-report-export-v8-county-selector';
+const dischargeCaptureProof = 'owned-report-export-v8-discharge-selector';
+const progressPeriodProof = 'owned-report-export-v8-progress-note-period';
+const historicalPeriodProofs = ['owned-report-export-v5-progress-note-period','owned-report-export-v6-progress-note-period','owned-report-export-v7-progress-note-period'];
 const historicalPatientProofs = {
-  'county-aid-code':['owned-report-export-v3-county-selector','owned-report-export-v4-county-selector','owned-report-export-v5-county-selector','owned-report-export-v6-county-selector'],
-  'discharge-reason':['owned-report-export-v3-discharge-selector','owned-report-export-v4-discharge-selector','owned-report-export-v5-discharge-selector','owned-report-export-v6-discharge-selector']
+  'county-aid-code':['owned-report-export-v3-county-selector','owned-report-export-v4-county-selector','owned-report-export-v5-county-selector','owned-report-export-v6-county-selector','owned-report-export-v7-county-selector'],
+  'discharge-reason':['owned-report-export-v3-discharge-selector','owned-report-export-v4-discharge-selector','owned-report-export-v5-discharge-selector','owned-report-export-v6-discharge-selector','owned-report-export-v7-discharge-selector']
 };
 const patientCaptureProofs = new Set([countyCaptureProof,dischargeCaptureProof,...Object.values(historicalPatientProofs).flat()]);
 export const catalogProofFor = report => report === 'discharge-reason' ? dischargeCaptureProof :
@@ -115,12 +116,15 @@ export function catalogMetadataMatches(meta,job,digest,{historical=false}={}){
     capture.sha256===digest;
 }
 
-export async function completedCatalogMatches(file,job,batch,digest,patientSelector){
+export async function completedCatalogMatches(file,job,batch,digest,patientSelector,{retryReadError=false}={}){
   if(!/^[a-f0-9]{64}$/.test(digest)||batch&&Object.hasOwn(batch,'sha256')&&batch.sha256!==digest)return false;
   let meta;
   try{meta=await readCatalogMetadata(file);}
   catch(error){
-    if(error.code!=='ENOENT')return false;
+    if(error.code!=='ENOENT'){
+      if(retryReadError&&!(error instanceof SyntaxError)&&error.code!==catalogEvidenceCode)throw error;
+      return false;
+    }
     meta={}; // Some older completed exports have no sidecar; still check the job and batch digests.
   }
   const scope=job.result.patient_scope;

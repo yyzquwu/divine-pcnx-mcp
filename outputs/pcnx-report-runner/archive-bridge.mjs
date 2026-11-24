@@ -13,6 +13,7 @@ export class ArchiveBridge {
     store.db.exec("UPDATE archive_outbox SET state='retry',next_at=0 WHERE state='running'");
     releaseSupported(store,deferred); // 0.18.45: archive-scope.mjs; a report removed from the deferred list publishes after restart.
     store.onCapture=()=>this.wake();
+    store.reconcileLegacyArchiveHolds();
     this.wake();
   }
   receipt(id) {

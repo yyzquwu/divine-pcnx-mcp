@@ -10,6 +10,63 @@ const window = period.slice('Date Range: '.length), wrong = '01/01/2025 - 02/01/
 const cells = (...values) => '<tr>' + values.map(value => '<td>' + value + '</td>').join('') + '</tr>';
 const table = html => '<table>' + html + '</table>';
 
+test('named parameter regions bind every native table and keep ordinary grids independent', async t => {
+  const browser = await catalogBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const report = 'county-aid-code', request = { ...filters, report }, spec = reportById(report);
+  const selected = patient => table('<tr><th>Patient ID</th><th>Start Date</th><th>End Date</th></tr>' +
+    cells(patient, '10/01/2026', '10/02/2026'));
+  const heading = '<p>Parameters Selected: PATID: All, From: ' + window + '</p>';
+  const region = text => '<section aria-labelledby="settings"><h3 id="settings">Report Parameters</h3>' +
+    '<div>' + text + '</div></section>';
+  const detail = grid.replace('Example', 'Patient ID: 00123');
+  for (const [markup, ok] of [
+    [region(selected('All')) + detail, true],
+    [region(selected('All') + selected('00123')) + detail, false],
+    [detail + '<fieldset><legend>Report Parameters</legend>' + selected('All') + '</fieldset>', true],
+    [detail + '<section aria-label="Report Parameters">' + selected('00123') + '</section>', false]
+  ]) {
+    await page.setContent(heading + markup);
+    const h = await readCatalogHeader(page, spec, request, { timeout: 3000 });
+    assert.deepEqual([h.ok, h.patient_selector, h.catalog_scope_regions_checked, h.catalog_scope_regions_revision],
+      [ok, ok ? 'all' : 'conflict', ok ? true : undefined, ok ? 8 : undefined], markup);
+  }
+});
+
+test('ARIA parameter grids bind each row by column and check readable label associations', async t => {
+  const browser = await catalogBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage(), spec = reportById(filters.report);
+  const row = html => '<div role="row">' + html + '</div>';
+  const end = (day, label = 'end') => '<span role="gridcell" aria-colindex="2" aria-labelledby="' + label + '">' + day + '</span>';
+  const start = '<span role="gridcell" aria-colindex="1" aria-labelledby="start">10/01/2026</span>';
+  const headers = row('<span id="start" role="columnheader">Start Date</span><span id="end" role="columnheader">End Date</span>');
+  const params = body => '<h3 id="grid-caption">Report Parameters</h3><div role="grid" aria-labelledby="grid-caption">' +
+    '<div role="rowgroup">' + headers + body + '</div></div>';
+  const detail = '<div role="grid" aria-label="Detail Rows">' +
+    row('<span role="columnheader">Patient ID</span><span role="columnheader">Patient Name</span><span role="columnheader">Date of Service</span>') +
+    row('<span role="gridcell">000123</span><span role="gridcell">Service Dates: ' + wrong + '</span><span role="gridcell">10/01/2026</span>') + '</div>';
+  const matched = row(end('10/02/2026') + start);
+  const local = (day, visible = true) => '<section aria-label="Report Parameters"><span id="begin-label"' +
+    (visible ? '' : ' hidden') + '>Start Date</span><span id="end-label">End Date</span><div role="table">' +
+    row('<span role="cell" aria-labelledby="begin-label">10/01/2026</span><span role="cell" aria-labelledby="end-label">' + day + '</span>') + '</div></section>';
+  for (const [markup, ok] of [
+    [params(matched) + detail, true],
+    [params(matched + row(start + end('10/01/2026'))) + detail, false],
+    [params(row(start + end('10/02/2026', 'start'))) + detail, false],
+    [params(row(start + end('10/02/2026') + '<span role="gridcell">01/01/2025</span>')) + detail, false],
+    [params(matched.replace('role="row"', 'role="row" aria-rowindex="4"')) + detail, false],
+    [detail + local('10/02/2026'), true],
+    [detail + local('10/01/2026'), false],
+    [detail + local('10/02/2026', false), false]
+  ]) {
+    await page.setContent('<p>' + period + '</p>' + markup);
+    const h = await readCatalogHeader(page, spec, filters, { timeout: 3000 });
+    assert.deepEqual([h.ok, h.catalog_scope_regions_revision], [ok, ok ? 8 : undefined], markup);
+  }
+});
+
 test('operational dates and display choices cannot hide a selected report period', async t => {
   const browser = await catalogBrowser();
   t.after(() => browser.close());
@@ -33,7 +90,7 @@ test('operational dates and display choices cannot hide a selected report period
   for (const [tail, ok] of variants) {
     await page.setContent('<p>' + period + '</p>' + grid + tail);
     const h = await readCatalogHeader(page, spec, filters, { timeout: 3000 });
-    assert.deepEqual([h.ok, h.catalog_scope_regions_revision], [ok, ok ? 7 : undefined], tail);
+    assert.deepEqual([h.ok, h.catalog_scope_regions_revision], [ok, ok ? 8 : undefined], tail);
   }
 });
 
@@ -58,7 +115,7 @@ test('patient selection language binds in prose and parameter cells while ordina
       await page.setContent(heading + detail + tail);
       const h = await readCatalogHeader(page, spec, request, { timeout: 3000 });
       assert.deepEqual([h.ok, h.patient_selector, h.catalog_scope_regions_revision],
-        [ok, ok ? 'all' : 'conflict', ok ? 7 : undefined], tail);
+        [ok, ok ? 'all' : 'conflict', ok ? 8 : undefined], tail);
     }
   }
 });
@@ -297,7 +354,7 @@ test('separated patient selectors and selected-subject prose cannot certify all 
   }
 });
 
-test('scope revision 7 checks complete intervals and paired endpoints outside the grid', async t => {
+test('scope verification checks complete intervals and paired endpoints outside the grid', async t => {
   const browser = await catalogBrowser();
   t.after(() => browser.close());
   const page = await browser.newPage(), spec = reportById(filters.report);
@@ -315,13 +372,13 @@ test('scope revision 7 checks complete intervals and paired endpoints outside th
     return [h.ok, h.catalog_scope_regions_checked, h.catalog_scope_regions_revision];
   };
   for (const layout of layouts) {
-    assert.deepEqual(await read(grid + layout('10/01/2026', '10/02/2026')), [true, true, 7]);
+    assert.deepEqual(await read(grid + layout('10/01/2026', '10/02/2026')), [true, true, 8]);
     assert.deepEqual(await read(grid + layout('09/01/2026', '09/02/2026')), [false, undefined, undefined]);
   }
-  assert.deepEqual(await read(grid + '<footer>Through 10/02/2026</footer>'), [true, true, 7]);
+  assert.deepEqual(await read(grid + '<footer>Through 10/02/2026</footer>'), [true, true, 8]);
   assert.deepEqual(await read(grid + '<footer>Thru: 10/31/2026</footer>'), [false, undefined, undefined]);
-  assert.deepEqual(await read(grid.replace('Example', 'Service Dates ' + wrong)), [true, true, 7]);
-  assert.deepEqual(await read(grid.replace('Example', '<span>' + wrong + '</span>')), [true, true, 7]);
+  assert.deepEqual(await read(grid.replace('Example', 'Service Dates ' + wrong)), [true, true, 8]);
+  assert.deepEqual(await read(grid.replace('Example', '<span>' + wrong + '</span>')), [true, true, 8]);
   assert.deepEqual(await read(grid + '<footer>' + table('<tr><th>From</th><th>To</th></tr>' +
     cells('10/01/2026')) + '</footer>'), [false, undefined, undefined]);
 });
@@ -349,7 +406,7 @@ test('a County detail group count must agree with the adjacent displayed records
   ]) {
     await page.setContent(header + html);
     const h = await readCatalogHeader(page, spec, request, { timeout: 3000 });
-    assert.deepEqual([h.ok, h.catalog_scope_regions_revision], [ok, ok ? 7 : undefined], html);
+    assert.deepEqual([h.ok, h.catalog_scope_regions_revision], [ok, ok ? 8 : undefined], html);
   }
 });
 
@@ -373,7 +430,7 @@ test('complete checks bind parameter fields equally for visible table naming mec
     return [h.ok, h.catalog_scope_regions_checked, h.catalog_scope_regions_revision];
   };
   for (const table of tables) {
-    assert.deepEqual(await read(table + rows('10/02/2026') + grid), [true, true, 7], table);
+    assert.deepEqual(await read(table + rows('10/02/2026') + grid), [true, true, 8], table);
     assert.deepEqual(await read(table + rows('10/01/2026') + grid), [false, undefined, undefined], table);
   }
   const named = heading + '<table aria-labelledby="scope-name">' + dateColumns + '<tbody>';
@@ -382,7 +439,7 @@ test('complete checks bind parameter fields equally for visible table naming mec
   assert.deepEqual(await read(named + '<tr style="visibility:hidden"><td style="visibility:visible">10/01/2026</td><td>10/02/2026</td></tr>' +
     cells('10/01/2026', '10/02/2026') + '</tbody></table>' + grid), [false, undefined, undefined]);
   const detail = grid.replace('<table>', '<table aria-labelledby="detail-name">').replace('Example', 'Reporting Period: ' + wrong);
-  assert.deepEqual(await read('<h4 id="detail-name">Detail Rows</h4><h3>Report Parameters</h3>' + detail), [true, true, 7]);
+  assert.deepEqual(await read('<h4 id="detail-name">Detail Rows</h4><h3>Report Parameters</h3>' + detail), [true, true, 8]);
 });
 
 test('referenced and adjacent parameter tables check patient selectors independently from detail rows', async t => {
@@ -401,7 +458,7 @@ test('referenced and adjacent parameter tables check patient selectors independe
     for (const label of ['<h3 id="patient-scope">Report Parameters</h3><table aria-labelledby="patient-scope">',
       '<h3>Report Parameters</h3><table>']) {
       const fields = value => label + columns + '<tbody>' + cells(value, '10/01/2026', '10/02/2026') + '</tbody></table>';
-      assert.deepEqual(await read(fields('All')), [true, 'all', 7]);
+      assert.deepEqual(await read(fields('All')), [true, 'all', 8]);
       assert.deepEqual(await read(fields('00123')), [false, 'conflict', undefined]);
     }
   }
@@ -422,7 +479,7 @@ test('plain cells and optional report metadata still bind every declared date', 
   for (const layout of layouts) for (const end of ['10/02/2026','10/01/2026']) {
     await page.setContent('<p>'+period+'</p>'+grid+layout(end));
     const h = await readCatalogHeader(page, spec, filters, { timeout: 3000 });
-    assert.deepEqual([h.ok,h.catalog_scope_regions_revision], [end === '10/02/2026',end === '10/02/2026' ? 7 : undefined], layout(end));
+    assert.deepEqual([h.ok,h.catalog_scope_regions_revision], [end === '10/02/2026',end === '10/02/2026' ? 8 : undefined], layout(end));
   }
 });
 
@@ -443,6 +500,6 @@ test('viewer date precision and explicit bounds still reject contradictory filte
   ]) {
     await page.setContent('<p>'+period+'</p>'+grid+'<footer>'+text+'</footer>');
     const h = await readCatalogHeader(page, spec, filters, { timeout: 3000 });
-    assert.deepEqual([h.ok,h.catalog_scope_regions_revision],[ok,ok ? 7 : undefined],text);
+    assert.deepEqual([h.ok,h.catalog_scope_regions_revision],[ok,ok ? 8 : undefined],text);
   }
 });

@@ -187,10 +187,10 @@ export function inspectExport(data, format = 'xlsx', spec) {
   const size = data.length;
   if (size < 100) fail('INVALID_DOWNLOAD', 'PCNX returned an empty or incomplete file.', 502);
   if (format === 'csv') {
-    if (size > maxCsvBytes) throw csvUnavailable();
+    if (size > maxCsvBytes) throw csvUnavailable({retryable:false});
     try { return {bytes:size,csv:inspectCsv(data,spec)}; }
     catch (e) {
-      if (e instanceof CsvLimit) throw csvUnavailable();
+      if (e instanceof CsvLimit) throw csvUnavailable({retryable:false});
       if (e instanceof CsvSchemaError || e instanceof CatalogSectionMismatch) {
         const code = e instanceof CsvSchemaError ? 'IMPORT_INVALID' : 'REPORT_MISMATCH';
         throw Object.assign(new ReportError(code, e.message, 502), {review_reason:'catalog_result_mismatch'});
@@ -207,14 +207,14 @@ const invalidWorkbook=()=>fail('INVALID_DOWNLOAD', 'The download did not contain
 const catalogLimit = format => format === 'csv' ? maxCsvBytes : maxWorkbookBytes;
 export function readCatalogBytes(file,format,maxBytes=catalogLimit(format)){
   return readBoundedFile(file,maxBytes,{
-    limited:()=>validationUnavailable(format),
+    limited:()=>validationUnavailable(format,{retryable:false}),
     changed:()=>format === 'csv' ? new ReportError('INVALID_DOWNLOAD','The CSV could not be read as a complete source file.',502)
       : new ReportError('INVALID_DOWNLOAD','The download did not contain a complete, readable Excel workbook.',502)
   });
 }
 function withCatalogFile(file,format,verify,{send,signal}={}){
   return lstat(file).then(({size})=>{
-    if (size > catalogLimit(format)) throw validationUnavailable(format);
+    if (size > catalogLimit(format)) throw validationUnavailable(format,{retryable:false});
     const maxBytes = format === 'csv' && size <= smallCsvBytes ? smallCsvBytes : catalogLimit(format);
     const validate = () => admitValidation(format,size,async()=>{
       const data = await readCatalogBytes(file,format,maxBytes);

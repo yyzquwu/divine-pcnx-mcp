@@ -468,18 +468,22 @@ const attachmentDateToken = DATE_LIKE.source.replace(String.raw`(?![\p{L}\p{N}])
   String.raw`(?=T(?:\d|\?)|(?![\p{L}\p{N}]))`);
 const attachmentDateTokens = new RegExp(attachmentDateToken, 'giu');
 const catalogStartBounds = String.raw`(?:starts?|started|starting|begin|begins|beginning|first|from|effective|commencing)(?:\s+date)?|(?:posted\s+)?since|on\s+or\s+after|not\s+before|lower\s+date\s+limit|report(?:ing)?\s+period\s+(?:starts?|begins?)`;
-const catalogEndBounds = String.raw`(?:ends?|ended|ending|stop|last|through|thru|until|cutoff)(?:\s+date)?|to\s+date|up\s+to|no\s+later\s+than|upper\s+date\s+limit|report(?:ing)?\s+period\s+ends?`;
+const inclusion = String.raw`(?:and|&)\s+including`;
+const catalogEndBounds = String.raw`(?:ends?|ended|ending|stop|last|(?:through|thru)(?:\s+${inclusion})?|until|cutoff)(?:\s+date)?|to\s+date|up\s+to|no\s+later\s+than|upper\s+date\s+limit|report(?:ing)?\s+period\s+ends?`;
 const attachmentRangeName = String.raw`report\s+period`;
-const qualifier = mode => String.raw`(?:\s*\(\s*(?:${mode})\s*\)|\s+(?:${mode}))`;
-const inclusiveQualifier = qualifier(String.raw`inclusive|incl\.?`);
-const exclusiveQualifier = qualifier(String.raw`exclusive|excl\.?`);
-const catalogQualifier = `(?:${inclusiveQualifier}|${exclusiveQualifier})?`;
+const qualifier = mode => String.raw`(?:\s*(?:\(\s*(?:${mode})\s*\)|\[\s*(?:${mode})\s*\]|\{\s*(?:${mode})\s*\}|（\s*(?:${mode})\s*）|［\s*(?:${mode})\s*］)|\s+(?:${mode}))`;
+const inclusiveQualifier = qualifier(String.raw`inclusive|incl\.?|included`);
+const exclusiveQualifier = qualifier(String.raw`exclusive|excl\.?|excluded|excluding|not\s+included`);
+const displayQualifier = qualifier(String.raw`local(?:\s+time)?|${zoneAbbreviation}|(?:Pacific|Mountain|Central|Eastern)\s+(?:Standard|Daylight)\s+Time`);
+const qualifierToken = `(?:${inclusiveQualifier}|${exclusiveQualifier}|${displayQualifier})`;
+const catalogQualifier = `${qualifierToken}{0,3}`;
 const catalogBoundNames = `(?:${catalogStartBounds}|${catalogEndBounds})${catalogQualifier}`;
-const stripInclusive = new RegExp(inclusiveQualifier + '$', 'i');
-const exclusiveBound = new RegExp(exclusiveQualifier + '$', 'i');
+const stripQualifier = new RegExp(qualifierToken + '{1,3}$', 'i');
+const stripValueInclusion = new RegExp(inclusiveQualifier + '$', 'i');
+const exclusiveBound = new RegExp(exclusiveQualifier + catalogQualifier + '$', 'i');
 function attachmentParameterLabel(name) {
   if (name === 'report period') return 'reporting period';
-  return catalogBoundLabel.test(name) ? name.replace(stripInclusive, '') : name;
+  return catalogBoundLabel.test(name) && !exclusiveBound.test(name) ? name.replace(stripQualifier, '') : name;
 }
 const catalogBoundLabel = new RegExp(`^(?:${catalogBoundNames})$`, 'i');
 const catalogEndBound = new RegExp(`^(?:${catalogEndBounds})${catalogQualifier}$`, 'i');
@@ -499,7 +503,7 @@ function isCatalogPrintStamp(text) {
 }
 const catalogDateSuffix = new RegExp(String.raw`^\s*(?:${printLabel}|page\s+\d+\s+of\s+\d+\s*$|inclusive\s*$|\(date of service\)\s*$)`, 'i');
 const catalogIntervalLead = /^\s*(?:prior|previous|alternate|alternative|comparison|additional|other|earlier|extended)\s+(?:(?:reporting|date)\s+)?(?:period|range|window)\b/i;
-const catalogIntervalSeparator = String.raw`(?:[-–—]|(?:to|through|thru|until)\b\s*:?)\s*`;
+const catalogIntervalSeparator = String.raw`(?:[-–—]|(?:to|(?:through|thru)(?:\s+${inclusion})?|until)\b\s*:?)\s*`;
 const catalogInterval = new RegExp(String.raw`${attachmentDateToken}(?:${printedClock.source.slice(1)})?\s*${catalogIntervalSeparator}${attachmentDateToken}`, 'giu');
 const hasCatalogInterval = text => text.search(catalogInterval) >= 0;
 const catalogDateContinuation = text => dateContinuation(text) || catalogDateSuffix.test(text) ||
@@ -510,7 +514,7 @@ const printSuffix = new RegExp(String.raw`(?:^|\s)${printLabel}\s*(.+)$`, 'i');
 // The table scanner has already excluded patient and service records. A label
 // followed by a date here is scope-bearing unless it is a complete run stamp.
 // Unknown labels can contradict the request but cannot establish its dates.
-const dateCaptionShape = String.raw`[\p{L}][\p{L}\p{M}\p{N} ._'’()/<>≤≥=–-]{0,119}`;
+const dateCaptionShape = String.raw`[\p{L}][\p{L}\p{M}\p{N} ._'’()\[\]{}（）［］/&<>≤≥=–-]{0,119}`;
 const dateCaption = new RegExp(String.raw`^${dateCaptionShape}\s*:?$`, 'u');
 const dateCaptionSeparator = String.raw`(?:\s*:\s*|\s+|(?<=[<>≤≥=]))`;
 const attachedDate = new RegExp(String.raw`^(?<caption>${dateCaptionShape}?)${dateCaptionSeparator}(?<value>${attachmentDateToken}.*)$`, 'iu');
@@ -519,22 +523,25 @@ const leadingDate = new RegExp('^' + attachmentDateToken, 'iu');
 const betweenDates = new RegExp(String.raw`\band\s+(?=${attachmentDateToken})`, 'iu');
 const strictDateOperator = /(?:[<>]$|\b(?:before|after|prior to|earlier than|later than)$)/i;
 const inclusiveDateOperator = /(?:\b(?:on or|not) (?:before|after)|\bno (?:earlier|later) than)$/i;
+const unresolvedExclusion = /\b(?:exclusive|excl\.?|excluding|excluded|not\s+included)\b/i;
 
 function supplementalAttachmentDatesMatch(rows, known, spec, filters) {
   const dateFits = (point, end) => point?.date === filters[end ? 'end_date' : 'start_date'] &&
     (point.seconds === 0 || end && point.seconds === 86399) && (!end || spec.end !== null);
   const check = (caption, text) => {
     if (known.test(caption) || isCatalogPrintStamp(caption + ': ' + text)) return true;
-    if (exclusiveBound.test(caption) || strictDateOperator.test(caption) && !inclusiveDateOperator.test(caption)) return false;
+    const unqualified = caption.replace(stripQualifier, '');
+    if (exclusiveBound.test(caption) || unresolvedExclusion.test(unqualified) ||
+      strictDateOperator.test(unqualified) && !inclusiveDateOperator.test(unqualified)) return false;
     const first = printedDate(catalogDateValue(text, spec));
     if (!first) return false;
     if (!first.rest) {
-      const label = caption.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase();
+      const label = unqualified.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase();
       const lower = /(?:>=|≥)$|\b(?:not before|on or after|no earlier than|start|starting|begin|beginning|earliest|min(?:imum)?|from|since)\b/.test(label);
-      const upper = /(?:<=|≤)$|\b(?:not after|on or before|no later than|end|ending|latest|max(?:imum)?|until|through|to)\b/.test(label);
+      const upper = /(?:<=|≤)$|\b(?:not after|on or before|no later than|end|ending|latest|last|cutoff|max(?:imum)?|until|through|thru|to)\b/.test(label);
       return (!upper && dateFits(first, false)) || (!lower && dateFits(first, true));
     }
-    const value = /^between$/i.test(caption) ? first.rest.replace(betweenDates, '') :
+    const value = /^between$/i.test(unqualified) ? first.rest.replace(betweenDates, '') :
       first.rest.replace(catalogIntervalBoundary, '');
     const last = value !== first.rest && printedDate(value);
     return dateFits(first, false) && dateFits(last, true) && !last.rest;
@@ -609,7 +616,8 @@ function catalogDateValue(value, spec) {
   const page = /\s+page\s+(\d+)\s+of\s+(\d+)$/i.exec(value);
   if (page && +page[1] >= 1 && +page[1] <= +page[2]) value = value.slice(0, page.index);
   if (spec.date_basis === 'Date of Service') value = value.replace(/\s+\(date of service\)$/i, '');
-  return value.replace(/\s+inclusive$/i, '');
+  value = value.replace(/\b(through|thru)\s+(?:and|&)\s+including(?=\s*[:\d])/gi, '$1');
+  return exclusiveBound.test(value) ? value : value.replace(stripValueInclusion, '');
 }
 
 const trimValue = value => value.trim().replace(/[,;]\s*$/, '');
@@ -1011,17 +1019,20 @@ const viewerBannerSelector = 'header,[role=banner]';
 const viewerFooterSelector = 'footer,tfoot,[role=contentinfo]';
 const viewerParameterCaption = /^\s*(?:(?:report\s+)?parameters|(?:report|selection)\s+criteria)\s*$/i;
 const viewerParameterHeading = 'h1,h2,h3,h4,h5,h6,[role=heading]';
-export const CATALOG_SCOPE_REGIONS_REVISION = 7;
+const viewerTableSelector = 'table,[role=table],[role=grid]';
+const viewerParameterRegion = 'section,article,fieldset,[role=region],[role=group]';
+export const CATALOG_SCOPE_REGIONS_REVISION = 8;
 
 // Inspect one snapshot of the visible matches. Cache work by DOM container,
 // then deduplicate equal scope text only after inspecting the elements.
 function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern, flatColumnPattern, captionPattern, pairPattern, supplementalPairPattern,
   datePattern, fieldPattern, patientPattern, dateTermPattern, patientTermPattern, recordPattern,
   heading, extraIntervalPattern, completeIntervalPattern, dateFragment, intervalSeparator, printPattern, numberedPageSelector, headerSelector, footerSelector,
-  parameterCaption, parameterHeading, parameterFields, reportId, maxText, maxScope, maxHeadings, maxRows }) {
+  parameterCaption, parameterHeading, parameterRegion, tableSelector, parameterFields, reportId, maxText, maxScope, maxHeadings, maxRows }) {
   const scopes = new Map(), additions = new Map(), hosts = new WeakMap(), pageTables = new WeakMap(), boundaries = new WeakMap();
-  const rowSelector = 'tr,[role=row]', tableSelector = 'table,[role=table],[role=grid]';
+  const rowSelector = 'tr,[role=row]';
   const cellSelector = 'td,th,[role=cell],[role=gridcell],[role=columnheader],[role=rowheader]';
+  const valueCell = 'td,[role=cell],[role=gridcell]';
   const pageSelector = 'section,article,[role=region],' + numberedPageSelector;
   const pageCandidates = pageSelector + ',' + headerSelector;
   const pageNumber = /(?:^|\n)[ \t]*(?:page\s*:?\s*(\d{1,7})(?:[ \t]+of[ \t]+\d{1,7})?|(\d{1,7})[ \t]+of[ \t]+\d{1,7})[ \t]*(?=\n|$)/i;
@@ -1029,29 +1040,61 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
   const column = new RegExp(columnPattern, 'i'), record = new RegExp(recordPattern, 'u'), anchor = new RegExp(heading, 'i');
   const read = node => node?.innerText ?? '';
   const printed = node => node?.getClientRects().length && getComputedStyle(node).visibility === 'visible';
+  const ownedBy = (node, childSelector, ownerSelector) =>
+    [...node.querySelectorAll(childSelector)].filter(child => child.parentElement.closest(ownerSelector) === node);
+  const rowsOf = table => table.rows ? [...table.rows] : ownedBy(table, rowSelector, tableSelector);
+  const cellsOf = row => row.cells ? [...row.cells] : ownedBy(row, cellSelector, rowSelector);
+  const references = (node, attribute) => (node.getAttribute(attribute) ?? '').trim().split(/\s+/).filter(Boolean)
+    .map(id => node.getRootNode().getElementById(id));
+  const colSpan = cell => cell.hasAttribute('aria-colspan') ? Number(cell.getAttribute('aria-colspan')) : cell.colSpan ?? 1;
+  const rowSpan = cell => cell.hasAttribute('aria-rowspan') ? Number(cell.getAttribute('aria-rowspan')) : cell.rowSpan ?? 1;
   const footerBounds = el => {
     if (!el.closest(footerSelector)) return false;
-    const cells = [...(el.rows[0]?.cells ?? [])];
-    return cells.length === 2 && cells.every(cell => cell.matches('th')) &&
+    const [row] = rowsOf(el), cells = row ? cellsOf(row) : [];
+    return cells.length === 2 && cells.every(cell => cell.matches('th,[role=columnheader]')) &&
       /^\s*from\s*:?\s*$/i.test(read(cells[0])) && /^\s*to\s*:?\s*$/i.test(read(cells[1]));
   };
   const parameterTableLabel = parameterCaption && new RegExp(parameterCaption, 'i');
-  const parameters = new Set();
+  const parameters = new Map();
+  const parameterLabelNodes = new Set();
+  let remaining = maxRows;
+  const directlyNamed = el => {
+    const refs = references(el, 'aria-labelledby');
+    if (refs.some(ref => parameterTableLabel.test(read(ref))) || parameterTableLabel.test(refs.map(read).join(' '))) {
+      const local = refs.some(ref => printed(ref) && ref.parentElement === el.parentElement && parameterTableLabel.test(read(ref)));
+      for (const ref of local ? refs.filter(printed) : []) {
+        // A local auxiliary label can be part of the table's name without
+        // declaring a second page. Leave labels on other pages in the flow.
+        if (ref.parentElement === el.parentElement && ref.nextElementSibling === el &&
+            !ref.closest(headerSelector + ',' + numberedPageSelector) && pageNumber.test(read(ref))) parameterLabelNodes.add(ref);
+      }
+      return true;
+    }
+    return parameterTableLabel.test(el.getAttribute('aria-label') ?? '');
+  };
   if (parameterTableLabel) for (const el of elements) {
-    if (el.matches('table')) {
-      const idrefs = (el.getAttribute('aria-labelledby') ?? '').trim().split(/\s+/).filter(Boolean);
-      const labels = idrefs.map(id => el.getRootNode().getElementById(id)).filter(Boolean);
-      const cells = el.rows[0]?.cells;
-      const titleRow = cells?.length === 1 && printed(cells[0]) && cells[0].colSpan > 1 &&
+    if (el.matches(tableSelector)) {
+      const first = el.rows?.[0] ?? el.querySelector(rowSelector);
+      const cells = first ? cellsOf(first) : [];
+      const titleRow = cells.length === 1 && printed(cells[0]) && colSpan(cells[0]) > 1 &&
         parameterTableLabel.test(read(cells[0]));
-      if (titleRow || parameterTableLabel.test(read(el.caption)) || parameterTableLabel.test(el.getAttribute('aria-label') ?? '') ||
-          parameterTableLabel.test(labels.filter(printed).map(read).join(' ')) ||
-          parameterTableLabel.test(labels.map(read).join(' ')) || footerBounds(el)) parameters.add(el);
+      if (titleRow || parameterTableLabel.test(read(el.caption)) || directlyNamed(el) ||
+          parameterTableLabel.test(el.getAttribute('title') ?? '') || footerBounds(el)) parameters.set(el, el);
+    } else if (el.matches(parameterRegion) && (directlyNamed(el) ||
+        el.matches('fieldset') && parameterTableLabel.test(read(el.querySelector(':scope > legend'))))) {
+      for (const table of el.querySelectorAll(tableSelector)) {
+        if (remaining-- <= 0) return { count: 0, examined: 0, limited: true, matches: [] };
+        if (printed(table) && table.parentElement.closest(tableSelector) === el.closest(tableSelector) && !parameters.has(table))
+          parameters.set(table, el);
+        if (parameters.size > maxHeadings) break;
+      }
     } else if (el.matches(parameterHeading) && printed(el) && parameterTableLabel.test(read(el))) {
       const table = el.nextElementSibling;
-      if (table?.matches('table:not([aria-label],[aria-labelledby])') && printed(table) && !read(table.caption).trim())
-        parameters.add(table);
+      if (table?.matches(tableSelector) && printed(table) && !table.hasAttribute('aria-label') &&
+          !table.hasAttribute('aria-labelledby') && !read(table.caption).trim() && !parameters.has(table))
+        parameters.set(table, table);
     }
+    if (parameters.size > maxHeadings) return { count: 0, examined: 0, limited: true, matches: [] };
   }
   const inParameters = el => parameters.has(el.closest(tableSelector));
   const primary = elements.filter(el => !el.matches(footerSelector) && !inParameters(el) && anchor.test(read(el)));
@@ -1075,8 +1118,7 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
   const headingLabel = new RegExp('^(?:' + heading + ')\\s*$', 'i');
   const limit = s => s.slice(0, maxText + 1);
   const limitScope = s => s.slice(0, maxScope + 1);
-  const visibleCells = r => [...r.children].filter(c =>
-    c.matches(cellSelector) && c.getClientRects().length && read(c).trim());
+  const visibleCells = r => cellsOf(r).filter(c => c.getClientRects().length && read(c).trim());
   const cellKey = c => read(c).replace(/\s+/g, ' ').trim().toLowerCase();
   const isColumnHeader = c => c.matches('th[scope=col],[role=columnheader]');
   const isColumn = label => columns.includes(label) || column.test(label);
@@ -1146,6 +1188,7 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
   // Read intact branches above the grid. Recurse into layout cells which
   // enclose the boundary so the detail table's text cannot enter the scope.
   function before(node, boundary) {
+    if (parameterLabelNodes.has(node)) return '';
     if (!node.contains(boundary)) return headerText(node);
     const parts = [];
     for (const child of node.childNodes) {
@@ -1338,7 +1381,7 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
     }
     return { host, flow: true };
   }
-  let examined = 0, remaining = maxRows, ambiguous = null;
+  let examined = 0, ambiguous = null;
   const declared = new Map();
   // Read declared pages even when they have no match for the primary label.
   // A numbered semantic header can own its surrounding region and siblings.
@@ -1451,30 +1494,51 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
     const ancillaryField = /^(?:program(?:s|\(s\))?|note status|sort by)$/i;
     const displayOption = /^(?:include|show|display)\s+(?:drafts?|totals?|page numbers?|column (?:labels|headers))$/i;
     const knownField = name => parameterField.test(name) || ancillaryField.test(name) || displayOption.test(name);
-    for (const table of parameters) {
+    for (const [table, region] of parameters) {
       const outerRow = table.parentElement?.closest(rowSelector);
       const outerCells = outerRow ? visibleCells(outerRow) : [];
       if (outerRow && !table.closest(footerSelector) && isRecord(outerCells, read(outerRow), cellKey(outerCells[0]))) continue;
-      if (table.rows.length > remaining) { remaining = -1; break; }
-      remaining -= table.rows.length;
-      const cells = row => [...row.cells];
-      const rows = [...table.rows].filter(row => printed(row) || cells(row).some(printed));
-      const wholeCell = cell => printed(cell) && cell.colSpan === 1 && cell.rowSpan === 1 && !cell.querySelector(tableSelector);
+      const allRows = rowsOf(table);
+      if (allRows.length > remaining) { remaining = -1; break; }
+      remaining -= allRows.length;
+      const rowCells = new Map(allRows.map(row => [row, cellsOf(row)]));
+      const cells = row => rowCells.get(row);
+      const rows = allRows.filter(row => printed(row) || cells(row).some(printed));
+      const declaredRows = table.getAttribute('aria-rowcount'), declaredColumns = table.getAttribute('aria-colcount');
+      if ((declaredRows !== null && Number(declaredRows) !== rows.length) ||
+          table.hasAttribute('aria-owns') || rows.some((row, index) => row.hasAttribute('aria-owns') ||
+            row.hasAttribute('aria-rowindex') && Number(row.getAttribute('aria-rowindex')) !== index + 1)) {
+        unresolved(read(table));
+        continue;
+      }
+      const wholeCell = cell => printed(cell) && colSpan(cell) === 1 && rowSpan(cell) === 1 && !cell.querySelector(tableSelector);
       const labelsOf = row => cells(row).map(cell => fieldLabel(read(cell)));
-      const isColumnLabel = cell => cell.matches('td,th:not([scope=row],[scope=rowgroup])');
+      const isColumnLabel = cell => cell.matches('td,th:not([scope=row],[scope=rowgroup]),[role=columnheader]');
       const fromTo = names => names.length === 2 && names[0].toLowerCase() === 'from' && names[1].toLowerCase() === 'to';
       const first = rows[0] ? cells(rows[0]) : [];
-      if (first.length === 1 && printed(first[0]) && first[0].rowSpan === 1 && first[0].colSpan > 1 &&
+      if (first.length === 1 && printed(first[0]) && rowSpan(first[0]) === 1 && colSpan(first[0]) > 1 &&
           (/^dates$/i.test(read(first[0]).trim()) || parameterTableLabel.test(read(first[0]))) &&
-          rows[1] && cells(rows[1]).length === first[0].colSpan) rows.shift();
+          rows[1] && cells(rows[1]).length === colSpan(first[0])) rows.shift();
+      const associations = value => [...new Set(['headers', 'aria-labelledby'].flatMap(attribute => references(value, attribute)))]
+        .filter(label => !label || label !== value && knownField(fieldLabel(read(label))));
+      const columnIndex = (cell, position) => cell.hasAttribute('aria-colindex') ? Number(cell.getAttribute('aria-colindex')) : position + 1;
+      const columnMap = group => new Map(group.map((cell, index) => [columnIndex(cell, index), cell]));
+      const align = (labels, values) => {
+        if (labels.length !== values.length) return [];
+        const headers = columnMap(labels), data = columnMap(values);
+        if (headers.size !== labels.length || data.size !== values.length ||
+            [...headers.keys()].some(index => !Number.isSafeInteger(index) || index < 1 || index > labels.length || !data.has(index))) return [];
+        return [...headers.keys()].map(index => data.get(index));
+      };
       const bind = (labels, values) => {
-        if (!labels.length || labels.length !== values.length || !labels.every(wholeCell) || !values.every(wholeCell)) return false;
+        if (!labels.length || labels.length !== values.length || !labels.every(printed) || !values.every(wholeCell)) return false;
         const names = labels.map(cell => fieldLabel(read(cell)));
         if (fromTo(names))
           names.splice(0, 2, 'Start Date', 'End Date');
         if (names.some(name => !knownField(name))) return false;
         for (const [i, name] of names.entries()) {
           const value = values[i];
+          if (associations(value).some(label => label !== labels[i])) return false;
           const inputs = [...value.querySelectorAll('input')].filter(printed);
           const text = read(value).trim();
           if (inputs.length > 1 || inputs.length && (text || !inputs[0].matches(readonlyField))) return false;
@@ -1487,10 +1551,21 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
       };
       const columns = rows.length > 1 && cells(rows[0]).length > 0 && cells(rows[0]).every(isColumnLabel) &&
         (labelsOf(rows[0]).every(knownField) || fromTo(labelsOf(rows[0])));
-      const complete = columns ? rows.slice(1).every(row => cells(row).every(cell => cell.matches('td')) &&
-        bind(cells(rows[0]), cells(row))) : rows.length > 0 && rows.every(row => {
-        const [label, value, ...extra] = cells(row);
-        return label?.matches('td,th') && value?.matches('td') && extra.length === 0 && bind([label], [value]);
+      if (declaredColumns !== null && rows.some(row => cells(row).length !== Number(declaredColumns))) {
+        unresolved(read(table));
+        continue;
+      }
+      const complete = columns ? cells(rows[0]).every(wholeCell) &&
+        rows.slice(1).every(row => cells(row).every(cell => cell.matches(valueCell)) &&
+          bind(cells(rows[0]), align(cells(rows[0]), cells(row)))) : rows.length > 0 && rows.every(row => {
+        const rowCells = cells(row), [label, value] = rowCells;
+        if (rowCells.length === 2 && label.matches('td,th,[role=rowheader]') && wholeCell(label) && value.matches(valueCell) &&
+            knownField(fieldLabel(read(label)))) return bind([label], [value]);
+        return rowCells.length > 0 && rowCells.every(value => {
+          const [label, ...extra] = associations(value);
+          return value.matches(valueCell) && label && !extra.length &&
+            (region.contains(label) || label.parentElement === table.parentElement) && bind([label], [value]);
+        });
       });
       if (!complete) unresolved(read(table));
     }
@@ -1662,8 +1737,8 @@ export async function readCatalogHeader(content, spec, v, { emptyText = 'No Data
     dateFragment: DATE_LIKE.source, intervalSeparator: viewerIntervalSeparator, printPattern: viewerPrint.source,
     numberedPageSelector: viewerPageSelector, headerSelector: viewerBannerSelector, footerSelector: viewerFooterSelector,
     parameterCaption: inspectParameters ? viewerParameterCaption.source : null,
-    parameterHeading: viewerParameterHeading,
-    parameterFields: '^(?:' + [...parameterLabels(spec).map(literal), dateLabel, viewerPeriodField.source, viewerPeriodWords.source, viewerBoundLabel.source,
+    parameterHeading: viewerParameterHeading, parameterRegion: viewerParameterRegion, tableSelector: viewerTableSelector,
+    parameterFields: '^(?:' + [...parameterLabels(spec).map(literal), dateLabel, viewerPeriodField.source, viewerPeriodWords.source, viewerBoundLabel.source, viewerMonthLabel.source,
       ...(patientLabels ? [unprovedPatientName, viewerSelectedPatient.source] : [])].join('|') + ')$',
     reportId: spec.id, maxText: MAX_TEXT, maxScope: VIEWER_DOM_TEXT,
     maxHeadings: MAX_VIEWER_HEADINGS, maxRows: MAX_VIEWER_ROWS };
@@ -1674,13 +1749,17 @@ export async function readCatalogHeader(content, spec, v, { emptyText = 'No Data
     scopeNodes = scopeNodes.or(content.locator('dt:visible').filter({ hasText: viewerAuxDateLabel }));
     if (patientTerm) scopeNodes = scopeNodes.or(content.locator('dt:visible').filter({ hasText: patientTerm }));
     if (inspectParameters) {
+      const tables = ':is(' + viewerTableSelector + ')', regions = ':is(' + viewerParameterRegion + ')';
       scopeNodes = scopeNodes.or(content.locator('caption:visible').filter({ hasText: viewerParameterCaption }).locator('..'));
-      scopeNodes = scopeNodes.or(content.getByRole('table', { name: viewerParameterCaption }).and(content.locator('table:visible')));
-      scopeNodes = scopeNodes.or(content.locator('table[aria-labelledby]:visible'));
+      for (const role of ['table', 'grid']) scopeNodes = scopeNodes.or(
+        content.getByRole(role, { name: viewerParameterCaption }).and(content.locator(tables + ':visible')));
+      scopeNodes = scopeNodes.or(content.locator(tables + ':is([aria-labelledby],[aria-label],[title]):visible'));
+      scopeNodes = scopeNodes.or(content.locator(regions + ':is([aria-labelledby],[aria-label],fieldset):visible'));
       scopeNodes = scopeNodes.or(content.locator(':is(' + viewerParameterHeading + '):visible').filter({ hasText: viewerParameterCaption }));
-      scopeNodes = scopeNodes.or(content.locator('tr:visible').filter({ hasText: viewerParameterCaption }).locator('xpath=ancestor::table[1]'));
+      scopeNodes = scopeNodes.or(content.locator(':is(tr,[role=row]):visible').filter({ hasText: viewerParameterCaption })
+        .locator('xpath=ancestor::*[self::table or @role="table" or @role="grid"][1]'));
       scopeNodes = scopeNodes.or(content.locator('input[readonly]:visible:not([type=hidden])'));
-      scopeNodes = scopeNodes.or(content.locator(viewerFooterSelector).locator('table:visible'));
+      scopeNodes = scopeNodes.or(content.locator(viewerFooterSelector).locator(tables + ':visible'));
     }
     scopeNodes = scopeNodes.or(content.locator(viewerFooterSelector).filter({ visible: true }));
   }

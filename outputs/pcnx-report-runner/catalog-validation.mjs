@@ -4,11 +4,11 @@ import { ReportError } from './report.mjs';
 export const MiB = 1024 * 1024;
 export const smallCsvBytes = 2 * MiB;
 export const maxCsvBytes = 64 * MiB;
-export const csvUnavailable = () => new ReportError('CSV_VALIDATION_UNAVAILABLE',
-  'CSV verification exceeded a supported resource limit. The source requires review.', 503);
+export const csvUnavailable = ({retryable=true}={}) => Object.assign(new ReportError('CSV_VALIDATION_UNAVAILABLE',
+  'CSV verification exceeded a supported resource limit. The source requires review.', 503),{validation_retryable:retryable});
 export const workbookUnavailable = () => new ReportError('WORKBOOK_VALIDATION_UNAVAILABLE',
   'Workbook verification did not finish within its resource limits.', 503);
-export const validationUnavailable = format => format === 'csv' ? csvUnavailable() : workbookUnavailable();
+export const validationUnavailable = (format,options) => format === 'csv' ? csvUnavailable(options) : workbookUnavailable();
 export const isValidationUnavailable = code => ['CSV_VALIDATION_UNAVAILABLE','WORKBOOK_VALIDATION_UNAVAILABLE'].includes(code);
 
 // Keep small CSVs responsive while a large CSV or a workbook expands. Workbook
@@ -149,9 +149,10 @@ async function workerValidation(data, options, {transfer=false,returnData=false,
   if (failure?.code==='ERR_WORKER_OUT_OF_MEMORY' && !state) throw unavailable;
   if (failure) throw failure;
   if (response.error) {
-    const {code,message,status,review_reason} = response.error;
+    const {code,message,status,review_reason,validation_retryable} = response.error;
     const error = new ReportError(code,message,status);
     if (review_reason) Object.assign(error,{review_reason,worker_review_required:true});
+    if (validation_retryable!==undefined) error.validation_retryable=validation_retryable;
     throw error;
   }
   const bytes = response.data;

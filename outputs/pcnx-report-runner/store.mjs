@@ -1,5 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { attachmentIdentity } from './legacy-attachments.mjs';
 import path from 'node:path';
 import {isFullyQualified} from './paths.mjs';
@@ -12,7 +13,7 @@ import { csvUnavailable, maxCsvBytes } from './catalog-validation.mjs';
 import { histId, histPid, entries, quality } from './history.mjs';
 import {chartRequestId} from './document-preflight.mjs';
 import {derivedValue, fallbackSql} from './derived-columns.mjs';
-import {jobAttempt,catalogCaptureProof,catalogProofFor,catalogEvidenceCode,catalogEvidenceMessage,catalogMetadataMatches,catalogResultScope,readCatalogMetadata,archivedPatientScopeProved,currentPatientScopeProved,hasCatalogPeriodScope,archivedPeriodProved,currentPeriodProved,catalogScopeIssue,archivedCaptureMatches,attachmentDateProof,isHistoricalAttachmentDateProof,attachmentDateIssue,attachmentDatePending} from './catalog-evidence.mjs';
+import {jobAttempt,catalogCaptureProof,catalogProofFor,catalogEvidenceCode,catalogEvidenceMessage,catalogMetadataMatches,catalogResultScope,readCatalogMetadata,archivedPatientScopeProved,currentPatientScopeProved,hasCatalogPeriodScope,archivedPeriodProved,currentPeriodProved,catalogScopeIssue,archivedCaptureMatches,attachmentDateProof,isHistoricalAttachmentDateProof,attachmentDateIssue,attachmentDatePending,attachmentDateExhausted} from './catalog-evidence.mjs';
 
 export const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
 export const key = f => JSON.stringify(Object.fromEntries(Object.keys(f).sort().map(k=>[k,k==='programs'?[...f[k]].sort():f[k]])));
@@ -23,6 +24,9 @@ const now = () => new Date().toISOString();
 const iso = s => { const m = norm(s).match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:$|\s)/); const d = m && `${m[3]}-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}`; return d && Number.isFinite(Date.parse(d)) && new Date(d).toISOString().startsWith(d) ? d : null; };
 const err = (code, message, status = 400) => { throw new ReportError(code, message, status); };
 
+const archiveHold = issue => JSON.stringify({state:'held',error:issue.code});
+const legacyArchiveHolds = [attachmentDateIssue,attachmentDatePending,attachmentDateExhausted].map(archiveHold);
+const retryIssue = retryAt => retryAt ? attachmentDatePending : attachmentDateExhausted;
 
 function archivedViewerScopeIssue(b,job) {
   if(hasCatalogPatientScope(b.report)&&!archivedPatientScopeProved(job,b)||
@@ -108,6 +112,11 @@ export class Store {
         mark.run('canonical-request-keys-v1',now());
       }
       if(!applied.get('initial-archive-outbox-v1')) {this.db.exec('INSERT OR IGNORE INTO archive_outbox(snapshot_id) SELECT id FROM batches');mark.run('initial-archive-outbox-v1',now());}
+      if(!applied.get('legacy-attachment-retries-v1')){
+        this.db.exec(`ALTER TABLE legacy_attachment_checks ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0;
+          ALTER TABLE legacy_attachment_checks ADD COLUMN retry_at INTEGER NOT NULL DEFAULT 0;`);
+        mark.run('legacy-attachment-retries-v1',now());
+      }
       // Hold metadata column for databases created before durable hold details. Checked by schema rather than
       // a store_migrations marker so existing migration bookkeeping is unchanged.
       if(!this.db.prepare("SELECT 1 FROM pragma_table_info('queue_review_hold') WHERE name='d'").get())this.db.exec('ALTER TABLE queue_review_hold ADD COLUMN d TEXT');
@@ -238,7 +247,8 @@ export class Store {
     const viewerIssue=archivedViewerScopeIssue(b,job);
     if(viewerIssue)return viewerIssue;
     const state=this.attachmentDateState(b,job);
-    return state==='verified'?null:state==='pending'?attachmentDatePending:attachmentDateIssue;
+    return state==='verified'?null:state==='pending'?attachmentDatePending:
+      state==='exhausted'?attachmentDateExhausted:attachmentDateIssue;
   }
   snapshotEligible(b, job) { return !this.snapshotScopeIssue(b,job); }
   attachmentDateState(b,job) {
@@ -251,6 +261,7 @@ export class Store {
     if(!receipt||receipt.version!==attachmentDateProof||receipt.binding!==candidate.binding)return 'pending';
     const identity=attachmentIdentity(candidate.file);
     if(!this.legacyAttachmentReceiptMatches(receipt,candidate,identity))return 'pending';
+    if(receipt.retry_count)return receipt.retry_at?'pending':'exhausted';
     return receipt.verified===1?'verified':'unresolved';
   }
   legacyAttachmentReceiptMatches(receipt,candidate,identity) {
@@ -258,25 +269,46 @@ export class Store {
   }
   legacyAttachmentPage(after) {
     return this.stmt(`SELECT b.rowid AS cursor,b.d AS batch,j.d AS job,
-      c.version,c.binding,c.file_identity FROM batches b
+      c.version,c.binding,c.file_identity,c.verified,c.retry_count,c.retry_at FROM batches b
       JOIN jobs j ON b.id=j.id LEFT JOIN legacy_attachment_checks c ON b.id=c.batch
       WHERE b.rowid<? AND j.state='complete' AND json_extract(b.d,'$.attachment_date_proof') IS NOT ?
-      ORDER BY b.rowid DESC LIMIT 32`).all(after,attachmentDateProof).map(row=>({
-        cursor:row.cursor,candidate:legacyAttachmentCandidate(parsedMetadata(row.batch),parsedMetadata(row.job),this.downloads),receipt:row
+      ORDER BY b.rowid DESC LIMIT 32`).all(after,attachmentDateProof).map(({cursor,batch,job,...receipt})=>({
+        cursor,candidate:legacyAttachmentCandidate(parsedMetadata(batch),parsedMetadata(job),this.downloads),receipt:receipt.version?receipt:null
       }));
   }
-  recordLegacyAttachmentCheck(candidate,identity,verified) {
+  syncLegacyArchiveHold(id,issue) {
+    if(issue){
+      const hold=archiveHold(issue);
+      this.stmt(`UPDATE archive_outbox SET state='held',next_at=0,receipt=? WHERE snapshot_id=?
+        AND (state IN ('pending','retry') OR state='held' AND receipt IN (?,?,?)) AND (state IS NOT 'held' OR receipt IS NOT ?)`
+      ).run(hold,id,...legacyArchiveHolds,hold);
+      return false;
+    }
+    return this.stmt(`UPDATE archive_outbox SET state='pending',next_at=0,receipt=NULL WHERE snapshot_id=?
+      AND state='held' AND receipt IN (?,?,?)`).run(id,...legacyArchiveHolds).changes>0;
+  }
+  reconcileLegacyArchiveHolds() {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const held=this.stmt("SELECT snapshot_id FROM archive_outbox WHERE state='held' AND receipt IN (?,?,?)").all(...legacyArchiveHolds);
+      for(const {snapshot_id:id} of held)this.syncLegacyArchiveHold(id,this.snapshotScopeIssue(this.batch(id)));
+      this.db.exec('COMMIT');
+    }catch(error){this.db.exec('ROLLBACK');throw error;}
+  }
+  recordLegacyAttachmentCheck(candidate,identity,observed,{verified,retry_count=0,retry_at=0}) {
     const {id,binding}=candidate;
     this.db.exec('BEGIN IMMEDIATE');
     let awakened=false;
     try {
       const current=legacyAttachmentCandidate(this.batch(id),this.job(id),this.downloads);
-      if(current?.binding!==binding){this.db.exec('ROLLBACK');return false;}
-      this.stmt(`INSERT INTO legacy_attachment_checks(batch,version,binding,file_identity,verified) VALUES (?,?,?,?,?)
-        ON CONFLICT(batch) DO UPDATE SET version=excluded.version,binding=excluded.binding,file_identity=excluded.file_identity,verified=excluded.verified`
-      ).run(id,attachmentDateProof,binding,identity,verified?1:0);
-      if(verified)awakened=this.stmt("UPDATE archive_outbox SET state='pending',next_at=0,receipt=NULL WHERE snapshot_id=? AND state='held' AND receipt IN (?,?)").run(
-        id,...[attachmentDateIssue,attachmentDatePending].map(issue=>JSON.stringify({state:'held',error:issue.code}))).changes>0;
+      const prior=this.stmt('SELECT version,binding,file_identity,verified,retry_count,retry_at FROM legacy_attachment_checks WHERE batch=?').get(id);
+      if(current?.binding!==binding||attachmentIdentity(current.file)!==identity||
+        !isDeepStrictEqual(prior?{...prior}:null,observed)){this.db.exec('ROLLBACK');return false;}
+      this.stmt(`INSERT INTO legacy_attachment_checks(batch,version,binding,file_identity,verified,retry_count,retry_at) VALUES (?,?,?,?,?,?,?)
+        ON CONFLICT(batch) DO UPDATE SET version=excluded.version,binding=excluded.binding,file_identity=excluded.file_identity,
+          verified=excluded.verified,retry_count=excluded.retry_count,retry_at=excluded.retry_at`
+      ).run(id,attachmentDateProof,binding,identity,verified?1:0,retry_count,retry_at);
+      awakened=this.syncLegacyArchiveHold(id,verified?null:retry_count?retryIssue(retry_at):attachmentDateIssue);
       this.db.exec('COMMIT');
     }catch(error){this.db.exec('ROLLBACK');throw error;}
     if(awakened)try{this.onCapture?.(id);}catch{/* The eligible outbox entry survives restart. */}

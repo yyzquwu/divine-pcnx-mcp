@@ -56,8 +56,8 @@ try {
     saved = Object.assign(new ReportError(code, error.message, 502), {review_reason:'catalog_result_mismatch'});
   }
   if (!(saved instanceof ReportError)) throw error;
-  const {code,message,status,review_reason} = saved;
-  parentPort.postMessage({error:{code,message,status,review_reason}});
+  const {code,message,status,review_reason,validation_retryable} = saved;
+  parentPort.postMessage({error:{code,message,status,review_reason,validation_retryable}});
 }
 }
 

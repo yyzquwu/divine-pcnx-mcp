@@ -3,7 +3,10 @@ import {lstat} from 'node:fs/promises';
 import {setImmediate as yieldToService} from 'node:timers/promises';
 import {inspectCatalogFile} from './report.mjs';
 import {maxCsvBytes} from './catalog-validation.mjs';
-import {completedCatalogMatches} from './catalog-evidence.mjs';
+import {catalogRejected,completedCatalogMatches} from './catalog-evidence.mjs';
+
+const maxAttempts=5;
+const retryBaseMs=30_000;
 
 // File identity invalidates a saved result. Only the verifier can establish its digest.
 function fileIdentity(stat) {
@@ -32,12 +35,12 @@ async function captureState(file) {
 
 // One verifier at a time. SQLite pages are read and released before awaiting
 // disk or the existing catalog validation worker.
-export function startLegacyAttachmentValidation(store,{intervalMs=60_000,verify=inspectCatalogFile}={}) {
+export function startLegacyAttachmentValidation(store,{intervalMs=60_000,verify=inspectCatalogFile,clock=Date.now}={}) {
   const controller=new AbortController(),{signal}=controller;
   let timer, immediate, running, resolveInitial;
   const initial=new Promise(resolve=>{resolveInitial=resolve;});
   const sweep=async()=>{
-    let after=Number.MAX_SAFE_INTEGER, checked=0, verified=0;
+    let after=Number.MAX_SAFE_INTEGER, checked=0, verified=0, nextRetry=Infinity;
     while(!signal.aborted) {
       const page=store.legacyAttachmentPage(after);
       if(!page.length)break;
@@ -46,35 +49,48 @@ export function startLegacyAttachmentValidation(store,{intervalMs=60_000,verify=
         if(signal.aborted)break;
         if(!candidate)continue;
         const before=await captureState(candidate.file);
-        if(!before.identity||store.legacyAttachmentReceiptMatches(receipt,candidate,before.identity))continue;
-        let accepted=false;
+        if(!before.identity)continue;
+        const current=store.legacyAttachmentReceiptMatches(receipt,candidate,before.identity);
+        const retries=current?receipt.retry_count:0;
+        if(current){
+          if(!receipt.retry_at)continue;
+          if(receipt.retry_at>clock()){nextRetry=Math.min(nextRetry,receipt.retry_at);continue;}
+        }
+        let accepted=false, retry_count=0, retry_at=0;
         if(before.readable) {
           try {
             const result=await verify(candidate.file,candidate.filters,undefined,candidate.scope,{signal});
             accepted=result?.sha256===candidate.sha256&&result.csv?.records===candidate.records&&
               (result.attachmentDatesComplete||candidate.viewerVerified)&&
               (candidate.patientSelector===undefined||result.patientSelector===candidate.patientSelector)&&
-              await completedCatalogMatches(candidate.file,candidate.job,candidate.batch,result.sha256,result.patientSelector);
+              await completedCatalogMatches(candidate.file,candidate.job,candidate.batch,result.sha256,result.patientSelector,{retryReadError:true});
           }catch(error) {
-            if(!['REPORT_MISMATCH','INVALID_DOWNLOAD','IMPORT_INVALID','CSV_VALIDATION_UNAVAILABLE'].includes(error.code))continue;
+            if(!catalogRejected(error.code)&&error.validation_retryable!==false){
+              retry_count=retries+1;
+              if(retry_count<maxAttempts)retry_at=clock()+retryBaseMs*2**retries;
+            }
           }
         }
         const afterFile=await captureState(candidate.file);
         if(signal.aborted||afterFile.identity!==before.identity)continue;
-        if(store.recordLegacyAttachmentCheck(candidate,before.identity,accepted)){
+        if(store.recordLegacyAttachmentCheck(candidate,before.identity,receipt,{verified:accepted,retry_count,retry_at})){
           checked++;
           if(accepted)verified++;
+          if(retry_at)nextRetry=Math.min(nextRetry,retry_at);
         }
         await yieldToService();
       }
       await yieldToService();
     }
-    return {checked,verified};
+    return {checked,verified,nextRetry};
   };
   const launch=()=>{
-    running=sweep().catch(()=>({checked:0,verified:0,incomplete:true})).then(result=>{
+    running=sweep().catch(()=>({checked:0,verified:0,incomplete:true})).then(({nextRetry=Infinity,...result})=>{
       resolveInitial(result);
-      if(!signal.aborted&&intervalMs>0){timer=setTimeout(launch,intervalMs);timer.unref();}
+      if(!signal.aborted&&intervalMs>0){
+        timer=setTimeout(launch,Math.min(intervalMs,Math.max(1,nextRetry-clock())));
+        timer.unref();
+      }
     });
   };
   immediate=setImmediate(launch);
