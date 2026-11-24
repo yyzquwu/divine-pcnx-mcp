@@ -1,5 +1,5 @@
 #requires -Version 7.2
-param([Parameter(Mandatory)][string]$PackagePath, [int]$ExpectedTools=39)
+param([Parameter(Mandatory)][string]$PackagePath, [int]$ExpectedTools=32)
 $ErrorActionPreference = 'Stop'
 $state = Join-Path $PSScriptRoot 'work'
 $test = Join-Path $state ('install-check-' + [guid]::NewGuid().ToString('N'))
@@ -58,7 +58,7 @@ try {
     $env:PATH=$fakeBin+';'+$oldPath
     $env:NODE_OPTIONS='--import='+([Uri]$fixture).AbsoluteUri
     $env:PCNX_RELEASE_FIXTURE=Split-Path ([IO.Path]::GetFullPath($PackagePath))
-    & (Join-Path $clean 'Update-PCNX.ps1') -ConfigPath $config -SkipDependencies
+    & (Join-Path $clean 'Update-PCNX.ps1') -ConfigPath $config -ClaudeConfigPath $claudeConfig -SkipDependencies
 } finally { $env:PATH=$oldPath; $env:NODE_OPTIONS=$oldOptions; $env:PCNX_RELEASE_FIXTURE=$oldFixture }
 foreach ($rel in $protected.Keys) { if ((Get-FileHash -LiteralPath (Join-Path $clean $rel) -Algorithm SHA256).Hash -ne $protected[$rel]) { throw "Update damaged private state: $rel" } }
 & $node $preserveProbe $app verify
@@ -72,15 +72,30 @@ if ((Get-FileHash -LiteralPath (Join-Path $app 'mcp.mjs') -Algorithm SHA256).Has
 $probe = Join-Path $test 'installed-probe.mjs'
 $probeCode = @'
 import assert from 'node:assert/strict';import path from 'node:path';import {pathToFileURL} from 'node:url';
+import {mkdtemp,writeFile} from 'node:fs/promises';
 const app=process.argv[2],load=p=>import(pathToFileURL(path.join(app,p)).href);
 const {Client}=await load('node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js'),{StdioClientTransport}=await load('node_modules/@modelcontextprotocol/sdk/dist/esm/client/stdio.js'),{createServer}=await load('server.mjs'),{key}=await load('store.mjs');
-const stateDir=path.join(app,'../../work/synthetic-installed-probe'),server=await createServer({port:0,stateDir,runner:{status:async()=>({state:'ready'}),close:async()=>{},run:()=>{throw Error('Unexpected live browser work');}}}),client=new Client({name:'package-verification',version:'1'});server.queue.paused=true;
+const stateDir=await mkdtemp(path.join(app,'../../work/synthetic-installed-probe-')),server=await createServer({port:0,stateDir,runner:{status:async()=>({state:'ready'}),close:async()=>{},run:()=>{throw Error('Unexpected live browser work');}}}),client=new Client({name:'package-verification',version:'1'});server.queue.paused=true;
 try{
- const filters={report:'census',programs:['ALL'],start_date:'2026-01-01',end_date:'2026-10-20',format:'csv'};
- for(const id of ['before','after']){const r={patid:'00123',Program:'Synthetic',Status:id},b={id,report:'census',filters,generated_at:new Date().toISOString(),records:1,columns:Object.keys(r),sha256:'a'.repeat(64)};server.store.db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)').run(id,'census',key(filters),b.generated_at,JSON.stringify(b));server.store.db.prepare('INSERT INTO rows VALUES (?,?,?,?,?,?,?,?)').run(id,0,'00123','Synthetic',id,'',null,JSON.stringify(r));}
+ const {provider,programs}=await load('report.mjs');
+ const site=programs[0],filters={report:'census',programs:[site],start_date:'2026-01-01',end_date:'2026-10-20',format:'csv'};
+ for(const [id,status] of [['before','Active'],['after','Discharged']]){
+   const name=id+'.csv', file=path.join(stateDir,name);
+   const csv=['Census Report','Provider Site Admission Dates: 01/01/2026 - 10/20/2026','"Provider: '+provider+'"','Program(s): '+site,
+     'Patient ID,Program,Patient Status,Site Admission Date,Date of Discharge',['00123',site,status,'01/02/2026',id==='after'?'10/20/2026':''].join(',')].join('\r\n');
+   await writeFile(file,csv);
+   await writeFile(file+'.json',JSON.stringify({...filters,provider,records:1,generated_at:new Date().toISOString()}));
+   await server.store.ingest({id,filters,result:{name,format:'csv',records:1}},stateDir);
+ }
+ const legacy={...server.store.batch('before'),id:'legacy'};
+ delete legacy.attachment_date_proof;
+ server.store.db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)').run(legacy.id,legacy.report,key(filters),legacy.generated_at,JSON.stringify(legacy));
  await client.connect(new StdioClientTransport({command:process.execPath,args:[path.join(app,'mcp.mjs')],env:{...process.env,PCNX_CONNECTION_FILE:path.join(stateDir,'private/connection.json')},stderr:'pipe'}));
  assert.equal(client.getServerVersion().version,process.argv[3]);assert.equal((await client.listTools()).tools.length,+process.argv[4]);
- const q=await client.callTool({name:'pcnx_snapshot_changes',arguments:{domain:'admissions',before_snapshot_id:'before',after_snapshot_id:'after'}});assert.ok(!q.isError,JSON.stringify(q));assert.equal(q.structuredContent.totals.changed_patients,1);assert.equal(q.structuredContent.patients[0].patid,'00123');
+ const compare=before=>client.callTool({name:'pcnx_snapshot_changes',arguments:{domain:'admissions',before_snapshot_id:before,after_snapshot_id:'after'}});
+ const body=q=>q.structuredContent??JSON.parse(q.content[0].text);
+ const q=await compare('before');assert.ok(!q.isError,JSON.stringify(q));assert.equal(body(q).totals.changed_patients,1);assert.equal(body(q).patients[0].patid,'00123');
+ const held=await compare('legacy');assert.ok(held.isError);assert.equal(body(held).code,'ATTACHMENT_DATE_REVIEW_REQUIRED');
  console.log(JSON.stringify({version:client.getServerVersion().version,tools:+process.argv[4],worker_comparison:true,live_browser_calls:0}));
 }finally{await client.close();await server.close();}
 '@
