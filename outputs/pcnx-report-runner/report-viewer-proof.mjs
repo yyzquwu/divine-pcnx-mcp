@@ -30,8 +30,10 @@ const bounded=async action=>{
 };
 
 // Inspect each document without transferring values, report text or URLs from the DOM.
-function clearDocument({href,child,control,blockers,xlsx,format,target}){
-  if(location.href!==href||document.readyState==='loading'||document.contentType!=='text/html')return false;
+function clearDocument({href,child,control,blockers,xlsx,format,target,diag=false}){
+  // diag: return a fixed failure code instead of false (structure only, never page text).
+  const F=code=>diag?code:false;
+  if(location.href!==href||document.readyState==='loading'||document.contentType!=='text/html')return F('c1');
   const roots=[document];
   for(const root of roots)for(const el of root.querySelectorAll('*'))if(el.shadowRoot)roots.push(el.shadowRoot);
   const all=selector=>roots.flatMap(root=>[...root.querySelectorAll(selector)]);
@@ -39,20 +41,20 @@ function clearDocument({href,child,control,blockers,xlsx,format,target}){
   const visible=e=>e.checkVisibility({visibilityProperty:true})||getComputedStyle(e).display==='contents'&&[...e.children].some(visible);
   const q=selector=>all(selector).filter(visible);
   const frames=all(blockers.embedded);
-  if(child?frames.length!==1||!frames[0].matches(child.selector)||frames[0].src!==child.href||frames[0].hasAttribute('srcdoc')||frames[0].hasAttribute('sandbox')||!visible(frames[0]):frames.length)return false;
-  if(all('dialog[open]').length||q(`${blockers.dialogs},${blockers.auth},${blockers.login},[role="alert"],.ui-dialog,.modal,[aria-live="assertive"],fencedframe,[id^="nxSubmitButton_"]`).length)return false;
+  if(child?frames.length!==1||!frames[0].matches(child.selector)||frames[0].src!==child.href||frames[0].hasAttribute('srcdoc')||frames[0].hasAttribute('sandbox')||!visible(frames[0]):frames.length)return F('c2');
+  if(all('dialog[open]').length||q(`${blockers.dialogs},${blockers.auth},${blockers.login},[role="alert"],.ui-dialog,.modal,[aria-live="assertive"],fencedframe,[id^="nxSubmitButton_"]`).length)return F('c3');
   const forms=q('form,[role="form"]');
   const buttons=q('button,[role="button"],input[type="button"],input[type="submit"],input[type="image"],a[href]');
   const exports=buttons.filter(e=>label(e)==='Export');
-  if(control&&exports.length!==1)return false;
-  if(forms.length&&(forms.length!==1||!forms[0].matches('form#form1,form#aspnetForm')||!forms[0].querySelector('input[type="hidden"][name="__VIEWSTATE"]')||!forms[0].contains(control?exports[0]:frames[0])))return false;
+  if(control&&exports.length!==1)return F('c4');
+  if(forms.length&&(forms.length!==1||!forms[0].matches('form#form1,form#aspnetForm')||!forms[0].querySelector('input[type="hidden"][name="__VIEWSTATE"]')||!forms[0].contains(control?exports[0]:frames[0])))return F('c5');
   const choices=q('select#FormatOptions');
   const options=control&&choices.length===1;
-  if(options&&(all('#FormatOptions').length!==1||choices[0].multiple||choices[0].getRootNode()!==document))return false;
+  if(options&&(all('#FormatOptions').length!==1||choices[0].multiple||choices[0].getRootNode()!==document))return F('c6');
   const widths=q('select#Widths');
   const width=widths[0];
   if(width&&(!xlsx||!options||all('#Widths').length!==1||width.multiple||width.getRootNode()!==document||width.form!==choices[0].form||
-    [...width.options].filter(o=>o.label==='Page Header').length!==1))return false;
+    [...width.options].filter(o=>o.label==='Page Header').length!==1))return F('c7');
   const editors=q('input:not([type="hidden"]):not([type="button"]):not([type="submit"]):not([type="image"]),textarea,select,[contenteditable]:not([contenteditable="false"]),[role="textbox"],[role="combobox"],[role="checkbox"],[role="radio"],[role="switch"],[role="spinbutton"],[role="slider"]');
   const allowed=new Set(options?[choices[0],width]:[]);
   const sections={report:['Report and Page Sections','Isolate Page/Report Sections'],group:['Group Sections','Isolate Group Sections']};
@@ -62,14 +64,14 @@ function clearDocument({href,child,control,blockers,xlsx,format,target}){
     const oks=buttons.filter(e=>/^ok$/i.test(label(e)));
     let panel=choices[0].parentElement;
     while(panel&&oks.length===1&&!panel.contains(oks[0]))panel=panel.parentElement;
-    if(oks.length!==1||!panel||panel===document.body||panel===document.documentElement||panel.contains(exports[0])||!editors.every(e=>panel.contains(e)))return false;
+    if(oks.length!==1||!panel||panel===document.body||panel===document.documentElement||panel.contains(exports[0])||!editors.every(e=>panel.contains(e)))return F('c8');
     for(const e of editors){
       if(csv&&e.matches('input')&&e.type==='text'&&/^(Delimiter|Separator)$/.test(e.id)&&all('#'+e.id).length===1)allowed.add(e);
       if(e.matches('input[type="checkbox"]')&&(csv&&/^Preserve (Date|Number) Formatting$/i.test(label(e))||
         excel&&/^(Export Object Formatting|Export Images|Maintain Relative Object Position|Maintain Column Alignment|Export Page Header and Page Footer|Simplify Page Headers)$/i.test(label(e))))allowed.add(e);
     }
     const checks=editors.filter(e=>e.matches('input[type="checkbox"]')).map(e=>label(e).toLowerCase());
-    if(new Set(checks).size!==checks.length)return false;
+    if(new Set(checks).size!==checks.length)return F('c9');
     if(csv){
       const groups=q('fieldset,[role="group"],table,tr').filter(e=>panel.contains(e));
       const groupName=e=>e.hasAttribute('aria-label')||e.hasAttribute('aria-labelledby')?label(e):
@@ -79,7 +81,7 @@ function clearDocument({href,child,control,blockers,xlsx,format,target}){
       const grouped=groups.some(e=>Object.values(sections).some(([name])=>groupName(e)===name));
       for(const [key,[name,isolate]] of Object.entries(sections)){
         const section=groups.filter(e=>groupName(e)===name);
-        if(section.length>1)return false;
+        if(section.length>1)return F('c10');
         const legacy=candidates.filter(e=>label(e)===isolate);
         if(section.length===0){
           if(!grouped&&legacy.length===1&&!candidates.some(e=>e!==legacy[0]&&e.name&&e.name===legacy[0].name&&e.form===legacy[0].form)){
@@ -91,7 +93,7 @@ function clearDocument({href,child,control,blockers,xlsx,format,target}){
         const yes=members.find(e=>label(e)==='Export'),no=members.find(e=>label(e)==='Do Not Export');
         const isolated=members.find(e=>label(e)===isolate);
         if(!yes||!no||members.length!==(isolated?3:2)||legacy.some(e=>e!==isolated)||!yes.name||
-          members.some(e=>e.name!==yes.name||e.form!==yes.form)||candidates.some(e=>!members.includes(e)&&e.name===yes.name&&e.form===yes.form))return false;
+          members.some(e=>e.name!==yes.name||e.form!==yes.form)||candidates.some(e=>!members.includes(e)&&e.name===yes.name&&e.form===yes.form))return F('c11');
         for(const member of members)allowed.add(member);
         targets.set(key,isolated??yes);
         const isolateCheck=editors.filter(e=>e.matches('input[type="checkbox"]')&&label(e)===isolate);
@@ -100,14 +102,15 @@ function clearDocument({href,child,control,blockers,xlsx,format,target}){
         }
       }
     }
-    if(editors.some(e=>!allowed.has(e)))return false;
+    if(editors.some(e=>!allowed.has(e)))return F('c12');
     targets.set('ok',oks[0]);
-  }else if(editors.length)return false;
+  }else if(editors.length)return F('c13');
   const attention=/^(?:(?:sign|log)\s*(?:in|on)|(?:verify|confirm) (?:your )?(?:identity|account)|verification(?: required| code)?|enter (?:your )?(?:security |verification |access )?code|authentication required|access denied|session expired|continue to sign in|(?:save|submit|discard|finali[sz]e)\b)/i;
   const notice=/^(?:report (?:warning|error)|verification required|authentication required|session (?:has )?expired|access denied)[.!]?$/i;
   const clean=!buttons.some(e=>attention.test(label(e)))&&!q('h1,h2,h3,[role="heading"]').some(e=>attention.test(label(e)))&&
     !q('div,p,span').some(e=>!e.childElementCount&&notice.test(e.textContent.trim()));
-  return clean&&(target?targets.get(target)??false:true);
+  if(diag&&!clean)return buttons.some(e=>attention.test(label(e)))?'attention_button':q('h1,h2,h3,[role="heading"]').some(e=>attention.test(label(e)))?'attention_heading':'notice_text';
+  return clean&&(target?targets.get(target)??F('no_target'):true);
 }
 
 // Live PCNX does not open the viewer inside the Process handler. The trusted click sends
@@ -566,7 +569,17 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     return await opaqueShadowClear(viewer,{frameUrls:urls,frameProbe:clearDocument,frameInputs:urls.map(frameInput)})&&
       (await Promise.all([...selects.map(verifySelect),...csvSections.map(verifySection)])).every(Boolean)&&!!current();
   });
-  const clear=async()=>{const ok=await probe();if(!ok){reason??='viewer_surface_unverified';blocked=true;}return ok;};
+  const clear=async()=>{
+    const ok=await probe();
+    if(!ok){
+      if(!attemptCheck.surface&&frames)attemptCheck.surface={current:!!current(),opener:await bounded(async()=>await viewer.opener()===opener),
+        frames:await Promise.all(frames.map((f,i)=>bounded(()=>f.evaluate(clearDocument,{...frameInput(urls[i],i),diag:true})).then(v=>v===true?'clear':typeof v==='string'?v:'unreadable',()=>'unreadable'))),
+        selects:selects.length,sections:csvSections.length,live_frames:viewer.frames().length,known_frames:frames.length,frames_same:samePagesForFrames(),
+        shadow:await bounded(()=>opaqueShadowClear(viewer,{frameUrls:urls,frameProbe:()=>true,frameInputs:urls.map(()=>({}))}))};
+      reason??='viewer_surface_unverified';blocked=true;
+    }
+    return ok;
+  };
   const wait=promise=>Promise.race([promise,interrupted]);
   const popupCurrent=p=>!changed&&!stopped&&p===viewer&&r.page===opener&&inventory(true);
   async function bindPopup(p){

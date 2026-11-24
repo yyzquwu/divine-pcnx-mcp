@@ -45,6 +45,8 @@ function chainShape(c){
   for(const k of ['request_present','request_url_matches','destined','request_main_frame','request_answered','popup_current','href_token_issued'])if(typeof x[k]==='boolean')o.admission[k]=x[k];}
  for(const k of ['step_guid_matches_viewer','step_guid_matches_previous','step_guid_issued_by_previous','chain_links'])
   if(Array.isArray(c[k]))o[k]=c[k].slice(0,3).map(x=>typeof x==='boolean'?x:null);
+ if(obj(c.admission)&&obj(c.admission.surface)){const x=c.admission.surface;o.surface={current:x.current===true,opener:x.opener===true,shadow:x.shadow===true,selects:n(x.selects),sections:n(x.sections),live_frames:n(x.live_frames),known_frames:n(x.known_frames),frames_same:x.frames_same===true,
+  frames:Array.isArray(x.frames)?x.frames.slice(0,4).map(v=>typeof v==='string'&&/^[a-z0-9_]{1,24}$/.test(v)?v:'other'):[]};}
  if(typeof c.viewer_guid_every_step==='boolean')o.viewer_guid_every_step=c.viewer_guid_every_step;
  if(obj(c.page)){const p=c.page,ms=x=>Number.isSafeInteger(x)?Math.max(-600000,Math.min(600000,x)):null;o.page={};
   for(const k of ['opens','sends','fetches','matched','starts'])o.page[k]=n(p[k]);
