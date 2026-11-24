@@ -326,14 +326,27 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
   const tokenBound=url=>bounded(async()=>{
     if(!asyncOpen||!VIEWER_URL.test(url)||chain.steps.length!==CHAIN.length||chain.foreign||chain.order||!await dispatchProven())return false;
     const query=new URL(url).searchParams,token=query.get('reportTokenID'),guid=query.get('statelessGuid');
-    const [bodies,response]=await Promise.all([Promise.all(CHAIN.map(s=>chain.bodies.get(s))),chain.responses.get(CHAIN[2])]);
+    const [bodies,responses]=await Promise.all([Promise.all(CHAIN.map(s=>chain.bodies.get(s))),Promise.all(CHAIN.map(s=>chain.responses.get(s)))]);
+    const response=responses[2];
     if(!token||typeof response!=='string'||!namesForm(bodies[2],formId))return false;
     const issued=leaves(parsed(response)??response);
     if(!issued.has(token))return false;
-    // Each step that names a form session must name the viewer's.
-    const guids=bodies.map(b=>parsed(b)?.statelessGuid).filter(g=>g!==undefined);
-    return guids.every(g=>g===guid);
+    // The token request names the viewer's form session, and each step is tied to the one before.
+    const tokenGuid=parsed(bodies[2])?.statelessGuid;
+    if(tokenGuid!==undefined&&tokenGuid!==guid)return false;
+    return chainLinks(bodies,responses).every(Boolean);
   });
+  // A step is tied to its predecessor when it reuses the predecessor's statelessGuid, uses a
+  // statelessGuid the predecessor's response issued, or its body carries a value that response returned.
+  function chainLinks(bodies,responses){
+    return [1,2].map(i=>{
+      const body=bodies[i],prev=responses[i-1];
+      if(typeof body!=='string')return false;
+      const g=parsed(body)?.statelessGuid,pg=parsed(bodies[i-1])?.statelessGuid;
+      const prevLeaves=typeof prev==='string'?leaves(parsed(prev)??prev):new Set();
+      return g!==undefined&&(g===pg||prevLeaves.has(g))||[...prevLeaves].some(v=>v.length>=12&&body.includes(v));
+    });
+  }
   const chainShape=async()=>{
     const out={before:chain.before,steps:chain.steps.length,in_click:chain.inClick,outside:chain.outside,foreign:chain.foreign,
       order:chain.order,async_open:asyncOpen,blank_open:openedUrl!==undefined&&blank(openedUrl),admission:{...attemptCheck}};
@@ -368,6 +381,11 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
         out.viewer_params=[...q.keys()].slice(0,8).map(k=>k.replace(/[^\w]/g,'').slice(0,40));
         out.viewer_token_issued=typeof responses[2]==='string'&&leaves(parsed(responses[2])??responses[2]).has(q.get('reportTokenID')??'');
         out.viewer_guid_in_chain=bodies.some(b=>parsed(b)?.statelessGuid===q.get('statelessGuid'));
+        const g=bodies.map(b=>parsed(b)?.statelessGuid);
+        out.step_guid_matches_viewer=g.map(x=>x===undefined?null:x===q.get('statelessGuid'));
+        out.step_guid_matches_previous=g.map((x,i)=>i===0||x===undefined?null:x===g[i-1]);
+        out.step_guid_issued_by_previous=g.map((x,i)=>i===0||x===undefined||typeof responses[i-1]!=='string'?null:leaves(parsed(responses[i-1])??responses[i-1]).has(x));
+        out.chain_links=chainLinks(bodies,responses);
         out.viewer_guid_every_step=bodies.map(b=>parsed(b)?.statelessGuid).filter(g=>g!==undefined).every(g=>g===q.get('statelessGuid'));
       }
     }catch{/* diagnostics only */}

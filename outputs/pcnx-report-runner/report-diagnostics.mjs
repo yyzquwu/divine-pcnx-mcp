@@ -43,6 +43,8 @@ function chainShape(c){
  if(Array.isArray(c.viewer_params))o.viewer_params=keyNames(c.viewer_params);
  if(obj(c.admission)){const x=c.admission;o.admission={viewer_requests:n(x.viewer_requests)};
   for(const k of ['request_present','request_url_matches','destined','request_main_frame','request_answered','popup_current','href_token_issued'])if(typeof x[k]==='boolean')o.admission[k]=x[k];}
+ for(const k of ['step_guid_matches_viewer','step_guid_matches_previous','step_guid_issued_by_previous','chain_links'])
+  if(Array.isArray(c[k]))o[k]=c[k].slice(0,3).map(x=>typeof x==='boolean'?x:null);
  if(typeof c.viewer_guid_every_step==='boolean')o.viewer_guid_every_step=c.viewer_guid_every_step;
  if(obj(c.page)){const p=c.page,ms=x=>Number.isSafeInteger(x)?Math.max(-600000,Math.min(600000,x)):null;o.page={};
   for(const k of ['opens','sends','fetches','matched','starts'])o.page[k]=n(p[k]);

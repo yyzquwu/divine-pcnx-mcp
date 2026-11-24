@@ -266,7 +266,9 @@ test('catalog accepts the live PCNX Process chain and refuses stale, foreign or 
     ['chain sent well after the click','pcnx-chain-timer',()=>scoped(),'viewer_process_unverified'],
     ['live chain through a cached send, timed inside the click','pcnx-chain-captured',()=>scoped(),null],
     ['cached-send chain run by a timer after the click','pcnx-chain-captured-timer',()=>scoped(),'viewer_process_unverified'],
-    ['cached-send chain deferred briefly after the click, as live PCNX does','pcnx-chain-captured-deferred',()=>scoped(),null]
+    ['cached-send chain deferred briefly after the click, as live PCNX does','pcnx-chain-captured-deferred',()=>scoped(),null],
+    ['chain continuing under the session the presubmit issued','pcnx-chain-new-guid',()=>scoped(),null],
+    ['chain continuing under a session nothing in it issued','pcnx-chain-unlinked',()=>scoped(),'viewer_attempt_unverified']
   ])await t.test(name,async t=>{
     const {r,ctx}=await runFixture(t,{processMode,download});
     let requested=0;

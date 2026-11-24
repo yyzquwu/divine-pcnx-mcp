@@ -50,12 +50,13 @@ export async function fixture(t,{report=spec,homeDelay=0,parallel=false,holdCont
  const chainRun=`(()=>{const guid='synthetic-guid';
    const post=(name,body,done)=>{const x=new XMLHttpRequest();x.open('POST','/'+name);x.setRequestHeader('Content-Type','application/json');
      x.onload=()=>done(JSON.parse(x.responseText));(window.capturedSend??x.send).call(x,JSON.stringify({statelessGuid:guid,...body}));};
-   post('formPresubmit',{homeviewGuid:'synthetic-home'},()=>post('getReportDataOnSubmit',{},d=>post('createReportSessionToken',
-     {value:JSON.stringify({form:${JSON.stringify(chainForm)},reportData:d.data.reportData})},t=>{
+   const next=${processMode.endsWith('new-guid')?'p=>p.data.statelessGuid':processMode.endsWith('unlinked')?"()=>'unrelated-guid-0000'":'()=>guid'};
+   post('formPresubmit',{homeviewGuid:'synthetic-home'},p=>{const g=next(p);post('getReportDataOnSubmit',{statelessGuid:g},d=>post('createReportSessionToken',
+     {statelessGuid:g,value:JSON.stringify({form:${JSON.stringify(chainForm)},reportData:${processMode.endsWith('unlinked')?"'client-side-data'":'d.data.reportData'}})},t=>{
      const w=window.open('about:blank');const u=new URL(${JSON.stringify(vo+'/AvatarNX-ReportViewer/View.aspx')});
-     u.searchParams.set('baseUrl','synthetic-base');u.searchParams.set('statelessGuid',guid);
+     u.searchParams.set('baseUrl','synthetic-base');u.searchParams.set('statelessGuid',g);
      u.searchParams.set('reportTokenID',${processMode==='pcnx-chain-stale-token'?"'tok-stale-000000'":'t.reportTokenID'});
-     w.location.href=u.href;})));})()`;
+     w.location.href=u.href;}))});})()`;
  // -captured modes send through a reference taken at page load, as a framework that caches native methods would.
  const chainOpen=processMode.endsWith('timer')?`setTimeout(()=>${chainRun},1500)`:processMode.endsWith('deferred')?`setTimeout(()=>${chainRun},70)`:processMode==='pcnx-chain-double'?`${chainRun};${chainRun}`:chainRun;
  let tokens=0;
@@ -70,7 +71,7 @@ export async function fixture(t,{report=spec,homeDelay=0,parallel=false,holdCont
  const routeHandler=async route=>{
   const u=new URL(route.request().url());
   if(u.origin===origin&&['formPresubmit','getReportDataOnSubmit','createReportSessionToken'].includes(u.pathname.slice(1)))
-   return route.fulfill({status:200,json:u.pathname==='/formPresubmit'?{}:u.pathname==='/getReportDataOnSubmit'?
+   return route.fulfill({status:200,json:u.pathname==='/formPresubmit'?{data:{statelessGuid:'synthetic-issued-guid'}}:u.pathname==='/getReportDataOnSubmit'?
      {data:{timeStamp:'synthetic-time',stackPointer:'synthetic-pointer',reportData:'synthetic-report-data'}}:{reportTokenID:'tok-'+String(++tokens).padStart(12,'0')}});
   if(u.pathname==='/controls')await holdControls?.();
   if(u.pathname==='/download'){
