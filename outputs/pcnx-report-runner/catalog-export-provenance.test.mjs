@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {readFile,readdir} from 'node:fs/promises';
 import path from 'node:path';
 import {catalogBrowser,fixture,csv,dialog,filters} from './catalog-browser.fixture.mjs';
-import {catalogCaptureProof} from './catalog-evidence.mjs';
+import {catalogProofFor} from './catalog-evidence.mjs';
 import {admitValidation,downloadAdmission} from './catalog-validation.mjs';
 import {inspectCatalogResult,origin,provider} from './report.mjs';
 import {reportById} from './catalog.mjs';
@@ -51,7 +51,7 @@ test('catalog accepts an owned current attachment through the normal queue', {ti
     assert.equal(job.result.records,1);
     const file=path.join(r.dir,job.result.name);
     assert.equal(await readFile(file,'utf8'),source);
-    assert.equal(JSON.parse(await readFile(file+'.json','utf8')).catalog_capture.proof,catalogCaptureProof);
+    assert.equal(JSON.parse(await readFile(file+'.json','utf8')).catalog_capture.proof,catalogProofFor(filters.report));
     assert.deepEqual(store.snapshots().map(s=>s.id),[job.id]);
     if(nativeSubmit)assert.deepEqual(posts,[['POST','__VIEWSTATE=fixture']]);
     assert.equal(originalViewerPages(r,ctx).size,0);
