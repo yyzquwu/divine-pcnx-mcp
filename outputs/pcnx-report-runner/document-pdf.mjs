@@ -38,39 +38,57 @@ async function wrapperClear(session,frameId,viewerId){
 // out-of-process child with a browser-owned stream for the exact source URL.
 async function observePdf(content,binding,prior,verify){
  const page=content.page(),ctx=page.context(),src=new URL(binding.src).href,href=page.url();
- let session,viewerSession,timer,expired=false;
+ let session,viewerSession,pluginSession,timer,expired=false;
  const work=(async()=>{
   try{
    const frame=await binding.element.contentFrame(),viewer=frame?.childFrames()[0];
-   const attached=()=>!expired&&page.url()===href&&page.frames().length===3&&frame?.parentFrame()===page.mainFrame()&&
-    frame.url()===src&&frame.childFrames().length===1&&frame.childFrames()[0]===viewer&&viewer?.url()===nativeViewer&&!viewer.childFrames().length;
+   const plugin=viewer?.childFrames()[0];
+   const attached=()=>!expired&&page.url()===href&&page.frames().length===(plugin?4:3)&&frame?.parentFrame()===page.mainFrame()&&
+    frame.url()===src&&frame.childFrames().length===1&&frame.childFrames()[0]===viewer&&viewer?.url()===nativeViewer&&
+    viewer.childFrames().length===(plugin?1:0)&&(!plugin||viewer.childFrames()[0]===plugin&&!plugin.childFrames().length);
    if(!attached()||prior&&(frame!==prior.frame||viewer!==prior.viewer))return;
    session=await ctx.newCDPSession(page);
    viewerSession=await ctx.newCDPSession(viewer);
+   if(plugin)pluginSession=await ctx.newCDPSession(plugin);
+   const stream=await viewer.evaluate(async({src,url})=>{
+    if(location.href!==url)return false;
+    const info=await chrome.pdfViewerPrivate.getStreamInfo();
+    return info?.embedded===true&&info.originalUrl===src&&typeof info.streamUrl==='string'&&info.streamUrl;
+   },{src,url:nativeViewer});
+   if(!stream||prior&&stream!==prior.stream)return;
    const snapshot=async()=>{
     const [{frameTree:root},{frameTree:leaf},{targetInfo:target}]=await Promise.all([
      session.send('Page.getFrameTree'),viewerSession.send('Page.getFrameTree'),viewerSession.send('Target.getTargetInfo')
     ]);
     const child=root.childFrames?.[0],f=child?.frame,v=leaf.frame;
     if(!attached()||root.childFrames?.length!==1||child.childFrames?.length||f.url+(f.urlFragment??'')!==src||
-       f.mimeType!=='application/pdf'||leaf.childFrames?.length||v.url!==nativeViewer||
+       f.mimeType!=='application/pdf'||v.url!==nativeViewer||
        target.type!=='iframe'||target.targetId!==v.id||target.parentFrameId!==f.id)return;
     if(!root.frame.loaderId||!f.loaderId||!v.loaderId)return;
-    return {frameId:f.id,viewerId:v.id,key:[root.frame.loaderId,f.id,f.loaderId,v.id,v.loaderId].join('/')};
+    const key=[root.frame.loaderId,f.id,f.loaderId,v.id,v.loaderId];
+    if(plugin){
+     // Newer Chrome exposes the native PDF renderer as an additional child of its extension.
+     const {frameTree:guest}=await pluginSession.send('Page.getFrameTree'),g=guest.frame;
+     if(g.parentId!==v.id||!g.loaderId||g.url+(g.urlFragment??'')!==src||guest.childFrames?.length||
+        (leaf.childFrames??[]).some(c=>c.frame.id!==g.id))return;
+     const {backendNodeId}=await viewerSession.send('DOM.getFrameOwner',{frameId:g.id});
+     const {node}=await viewerSession.send('DOM.describeNode',{backendNodeId});
+     const attrs=new Map();
+     for(let i=0;i<(node.attributes??[]).length;i+=2)attrs.set(node.attributes[i],node.attributes[i+1]);
+     if(node.nodeName!=='EMBED'||attrs.get('id')!=='plugin'||attrs.get('type')!=='application/x-google-chrome-pdf'||
+        attrs.get('original-url')!==src||attrs.get('src')!==stream)return;
+     key.push(g.id,g.loaderId,backendNodeId);
+    }else if(leaf.childFrames?.length)return;
+    return {frameId:f.id,viewerId:v.id,key:key.join('/')};
    };
    const state=await snapshot();
    if(!state||prior&&state.key!==prior.key)return;
-   const stream=await viewer.evaluate(async({src,url})=>{
-    if(location.href!==url)return false;
-    const info=await chrome.pdfViewerPrivate.getStreamInfo();
-    return info?.embedded===true&&info.originalUrl===src&&typeof info.streamUrl==='string'&&info.streamUrl;
-   },{src,url:nativeViewer});
-   if(!stream||prior&&stream!==prior.stream||!await opaqueShadowClear(page))return;
+   if(!await opaqueShadowClear(page))return;
    await verify?.();
    await binding.check();
    if(await binding.element.contentFrame()===frame&&await wrapperClear(session,state.frameId,state.viewerId)&&(await snapshot())?.key===state.key)return {frame,viewer,key:state.key,stream};
   }catch(e){if(e?.worker_review_required)throw e;}finally{
-   await Promise.allSettled([session?.detach(),viewerSession?.detach()]);
+   await Promise.allSettled([session?.detach(),viewerSession?.detach(),pluginSession?.detach()]);
   }
  })();
  try{return await Promise.race([work,new Promise(resolve=>{timer=setTimeout(()=>{expired=true;resolve();},3000);})]);}
@@ -100,12 +118,16 @@ async function readBlob(page,src){
 }
 
 async function initialDisplay(content,binding){
- const src=new URL(binding.src).href,deadline=Date.now()+3000;
+ // The native extension and its renderer attach separately during the initial load.
+ const src=new URL(binding.src).href,deadline=Date.now()+10000;
  do{
   await binding.check();
   const frame=await binding.element.contentFrame(),url=frame?.url();
   if(url&&url!=='about:blank'&&url!==src)break;
-  if(frame?.childFrames()[0]?.url()===nativeViewer)return observePdf(content,binding);
+  if(frame?.childFrames()[0]?.url()===nativeViewer){
+   const display=await observePdf(content,binding);
+   if(display)return display;
+  }
   await new Promise(resolve=>setTimeout(resolve,25));
  }while(Date.now()<deadline);
 }
