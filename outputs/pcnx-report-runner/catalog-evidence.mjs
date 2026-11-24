@@ -17,6 +17,7 @@ export const hasCatalogPeriodScope = report => report==='progress-note-status';
 export const catalogViewerProofRevision = 7;
 export const attachmentDateProof = 'catalog-attachment-dates-v2';
 export const historicalAttachmentDateProof = 'catalog-attachment-dates-v1';
+export const attachmentDatePending = {code:'ATTACHMENT_DATE_VALIDATION_PENDING',message:'The saved attachment date check is pending. Retry after verification.'};
 export const attachmentDateIssue = {code:'ATTACHMENT_DATE_REVIEW_REQUIRED',message:'This snapshot has no verified attachment date bounds. Refresh the report for validated rows.'};
 export const catalogScopeIssue = report => hasCatalogPeriodScope(report) ?
   {code:'DATE_SCOPE_REVIEW_REQUIRED',message:'This snapshot has no verified report period. Refresh the report for validated rows.'} :

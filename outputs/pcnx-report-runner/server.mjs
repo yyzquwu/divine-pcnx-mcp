@@ -5,6 +5,7 @@ import { createReadStream, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { Runner, ReportError, validate, provider, programs, origin, inspectCatalogFile } from './report.mjs';
+import { startLegacyAttachmentValidation } from './legacy-attachments.mjs';
 import { Vault, config as readConfig } from './vault.mjs';
 import { publicReports, reportById } from './catalog.mjs';
 import { catalogResultScope, completedCatalogMatches } from './catalog-evidence.mjs';
@@ -51,7 +52,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   const capacity=workerCount(browserWorkers);
   for(const ms of [shutdownGraceMs,shutdownAbortMs])if(!Number.isSafeInteger(ms)||ms<0||ms>300000)throw new ReportError('INVALID_CONFIG','Shutdown time limits must be integers from 0 to 300000 milliseconds.');
   // Bind FIRST: duplicate launches cannot touch state, reconstruct jobs or recover browsers.
-  let handler, lease, store, closing, uninstallReconnect = () => {};
+  let handler, lease, store, attachmentValidation, closing, uninstallReconnect = () => {};
   // 0.18.45: each request carries its caller label (X-PCNX-Requested-By, or a body requested_by) to queue.submit.
   const server = http.createServer((req,res) => handler ? withCaller(req.headers[CALLER_HEADER],()=>handler(req,res)) : (res.writeHead(503),res.end()));
   await new Promise((resolve,reject) => { server.once('error',reject);server.listen(port,'127.0.0.1',resolve); });
@@ -61,7 +62,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   runner.billingOwnership = {kernel:ownershipKernel,owner:lease.owner,valid:lease.valid};
   const privateDir = path.join(stateDir, 'private');
   await new Vault(privateDir).secure();
-  store = new Store(path.join(privateDir, 'reports.sqlite'));
+  store = new Store(path.join(privateDir, 'reports.sqlite'),{downloads});
   const runInquiry = inquiry || (async (f,id) => {
     const dir=path.join(privateDir,'inquiries',id),r=await inquire({PATID:f.patid,month:f.month},undefined,dir);
     if (r.error?.includes('sign-in')) throw new ReportError('SIGN_IN_REQUIRED','PCNX sign-in is required.',409);
@@ -402,6 +403,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
         ? (requested !== null ? job.result.files.find(f => f.name === requested) : job.result.files.length === 1 ? job.result.files[0] : undefined)
         : requested === null || requested === job.result.name ? { name: job.result.name, format: job.result.format, charset: job.result.charset } : undefined;
       if (!entry) throw new ReportError(requested === null && job.result.files?.length ? 'FILE_NAME_REQUIRED' : 'NOT_FOUND', requested === null && job.result.files?.length ? 'This job has several files. Add ?name= with a file name from its result.' : 'No such file in this job.', requested === null && job.result.files?.length ? 400 : 404);
+      if(typeof entry.name!=='string'||path.basename(entry.name)!==entry.name)throw new ReportError('SOURCE_CHANGED','The saved attachment no longer matches this job.',409);
       const file = path.join(downloads, entry.name);
       const headers = (size,charset) => {
         if (job.result.warnings?.length && !Array.isArray(job.result.files)) res.setHeader('X-PCNX-Date-Scope-Review', 'required');
@@ -425,7 +427,8 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
               const batch=store.batch(job.id);
               if(!await completedCatalogMatches(file,job,batch,checked.sha256,checked.patientSelector))
                 throw new ReportError('SOURCE_CHANGED','The saved attachment no longer matches this job.',409);
-              const status=store.savedScopeStatus(job,batch,checked);
+              const status=store.savedScopeStatus(job,batch);
+              if(status.attachment_date_check==='pending')res.setHeader('X-PCNX-Attachment-Date-Check','pending');
               if(status.patient_scope_status==='unresolved')
                 res.setHeader('X-PCNX-Patient-Scope-Review','required');
               if(status.date_scope_status==='unresolved'||status.attachment_date_status==='unresolved')
@@ -433,6 +436,9 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
               return send(checked);
             }
           });
+        }catch(error){
+          if(error.code==='ENOENT')throw new ReportError('SOURCE_MISSING','The saved attachment is missing.',404);
+          throw error;
         }finally{res.off('close',abort);}
       } else {
         headers((await stat(file)).size);
@@ -945,7 +951,8 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
     setImmediate(()=>queue.pump());
     throw new ReportError('SHUTDOWN_WORKER_REVIEW_REQUIRED',reason==='worker_hold_journal_unavailable'?workerJournalError().message:'A worker window could still require review. The service and its recovery controls remain available.',409);
   };
-  app = { server, runner, store, queue, workers, archive, workflows, comparisons, token, base, autoReconnect: reconnect, keepAlive, close: ({forceWorkerReview=false}={}) => closing ??= (async () => {
+  attachmentValidation=startLegacyAttachmentValidation(store);
+  app = { server, runner, store, queue, workers, archive, workflows, comparisons, attachmentValidation, token, base, autoReconnect: reconnect, keepAlive, close: ({forceWorkerReview=false}={}) => closing ??= (async () => {
     const guard=()=>{const reason=workerStopRefusal(forceWorkerReview);if(reason)refuseWorkerStop(reason);};
     // A retry after timeout must join cancellation before it can reopen admission.
     if(abortWork)await boundedClose(()=>abortWork);
@@ -969,12 +976,12 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
     }
     if(!browserCloseWork)guard();clearTimeout(verificationTimer);clearTimeout(recoverTimer);keepAlive.stop();holdWatch.stop();lockRepair.stop();
     browserCloseWork ||= Promise.resolve().then(async()=>{if(workers)await workers.serial(()=>workers.close());await runner.close();}).catch(e=>{browserCloseWork=null;throw e;});
-    await boundedClose(()=>browserCloseWork);await workflows?.close();await comparisons.close();server.closeAllConnections();await new Promise(r=>server.close(r));await closeIdleCatalogValidator();await archive?.close();store.close();await lease.release();uninstallReconnect();
+    await boundedClose(()=>browserCloseWork);await workflows?.close();await comparisons.close();server.closeAllConnections();await new Promise(r=>server.close(r));await attachmentValidation.close();await closeIdleCatalogValidator();await archive?.close();store.close();await lease.release();uninstallReconnect();
   })().catch(e=>{closing=null;throw e;}) };
   setImmediate(() => queue.pump());
   scheduleRecover();
   return app;
-  } catch(e) { uninstallReconnect();server.closeAllConnections();await new Promise(r=>server.close(r));await closeIdleCatalogValidator();store?.close();await lease?.release();throw e; }
+  } catch(e) { uninstallReconnect();server.closeAllConnections();await new Promise(r=>server.close(r));await attachmentValidation?.close();await closeIdleCatalogValidator();store?.close();await lease?.release();throw e; }
 }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   // Unset or empty variables keep the createServer defaults. A relative value stops the server before it binds.

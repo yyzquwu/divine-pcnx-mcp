@@ -1,17 +1,18 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
-import { closeSync, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
+import { attachmentIdentity } from './legacy-attachments.mjs';
 import path from 'node:path';
+import {isFullyQualified} from './paths.mjs';
 import { assertCatalogCsv, catalogIdentifierLabels, CatalogSectionMismatch, inspectCsv, CsvLimit } from './csv.mjs';
 import { hasCatalogPatientScope, reportById } from './catalog.mjs';
 import { rowColumns, endDateReports } from './catalog-plans-drafts.mjs';
 import { ReportError, provider, readCatalogBytes } from './report.mjs';
 import { inspectCatalogParameters } from './report-header.mjs';
-import { csvUnavailable, maxCsvBytes, smallCsvBytes } from './catalog-validation.mjs';
+import { csvUnavailable, maxCsvBytes } from './catalog-validation.mjs';
 import { histId, histPid, entries, quality } from './history.mjs';
 import {chartRequestId} from './document-preflight.mjs';
 import {derivedValue, fallbackSql} from './derived-columns.mjs';
-import {jobAttempt,catalogCaptureProof,catalogProofFor,catalogEvidenceCode,catalogEvidenceMessage,catalogMetadataMatches,catalogResultScope,readCatalogMetadata,archivedPatientScopeProved,currentPatientScopeProved,hasCatalogPeriodScope,archivedPeriodProved,currentPeriodProved,catalogScopeIssue,archivedCaptureMatches,attachmentDateProof,historicalAttachmentDateProof,attachmentDateIssue} from './catalog-evidence.mjs';
+import {jobAttempt,catalogCaptureProof,catalogProofFor,catalogEvidenceCode,catalogEvidenceMessage,catalogMetadataMatches,catalogResultScope,readCatalogMetadata,archivedPatientScopeProved,currentPatientScopeProved,hasCatalogPeriodScope,archivedPeriodProved,currentPeriodProved,catalogScopeIssue,archivedCaptureMatches,attachmentDateProof,historicalAttachmentDateProof,attachmentDateIssue,attachmentDatePending} from './catalog-evidence.mjs';
 
 export const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
 export const key = f => JSON.stringify(Object.fromEntries(Object.keys(f).sort().map(k=>[k,k==='programs'?[...f[k]].sort():f[k]])));
@@ -23,40 +24,46 @@ const iso = s => { const m = norm(s).match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:$|\
 const err = (code, message, status = 400) => { throw new ReportError(code, message, status); };
 
 
-// A completed old archive may prove attachment dates from its original bytes.
-// Limit the synchronous lookup to small CSV files and bind it to the archived digest.
-function legacyAttachmentDates(batch,spec,{programs=batch.filters.programs,defaults}) {
-  try{
-    const file=batch.source_file, entry=lstatSync(file);
-    if(!entry.isFile()||entry.size>smallCsvBytes)return false;
-    const fd=openSync(file,'r');
-    let bytes;
-    try{
-      const before=fstatSync(fd);
-      if(!before.isFile()||before.dev!==entry.dev||before.ino!==entry.ino||before.size!==entry.size)return false;
-      bytes=Buffer.allocUnsafeSlow(before.size);
-      for(let offset=0;offset<bytes.length;){
-        const count=readSync(fd,bytes,offset,bytes.length-offset,offset);
-        if(!count)return false;
-        offset+=count;
-      }
-      const after=fstatSync(fd);
-      if(after.size!==before.size||after.mtimeMs!==before.mtimeMs)return false;
-    }finally{closeSync(fd);}
-    if(createHash('sha256').update(bytes).digest('hex')!==batch.sha256)return false;
-    const csv=inspectCsv(bytes,spec);
-    assertCatalogCsv(csv,spec);
-    const scope=inspectCatalogParameters(csv,spec,batch.filters,{provider,programs,defaults});
-    return scope.matches&&csv.records===batch.records&&
-      (scope.datesComplete||hasCatalogPatientScope(spec.id)||hasCatalogPeriodScope(spec.id));
-  }catch{return false;}
+function archivedViewerScopeIssue(b,job) {
+  if(hasCatalogPatientScope(b.report)&&!archivedPatientScopeProved(job,b)||
+    hasCatalogPeriodScope(b.report)&&!archivedPeriodProved(job,b))return catalogScopeIssue(b.report);
+  return null;
+}
+
+function catalogArchiveFilters(filters) {
+  return !!filters&&filters.format==='csv'&&Array.isArray(filters.programs)&&filters.programs.length>0&&
+    filters.programs.every(p=>typeof p==='string'&&p.length>0)&&[filters.start_date,filters.end_date].every(d=>typeof d==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(d));
+}
+
+function legacyAttachmentCandidate(b,job,downloads) {
+  if(!b||!reportById(b.report)||archivedViewerScopeIssue(b,job)||!archivedCaptureMatches(job,b,{legacyDigest:true}))return null;
+  const proof=b.attachment_date_proof, filters=job.filters;
+  if(proof!==job.result.attachment_date_proof||proof!==undefined&&proof!==historicalAttachmentDateProof||
+    !catalogArchiveFilters(filters)||
+    !Number.isSafeInteger(b.records)||b.records<0||typeof b.source_file!=='string'||!b.source_file||
+    !isFullyQualified(b.source_file)||path.basename(b.source_file)!==job.result.name||job.result.format!=='csv'||
+    downloads&&path.resolve(b.source_file)!==path.join(downloads,job.result.name)||
+    job.result.records!==undefined&&job.result.records!==b.records)return null;
+  const {programs,form_defaults}=job.result;
+  if(programs!==undefined&&(!Array.isArray(programs)||programs.some(p=>typeof p!=='string'))||
+    form_defaults!==undefined&&(!form_defaults||typeof form_defaults!=='object'||Array.isArray(form_defaults)))return null;
+  const scope=catalogResultScope(job.result), patientSelector=hasCatalogPatientScope(b.report)?job.result.patient_scope.attachment:undefined;
+  const binding=JSON.stringify([b.report,b.sha256,b.records,b.source_file,filters,scope,proof,jobAttempt(job),patientSelector,job.result.patient_scope_proof,job.result.date_scope_proof]);
+  return {id:b.id,file:b.source_file,sha256:b.sha256,records:b.records,filters,scope,binding,patientSelector,job,batch:b,
+    viewerVerified:hasCatalogPatientScope(b.report)||hasCatalogPeriodScope(b.report)};
+}
+
+function parsedMetadata(text) {
+  if(text==null)return null;
+  try{const value=JSON.parse(text);return value&&typeof value==='object'&&!Array.isArray(value)?value:null;}catch{return null;}
 }
 
 export class Store {
-  constructor(file,{readOnly=false}={}) {
+  constructor(file,{readOnly=false,downloads}={}) {
+    this.downloads=downloads===undefined?undefined:path.resolve(downloads);
     this.db = new DatabaseSync(file,{readOnly});
     this.stmts = new Map();
-    this.attachmentChecks = new Map();
+
     if(readOnly)this.db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
     else {
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
@@ -65,6 +72,10 @@ export class Store {
       CREATE TABLE IF NOT EXISTS batches (id TEXT PRIMARY KEY, report TEXT NOT NULL, k TEXT NOT NULL, at TEXT NOT NULL, d TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS archive_outbox (snapshot_id TEXT PRIMARY KEY REFERENCES batches(id), state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0, receipt TEXT);
       CREATE INDEX IF NOT EXISTS archive_due ON archive_outbox(state,next_at);
+      CREATE TABLE IF NOT EXISTS legacy_attachment_checks (
+        batch TEXT PRIMARY KEY REFERENCES batches(id) ON DELETE CASCADE, version TEXT NOT NULL,
+        binding TEXT NOT NULL, file_identity TEXT NOT NULL, verified INTEGER NOT NULL CHECK(verified IN (0,1))
+      ) STRICT;
       CREATE TRIGGER IF NOT EXISTS archive_capture AFTER INSERT ON batches BEGIN INSERT OR IGNORE INTO archive_outbox(snapshot_id) VALUES(NEW.id); END;
       CREATE TABLE IF NOT EXISTS store_migrations (id TEXT PRIMARY KEY, applied_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS queue_review_hold (id INTEGER PRIMARY KEY CHECK(id=1));
@@ -123,6 +134,7 @@ export class Store {
       this.db.exec('COMMIT');
     } catch(e){this.db.exec('ROLLBACK');this.db.close();throw e;}
     }
+    this.hasLegacyAttachmentChecks=!readOnly||!!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='legacy_attachment_checks'").get();
     this.hasWorkerAttempts=!readOnly||!!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_hold_attempts'").get();
     this.hasWorkerHoldKind=!readOnly||!!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_hold_kinds'").get();
     this.calculations=new Map();this.calculationBytes=0;
@@ -157,7 +169,7 @@ export class Store {
     if (!this.stmts.has(sql)) { if (this.stmts.size >= 64) this.stmts.delete(this.stmts.keys().next().value); this.stmts.set(sql,this.db.prepare(sql)); }
     return this.stmts.get(sql);
   }
-  job(id) { const r = this.stmt('SELECT d FROM jobs WHERE id=?').get(id); return r ? JSON.parse(r.d) : null; }
+  job(id) { return parsedMetadata(this.stmt('SELECT d FROM jobs WHERE id=?').get(id)?.d); }
   // The first hold keeps its original metadata; repeated holds do not move hold_since or the triggering job.
   queueReview(value,meta) { if(value===true){this.reviewHold=true;const {changes}=this.stmt('INSERT OR IGNORE INTO queue_review_hold (id) VALUES (1)').run();if(changes&&meta)this.stmt('UPDATE queue_review_hold SET d=? WHERE id=1').run(JSON.stringify(meta));}else if(value===false){this.stmt('DELETE FROM queue_review_hold WHERE id=1').run();this.reviewHold=false;}return this.reviewHold||!!this.stmt('SELECT 1 FROM queue_review_hold WHERE id=1').get(); }
   // Metadata for an active report-date hold: { hold_since, code, job_id, report }. Null when no hold is recorded.
@@ -218,31 +230,57 @@ export class Store {
     if(stamp){const after=this.dataStamp(),[dv,n]=stamp.split(':'),[nextDv,nextN]=after.split(':');if(stamp===this.cacheStamp&&dv===nextDv&&Number(nextN)===Number(n)+1)this.cacheStamp=after;}
     return j;
   }
-  batch(id) { const r = this.stmt('SELECT d FROM batches WHERE id=?').get(id); return r ? JSON.parse(r.d) : null; }
+  batch(id) { const r = this.stmt('SELECT d FROM batches WHERE id=?').get(id); return parsedMetadata(r?.d); }
   snapshotScopeIssue(b, job) {
-    const spec=reportById(b.report);
-    if(!spec)return null;
+    if(!b||typeof b.report!=='string')return attachmentDateIssue;
+    if(!reportById(b.report))return null;
     if(job===undefined)job=this.job(b.id);
-    if(hasCatalogPatientScope(b.report)&&!archivedPatientScopeProved(job,b)||
-      hasCatalogPeriodScope(b.report)&&!archivedPeriodProved(job,b))return catalogScopeIssue(b.report);
-    return this.attachmentDatesVerified(b,job,spec)?null:attachmentDateIssue;
+    const viewerIssue=archivedViewerScopeIssue(b,job);
+    if(viewerIssue)return viewerIssue;
+    const state=this.attachmentDateState(b,job);
+    return state==='verified'?null:state==='pending'?attachmentDatePending:attachmentDateIssue;
   }
   snapshotEligible(b, job) { return !this.snapshotScopeIssue(b,job); }
-  attachmentDatesVerified(b,job,spec,checked) {
-    const proof=b.attachment_date_proof, jobProof=job?.result?.attachment_date_proof;
-    if(proof!==jobProof)return false;
-    if(proof===attachmentDateProof)return archivedCaptureMatches(job,b);
-    if(proof!==undefined&&proof!==historicalAttachmentDateProof)return false;
-    if(!archivedCaptureMatches(job,b,{legacyDigest:true})||typeof b.source_file!=='string'||
-      !path.isAbsolute(b.source_file)||path.basename(b.source_file)!==job.result.name||job.filters.format!=='csv')return false;
-    const scope=catalogResultScope(job.result), cacheKey=JSON.stringify([b.id,b.sha256,b.filters,b.source_file,scope]);
-    const cached=this.attachmentChecks.get(cacheKey);
-    if(cached===true||cached===false&&!checked)return cached;
-    const verified=checked?.sha256===b.sha256&&checked.csv?.records===b.records ?
-      checked.attachmentDatesComplete||hasCatalogPatientScope(spec.id)||hasCatalogPeriodScope(spec.id) : legacyAttachmentDates(b,spec,scope);
-    if(this.attachmentChecks.size>=128)this.attachmentChecks.delete(this.attachmentChecks.keys().next().value);
-    this.attachmentChecks.set(cacheKey,verified);
-    return verified;
+  attachmentDateState(b,job) {
+    if(!catalogArchiveFilters(b.filters))return 'unresolved';
+    if(b.attachment_date_proof===attachmentDateProof)
+      return job?.result?.attachment_date_proof===attachmentDateProof&&archivedCaptureMatches(job,b)?'verified':'unresolved';
+    const candidate=legacyAttachmentCandidate(b,job,this.downloads);
+    if(!candidate)return 'unresolved';
+    const receipt=this.hasLegacyAttachmentChecks&&this.stmt('SELECT * FROM legacy_attachment_checks WHERE batch=?').get(b.id);
+    if(!receipt||receipt.version!==attachmentDateProof||receipt.binding!==candidate.binding)return 'pending';
+    const identity=attachmentIdentity(candidate.file);
+    if(!this.legacyAttachmentReceiptMatches(receipt,candidate,identity))return 'pending';
+    return receipt.verified===1?'verified':'unresolved';
+  }
+  legacyAttachmentReceiptMatches(receipt,candidate,identity) {
+    return !!identity&&receipt?.version===attachmentDateProof&&receipt.binding===candidate.binding&&receipt.file_identity===identity;
+  }
+  legacyAttachmentPage(after) {
+    return this.stmt(`SELECT b.rowid AS cursor,b.d AS batch,j.d AS job,
+      c.version,c.binding,c.file_identity FROM batches b
+      JOIN jobs j ON b.id=j.id LEFT JOIN legacy_attachment_checks c ON b.id=c.batch
+      WHERE b.rowid<? AND j.state='complete' AND json_extract(b.d,'$.attachment_date_proof') IS NOT ?
+      ORDER BY b.rowid DESC LIMIT 32`).all(after,attachmentDateProof).map(row=>({
+        cursor:row.cursor,candidate:legacyAttachmentCandidate(parsedMetadata(row.batch),parsedMetadata(row.job),this.downloads),receipt:row
+      }));
+  }
+  recordLegacyAttachmentCheck(candidate,identity,verified) {
+    const {id,binding}=candidate;
+    this.db.exec('BEGIN IMMEDIATE');
+    let awakened=false;
+    try {
+      const current=legacyAttachmentCandidate(this.batch(id),this.job(id),this.downloads);
+      if(current?.binding!==binding){this.db.exec('ROLLBACK');return false;}
+      this.stmt(`INSERT INTO legacy_attachment_checks(batch,version,binding,file_identity,verified) VALUES (?,?,?,?,?)
+        ON CONFLICT(batch) DO UPDATE SET version=excluded.version,binding=excluded.binding,file_identity=excluded.file_identity,verified=excluded.verified`
+      ).run(id,attachmentDateProof,binding,identity,verified?1:0);
+      if(verified)awakened=this.stmt("UPDATE archive_outbox SET state='pending',next_at=0,receipt=NULL WHERE snapshot_id=? AND state='held' AND receipt IN (?,?)").run(
+        id,...[attachmentDateIssue,attachmentDatePending].map(issue=>JSON.stringify({state:'held',error:issue.code}))).changes>0;
+      this.db.exec('COMMIT');
+    }catch(error){this.db.exec('ROLLBACK');throw error;}
+    if(awakened)try{this.onCapture?.(id);}catch{/* The eligible outbox entry survives restart. */}
+    return true;
   }
   savedPatientScopeStatus(job,batch) {
     if(job?.state!=='complete'||!hasCatalogPatientScope(job.filters?.report))return undefined;
@@ -251,24 +289,26 @@ export class Store {
       currentPatientScopeProved(job.filters.report,job.result)&&/^[a-f0-9]{64}$/.test(job.result.sha256);
     return verified?'verified_all_patients':'unresolved';
   }
-  savedScopeStatus(job,batch,checked) {
+  savedScopeStatus(job,batch) {
     if(job?.state!=='complete')return {};
     const report=job.filters?.report,spec=reportById(report);
     if(!spec)return {};
     if(batch===undefined&&job.filters.format==='csv')batch=this.batch(job.id);
     const patientScope=this.savedPatientScopeStatus(job,batch), period=hasCatalogPeriodScope(report);
     const viewerVerified=!period||(job.filters.format==='csv'?batch&&archivedPeriodProved(job,batch):currentPeriodProved(report,job.result));
-    const attachmentVerified=job.filters.format==='csv'?batch&&this.attachmentDatesVerified(batch,job,spec,checked):
-      job.result?.attachment_date_proof===attachmentDateProof&&/^[a-f0-9]{64}$/.test(job.result.sha256);
+    const attachmentState=job.filters.format==='csv'?batch&&this.attachmentDateState(batch,job):
+      job.result?.attachment_date_proof===attachmentDateProof&&/^[a-f0-9]{64}$/.test(job.result.sha256)&&'verified';
+    const attachmentVerified=attachmentState==='verified';
     return {...(patientScope&&{patient_scope_status:patientScope==='verified_all_patients'&&attachmentVerified?patientScope:'unresolved'}),
       ...(period&&{date_scope_status:viewerVerified&&attachmentVerified?'verified_period':'unresolved'}),
-      ...(!attachmentVerified&&{attachment_date_status:'unresolved'})};
+      ...(!attachmentVerified&&{attachment_date_status:'unresolved'}),
+      ...(attachmentState==='pending'&&{attachment_date_check:'pending'})};
   }
   pending(f) { const r=this.stmt("SELECT d FROM jobs WHERE k=? AND state IN ('queued','running','waiting_sign_in') ORDER BY rowid LIMIT 1").get(key(f)); return r ? JSON.parse(r.d) : undefined; }
   cached(f, mins) {
     const k=key(f),cutoff=new Date(Date.now()-mins*60000).toISOString();
     for(const r of this.stmt('SELECT d FROM batches WHERE k=? AND at>=? ORDER BY rowid DESC').iterate(k,cutoff)){
-      const b=JSON.parse(r.d),job=this.job(b.id);
+      const b=parsedMetadata(r.d);if(!b)continue;const job=this.job(b.id);
       if(!this.snapshotEligible(b,job))continue;
       const last=this.stmt('SELECT id,state FROM jobs WHERE k=? ORDER BY rowid DESC LIMIT 1').get(k);
       if(!Number.isFinite(Date.parse(b.generated_at))||Date.parse(b.generated_at)>Date.now()+60000||reportById(b.report)?.history&&!b.quality||last&&last.id!==b.id&&['failed','waiting_sign_in'].includes(last.state))return null;
@@ -276,13 +316,14 @@ export class Store {
     }
     return null;
   }
-  snapshots() { return this.stmt('SELECT d FROM batches ORDER BY rowid DESC LIMIT 100').all().map(r => this.fresh(JSON.parse(r.d))); }
+  snapshots() { return this.stmt('SELECT d FROM batches ORDER BY rowid DESC LIMIT 100').all().map(r => parsedMetadata(r.d)).filter(Boolean).map(b=>this.fresh(b)); }
   latest(report, history=false) {
-    for (const r of this.stmt("SELECT d FROM batches WHERE report=? AND json_extract(d,'$.filters.programs')='[\"ALL\"]' ORDER BY rowid DESC").iterate(report)) { const b=JSON.parse(r.d); if ((!history || b.quality) && this.snapshotEligible(b)) return b; }
+    for (const r of this.stmt("SELECT d FROM batches WHERE report=? AND json_extract(d,'$.filters.programs')='[\"ALL\"]' ORDER BY rowid DESC").iterate(report)) { const b=parsedMetadata(r.d); if (b&&(!history || b.quality) && this.snapshotEligible(b)) return b; }
   }
   fresh(b) {
+    if(!b?.filters||!Array.isArray(b.filters.programs))return {...b,source_file:undefined,attachment_date_proof:undefined,attachment_date_status:'unresolved'};
     const f=b.filters,r=this.stmt(`SELECT d FROM jobs WHERE ${scopeWhere} ORDER BY rowid DESC LIMIT 1`).get(f.report,JSON.stringify([...f.programs].sort()),f.date_basis||'');
-    const attempt = r && JSON.parse(r.d);
+    const attempt = parsedMetadata(r?.d);
     const failed = attempt && ['failed','waiting_sign_in'].includes(attempt.state) && attempt.id !== b.id;
     const newer=attempt?.state==='complete'&&attempt.id!==b.id&&attempt.filters&&key(attempt.filters)===key(f)?this.batch(attempt.id):null;
     const newerIssue=newer&&this.snapshotScopeIssue(newer,attempt);

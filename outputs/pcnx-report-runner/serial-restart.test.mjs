@@ -1699,6 +1699,7 @@ test('archived Census attachments need explicit current date evidence for legacy
     const fake=syntheticRunner(),{app,request}=await f.launch(fake.runner);
     try{
       await app.queue.catalogRecovery;
+      await app.attachmentValidation.initial;
       for(const {kind,j,pending,file,bytes} of fixtures){
         const match=kind==='match',bad=kind==='contradiction';
         const old=await request('/api/jobs/'+j.id+'/data');

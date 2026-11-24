@@ -1,6 +1,6 @@
 import { validate, ReportError } from './report.mjs';
 import { reportById } from './catalog.mjs';
-import { attachmentDateIssue } from './catalog-evidence.mjs';
+import { attachmentDateIssue, attachmentDatePending } from './catalog-evidence.mjs';
 import { key } from './store.mjs';
 import { patientReports } from './patient-data.mjs';
 import {exportWindows} from './export-policy.mjs';
@@ -29,12 +29,12 @@ export function sourceReadiness(store, v) {
     const raw = store.stmt('SELECT d FROM jobs WHERE k=? ORDER BY rowid DESC LIMIT 1').get(k);
     const last = raw ? JSON.parse(raw.d) : null, pending = store.pending(f);
     let b, unvalidated_snapshot_id = null, unvalidated_reason = null;
-    for (const row of store.stmt('SELECT d FROM batches WHERE k=? ORDER BY at DESC,rowid DESC').iterate(k)) {
+    for (const row of store.stmt('SELECT id,d FROM batches WHERE k=? ORDER BY at DESC,rowid DESC').iterate(k)) {
       const candidate = JSON.parse(row.d);
       const issue=store.snapshotScopeIssue(candidate);
-      const reason = issue ? (issue===attachmentDateIssue?'attachment_date_unresolved':issue.code==='DATE_SCOPE_REVIEW_REQUIRED'?'date_scope_unresolved':'patient_scope_unresolved') :
+      const reason = issue ? (issue===attachmentDateIssue?'attachment_date_unresolved':issue===attachmentDatePending?'attachment_date_pending':issue.code==='DATE_SCOPE_REVIEW_REQUIRED'?'date_scope_unresolved':'patient_scope_unresolved') :
         spec.history && !obj(candidate.quality) ? 'history_quality_unavailable' : null;
-      if (reason) { unvalidated_snapshot_id ||= candidate.id; unvalidated_reason ||= reason; continue; }
+      if (reason) { unvalidated_snapshot_id ||= row.id; unvalidated_reason ||= reason; continue; }
       b = candidate; break;
     }
     const age = b ? (now-Date.parse(b.generated_at))/60000 : null;
@@ -50,7 +50,8 @@ export function sourceReadiness(store, v) {
     if (max===0) reasons.push('fresh_export_required');
     if (failed) reasons.push('last_exact_refresh_failed');
     let state = failed?'failed':!b?(unvalidated_snapshot_id?'unvalidated':'missing'):stale?'stale':b.records===0?'empty':'ready';
-    let recommended_action = state==='ready'||state==='empty'?'reuse':'refresh';
+    let recommended_action = state==='ready'||state==='empty'?'reuse':
+      state==='unvalidated'&&unvalidated_reason==='attachment_date_pending'?'wait':'refresh';
     if (pending) {
       const signin = pending.state==='waiting_sign_in'||queue_waiting_sign_in;
       state = signin?'waiting_sign_in':'pending'; recommended_action = signin?'connect':'wait';

@@ -351,3 +351,43 @@ test('referenced and adjacent parameter tables check patient selectors independe
     }
   }
 });
+
+test('plain cells and optional report metadata still bind every declared date', async t => {
+  const browser = await catalogBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage(), spec = reportById(filters.report);
+  const layouts = [
+    end => '<table><caption>Report Parameters</caption>' + cells('<b>Start Date:</b>', '10/01/2026') + cells('End Date', end) + '</table>',
+    end => '<table><caption>Parameters</caption><tr><th colspan="4">Dates</th></tr>' +
+      cells('Start Date', 'End Date', 'Note Status', 'Sort By') + cells('10/01/2026', end, 'All', 'Patient Name') + '</table>',
+    end => table('<tr><td colspan="2">Report Parameters</td></tr>' + cells('From', 'To') + cells('10/01/2026', end)),
+    end => '<aside><label>Start Date</label><input readonly value="10/01/2026">' +
+      '<label for="end-value">End Date</label><input id="end-value" type="date" readonly value="2026-10-' + end.slice(3,5) + '"></aside>'
+  ];
+  for (const layout of layouts) for (const end of ['10/02/2026','10/01/2026']) {
+    await page.setContent('<p>'+period+'</p>'+grid+layout(end));
+    const h = await readCatalogHeader(page, spec, filters, { timeout: 3000 });
+    assert.deepEqual([h.ok,h.catalog_scope_regions_revision], [end === '10/02/2026',end === '10/02/2026' ? 7 : undefined], layout(end));
+  }
+});
+
+test('viewer date precision and explicit bounds still reject contradictory filters', async t => {
+  const browser = await catalogBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage(), spec = reportById(filters.report);
+  for (const [text, ok] of [
+    ['10/01/26 12:00 AM - 10/02/26 11:59 PM',true],
+    ['10/01/2026 00:00 - 10/02/2026 23:59',true],
+    ['10/01/2026 00:00 - 10/02/2026 23:59:00',false],
+    ['10/01/26 12:00 AM - 10/01/26 11:59 PM',false],
+    ['Between 10/01/26 and 10/02/26',true],
+    ['Between 10/01/26 and 10/01/26',false],
+    ['Start Date &gt;= 10/01/26',true],
+    ['Start Date &gt; 10/01/26',false],
+    ['Start Date &gt;= 10/02/26',false]
+  ]) {
+    await page.setContent('<p>'+period+'</p>'+grid+'<footer>'+text+'</footer>');
+    const h = await readCatalogHeader(page, spec, filters, { timeout: 3000 });
+    assert.deepEqual([h.ok,h.catalog_scope_regions_revision],[ok,ok ? 7 : undefined],text);
+  }
+});

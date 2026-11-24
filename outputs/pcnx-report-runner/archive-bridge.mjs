@@ -28,7 +28,7 @@ export class ArchiveBridge {
     let row;
     while((row=next.get())){
       const batch=this.store.batch(row.snapshot_id);
-      const issue=batch&&this.store.snapshotScopeIssue(batch);
+      const issue=this.store.snapshotScopeIssue(batch);
       if(!issue)return row;
       this.store.stmt("UPDATE archive_outbox SET state='held',next_at=0,receipt=? WHERE snapshot_id=?").run(
         JSON.stringify({state:'held',error:issue.code}),row.snapshot_id);

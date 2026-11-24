@@ -149,6 +149,14 @@ const viewerIntervalSeparator = String.raw`(?:[-–—]|(?:to|through|thru|until
 const viewerCompleteInterval = new RegExp(DATE_LIKE.source + '(?:' + printedClock.source.slice(1) + ')?\\s*' +
   viewerIntervalSeparator + DATE_LIKE.source, 'giu');
 const viewerIntervalBoundary = new RegExp('^' + viewerIntervalSeparator, 'i');
+const viewerBetween = new RegExp('\\bbetween\\s+(' + DATE_LIKE.source + '(?:' +
+  printedClock.source.slice(1) + ')?)\\s+and\\s+(?=' + DATE_LIKE.source + ')', 'giu');
+const viewerBoundComparison = new RegExp('\\b(' + dateLabel + '|' + viewerBoundLabel.source +
+  ')\\s*(>=|<=|≥|≤|>|<)\\s*(?=' + DATE_LIKE.source + ')', 'giu');
+const viewerScopeDates = text => text.replace(/(?<![\d/])(\d{1,2}\/\d{1,2}\/)(\d{2})(?![\d/])/g,
+  (_, monthDay, year) => monthDay + '20' + year)
+  .replace(/(\b\d{1,2}\/\d{1,2}\/\d{4}(?:T|[ \t]+)(?:11:59(?=[ \t]*pm\b)|23:59))(?![:.\d])/giu, '$1:59')
+  .replace(viewerBetween, '$1 to ');
 const viewerDates = new RegExp(dateParameter.source + '|\\b(' + viewerPeriodField.source + ')\\s*:', 'gi');
 const viewerBarePeriod = new RegExp('^\\s*(' + dateLabel + '|' + viewerPeriodField.source + ')\\s+(?=\\d{1,2}/\\d{1,2}/\\d{4})', 'i');
 const viewerAuxDate = new RegExp('(?:^|[\\n\\s])(?:' + dateLabel + '|' + viewerPeriodField.source +
@@ -232,6 +240,11 @@ function viewerDateValue(raw, spec, structural = false) {
       }
     }
     if (!line || viewerAddress.test(line)) continue;
+    line = viewerScopeDates(line).replace(viewerBoundComparison, (_, label, operator) => {
+      const end = /^end(?:\s+date)?$/i.test(label);
+      invalid ||= !(end ? /^(?:<=|≤)$/ : /^(?:>=|≥)$/).test(operator);
+      return (/^(?:start|begin|end)$/i.test(label) ? label + ' Date' : label) + ': ';
+    });
     line = normalizeViewerExtension(line).replace(viewerPeriodAlias, 'Reporting Period: ').replace(viewerBarePeriod, '$1: ')
       .replace(viewerEndExtension, 'End Date: ').replace(viewerShortBound, (_, space, label) =>
         space + (/^end$/i.test(label) ? 'End Date: ' : 'Start Date: '));
@@ -634,10 +647,10 @@ function hasUnsupportedPatientParameter(rows, knownLabel) {
   return false;
 }
 
-const viewerSelectedPatient = /selected\s+(?:patient|client)/i;
+const viewerSelectedPatient = /(?:selected\s+(?:patient|client)|(?:patient|client)\s+selected)/i;
 const viewerSelectedValue = new RegExp('^' + viewerSelectedPatient.source + '\\s*[:=]\\s*([^\\n]*)', 'i');
 const viewerPatientSubject = /^(?:selected\s+(?:patient|client)|report\s+run\s+for\s+(?:patient|client))\s+\S[^\n]*\(\d+\)(?=\s|$)/iu;
-const viewerIndividualFilter = /^(?:filtered\s+to\s+patid(?:\s*#)?(?:\s*[:=]\s*|\s+)\d+(?=\s|$)|chart\s+\d+\s+only\b)/iu;
+const viewerIndividualFilter = /^(?:(?:filtered|limited)\s+to\s+patid(?:\s*#)?(?:\s*[:=]\s*|\s+)\d+(?=\s|$)|chart\s+\d+\s+only\b)/iu;
 
 function viewerPatientSelector(text, spec) {
   const { bare, inline, dateName } = parameterPatterns(spec);
@@ -821,8 +834,9 @@ function supplementalHeaderChecks(text, v, spec, patientScope) {
   const { agrees, start_date, end_date } = viewerDateParameters(scope, spec, v);
   const patient_selector = patientScope ? viewerPatientSelector(scope, spec) : undefined;
   const basis = Object.entries(spec.basis_header ?? {}).some(([key, rx]) => key !== v.date_basis && new RegExp(rx, 'i').test(scope)) ? false : null;
-  const intervalsAgree = [...text.matchAll(viewerCompleteInterval)].every(({ index }) => {
-    const start = printedDate(text.slice(index));
+  const displayedDates = viewerScopeDates(text);
+  const intervalsAgree = [...displayedDates.matchAll(viewerCompleteInterval)].every(({ index }) => {
+    const start = printedDate(displayedDates.slice(index));
     const end = start && printedDate(start.rest.replace(viewerIntervalBoundary, ''));
     return spec.end !== null && start?.date === v.start_date && start.seconds === 0 &&
       end?.date === v.end_date && (end.seconds === 0 || end.seconds === 86399);
@@ -873,7 +887,7 @@ const viewerHeading = spec => spec.heading ?? (spec.id === 'financial-eligibilit
 const viewerPageSelector = '.page,[data-page-number]';
 const viewerBannerSelector = 'header,[role=banner]';
 const viewerFooterSelector = 'footer,tfoot,[role=contentinfo]';
-const viewerParameterCaption = /^\s*report\s+parameters\s*$/i;
+const viewerParameterCaption = /^\s*(?:report\s+)?parameters\s*$/i;
 const viewerParameterHeading = 'h1,h2,h3,h4,h5,h6,[role=heading]';
 export const CATALOG_SCOPE_REGIONS_REVISION = 7;
 
@@ -905,7 +919,10 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
     if (el.matches('table')) {
       const idrefs = (el.getAttribute('aria-labelledby') ?? '').trim().split(/\s+/).filter(Boolean);
       const labels = idrefs.map(id => el.getRootNode().getElementById(id)).filter(Boolean);
-      if (parameterTableLabel.test(read(el.caption)) || parameterTableLabel.test(el.getAttribute('aria-label') ?? '') ||
+      const cells = el.rows[0]?.cells;
+      const titleRow = cells?.length === 1 && printed(cells[0]) && cells[0].colSpan > 1 &&
+        parameterTableLabel.test(read(cells[0]));
+      if (titleRow || parameterTableLabel.test(read(el.caption)) || parameterTableLabel.test(el.getAttribute('aria-label') ?? '') ||
           parameterTableLabel.test(labels.filter(printed).map(read).join(' ')) ||
           parameterTableLabel.test(labels.map(read).join(' ')) || footerBounds(el)) parameters.add(el);
     } else if (el.matches(parameterHeading) && printed(el) && parameterTableLabel.test(read(el))) {
@@ -1302,10 +1319,14 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
   };
   const unresolved = raw => { ambiguous ??= { own: limit(raw), parent: null, scope: limitScope(raw) }; };
   const fieldLabel = raw => raw.trim().replace(/\s*[:=]\s*$/, '').replace(/\s+/g, ' ');
+  const readonlyField = 'input[readonly]:not([type=hidden])';
+  const inputValue = input => input.type === 'date' ? input.value.replace(/^(\d{4})-(\d{2})-(\d{2})$/, '$2/$3/$1') : input.value;
   // A parameter table has its own schema, including empty cells. A regular
   // detail table with the same column names stays in the record flow.
   if (parameters.size) {
     const parameterField = new RegExp(parameterFields, 'iu');
+    const ancillaryField = /^(?:program(?:s|\(s\))?|note status|sort by)$/i;
+    const knownField = name => parameterField.test(name) || ancillaryField.test(name);
     for (const table of parameters) {
       const outerRow = table.parentElement?.closest(rowSelector);
       const outerCells = outerRow ? visibleCells(outerRow) : [];
@@ -1315,21 +1336,34 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
       const cells = row => [...row.cells];
       const rows = [...table.rows].filter(row => printed(row) || cells(row).some(printed));
       const wholeCell = cell => printed(cell) && cell.colSpan === 1 && cell.rowSpan === 1 && !cell.querySelector(tableSelector);
-      const isColumnLabel = cell => cell.matches('th:not([scope=row],[scope=rowgroup])');
+      const labelsOf = row => cells(row).map(cell => fieldLabel(read(cell)));
+      const isColumnLabel = cell => cell.matches('td,th:not([scope=row],[scope=rowgroup])');
+      const fromTo = names => names.length === 2 && names[0].toLowerCase() === 'from' && names[1].toLowerCase() === 'to';
+      const first = rows[0] ? cells(rows[0]) : [];
+      if (first.length === 1 && printed(first[0]) && first[0].rowSpan === 1 && first[0].colSpan > 1 &&
+          /^(?:dates|(?:report\s+)?parameters)$/i.test(read(first[0]).trim()) &&
+          rows[1] && cells(rows[1]).length === first[0].colSpan) rows.shift();
       const bind = (labels, values) => {
         if (!labels.length || labels.length !== values.length || !labels.every(wholeCell) || !values.every(wholeCell)) return false;
         const names = labels.map(cell => fieldLabel(read(cell)));
-        if (names.length === 2 && names[0].toLowerCase() === 'from' && names[1].toLowerCase() === 'to')
+        if (fromTo(names))
           names.splice(0, 2, 'Start Date', 'End Date');
-        if (names.some(name => !parameterField.test(name))) return false;
-        for (const [i, name] of names.entries()) addSupplement(name + ': ' + read(values[i]).trim());
+        if (names.some(name => !knownField(name))) return false;
+        for (const [i, name] of names.entries()) {
+          const value = values[i];
+          const inputs = [...value.querySelectorAll('input')].filter(printed);
+          const text = read(value).trim();
+          if (inputs.length > 1 || inputs.length && (text || !inputs[0].matches(readonlyField))) return false;
+          if (parameterField.test(name)) addSupplement(name + ': ' + (inputs.length ? inputValue(inputs[0]) : text));
+        }
         return true;
       };
-      const columns = rows.length > 1 && cells(rows[0]).length > 0 && cells(rows[0]).every(isColumnLabel);
+      const columns = rows.length > 1 && cells(rows[0]).length > 0 && cells(rows[0]).every(isColumnLabel) &&
+        (labelsOf(rows[0]).every(knownField) || fromTo(labelsOf(rows[0])));
       const complete = columns ? rows.slice(1).every(row => cells(row).every(cell => cell.matches('td')) &&
         bind(cells(rows[0]), cells(row))) : rows.length > 0 && rows.every(row => {
         const [label, value, ...extra] = cells(row);
-        return label?.matches('th') && value?.matches('td') && extra.length === 0 && bind([label], [value]);
+        return label?.matches('td,th') && value?.matches('td') && extra.length === 0 && bind([label], [value]);
       });
       if (!complete) unresolved(read(table));
     }
@@ -1364,12 +1398,13 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
     const row = el.closest(rowSelector);
     const semanticFooter = el.matches(footerSelector);
     const definition = el.matches('dt');
+    const input = el.matches(readonlyField);
     const bare = dateTerm?.test(raw) || patientTerm?.test(raw);
     if (!row && (semanticFooter || el.querySelector(rowSelector))) {
       const boundary = firstDetail(el);
       if (boundary) raw = before(el, boundary).trim();
     }
-    if (!(semanticFooter || definition || bare || field.test(raw) || patient?.test(raw) || extraInterval.test(raw) || completeInterval.test(raw)) ||
+    if (!(semanticFooter || definition || input || bare || field.test(raw) || patient?.test(raw) || extraInterval.test(raw) || completeInterval.test(raw)) ||
       el.closest('nav,[role=navigation]') || !row && inFlatRecord(el)) continue;
     const table = row?.closest(tableSelector);
     const footer = el.closest(footerSelector);
@@ -1384,6 +1419,14 @@ function viewerDomHeaders(elements, { useParent, columns, titles, columnPattern,
         if (isDetail(next)) { followedByDetail = true; break; }
       }
       if (followedByDetail) continue;
+    }
+    if (input) {
+      const adjacent = el.previousElementSibling;
+      const labels = [...el.labels, ...(printed(adjacent) ? [adjacent] : [])].filter(printed).map(label => read(label).trim());
+      const names = new Set(labels.filter(label => dateTerm?.test(label) || patientTerm?.test(label)).map(label => fieldLabel(label).toLowerCase()));
+      if (names.size > 1) unresolved(labels.join('\n'));
+      else if (names.size) addSupplement([...names][0] + ': ' + inputValue(el));
+      continue;
     }
     if (definition) {
       const value = el.nextElementSibling;
@@ -1448,9 +1491,9 @@ export async function readCatalogHeader(content, spec, v, { emptyText = 'No Data
   const patientTerm = patientLabels && new RegExp('^(?:' + patientLabels + ')\\s*[:=]?$', 'i');
   const splitPatientTerm = checkPatientScope && new RegExp('^(?:' +
     [...catalogPatientLabels.map(literal), unprovedPatientName, viewerSelectedPatient.source].join('|') + ')\\s*[:=]?$', 'i');
-  const dateField = checkCatalogScope ? new RegExp([viewerAuxDate, viewerPeriodAlias, viewerShortBound, viewerEndExtension]
+  const dateField = checkCatalogScope ? new RegExp([viewerAuxDate, viewerPeriodAlias, viewerShortBound, viewerEndExtension, viewerBoundComparison]
     .map(pattern => pattern.source).join('|'), 'iu') : viewerAuxDate;
-  const completeInterval = new RegExp(viewerCompleteInterval.source, 'iu');
+  const completeInterval = new RegExp(viewerCompleteInterval.source + '|' + viewerBetween.source, 'iu');
   const dom = { useParent, columns: [...columnLabels(spec)], titles: [spec.form, spec.title, ...(spec.csv_titles ?? [])].filter(Boolean).map(key),
     columnPattern: viewerColumn.source, flatColumnPattern: viewerFlatColumns.source, captionPattern: catalogColumnCaption.source, pairPattern,
     supplementalPairPattern: checkPatientScope ? supplementalPatientPair(spec).source : null, datePattern: viewerDates.source,
@@ -1476,6 +1519,8 @@ export async function readCatalogHeader(content, spec, v, { emptyText = 'No Data
       scopeNodes = scopeNodes.or(content.getByRole('table', { name: viewerParameterCaption }).and(content.locator('table:visible')));
       scopeNodes = scopeNodes.or(content.locator('table[aria-labelledby]:visible'));
       scopeNodes = scopeNodes.or(content.locator(':is(' + viewerParameterHeading + '):visible').filter({ hasText: viewerParameterCaption }));
+      scopeNodes = scopeNodes.or(content.locator('tr:visible').filter({ hasText: viewerParameterCaption }).locator('xpath=ancestor::table[1]'));
+      scopeNodes = scopeNodes.or(content.locator('input[readonly]:visible:not([type=hidden])'));
       scopeNodes = scopeNodes.or(content.locator(viewerFooterSelector).locator('table:visible'));
     }
     scopeNodes = scopeNodes.or(content.locator(viewerFooterSelector).filter({ visible: true }));
