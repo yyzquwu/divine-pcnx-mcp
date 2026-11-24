@@ -30,10 +30,12 @@ const bounded=async action=>{
 };
 
 // Inspect each document without transferring values, report text or URLs from the DOM.
-function clearDocument({href,child,control,blockers,xlsx,format,target,diag=false}){
+function clearDocument({href,child,control,blockers,xlsx,format,target,hidden=false,diag=false}){
   // diag: return a fixed failure code instead of false (structure only, never page text).
   const F=code=>diag?code:false;
   if(location.href!==href||document.readyState==='loading'||document.contentType!=='text/html')return F('c1');
+  // A secondary frame the parent proves invisible cannot present a prompt; the parent rechecks it on every probe.
+  if(hidden)return true;
   const roots=[document];
   for(const root of roots)for(const el of root.querySelectorAll('*'))if(el.shadowRoot)roots.push(el.shadowRoot);
   const all=selector=>roots.flatMap(root=>[...root.querySelectorAll(selector)]);
@@ -41,13 +43,24 @@ function clearDocument({href,child,control,blockers,xlsx,format,target,diag=fals
   const visible=e=>e.checkVisibility({visibilityProperty:true})||getComputedStyle(e).display==='contents'&&[...e.children].some(visible);
   const q=selector=>all(selector).filter(visible);
   const frames=all(blockers.embedded);
-  if(child?frames.length!==1||!frames[0].matches(child.selector)||frames[0].src!==child.href||frames[0].hasAttribute('srcdoc')||frames[0].hasAttribute('sandbox')||!visible(frames[0]):frames.length)return F('c2');
+  // Exactly one visible primary frame. Live PCNX also places secondary frames in the control
+  // frame; each must be pinned by its address, invisible and without inline or sandboxed content.
+  const primary=child?frames.filter(f=>f.matches(child.selector)):[];
+  if(!child&&frames.length)return F('c2');
+  if(child&&(primary.length!==1||primary[0].src!==child.href||primary[0].hasAttribute('srcdoc')||primary[0].hasAttribute('sandbox')||!visible(primary[0])))return F('c2');
+  const secondary=frames.filter(f=>!primary.includes(f)),extras=[...(child?.extras??[])];
+  if(child&&secondary.length!==extras.length)return F('c2n');
+  if(child&&secondary.some(f=>visible(f)||f.hasAttribute('srcdoc')||!(extras.includes(f.src)||f.src===''&&extras.includes('about:blank'))))return F('c2x');
   if(all('dialog[open]').length||q(`${blockers.dialogs},${blockers.auth},${blockers.login},[role="alert"],.ui-dialog,.modal,[aria-live="assertive"],fencedframe,[id^="nxSubmitButton_"]`).length)return F('c3');
   const forms=q('form,[role="form"]');
   const buttons=q('button,[role="button"],input[type="button"],input[type="submit"],input[type="image"],a[href]');
   const exports=buttons.filter(e=>label(e)==='Export');
   if(control&&exports.length!==1)return F('c4');
-  if(forms.length&&(forms.length!==1||!forms[0].matches('form#form1,form#aspnetForm')||!forms[0].querySelector('input[type="hidden"][name="__VIEWSTATE"]')||!forms[0].contains(control?exports[0]:frames[0])))return F('c5');
+  // One form at most, holding the export control (control frame) or the viewer frame (page).
+  // The ASP.NET postback form is required only where the OK receipt relies on it.
+  if(forms.length>1)return F('c5n');
+  if(forms.length&&!forms[0].contains(control?exports[0]:primary[0]??frames[0]))return F('c5c');
+  if(forms.length&&control&&(!forms[0].matches('form#form1,form#aspnetForm')||!forms[0].querySelector('input[type="hidden"][name="__VIEWSTATE"]')))return F('c5i');
   const choices=q('select#FormatOptions');
   const options=control&&choices.length===1;
   if(options&&(all('#FormatOptions').length!==1||choices[0].multiple||choices[0].getRootNode()!==document))return F('c6');
@@ -562,8 +575,11 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     const live=viewer.frames();
     return live.length===frames.length&&frames.every((f,i)=>live.includes(f)&&!f.isDetached()&&f.url()===urls[i]);
   }
-  const frameInput=(href,i)=>({href,control:i===1,blockers,xlsx,format,
-    child:urls[i+1]?{href:urls[i+1],selector:i===0?'iframe#Viewer':'iframe[id$="_iframe"]'}:null});
+  // roles: main page, control frame (#Viewer), report content frame, invisible secondary frames.
+  let roles=[];
+  const frameInput=(href,i)=>({href,control:roles[i]==='control',blockers,xlsx,format,hidden:roles[i]==='secondary',
+    child:roles[i]==='main'?{href:urls[roles.indexOf('control')],selector:'iframe#Viewer',extras:[]}:
+      roles[i]==='control'&&roles.includes('content')?{href:urls[roles.indexOf('content')],selector:'iframe[id$="_iframe"]',extras:urls.filter((u,j)=>roles[j]==='secondary')}:null});
   const probe=()=>bounded(async()=>{
     if(!current()||await viewer.opener()!==opener)return false;
     return await opaqueShadowClear(viewer,{frameUrls:urls,frameProbe:clearDocument,frameInputs:urls.map(frameInput)})&&
@@ -631,7 +647,12 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     const remaining=()=>Math.max(1,timeout-(performance.now()-start));
     attemptCheck.controls='export_button';
     await wait(control.getByRole('button',{name:'Export',exact:true}).waitFor({state:'visible',timeout:remaining()}));
-    const main=p.mainFrame(),content=control.childFrames()[0];
+    const main=p.mainFrame(),children=control.childFrames();
+    // The report content frame is the one whose element id ends in _iframe; others are secondary.
+    const ids=await Promise.all(children.map(f=>bounded(async()=>{const el=await f.frameElement();try{return await el.getAttribute('id');}finally{await el.dispose();}})));
+    const contentIndex=ids.filter(id=>typeof id==='string'&&id.endsWith('_iframe')).length===1?ids.findIndex(id=>typeof id==='string'&&id.endsWith('_iframe')):children.length===1?0:-1;
+    if(children.length&&contentIndex<0){attemptCheck.controls='content_unidentified';return null;}
+    const content=children[contentIndex],secondary=children.filter((f,i)=>i!==contentIndex);
     attemptCheck.controls='parent_check';attemptCheck.control_parent_main=control.parentFrame()===main;attemptCheck.control_parent_null=control.parentFrame()===null;
     attemptCheck.viewer_frames=viewer.frames().length;attemptCheck.control_children=control.childFrames().length;
     if(control.parentFrame()!==main)return null;
@@ -639,13 +660,15 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     attemptCheck.controls='content_load';
     if(content&&blank(content.url()))await wait(content.waitForURL(url=>url.origin===viewerOrigin,{waitUntil:'domcontentloaded',timeout:remaining()}));
     if(content)await wait(content.waitForLoadState('domcontentloaded',{timeout:remaining()}));
-    frames=[main,control,...(content?[content]:[])];urls=frames.map(f=>f.url());
+    frames=[main,control,...children];urls=frames.map(f=>f.url());
+    roles=['main','control',...children.map(f=>f===content?'content':'secondary')];
+    attemptCheck.secondary_frames=secondary.length;
     attemptCheck.controls='requests';
     if(frames.some(f=>(preControlRequests.get(f)??0)>1)){refuse('download_before_ok');return null;}
     attemptCheck.controls='surface';
     attemptCheck.frame_urls=urls.map(u=>approved(u)?'viewer':blank(u)?'blank':!URL.canParse(u)?'unparsable':new URL(u).origin===formOrigin?'pcnx':new URL(u).protocol==='https:'?'other_https':'other');
     attemptCheck.content_frame=!!content;attemptCheck.control_children=control.childFrames().length;
-    if(!urls.every(approved)||!await clear()){blocked=true;return null;}
+    if(!urls.every((u,i)=>approved(u)||roles[i]==='secondary'&&blank(u))||!await clear()){blocked=true;return null;}
     registered.set(viewer,{kind,clear:()=>resultScopeClear()&&clear(),current:()=>resultScopeClear()&&current()});
     return control;
   };

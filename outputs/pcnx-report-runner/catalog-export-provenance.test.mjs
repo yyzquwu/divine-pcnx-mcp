@@ -298,6 +298,33 @@ test('catalog accepts the live PCNX Process chain and refuses stale, foreign or 
   });
 });
 
+test('catalog accepts the live viewer frame layout and refuses an extra visible frame', {timeout:90000}, async t=>{
+  const hidden='<iframe id="secondary" style="display:none"></iframe>';
+  for(const [name,options,expected] of [
+    ['page form around the viewer and a hidden secondary frame',{viewerForm:true,controlExtra:hidden},null],
+    ['visible secondary frame in the control frame',{viewerForm:true,controlExtra:'<iframe id="secondary" src="/heading"></iframe>'},'viewer_surface_unverified'],
+    ['two forms on the viewer page',{viewerForm:true,controlExtra:hidden,viewerExtra:'<form id="other"><input type="hidden"></form><p>x</p>'},'viewer_surface_unverified']
+  ])await t.test(name,async t=>{
+    const {r,ctx}=await runFixture(t,{processMode:'pcnx-chain',download:()=>scoped(),...options});
+    let requested=0;
+    ctx.on('request',req=>{if(new URL(req.url()).pathname==='/download')requested++;});
+    const {q,store}=queue(t,r);
+    const job=await q.wait(q.submit(filters).id,{timeoutMs:20000});
+    if(!expected){
+      assert.equal(job.state,'complete',JSON.stringify(job.report_failure));
+      assert.equal(job.result.records,1);
+      assert.equal(requested,1);
+      return;
+    }
+    assert.equal(job.state,'failed');
+    assert.equal(job.report_failure?.review_reason,expected,JSON.stringify(job.report_failure));
+    assert.equal(requested,0);
+    assert.deepEqual(store.snapshots(),[]);
+    assert.deepEqual(await files(r),[]);
+    assert.ok(job.report_failure.viewer_chain.surface.frames.some(c=>['c2x','c5n'].includes(c)),JSON.stringify(job.report_failure.viewer_chain.surface));
+  });
+});
+
 test('interrupting the current catalog attempt before admission saves no file or snapshot', {timeout:20000}, async t=>{
   const {r}=await runFixture(t);
   const {q,store}=queue(t,r),run=r.run.bind(r);
