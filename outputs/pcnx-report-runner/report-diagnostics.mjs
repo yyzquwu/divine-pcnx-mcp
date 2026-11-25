@@ -56,7 +56,10 @@ function chainShape(c){
     control_requests:n(r.control_requests),matching:n(r.matching),
     ...(Array.isArray(r.page_fields)&&Array.isArray(r.sent_names)?(()=>{const p=r.page_fields.map(String),q=r.sent_names.map(String),ok=v=>/^[\w$.:\[\]-]{1,60}$/.test(v)?v:'other';
       return {page_field_count:p.length,sent_field_count:q.length,page_only:p.filter(x=>!q.includes(x)).slice(0,12).map(ok),sent_only:q.filter(x=>!p.includes(x)).slice(0,12).map(ok),
-        first_order_difference:p.findIndex((x,i)=>x!==q[i]),value_differs:Array.isArray(r.value_differs)?r.value_differs.slice(0,12).map(v=>ok(String(v))):[]};})():{}),download_is_destination:b2(r.download_is_destination),
+        first_order_difference:p.findIndex((x,i)=>x!==q[i]),value_differs:Array.isArray(r.value_differs)?r.value_differs.slice(0,12).map(v=>ok(String(v))):[]};})():{}),
+    ...(!Array.isArray(r.page_fields)&&Number.isSafeInteger(r.page_field_count)?(()=>{const ok=v=>typeof v==='string'&&/^[\w$.:\[\]-]{1,60}$/.test(v)?v:'other',arr=v=>Array.isArray(v)?v.slice(0,12).map(ok):[];
+      return {page_field_count:Math.min(10000,r.page_field_count),sent_field_count:Number.isSafeInteger(r.sent_field_count)?Math.min(10000,r.sent_field_count):0,page_only:arr(r.page_only),sent_only:arr(r.sent_only),
+        first_order_difference:Number.isSafeInteger(r.first_order_difference)?r.first_order_difference:-1,value_differs:arr(r.value_differs)};})():{}),download_is_destination:b2(r.download_is_destination),
     state:obj(r.state)?Object.fromEntries(['accepted','ambiguous','destination','postback','pin_submit','handler','form'].map(k=>[k,b2(r.state[k])])):null,
     navs:Array.isArray(r.navs)?r.navs.slice(0,6).filter(obj).map(e=>({role:['main','control','content','secondary','unknown'].includes(e.role)?e.role:'unknown',method:['post','get','other'].includes(e.method)?e.method:'other',viewer_origin:b2(e.viewer_origin),redirect:b2(e.redirect),type:typeof e.type==='string'?e.type.replace(/[^a-z/-]/g,'').slice(0,40):''})):[]};}
   for(const k of ['shadow_fail','probe_shadow_fail'])if(typeof x[k]==='string'&&/^[a-z_0-9]{1,24}$/.test(x[k]))o[k]=x[k];
