@@ -156,7 +156,8 @@ export function scanCatalogSections(rows, spec, workbook = false) {
   const recordId = catalogRecordIdentifier(spec);
   const sectionRecord = catalogSectionRecord(spec);
   const sections = [], details = [], summaryHeaders = new Set(), groupPrograms = new Map(), censusPrograms = new Set(), censusGroupBindings = new Map(), censusProviders = new Set();
-  let censusFlatRows = 0, providerColumn = -1;
+  let censusFlatRows = 0, providerColumn = -1, flatProgramColumn = -1, flatRows = 0;
+  const flatPrograms = new Set();
   const bindPrograms = (label, observed) => {
     if (label === observed) return;
     if (!comparableProgramLabels(label, observed)) throw new CatalogSectionMismatch('A Census row differs from its program group.');
@@ -188,6 +189,8 @@ export function scanCatalogSections(rows, spec, workbook = false) {
         if (row.length !== columns.length) throw new CsvSchemaError('A client record has an unexpected column count.');
         details.push(order ? order.map(index => row[index]) : row);
       }
+      // Authorization status prints no program line; each row names its site.
+      if (flatProgramColumn >= 0) { flatPrograms.add(norm(row[flatProgramColumn] ?? '')); flatRows++; }
       if (census) {
         const program = norm(row[programColumn] ?? '');
         censusPrograms.add(program);
@@ -255,6 +258,7 @@ export function scanCatalogSections(rows, spec, workbook = false) {
       columns = names;
       programColumn = census ? names.indexOf('program') : -1;
       providerColumn = census ? names.indexOf('provider') : -1;
+      flatProgramColumn = spec.id === 'authorization-status' ? names.indexOf('program') : -1;
       recordFields = { dates: names.flatMap((name, index) => /\bdate\b/.test(name) ? [index] : []),
         status: census ? names.indexOf('patient status') : -1 };
       censusTable = census && censusKeys.every(name => names.includes(name)) ?
@@ -333,7 +337,7 @@ export function scanCatalogSections(rows, spec, workbook = false) {
     section.rows.push(rowTitles.some(title => title.field) ? metadata : row);
   }
   finish();
-  return { sections, details, header, sawTitle, canonical, layout: { summaryHeaders, groupPrograms, censusRecords, censusPrograms, censusGroupBindings, censusProviders, censusFlatRows } };
+  return { sections, details, header, sawTitle, canonical, layout: { summaryHeaders, groupPrograms, censusRecords, censusPrograms, censusGroupBindings, censusProviders, censusFlatRows, flatPrograms, flatRows } };
 }
 
 const importColumns = {

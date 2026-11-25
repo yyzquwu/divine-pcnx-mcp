@@ -949,6 +949,15 @@ export function inspectCatalogParameters(source, spec, v, { provider, programs, 
           if (label === 'Report Criteria' && formChoices === true) seen.add(key(label));
         }
       }
+      // Live authorization status CSV (round 25): "Parameters Selected:" prints clients, date selector and range only.
+      // Every row prints its own Program. Each must be a requested site, or the result is a mismatch. Those site names
+      // come only from the selected provider's program list on the verified form, so they also prove the provider.
+      if (spec.id === 'authorization-status' && table && title && layout.flatRows > 0 && spec.program && !blank) {
+        const wanted = expectedPrograms ?? [];
+        if (!wanted.length || [...layout.flatPrograms].some(name => !wanted.some(w => equal(name, w)))) return { matches: false };
+        seen.add(key(programLabels[0]));
+        seen.add(key(providerLabels[0]));
+      }
       const datesKnown = start && (end || spec.end === null);
       if (rangeHeading && !datesKnown) return { matches: false };
       const verified = title && (datesKnown || viewerDates === true && !rangeHeading) && defaultsKnown && [...required].every(name => seen.has(name));

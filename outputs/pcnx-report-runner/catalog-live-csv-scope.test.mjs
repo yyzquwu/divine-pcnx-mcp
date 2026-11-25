@@ -1,5 +1,6 @@
 // Round 25 live CSV layouts (structure from the real exports; every value here is fictional).
 // Census: title, one "Provider Site Admission Dates:" line, one flat table whose rows print Provider and Program.
+// Authorization status: "Parameters Selected:" prints clients, date selector and range; rows print Program only.
 import './test-routing-exemption.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -34,4 +35,20 @@ test('the flat census CSV still needs the form read-back for criteria, and every
 
 test('a flat census row from another site is a mismatch', async()=>{
   await assert.rejects(inspectCatalogResult(censusFile([censusRow(),censusRow({program:other,id:'00456'})]),censusRequest,census,censusScope()),{code:'REPORT_MISMATCH'});
+});
+
+const authColumns=['Request Date / Time','Member ID','Program','Initial or Continuing','Request Status','Last Name','First Name','Begin Date','End Date','Auth No.',
+  'Authorization Level Of Care','Funding Source','Status Updated','Request Submitted By','Care Manager','Last Submitted By'];
+const authRow=(program=site,id='00123')=>['11/12/2026 09:00 AM',id,program,'Initial','Approved','Person','Fictional','11/12/2026','02/09/2027','A-1','1.0','Medi-Cal','11/13/2026','Staff One','Staff Two','Staff One'];
+const authFile=rows=>csv([['FICTIONAL COUNTY PROVIDER\n\nAuthorization Request Status Report','Print Date: 11/25/2026'],
+  ['Parameters Selected: Clients:  All Clients, Date Selector: Data Entry Date, Date Range: 11/10/2026 to 11/23/2026'],[''],authColumns,...rows,['Page 1 of 1']]);
+const authScope={programs:[site],scopeRequired:true,dateField:'Request Date / Time',formChoices:true};
+
+test('the live authorization status CSV proves program (and so provider) when every row names a requested site', async()=>{
+  const ok=await inspectCatalogResult(authFile([authRow(),authRow(site,'00456')]),authRequest,auth,authScope);
+  assert.equal(ok.scopeVerified,true,JSON.stringify(ok.scopeSections));
+});
+
+test('an authorization status row from another site is a mismatch', async()=>{
+  await assert.rejects(inspectCatalogResult(authFile([authRow(),authRow(other,'00456')]),authRequest,auth,authScope),{code:'REPORT_MISMATCH'});
 });
