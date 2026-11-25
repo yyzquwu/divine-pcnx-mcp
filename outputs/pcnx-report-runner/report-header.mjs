@@ -944,6 +944,8 @@ export function inspectCatalogParameters(source, spec, v, { provider, programs, 
     ...(censusSites && { censusSites }), ...(patientSelector && { patientSelector }) };
 }
 // The verdict on the combined header text and which part failed (booleans; null = not applicable to this report).
+// Which sub-check decided a header result, kept off the enumerable result (diagnostics only).
+const withWhy = (result, why) => Object.defineProperty(result, 'why', { value: why, enumerable: false });
 export function headerChecks(text, v, spec, structural = false) {
   const { text: t, invalid, invalid_why } = viewerDateValue(String(text ?? ''), spec, structural);
   const { valid, start_date, end_date } = viewerDateParameters(t, spec, v);
@@ -956,7 +958,7 @@ export function headerChecks(text, v, spec, structural = false) {
   const patient_selector = hasCatalogPatientScope(spec.id) ? viewerPatientSelector(t, spec) : undefined;
   const matched = headerMatches(t, v);
   const ok = !invalid && valid && basis !== false && patient_selector !== 'conflict' && matched;
-  return { ok, start_date, end_date, basis, ...(patient_selector && { patient_selector }), why: { invalid: !!invalid, valid: !!valid, header_matches: !!matched, invalid_why } };
+  return withWhy({ ok, start_date, end_date, basis, ...(patient_selector && { patient_selector }) }, { invalid: !!invalid, valid: !!valid, header_matches: !!matched, invalid_why });
 }
 function supplementalHeaderChecks(text, v, spec, patientScope) {
   const { text: scope, invalid } = viewerDateValue(text, spec, true);
@@ -979,8 +981,8 @@ function supplementalHeaderChecks(text, v, spec, patientScope) {
     return spec.end !== null && start?.date === v.start_date && start.seconds === 0 &&
       end?.date === v.end_date && (end.seconds === 0 || end.seconds === 86399);
   });
-  return { ok: !invalid && agrees && intervalsAgree && monthsAgree && basis !== false && patient_selector !== 'conflict',
-    start_date, end_date, basis, ...(patient_selector && { patient_selector }), why: { invalid: !!invalid, agrees: !!agrees, intervals: !!intervalsAgree, months: !!monthsAgree, supplemental: true } };
+  return withWhy({ ok: !invalid && agrees && intervalsAgree && monthsAgree && basis !== false && patient_selector !== 'conflict',
+    start_date, end_date, basis, ...(patient_selector && { patient_selector }) }, { invalid: !!invalid, agrees: !!agrees, intervals: !!intervalsAgree, months: !!monthsAgree, supplemental: true });
 }
 const block = (text, ownTemplate) => {
   const s = String(text ?? '').slice(0, MAX_TEXT);
@@ -1784,7 +1786,7 @@ export async function readCatalogHeader(content, spec, v, { emptyText = 'No Data
   const mismatch = selectorConflict >= 0 ? selectorConflict : checked.findIndex(c => !c.ok);
   const complete = !limited && !ambiguous && examined === count;
   const representative = mismatch < 0 ? 0 : mismatch;
-  const { ok: verified, why: _why, ...checks } = checked[representative] ?? headerChecks('', v, spec);
+  const { ok: verified, ...checks } = checked[representative] ?? headerChecks('', v, spec);
   const patient_selector = checkPatientScope ? (selectorConflict >= 0 ? 'conflict' :
     complete && matches.length > 0 && checked.slice(0, matches.length).every(c => c.patient_selector === 'all') ? 'all' : 'omitted') : undefined;
   if (checkPatientScope) checks.patient_selector = patient_selector;

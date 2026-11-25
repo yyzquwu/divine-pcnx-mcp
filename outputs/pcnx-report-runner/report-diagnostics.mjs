@@ -51,6 +51,7 @@ function chainShape(c){
   frames:Array.isArray(x.frames)?x.frames.slice(0,4).map(v=>typeof v==='string'&&/^[a-z0-9_]{1,24}$/.test(v)?v:'other'):[]};}
  if(Array.isArray(A.frame_urls))o.frame_urls=A.frame_urls.slice(0,4).map(v=>['viewer','blank','unparsable','pcnx','other_https','other'].includes(v)?v:'other');
  {const x=A;o.content_frame=x.content_frame===true;o.control_children=n(x.control_children);o.viewer_frames=n(x.viewer_frames);o.secondary_frames=n(x.secondary_frames);if(['viewer','other','unreadable'].includes(x.content_origin))o.content_origin=x.content_origin;
+  if(Array.isArray(x.early_navs))o.early_navs=x.early_navs.slice(0,4).filter(obj).map(e=>({role:['main','control','content','secondary','unknown'].includes(e.role)?e.role:'unknown',method:['post','get','other'].includes(e.method)?e.method:'other',same_url:e.same_url===true,viewer_origin:e.viewer_origin===true,stage:e.stage==='receipt'?'receipt':'before_ok'}));
   for(const k of ['shadow_fail','probe_shadow_fail'])if(typeof x[k]==='string'&&/^[a-z_0-9]{1,24}$/.test(x[k]))o[k]=x[k];
   if(Array.isArray(x.children))o.children=x.children.slice(0,4).filter(obj).map(c=>({content:c.content===true,id:['none','iframe_suffix','other'].includes(c.id)?c.id:'other',url:['blank','viewer','other'].includes(c.url)?c.url:'other'}));
   if(['bind','selector','content_frame','no_control_frame','export_button','parent_check','past_parent','content_load','requests','surface','content_unidentified','content_origin'].includes(x.controls))o.controls=x.controls;

@@ -513,13 +513,7 @@ test('a structural header scope carrying many detail rows is examined to its end
   assert.equal(headerChecks(head + rows + '\nDate Range: 10/01/2025 - 10/02/2025', v, spec, true).ok, false);
   assert.equal(headerChecks(head.replace('11/10/2026', '11/01/2026') + rows, v, spec, true).ok, false);
   // Cell-per-line rows with a time-of-service cell.
-  const cells = Array.from({ length: 40 }, (_, i) => `00${100 + i}
-Fictional Person
-11/12/2026
-10:30 AM
-Final`).join('
-');
+  const cells = Array.from({ length: 40 }, (_, i) => ['00' + (100 + i), 'Fictional Person', '11/12/2026', '10:30 AM', 'Final'].join('\n')).join('\n');
   assert.equal(headerChecks(head + cells, v, spec, true).ok, true);
-  assert.equal(headerChecks(head + cells + '
-12:00 AM 10/01/2025', v, spec, true).ok, false);
+  assert.equal(headerChecks(head + cells + '\n12:00 AM 10/01/2025', v, spec, true).ok, false);
 });
