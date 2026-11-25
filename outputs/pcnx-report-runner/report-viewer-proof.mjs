@@ -830,8 +830,12 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
       if(dispatched||!current()||!inTime())invalidate();
       else dispatched=true;
     };
+    const rc=attemptCheck.receipt={navs:[],fail:null};
     const request=req=>{
       try{
+        if(dispatched&&req.isNavigationRequest()&&rc.navs.length<6){const i=frames.indexOf(req.frame());
+          rc.navs.push({role:i<0?'unknown':roles[i],method:req.method()==='POST'?'post':req.method()==='GET'?'get':'other',viewer_origin:approved(req.url()),redirect:!!req.redirectedFrom(),
+            type:(req.headers()['content-type']??'').split(';',1)[0].replace(/[^a-z/-]/g,'').slice(0,40)});}
         if(dispatched&&req.isNavigationRequest()&&req.frame()===control){
           if(!approved(req.url())||requests.size===16){reason??='download_origin_unverified';invalidate();}
           else requests.add(req);
@@ -844,19 +848,28 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     const arrival=new Promise(resolve=>{deliver=resolve;});
     const download=dl=>{deliveries++;deliver(dl);};
     const provenance=dl=>{
-      if(!destination||!dispatched||dl.page()!==viewer||!approved(dl.url())||deliveries!==1)return false;
+      const no=code=>{rc.fail??=code;return false;};
+      if(!destination)return no('no_destination');
+      if(!dispatched)return no('not_dispatched');
+      if(dl.page()!==viewer)return no('other_page');
+      if(!approved(dl.url()))return no('download_origin');
+      if(deliveries!==1)return no('deliveries');
       const matching=[...requests].filter(req=>req.url()===dl.url());
-      if(matching.length!==1)return false;
+      rc.control_requests=requests.size;rc.matching=matching.length;rc.download_is_destination=dl.url()===destination.url;
+      if(matching.length!==1)return no('unmatched_download');
       let count=0,root;
       for(let req=matching[0];req;req=req.redirectedFrom()){
-        if(!requests.has(req))return false;
+        if(!requests.has(req))return no('chain_outside');
         root=req;count++;
       }
-      if(count!==requests.size||root.url()!==destination.url||root.method()!==destination.method)return false;
+      if(count!==requests.size)return no('extra_requests');
+      if(root.url()!==destination.url)return no('root_url');
+      if(root.method()!==destination.method)return no('root_method');
       if(destination.method==='GET')return true;
       const body=root.postDataBuffer();
-      return root.headers()['content-type']?.split(';',1)[0]==='application/x-www-form-urlencoded'&&
-        body&&body.length<=maxPostProofBytes&&createHash('sha256').update(body).digest('hex')===destination.bodyHash;
+      if(root.headers()['content-type']?.split(';',1)[0]!=='application/x-www-form-urlencoded')return no('post_type');
+      if(!body||body.length>maxPostProofBytes)return no('post_body');
+      return createHash('sha256').update(body).digest('hex')===destination.bodyHash||no('post_hash');
     };
     ctx.on('request',request);ctx.on('requestfailed',failed);viewer.on('download',download);viewer.on('console',dispatch);
     stopReceipt=()=>{
@@ -932,6 +945,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
         nav.addEventListener('navigate',navigate,true);
         window.addEventListener('click',observe,true);
         return {
+          state:()=>({accepted:!!accepted,ambiguous,destination:!!destination,postback:!!postback,pin_submit:!!pinSubmit,handler:!!handler,form:!!form}),
           async destination(){
             if(!accepted||ambiguous||!destination)return null;
             const hash=await destination.hash;
@@ -958,7 +972,8 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
         // Only inspect the candidate attachment after Chromium delivers it.
         const dl=await arrival;
         destination=await activation.evaluate(a=>a.destination());
-        if(!destination||!approved(destination.url))return null;
+        rc.state=await activation.evaluate(a=>a.state()).catch(()=>null);rc.destination=destination?destination.method.toLowerCase():'none';
+        if(!destination||!approved(destination.url)){rc.fail??=destination?'destination_origin':'no_destination';return null;}
         if(!provenance(dl)||!await clear()||await dl.failure())return null;
         const latest=await activation.evaluate(a=>a.destination());
         if(!latest||latest.url!==destination.url||latest.method!==destination.method||latest.bodyHash!==destination.bodyHash)return null;
