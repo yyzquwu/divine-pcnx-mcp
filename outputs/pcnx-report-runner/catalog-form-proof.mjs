@@ -221,8 +221,14 @@ function pin({formId,title,blockers,provider,program}){
     // The live dialog keeps its title in plain text ahead of the message.
     const returnMessage=`${title} has completed. Do you wish to return to form?`;
     if(![returnMessage,`Form Return ${returnMessage}`].includes(normalize(body.textContent))){why='return_text';const t=normalize(body.textContent);returnText=/^[A-Za-z ().?,:'-]{1,200}$/.test(t)?t:null;return {reason:'catalog_return_unverified'};}
-    const expected=new Map(submitted);
-    if(controls.some(([e,state])=>!expected.has(e)||expected.get(e)!==state))return {reason:'catalog_form_changed'};
+    // Behind the dialog the form must still hold exactly the submitted controls; an unchanged re-mount
+    // (same recorded state, matched one-to-one) is the same control.
+    const expected=new Map(submitted),live=new Map(controls),spare=[...submitted].filter(([e])=>!live.has(e)).map(([,state])=>state);
+    for(const [e,state] of controls){
+      if(expected.has(e)){if(expected.get(e)!==state){why='return_state_'+(e.matches('[role="option"]')?'option':e.matches('input,textarea,select')?'input':'other');return {reason:'catalog_form_changed'};}continue;}
+      const k=spare.indexOf(state);if(k<0){why='return_new_'+(e.matches('[role="option"]')?'option':e.matches('input,textarea,select')?'input':'other');return {reason:'catalog_form_changed'};}
+      spare.splice(k,1);
+    }
     return {yes};
   };
   return {
