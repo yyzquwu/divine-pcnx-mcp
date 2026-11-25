@@ -893,6 +893,11 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
       if(root.headers()['content-type']?.split(';',1)[0]!=='application/x-www-form-urlencoded')return no('post_type');
       if(!body||body.length>maxPostProofBytes)return no('post_body');
       if(formBodyProof(body)===destination.bodyHash)return true;
+      // Otherwise the sent body must be the navigation's form data plus exactly the OK element itself.
+      const sentList=formBodyProof(body,true),sub=destination.submitter;
+      const sha=t=>createHash('sha256').update(t).digest('hex');
+      if(Array.isArray(sub)&&sentList.filter(f=>f[0]===sub[0]&&f[1]===sub[1]).length===1&&
+        sha(JSON.stringify(sentList.filter(f=>!(f[0]===sub[0]&&f[1]===sub[1]))))===destination.bodyHash)return true;
       rc.sent_names=formBodyFields(body);
       const sent=formBodyProof(body,true),page=rc.page_proof??[];
       rc.value_differs=rc.page_fields?.filter((n,i)=>n===rc.sent_names[i]&&page[i]?.[1]!==sent[i]?.[1]).slice(0,12)??null;
@@ -947,7 +952,9 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
           const ascii=t=>/^[\x00-\x7f]*$/.test(t);
           const proof=[];
           for(const [name,value] of pairs)proof.push([ascii(name)?await hex(name):'non-ascii',ascii(value)?await hex(value):'non-ascii']);
-          fieldProof={proof,names:pairs.map(([n])=>/^[\w$.:\[\]-]{1,60}$/.test(n)?n:'other')};
+          // The browser adds the accepted OK element itself as the submitter; NavigateEvent.formData omits it.
+          const submitter=el.name?[ascii(el.name)?await hex(el.name):'non-ascii',ascii(String(el.value??''))?await hex(String(el.value??'')):'non-ascii']:null;
+          fieldProof={proof,submitter,names:pairs.map(([n])=>/^[\w$.:\[\]-]{1,60}$/.test(n)?n:'other')};
           return await hex(JSON.stringify(proof));
         }
         const navigate=event=>{
@@ -982,7 +989,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
             if(!accepted||ambiguous||!destination)return null;
             const hash=await destination.hash;
             if(ambiguous||destination.method==='POST'&&!hash)return null;
-            return {url:destination.url,method:destination.method,bodyHash:hash};
+            return {url:destination.url,method:destination.method,bodyHash:hash,submitter:fieldProof?.submitter??null};
           },
           revoke:()=>{armed=false;},
           dispose:()=>{

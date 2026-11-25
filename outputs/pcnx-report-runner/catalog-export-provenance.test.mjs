@@ -308,6 +308,7 @@ test('catalog accepts the live viewer frame layout and refuses an extra visible 
     ['sandboxed blank content frame',{viewerForm:true,writtenContent:'sandboxed'},'viewer_surface_unverified'],
     ['Export re-renders the control frame by a viewer postback',{viewerForm:true,exportPostback:'control'},null],
     ['format list posts the control frame back on change',{viewerForm:true,exportPostback:'select'},null],
+    ['named OK submit button, as the live viewer posts it',{nativeSubmit:true,controlScript:'<script>{const ok=document.querySelector("#submit");ok.name="ExportButton";ok.value="Export";}</script>'},null],
     ['live CSV section radio groups',{viewerForm:true,namedSections:'live'},null],
     ['an extra option in a section radio group',{viewerForm:true,namedSections:'extra'},'viewer_surface_unverified'],
     ['Export navigates the viewer page itself',{viewerForm:true,exportPostback:'page'},'viewer_ownership_changed'],
