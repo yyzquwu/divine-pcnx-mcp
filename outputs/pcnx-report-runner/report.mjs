@@ -1295,7 +1295,7 @@ export class Runner {
       }
       if(e.review_reason?.startsWith('catalog_'))retainCatalogForm(p);
       if(stage==='wait_report_viewer'||stage==='wait_report_popup')primary.viewer=viewerWaitState(viewer,viewerFrom); // workstream J
-      if(viewerGuard&&(e.worker_review_required||viewerGuard.refusal()))primary.viewer_chain=await viewerGuard.chainDiagnostics().catch(()=>null);
+      if(viewerGuard)primary.viewer_chain=await viewerGuard.chainDiagnostics().catch(()=>null);
       // Snapshot before cleanup can close a popup or change the owned page.
       if(e.name==='TimeoutError'||e.code==='REPORT_DATE_REVIEW_REQUIRED'){
         let ownedPopupCount;try{ownedPopupCount=task.ownedPopupCount?.();}catch{}

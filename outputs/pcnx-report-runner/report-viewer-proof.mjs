@@ -653,6 +653,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     const contentIndex=ids.filter(id=>typeof id==='string'&&id.endsWith('_iframe')).length===1?ids.findIndex(id=>typeof id==='string'&&id.endsWith('_iframe')):children.length===1?0:-1;
     if(children.length&&contentIndex<0){attemptCheck.controls='content_unidentified';return null;}
     const content=children[contentIndex],secondary=children.filter((f,i)=>i!==contentIndex);
+    attemptCheck.children=children.map((f,i)=>({content:i===contentIndex,id:typeof ids[i]!=='string'?'none':ids[i].endsWith('_iframe')?'iframe_suffix':'other',url:(u=>u===''||u==='about:blank'?'blank':URL.canParse(u)&&new URL(u).origin===viewerOrigin?'viewer':'other')(f.url())}));
     attemptCheck.controls='parent_check';attemptCheck.control_parent_main=control.parentFrame()===main;attemptCheck.control_parent_null=control.parentFrame()===null;
     attemptCheck.viewer_frames=viewer.frames().length;attemptCheck.control_children=control.childFrames().length;
     if(control.parentFrame()!==main)return null;

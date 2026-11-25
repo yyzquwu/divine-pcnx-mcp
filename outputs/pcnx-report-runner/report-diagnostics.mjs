@@ -51,6 +51,7 @@ function chainShape(c){
   frames:Array.isArray(x.frames)?x.frames.slice(0,4).map(v=>typeof v==='string'&&/^[a-z0-9_]{1,24}$/.test(v)?v:'other'):[]};}
  if(Array.isArray(A.frame_urls))o.frame_urls=A.frame_urls.slice(0,4).map(v=>['viewer','blank','unparsable','pcnx','other_https','other'].includes(v)?v:'other');
  {const x=A;o.content_frame=x.content_frame===true;o.control_children=n(x.control_children);o.viewer_frames=n(x.viewer_frames);o.secondary_frames=n(x.secondary_frames);
+  if(Array.isArray(x.children))o.children=x.children.slice(0,4).filter(obj).map(c=>({content:c.content===true,id:['none','iframe_suffix','other'].includes(c.id)?c.id:'other',url:['blank','viewer','other'].includes(c.url)?c.url:'other'}));
   if(['bind','selector','content_frame','no_control_frame','export_button','parent_check','past_parent','content_load','requests','surface','content_unidentified'].includes(x.controls))o.controls=x.controls;
   if(['timeout','interrupted','other'].includes(x.controls_error))o.controls_error=x.controls_error;
   if(typeof x.reason_at_exit==='string'&&/^[a-z_]{1,40}$/.test(x.reason_at_exit))o.reason_at_exit=x.reason_at_exit;
