@@ -243,7 +243,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
         // Diagnostics only: which admitted frame navigated before OK, and how.
         const i=frames.indexOf(frame);
         if((attemptCheck.early_navs??=[]).length<4)attemptCheck.early_navs.push({role:i<0?'unknown':roles[i],method:req.method()==='POST'?'post':req.method()==='GET'?'get':'other',
-          same_url:i>=0&&req.url()===urls[i],viewer_origin:approved(req.url()),stage:stopReceipt?'receipt':'before_ok'});
+          same_url:i>=0&&req.url()===urls[i],viewer_origin:approved(req.url()),stage:stopReceipt?'receipt':'before_ok',step:attemptCheck.step??'none'});
         if(frame===control)refuse('download_before_ok');
         if(frame===viewer.mainFrame())invalidate();
         return;
@@ -925,6 +925,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     waitForControls,
     clear,
     refusal:()=>reason,
+    step:name=>{attemptCheck.step=name;},
     chainDiagnostics:()=>formId?chainShape():Promise.resolve(null),
     retain:code=>{reason??=code;blocked=true;},
     selectFormat:label=>select('select#FormatOptions',label),

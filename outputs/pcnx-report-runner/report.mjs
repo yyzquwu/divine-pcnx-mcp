@@ -1212,11 +1212,14 @@ export class Runner {
       }
       mark('report_render_ms','Opening report export options');
       stage='report_export_options';
+      viewerGuard.step('export_click');
       await openExportDialog(frame,requireViewer);
+      viewerGuard.step('format_select');
       update(`Configuring ${v.format.toUpperCase()} export`);
       if(!await viewerGuard.selectFormat(v.format==='csv'?'Separated Values (CSV)':'Microsoft Excel Record (XLSX)'))throw viewerReview();
       if (v.format === 'csv') {
         await requireViewer();
+        viewerGuard.step('csv_fields');
         await frame.locator('#Delimiter').fill('"');
         await frame.locator('#Separator').fill(',');
         if(!await viewerGuard.configureCsvSections())throw viewerReview();
