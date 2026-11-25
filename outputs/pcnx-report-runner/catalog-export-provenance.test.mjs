@@ -336,6 +336,17 @@ test('catalog accepts the live viewer frame layout and refuses an extra visible 
   });
 });
 
+test('a dropdown that mounts one empty search box when opened is part of the owned filter step', {timeout:90000}, async t=>{
+  const census=reportById('census'),request={report:'census',start_date:'2026-10-01',end_date:'2026-10-02',programs:['ALL'],format:'csv'};
+  for(const [boxes,held] of [[1,false],[2,true]])await t.test(boxes+' search box(es)',async t=>{
+    const {r}=await runFixture(t,{report:census,dropdownFilter:boxes,processMode:'pcnx-chain',download:()=>scoped()});
+    const {q}=queue(t,r);
+    const job=await q.wait(q.submit(request).id,{timeoutMs:20000});
+    if(held)assert.deepEqual([job.report_failure?.review_reason,job.report_failure?.form_why],['catalog_form_changed','end_new_input_open'],JSON.stringify(job.report_failure));
+    else assert.notEqual(job.report_failure?.review_reason,'catalog_form_changed',JSON.stringify(job.report_failure));
+  });
+});
+
 test('interrupting the current catalog attempt before admission saves no file or snapshot', {timeout:20000}, async t=>{
   const {r}=await runFixture(t);
   const {q,store}=queue(t,r),run=r.run.bind(r);

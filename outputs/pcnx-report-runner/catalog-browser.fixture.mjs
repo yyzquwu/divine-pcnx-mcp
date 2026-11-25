@@ -26,14 +26,17 @@ export const catalogBrowser=()=>chromium.launch({channel:'chrome',headless:true,
 
 export async function fixture(t,{report=spec,homeDelay=0,parallel=false,holdControls,retainQuery=false,download=()=>csv,missingPopup=false,
  browser:provided,processMode='inline',attachment,heading=()=>'<p>Date Range: 10/01/2026 - 10/02/2026</p>',
- okAction="location.href='/download'",controlScript='',nativeSubmit=false,viewerForm=false,controlExtra='',viewerExtra='',writtenContent=null,exportPostback=null,namedSections=null}={}){
+ okAction="location.href='/download'",controlScript='',nativeSubmit=false,viewerForm=false,controlExtra='',viewerExtra='',writtenContent=null,exportPostback=null,namedSections=null,dropdownFilter=0}={}){
  const browser=provided??await catalogBrowser();
  const dir=await mkdtemp(path.join(tmpdir(),'pcnx-catalog-fixture-'));
  const ctx=await browser.newContext({acceptDownloads:true,serviceWorkers:'block'});
  t.after(async()=>{await (provided?ctx:browser).close();await rm(dir,{recursive:true,force:true});});
  const viewer=vo+'/AvatarNX-ReportViewer/View.aspx?synthetic';
  const button='document.querySelector("[id^=nxSubmitButton_]")';
- const baseForm=formMarkup(report)+(report.clear??[]).map(label=>`<button>${label} Clear</button>`).join('')+censusChoices(report), home=homeMarkup(report);
+ // dropdownFilter: opening a dropdown mounts that many empty search boxes beside its options (live PrimeNG: one).
+ const filterBoxes=dropdownFilter?";if(!this.parentElement.querySelector('.p-dropdown-filter'))this.insertAdjacentHTML('afterend','"+'<input class=&quot;p-dropdown-filter&quot; type=&quot;text&quot;>'.repeat(dropdownFilter)+"')":'';
+ const baseForm=formMarkup(report)+(report.clear??[]).map(label=>`<button>${label} Clear</button>`).join('')+
+   censusChoices(report).replaceAll('onclick="this.nextElementSibling.hidden=false"',`onclick="this.nextElementSibling.hidden=false${filterBoxes}"`), home=homeMarkup(report);
  const markup=['inline','named','bound-blank','blank-inline','stale-blank-inline'].includes(processMode)?baseForm:baseForm.replace(' onclick="window.run()"','');
  const bind=processMode==='delegated'?`if(!window.bound){window.bound=true;document.addEventListener('click',e=>{if(e.target===${button})window.run();})}`:
    markup===baseForm?'':`${button}.addEventListener('click',window.run);`;

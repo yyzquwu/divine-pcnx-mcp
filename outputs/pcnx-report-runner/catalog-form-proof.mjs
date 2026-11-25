@@ -132,10 +132,15 @@ function pin({formId,title,blockers,provider,program}){
     const overlayRoots=new Set([...overlay].map(e=>e.closest('[role="listbox"],.p-dropdown-panel,.p-dropdown')));
     const overlayClear=overlayRoots.size<=1&&(!overlayRoots.has(null)||overlay.size===1&&name([...overlay][0])===expected);
     const groupOptions=kind==='open'?live?.controls.filter(([e])=>visible(e)&&option(e)&&group.contains(e)).map(([e])=>e)??[]:[];
+    // Live PrimeNG dropdowns mount one empty search box beside the new options when opened. It joins
+    // the baseline, so any later change to it is still a form change.
+    const panelFilters=kind==='open'?appeared.filter(e=>e.matches('input[type="text"],input[type="search"],input:not([type])')&&!e.value&&
+      (group.contains(e)||[...overlay,...groupOptions].some(o=>e.closest('.p-dropdown-panel,.p-overlay')?.contains(o)))):[];
+    const panelFilter=panelFilters.length===1?panelFilters[0]:null;
     const choice=kind==='choose'&&dropdown.group.querySelector('.p-dropdown-label');
     const changedBaseline=baseline.find(([e,state,,shape])=>after.get(e)?.[1]!==state&&(!permitted(e)||
         (after.has(e)?after.get(e)[3]!==shape&&!(kind==='choose'&&e===choice):!option(e))));
-    const strayAppeared=appeared.find(e=>!(list(e)||overlay.has(e)||e===programHelper&&!e.value&&!e.getClientRects().length));
+    const strayAppeared=appeared.find(e=>!(list(e)||overlay.has(e)||e===panelFilter||e===programHelper&&!e.value&&!e.getClientRects().length));
     const endWhy=!live?'end_unread':!formIntact(live)?'end_form':live.dialogs.length?'end_dialog':!overlayClear?'end_overlay':
       changedBaseline?(changedBaseline[0].matches('[role="option"]')?'end_changed_option':changedBaseline[0].matches('input,textarea,select')?'end_changed_input':'end_changed_other'):
       strayAppeared?(strayAppeared.matches('[role="option"]')?'end_new_option':strayAppeared.matches('input,textarea,select')?'end_new_input':'end_new_other'):
@@ -143,7 +148,7 @@ function pin({formId,title,blockers,provider,program}){
     const invalid=removedAnchor(observer.takeRecords())||!formIntact(live)||live.dialogs.length||!overlayClear||
       baseline.some(([e,state,,shape])=>after.get(e)?.[1]!==state&&(!permitted(e)||
         (after.has(e)?after.get(e)[3]!==shape&&!(kind==='choose'&&e===choice):!option(e))))||
-      appeared.some(e=>!(list(e)||overlay.has(e)||e===programHelper&&!e.value&&!e.getClientRects().length))||
+      appeared.some(e=>!(list(e)||overlay.has(e)||e===panelFilter||e===programHelper&&!e.value&&!e.getClientRects().length))||
       success&&kind==='text'&&element.value!==expected||
       success&&kind==='choose'&&normalize(choice?.innerText)!==expected;
     if(dirty||invalid){why=(dirty?'end_dirty':endWhy??'end_anchor')+'_'+kind;dirty=true;return false;}
