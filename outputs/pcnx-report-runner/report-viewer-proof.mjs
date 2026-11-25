@@ -181,7 +181,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
   // Steps of the asynchronous Process chain, in arrival order on the opener's CDP session.
   const chain={before:0,steps:[],inClick:false,outside:false,foreign:false,order:false,
     bodies:new Map(),responses:new Map()};
-  let asyncOpen=false;
+  let asyncOpen=false,postbackWindow=false,postbackRequests=0;
   // Which admission sub-check held the viewer (diagnostics only).
   const attemptCheck={viewer_requests:0};
   let contexts=workerViewers.get(r);
@@ -239,6 +239,11 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     }
     try{
       const frame=req.frame();
+      if(frames&&postbackWindow&&frame!==viewer.mainFrame()){
+        // Our Export click re-renders the control frame by a viewer-origin postback.
+        if(frame===control?++postbackRequests>2||!approved(req.url()):!approved(req.url())&&!blank(req.url()))refuse('download_before_ok');
+        return;
+      }
       if(frames){
         // Diagnostics only: which admitted frame navigated before OK, and how.
         const i=frames.indexOf(frame);
@@ -254,7 +259,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
   const earlyDownload=()=>{if(!dispatched){reason??='download_before_ok';invalidate();}};
   const navigation=frame=>{
     const url=frame.url();
-    if(frames){invalidate();return;}
+    if(frames){if(!postbackWindow||frame===viewer.mainFrame())invalidate();return;}
     if(frame===viewer.mainFrame()){
       if(href||!blank(url)&&!VIEWER_URL.test(url))invalidate();
       else if(VIEWER_URL.test(url))href=url;
@@ -263,8 +268,8 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
       else if(!blank(url))controlHref=url;
     }
   };
-  const detached=frame=>{if(frames||frame===control)invalidate();};
-  const attached=()=>{if(frames)invalidate();};
+  const detached=frame=>{if(frame===control||frames&&!postbackWindow)invalidate();};
+  const attached=()=>{if(frames&&!postbackWindow)invalidate();};
   const closed=p=>{
     if(closing&&p===viewer)closedDuringCleanup=true;
     else invalidate();
@@ -590,9 +595,10 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     return live.length===frames.length&&frames.every((f,i)=>live.includes(f)&&!f.isDetached()&&f.url()===urls[i]);
   }
   // roles: main page, control frame (#Viewer), report content frame, invisible secondary frames.
-  let roles=[],writtenOrigin=false;
+  // controlSrc: the #Viewer element's address at first admission; a postback inside the frame keeps it.
+  let roles=[],writtenOrigin=false,controlSrc=null;
   const frameInput=(href,i)=>({href,control:roles[i]==='control',blockers,xlsx,format,hidden:roles[i]==='secondary',expectOrigin:viewerOrigin,written:roles[i]==='content'&&writtenOrigin,writerHref:urls[roles.indexOf('control')]??null,
-    child:roles[i]==='main'?{href:urls[roles.indexOf('control')],selector:'iframe#Viewer',extras:[]}:
+    child:roles[i]==='main'?{href:controlSrc??urls[roles.indexOf('control')],selector:'iframe#Viewer',extras:[]}:
       roles[i]==='control'&&roles.includes('content')?{href:urls[roles.indexOf('content')],selector:'iframe[id$="_iframe"]',extras:urls.filter((u,j)=>roles[j]==='secondary')}:null});
   const probe=()=>bounded(async()=>{
     if(!current()||await viewer.opener()!==opener)return false;
@@ -634,6 +640,46 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
   }
   const requiresResultScope=()=>asyncOpen||blank(openedUrl);
   const resultScopeClear=()=>!requiresResultScope()||scopeAccepted;
+  // Pin the frames under the admitted control frame by role (admission and owned postback re-admission).
+  async function admitFrames(main,remaining){
+    const children=control.childFrames();
+    // The report content frame is the one whose element id ends in _iframe; others are secondary.
+    const ids=await Promise.all(children.map(f=>bounded(async()=>{const el=await f.frameElement();try{return await el.getAttribute('id');}finally{await el.dispose();}})));
+    const contentIndex=ids.filter(id=>typeof id==='string'&&id.endsWith('_iframe')).length===1?ids.findIndex(id=>typeof id==='string'&&id.endsWith('_iframe')):children.length===1?0:-1;
+    if(children.length&&contentIndex<0){attemptCheck.controls='content_unidentified';return false;}
+    const content=children[contentIndex],secondary=children.filter((f,i)=>i!==contentIndex);
+    attemptCheck.children=children.map((f,i)=>({content:i===contentIndex,id:typeof ids[i]!=='string'?'none':ids[i].endsWith('_iframe')?'iframe_suffix':'other',url:(u=>u===''||u==='about:blank'?'blank':URL.canParse(u)&&new URL(u).origin===viewerOrigin?'viewer':'other')(f.url())}));
+    attemptCheck.controls='parent_check';attemptCheck.control_parent_main=control.parentFrame()===main;attemptCheck.control_parent_null=control.parentFrame()===null;
+    attemptCheck.viewer_frames=viewer.frames().length;attemptCheck.control_children=control.childFrames().length;
+    if(control.parentFrame()!==main)return false;
+    attemptCheck.controls='past_parent';
+    attemptCheck.controls='content_load';
+    // Live PCNX writes the report into an about:blank content frame that inherits the viewer
+    // origin from its creator; it never navigates. Wait briefly for a navigation, then admit a
+    // blank content frame only when its document has the viewer origin.
+    let writtenContent=false;writtenOrigin=false;
+    if(content&&blank(content.url())){
+      await wait(content.waitForURL(url=>url.origin===viewerOrigin,{waitUntil:'domcontentloaded',timeout:Math.min(5000,remaining())})).catch(error=>{if(error?.name!=='TimeoutError')throw error;});
+      if(blank(content.url())){
+        const origin=await bounded(()=>content.evaluate(()=>self.origin));
+        attemptCheck.content_origin=origin===viewerOrigin?'viewer':typeof origin==='string'?'other':'unreadable';
+        if(origin!==viewerOrigin){attemptCheck.controls='content_origin';return false;}
+        writtenContent=true;writtenOrigin=true;
+      }
+    }
+    if(content&&!writtenContent)await wait(content.waitForLoadState('domcontentloaded',{timeout:remaining()}));
+    frames=[main,control,...children];urls=frames.map(f=>f.url());
+    controlSrc??=urls[1];
+    roles=['main','control',...children.map(f=>f===content?'content':'secondary')];
+    attemptCheck.secondary_frames=secondary.length;
+    attemptCheck.controls='requests';
+    if(frames.some(f=>(preControlRequests.get(f)??0)>1)){refuse('download_before_ok');return false;}
+    attemptCheck.controls='surface';
+    attemptCheck.frame_urls=urls.map(u=>approved(u)?'viewer':blank(u)?'blank':!URL.canParse(u)?'unparsable':new URL(u).origin===formOrigin?'pcnx':new URL(u).protocol==='https:'?'other_https':'other');
+    attemptCheck.content_frame=!!content;attemptCheck.control_children=control.childFrames().length;
+    if(!urls.every((u,i)=>approved(u)||(roles[i]==='secondary'||roles[i]==='content'&&writtenContent)&&blank(u))||!await clear()){blocked=true;return false;}
+    return true;
+  }
   const waitForControls=async(p,timeout)=>{
     try{return await admitControls(p,timeout);}
     catch(error){attemptCheck.controls_error=error?.name==='TimeoutError'?'timeout':error?.message==='The report viewer requires review.'?'interrupted':'other';throw error;}
@@ -662,41 +708,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     const remaining=()=>Math.max(1,timeout-(performance.now()-start));
     attemptCheck.controls='export_button';
     await wait(control.getByRole('button',{name:'Export',exact:true}).waitFor({state:'visible',timeout:remaining()}));
-    const main=p.mainFrame(),children=control.childFrames();
-    // The report content frame is the one whose element id ends in _iframe; others are secondary.
-    const ids=await Promise.all(children.map(f=>bounded(async()=>{const el=await f.frameElement();try{return await el.getAttribute('id');}finally{await el.dispose();}})));
-    const contentIndex=ids.filter(id=>typeof id==='string'&&id.endsWith('_iframe')).length===1?ids.findIndex(id=>typeof id==='string'&&id.endsWith('_iframe')):children.length===1?0:-1;
-    if(children.length&&contentIndex<0){attemptCheck.controls='content_unidentified';return null;}
-    const content=children[contentIndex],secondary=children.filter((f,i)=>i!==contentIndex);
-    attemptCheck.children=children.map((f,i)=>({content:i===contentIndex,id:typeof ids[i]!=='string'?'none':ids[i].endsWith('_iframe')?'iframe_suffix':'other',url:(u=>u===''||u==='about:blank'?'blank':URL.canParse(u)&&new URL(u).origin===viewerOrigin?'viewer':'other')(f.url())}));
-    attemptCheck.controls='parent_check';attemptCheck.control_parent_main=control.parentFrame()===main;attemptCheck.control_parent_null=control.parentFrame()===null;
-    attemptCheck.viewer_frames=viewer.frames().length;attemptCheck.control_children=control.childFrames().length;
-    if(control.parentFrame()!==main)return null;
-    attemptCheck.controls='past_parent';
-    attemptCheck.controls='content_load';
-    // Live PCNX writes the report into an about:blank content frame that inherits the viewer
-    // origin from its creator; it never navigates. Wait briefly for a navigation, then admit a
-    // blank content frame only when its document has the viewer origin.
-    let writtenContent=false;writtenOrigin=false;
-    if(content&&blank(content.url())){
-      await wait(content.waitForURL(url=>url.origin===viewerOrigin,{waitUntil:'domcontentloaded',timeout:Math.min(5000,remaining())})).catch(error=>{if(error?.name!=='TimeoutError')throw error;});
-      if(blank(content.url())){
-        const origin=await bounded(()=>content.evaluate(()=>self.origin));
-        attemptCheck.content_origin=origin===viewerOrigin?'viewer':typeof origin==='string'?'other':'unreadable';
-        if(origin!==viewerOrigin){attemptCheck.controls='content_origin';return null;}
-        writtenContent=true;writtenOrigin=true;
-      }
-    }
-    if(content&&!writtenContent)await wait(content.waitForLoadState('domcontentloaded',{timeout:remaining()}));
-    frames=[main,control,...children];urls=frames.map(f=>f.url());
-    roles=['main','control',...children.map(f=>f===content?'content':'secondary')];
-    attemptCheck.secondary_frames=secondary.length;
-    attemptCheck.controls='requests';
-    if(frames.some(f=>(preControlRequests.get(f)??0)>1)){refuse('download_before_ok');return null;}
-    attemptCheck.controls='surface';
-    attemptCheck.frame_urls=urls.map(u=>approved(u)?'viewer':blank(u)?'blank':!URL.canParse(u)?'unparsable':new URL(u).origin===formOrigin?'pcnx':new URL(u).protocol==='https:'?'other_https':'other');
-    attemptCheck.content_frame=!!content;attemptCheck.control_children=control.childFrames().length;
-    if(!urls.every((u,i)=>approved(u)||(roles[i]==='secondary'||roles[i]==='content'&&writtenContent)&&blank(u))||!await clear()){blocked=true;return null;}
+    if(!await admitFrames(p.mainFrame(),remaining))return null;
     registered.set(viewer,{kind,clear:()=>resultScopeClear()&&clear(),current:()=>resultScopeClear()&&current()});
     return control;
   };
@@ -925,6 +937,25 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     waitForControls,
     clear,
     refusal:()=>reason,
+    // Run one action (the Export click) that may re-render the admitted control frame by a
+    // viewer-origin postback, then re-admit the same popup, page and #Viewer frame from scratch.
+    async postback(action,timeout=60000){
+      if(!frames||stopped||changed)return false;
+      postbackWindow=true;postbackRequests=0;
+      const start=performance.now(),remaining=()=>Math.max(1,timeout-(performance.now()-start));
+      try{
+        await wait(action());
+        if(postbackRequests)await wait(control.waitForLoadState('load',{timeout:remaining()}));
+      }finally{postbackWindow=false;}
+      attemptCheck.postbacks=postbackRequests;
+      const main=viewer.mainFrame();
+      if(changed||viewer.isClosed()||viewer.url()!==href||control.isDetached()||control.parentFrame()!==main||
+        main.childFrames().length!==1||main.childFrames()[0]!==control){invalidate();return false;}
+      if(!postbackRequests)return await clear();
+      controlHref=control.url();
+      if(!approved(controlHref)){invalidate();return false;}
+      return await admitFrames(main,remaining);
+    },
     step:name=>{attemptCheck.step=name;},
     chainDiagnostics:()=>formId?chainShape():Promise.resolve(null),
     retain:code=>{reason??=code;blocked=true;},

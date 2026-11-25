@@ -1213,7 +1213,7 @@ export class Runner {
       mark('report_render_ms','Opening report export options');
       stage='report_export_options';
       viewerGuard.step('export_click');
-      await openExportDialog(frame,requireViewer);
+      if(!await viewerGuard.postback(()=>openExportDialog(frame,requireViewer)))throw viewerReview();
       viewerGuard.step('format_select');
       update(`Configuring ${v.format.toUpperCase()} export`);
       if(!await viewerGuard.selectFormat(v.format==='csv'?'Separated Values (CSV)':'Microsoft Excel Record (XLSX)'))throw viewerReview();

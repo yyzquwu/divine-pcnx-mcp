@@ -26,7 +26,7 @@ export const catalogBrowser=()=>chromium.launch({channel:'chrome',headless:true,
 
 export async function fixture(t,{report=spec,homeDelay=0,parallel=false,holdControls,retainQuery=false,download=()=>csv,missingPopup=false,
  browser:provided,processMode='inline',attachment,heading=()=>'<p>Date Range: 10/01/2026 - 10/02/2026</p>',
- okAction="location.href='/download'",controlScript='',nativeSubmit=false,viewerForm=false,controlExtra='',viewerExtra='',writtenContent=null}={}){
+ okAction="location.href='/download'",controlScript='',nativeSubmit=false,viewerForm=false,controlExtra='',viewerExtra='',writtenContent=null,exportPostback=null}={}){
  const browser=provided??await catalogBrowser();
  const dir=await mkdtemp(path.join(tmpdir(),'pcnx-catalog-fixture-'));
  const ctx=await browser.newContext({acceptDownloads:true,serviceWorkers:'block'});
@@ -86,6 +86,13 @@ export async function fixture(t,{report=spec,homeDelay=0,parallel=false,holdCont
   </script>`:'';
   const query=u.search==='?old'?u.search:'';
   return route.fulfill({contentType:'text/html',body:u.origin===origin?app+retained:
+    // exportPostback: the live viewer re-renders its control frame by a postback when Export is clicked.
+    u.pathname==='/controls'&&exportPostback&&route.request().method()==='POST'?
+      options.replace('<div id="options" hidden>','<div id="options">').replace('src="/heading"',`src="/heading${query}"`):
+    u.pathname==='/controls'&&exportPostback?
+      options.replace('<button onclick="document.querySelector(\'#options\').hidden=false">Export</button>',
+        exportPostback==='page'?'<button onclick="top.location.href=top.location.href+\'&again\'">Export</button>':
+        '<form id="exportForm" method="post" action="/controls?export"><button type="submit">Export</button></form>').replace('src="/heading"',`src="/heading${query}"`):
     u.pathname==='/controls'?(writtenContent?options.replace('<iframe id="report_iframe" src="/heading"></iframe>',
       `<iframe id="report_iframe"${writtenContent==='sandboxed'?' sandbox="allow-same-origin"':''}></iframe><script>setTimeout(()=>{document.getElementById('report_iframe').contentDocument.body.innerHTML=${JSON.stringify(heading(u))};},50)</script>`):
       options.replace('src="/heading"',`src="/heading${query}"`))+controlExtra:
