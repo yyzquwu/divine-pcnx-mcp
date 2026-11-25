@@ -52,3 +52,9 @@ test('the live authorization status CSV proves program (and so provider) when ev
 test('an authorization status row from another site is a mismatch', async()=>{
   await assert.rejects(inspectCatalogResult(authFile([authRow(),authRow(other,'00456')]),authRequest,auth,authScope),{code:'REPORT_MISMATCH'});
 });
+
+test('an all-program authorization status request keeps the printed "Program(s): All" proof for blank row programs', async()=>{
+  const all={...authRequest,programs:['ALL']};
+  const file=csv([['Authorization Request Status Report'],['Program(s): All'],['Provider: '+provider],['Date Selector: Data Entry Date'],['Begin Date: 11/10/2026'],['End Date: 11/23/2026'],authColumns,authRow('')]);
+  await inspectCatalogResult(file,all,auth,{...authScope,programs:[site,other]});
+});
