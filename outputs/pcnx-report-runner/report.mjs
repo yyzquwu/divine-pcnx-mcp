@@ -1115,7 +1115,12 @@ export class Runner {
       if(!formProof)throw catalogReview('catalog_form_unverified');
       viewerGuard=watchReportViewer(this,p,v.report,HOME_BLOCKERS,{format:v.format,formId:spec.form_id,request:v});
       const edit=async(operation,locator,action=element=>element.click({timeout:5000}))=>{
-        if(!await formProof.edit(locator,operation,action))throw Object.assign(catalogReview('catalog_form_changed'),{form_why:await formProof.why()});
+        if(!await formProof.edit(locator,operation,action)){
+          const form_why=await formProof.why();
+          // Structure only (control kinds, fields, moved flags, form wording): the live shape of a refused edit.
+          console.error(JSON.stringify({event:'catalog_form_refused',report:v.report,form_why,diff:await formProof.diff()}));
+          throw Object.assign(catalogReview('catalog_form_changed'),{form_why});
+        }
       };
       const button=(label,kind='program')=>edit({kind,label},p.getByRole('button',{name:kind==='clear'?label+' Clear':label,exact:true}));
       const option=(label,kind='program',action)=>edit({kind,label},p.getByRole('option',{name:label,exact:true}),action);

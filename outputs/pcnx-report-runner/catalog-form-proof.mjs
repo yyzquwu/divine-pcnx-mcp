@@ -76,10 +76,33 @@ function pin({formId,title,blockers,provider,program}){
   for(const event of [...inputEvents,'click'])window.addEventListener(event,watch,true);
 
   // Diagnostics only: the fixed rule that refused the last edit.
-  let why=null,returnText=null;
+  let why=null,returnText=null,diff=null;const trace=[];
   const no=code=>{why=code;return false;};
+  // Structure of a refused edit: control kinds, the field each belongs to, which recorded flags moved,
+  // and only form wording (never text that could be a person: digits runs, commas, patient fields).
+  const stateKeys=['shape','shown','disabled','readonly','hidden','expanded','selected','checked','highlight','value'];
+  const safeText=t=>{const s=normalize(t);return s&&s.length<=80&&(!/\d{3,}|,|@/.test(s)||/^DIVI [A-Za-z0-9 .,+#-]+$/.test(s))?s:s?'len:'+s.length:'';};
+  const fieldLabel=e=>{
+    const box=e.closest('.p-dropdown,.p-multiselect,.p-autocomplete,app-checklist-virtualscroll,.nx-checklist-container,[role="listbox"],[role="radiogroup"],fieldset');
+    const combo=box?.querySelector?.('[role="combobox"],[aria-label]');
+    return box?{box:(box.getAttribute('role')||box.localName+(box.classList[0]?'.'+box.classList[0]:'')).slice(0,40),label:safeText(combo?name(combo):box.getAttribute('aria-label'))}:{box:null,label:''};
+  };
+  const patientField=label=>/patid|client|patient|member/i.test(label||'');
+  const describe=(e,before,afterState,allowed)=>{
+    const f=fieldLabel(e),b=before&&JSON.parse(before),a=afterState&&JSON.parse(afterState);
+    const moved=b&&a?b.map((v,i)=>JSON.stringify(v)===JSON.stringify(a[i])?null:stateKeys[i]).filter(Boolean):[];
+    const flags=x=>x&&{shown:x[1],disabled:x[2],readonly:x[3],hidden:x[4],expanded:x[5],selected:x[6],checked:x[7],highlight:x[8]};
+    const val=x=>{if(!x||patientField(f.label))return undefined;const v=JSON.parse(x[9])[0];return safeText(v);};
+    return {change:!b?'new':!a?'gone':'changed',tag:e.localName,role:e.getAttribute('role'),type:e.getAttribute('type'),...f,
+      name:patientField(f.label)?'[patient field]':safeText(name(e)),connected:e.isConnected,permitted:allowed,
+      in_dropdown:!!dropdown?.group?.contains?.(e),in_dropdown_options:!!dropdown?.options?.has?.(e),
+      moved,before:flags(b),after:flags(a),value_before:val(b),value_after:val(a),
+      ...(moved.includes('shape')?(()=>{const [s0,s1]=[JSON.parse(b[0]),JSON.parse(a[0])],keys=['tag','type','id','name_attr','role','name'];
+        const mask=(v,i)=>i===2?String(v??'').replace(/\d/g,'9').slice(0,40):i===5?(patientField(f.label)?'[patient field]':safeText(v)):v;
+        return {shape_moved:keys.filter((_,i)=>s0[i]!==s1[i]).map(k=>({field:k,before:mask(s0[keys.indexOf(k)],keys.indexOf(k)),after:mask(s1[keys.indexOf(k)],keys.indexOf(k))}))};})():{})};
+  };
   const begin=(element,{kind,label,expected})=>{
-    why=null;
+    why=null;diff=null;
     if(dirty)return no('begin_dirty');if(submitted||scope)return no('begin_busy');
     if(removedAnchor(observer.takeRecords()))return no('begin_anchor');
     {const s=read();if(!formIntact(s))return no('begin_form');if(s.dialogs.length)return no('begin_dialog');if(!signatureMatches(s.controls,baseline,true))return no('begin_baseline');}
@@ -125,6 +148,7 @@ function pin({formId,title,blockers,provider,program}){
       const [s0,s1]=[JSON.parse(b[1]),JSON.parse(n[1])];
       return s0.every((v,i)=>i===6||i===8||v===s1[i]);
     }
+    const shapeChanged=(e,shape)=>after.get(e)[3]!==shape&&!(kind==='choose'&&e===choice);
     const appearedAll=live?.controls.filter(([e])=>!options.has(e)).map(([e])=>e)??[];
     // Angular may re-render a control without changing it: a control that left is matched one-to-one
     // with a newly mounted control of exactly the same recorded state (shape, flags and value).
@@ -162,7 +186,7 @@ function pin({formId,title,blockers,provider,program}){
     const panelFilter=panelFilters.length===1?panelFilters[0]:null;
     const choice=kind==='choose'&&dropdown.group.querySelector('.p-dropdown-label');
     const changedBaseline=baseline.find(([e,state,,shape])=>!remounted.has(e)&&after.get(e)?.[1]!==state&&(!permitted(e)||
-        (after.has(e)?after.get(e)[3]!==shape&&!(kind==='choose'&&e===choice):!option(e))));
+        (after.has(e)?shapeChanged(e,shape):!option(e))));
     const strayAppeared=appeared.find(e=>!(list(e)||overlay.has(e)||e===panelFilter||e===programHelper&&!e.value&&!e.getClientRects().length));
     const endWhy=!live?'end_unread':!formIntact(live)?'end_form':live.dialogs.length?'end_dialog':!overlayClear?'end_overlay':
       changedBaseline?(changedBaseline[0].matches('[role="option"]')?'end_changed_option_'+(listOption(changedBaseline[0],'program')||listOption(changedBaseline[0],'provider')?'list':(dropdown?.group??group)?.contains?.(changedBaseline[0])?'group':'other')+'_'+(()=>{const b=JSON.parse(changedBaseline[1]),n=after.get(changedBaseline[0]);if(!n)return 'gone';const x=JSON.parse(n[1]);return x[1]!==b[1]?'shown':x[8]!==b[8]?'highlight':x[6]!==b[6]?'selected':x[0]!==b[0]?'shape':'other';})():changedBaseline[0].matches('input,textarea,select')?'end_changed_input':'end_changed_'+String(changedBaseline[0].getAttribute('role')||changedBaseline[0].localName).replace(/[^a-z]/g,'').slice(0,12)+((scope?.group??dropdown?.group??group)?.contains?.(changedBaseline[0])?'_group':'_out')+(after.has(changedBaseline[0])?(after.get(changedBaseline[0])[3]!==changedBaseline[3]?'_shape':'_state'):'_gone')):
@@ -170,12 +194,23 @@ function pin({formId,title,blockers,provider,program}){
       success&&kind==='text'&&element.value!==expected?'end_text_value':success&&kind==='choose'&&normalize(choice?.innerText)!==expected?'end_choice_label':null;
     const invalid=removedAnchor(observer.takeRecords())||!formIntact(live)||live.dialogs.length||!overlayClear||
       baseline.some(([e,state,,shape])=>!remounted.has(e)&&after.get(e)?.[1]!==state&&(!permitted(e)||
-        (after.has(e)?after.get(e)[3]!==shape&&!(kind==='choose'&&e===choice):!option(e))))||
+        (after.has(e)?shapeChanged(e,shape):!option(e))))||
       appeared.some(e=>!(list(e)||overlay.has(e)||e===panelFilter||e===programHelper&&!e.value&&!e.getClientRects().length))||
       success&&kind==='text'&&element.value!==expected||
       success&&kind==='choose'&&normalize(choice?.innerText)!==expected;
-    if(dirty||invalid){why=(dirty?'end_dirty':endWhy??'end_anchor')+'_'+kind;dirty=true;return false;}
-    if(kind==='open')dropdown={label,expected,group,options:new Set([...overlay,...groupOptions])};
+    const admittedAs=e=>list(e)?'list':overlay.has(e)?'overlay':e===panelFilter?'panel_filter':e===programHelper?'program_helper':'stray';
+    if(trace.length<24)trace.push({kind,label:safeText(label),ok:!(dirty||invalid),gone:baseline.filter(([e])=>!after.has(e)&&!remounted.has(e)).map(([e])=>e.localName+(option(e)?':option':'')).slice(0,12),
+      remounted:remounted.size,appeared:appeared.map(e=>e.localName+':'+(e.getAttribute('type')||e.getAttribute('role')||'')+':'+admittedAs(e)).slice(0,12),panel_filters:kind==='open'?panelFilters.length:undefined});
+    if(dirty||invalid){
+      why=(dirty?'end_dirty':endWhy??'end_anchor')+'_'+kind;dirty=true;
+      try{
+        diff={kind,label:safeText(label),expected:safeText(expected),trace,entries:[
+          ...baseline.filter(([e,state])=>!remounted.has(e)&&after.get(e)?.[1]!==state).slice(0,12).map(([e,state])=>describe(e,state,after.get(e)?.[1],permitted(e))),
+          ...appeared.filter(e=>!(list(e)||overlay.has(e)||e===panelFilter||e===programHelper)).slice(0,6).map(e=>describe(e,null,after.get(e)?.[1],false))]};
+      }catch{diff={kind,error:true};}
+      return false;
+    }
+    if(kind==='open'){dropdown={label,expected,group,options:new Set([...overlay,...groupOptions])};}
     if(kind==='choose')dropdown=null;
     if(kind==='text')authoredText=element;
     baseline=live.controls;
@@ -259,6 +294,7 @@ function pin({formId,title,blockers,provider,program}){
       return 'clear';
     },
     why:()=>why,
+    diff:()=>diff,
     returnText:()=>returnText,
     dispose:()=>{
       observer.disconnect();
@@ -294,6 +330,7 @@ export async function catalogFormProof(page,spec,blockers,provider){
       finally{await handle.dispose().catch(()=>{});}
     },
     why:()=>receipt.evaluate(r=>r.why()).catch(()=>null),
+    diff:()=>receipt.evaluate(r=>r.diff()).catch(()=>null),
     returnText:()=>receipt.evaluate(r=>r.returnText()).catch(()=>null),
     async check(operation){
       if(!await opaqueShadowClear(page))return 'catalog_form_unverified';
