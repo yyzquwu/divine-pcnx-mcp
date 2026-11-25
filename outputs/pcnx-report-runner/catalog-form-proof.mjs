@@ -148,7 +148,17 @@ function pin({formId,title,blockers,provider,program}){
       const [s0,s1]=[JSON.parse(b[1]),JSON.parse(n[1])];
       return s0.every((v,i)=>i===6||i===8||v===s1[i]);
     }
-    const shapeChanged=(e,shape)=>after.get(e)[3]!==shape&&!(kind==='choose'&&e===choice);
+    // Live PrimeNG marks the option it highlights with id="p-highlighted-option" (its aria-activedescendant
+    // target) and moves that id with the highlight. Choosing an option therefore changes that option's id
+    // (and aria-selected). Only within the open dropdown's own options, and only between no id and that id,
+    // is this the same control; every other identity change is still a form change.
+    const highlightedId=['','p-highlighted-option'];
+    const highlightMove=(e,s0,s1)=>{
+      if(kind!=='choose'||!option(e)||!(dropdown.options.has(e)||siblingOption(e)))return false;
+      const [a,b]=[JSON.parse(s0),JSON.parse(s1)];
+      return a.every((v,i)=>i===2?highlightedId.includes(v)&&highlightedId.includes(b[i]):v===b[i]);
+    };
+    const shapeChanged=(e,shape)=>after.get(e)[3]!==shape&&!(kind==='choose'&&e===choice)&&!highlightMove(e,shape,after.get(e)[3]);
     const appearedAll=live?.controls.filter(([e])=>!options.has(e)).map(([e])=>e)??[];
     // Angular may re-render a control without changing it: a control that left is matched one-to-one
     // with a newly mounted control of exactly the same recorded state (shape, flags and value).

@@ -362,6 +362,23 @@ test('choosing a value may redraw another dropdown label but a changed chosen va
   });
 });
 
+// Round 25 live shape (census Report Output, authorization date basis): PrimeNG moves id="p-highlighted-option"
+// onto the chosen option and sets aria-selected. Any other id change, or the id landing outside the open list, is refused.
+test('the chosen option may take PrimeNG\'s highlight id; other identity changes are still refused', {timeout:120000}, async t=>{
+  const census=reportById('census'),request={report:'census',start_date:'2026-10-01',end_date:'2026-10-02',programs:['ALL'],format:'csv'};
+  for(const [mode,why] of [['chosen',null],['other-id','end_changed_option_group_shown_choose'],['outside','end_changed_option_list_shape_choose']])await t.test(mode,async t=>{
+    const {r}=await runFixture(t,{report:census,highlight:mode,processMode:'pcnx-chain',download:()=>scoped()});
+    // Own store: stop the queue and let held-job bookkeeping settle before closing it.
+    const store=new Store(':memory:'),q=new Queue(store,r,r.dir);
+    t.after(async()=>{q.closing=true;for(let i=0;i<100&&r.busy;i++)await new Promise(done=>setTimeout(done,50));await new Promise(done=>setTimeout(done,2000));store.close();});
+    const job=await q.wait(q.submit(request).id,{timeoutMs:60000});
+    if(why)assert.deepEqual([job.state,job.report_failure?.review_reason,job.report_failure?.form_why],['failed','catalog_form_changed',why],JSON.stringify(job.report_failure));
+    // The census fixture serves a progress-note header, so the run stops later; what matters is that the filters
+    // were accepted and Process ran its own chain.
+    else{const f=job.report_failure??{};assert.notEqual(f.review_reason,'catalog_form_changed',JSON.stringify(f));assert.notEqual(f.primary_stage,'report_filters',JSON.stringify(f));assert.equal(f.viewer_chain?.steps,3,JSON.stringify(f));}
+  });
+});
+
 test('interrupting the current catalog attempt before admission saves no file or snapshot', {timeout:20000}, async t=>{
   const {r}=await runFixture(t);
   const {q,store}=queue(t,r),run=r.run.bind(r);

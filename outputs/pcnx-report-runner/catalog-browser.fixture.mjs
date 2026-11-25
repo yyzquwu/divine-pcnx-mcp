@@ -26,7 +26,7 @@ export const catalogBrowser=()=>chromium.launch({channel:'chrome',headless:true,
 
 export async function fixture(t,{report=spec,homeDelay=0,parallel=false,holdControls,retainQuery=false,download=()=>csv,missingPopup=false,
  browser:provided,processMode='inline',attachment,heading=()=>'<p>Date Range: 10/01/2026 - 10/02/2026</p>',
- okAction="location.href='/download'",controlScript='',nativeSubmit=false,viewerForm=false,controlExtra='',viewerExtra='',writtenContent=null,exportPostback=null,namedSections=null,dropdownFilter=0,rerender=null}={}){
+ okAction="location.href='/download'",controlScript='',nativeSubmit=false,viewerForm=false,controlExtra='',viewerExtra='',writtenContent=null,exportPostback=null,namedSections=null,dropdownFilter=0,rerender=null,highlight=null}={}){
  const browser=provided??await catalogBrowser();
  const dir=await mkdtemp(path.join(tmpdir(),'pcnx-catalog-fixture-'));
  const ctx=await browser.newContext({acceptDownloads:true,serviceWorkers:'block'});
@@ -37,6 +37,10 @@ export async function fixture(t,{report=spec,homeDelay=0,parallel=false,holdCont
  const filterBoxes=dropdownFilter?";if(!this.parentElement.querySelector('.p-dropdown-filter'))this.insertAdjacentHTML('afterend','"+'<input class=&quot;p-dropdown-filter&quot; type=&quot;text&quot;>'.repeat(dropdownFilter)+"')":'';
  const baseForm=formMarkup(report)+(report.clear??[]).map(label=>`<button>${label} Clear</button>`).join('')+
    censusChoices(report).replaceAll('onclick="this.nextElementSibling.hidden=false"',`onclick="this.nextElementSibling.hidden=false${filterBoxes}"`)
+     // highlight: live PrimeNG gives the chosen option id="p-highlighted-option" and aria-selected="true" ('chosen').
+     // 'other-id' gives the chosen option some other id; 'outside' moves the highlight id onto an option of another list.
+     .replaceAll('<div role="option" hidden onclick=',highlight?'<div role="option" aria-selected="false" hidden onclick=':'<div role="option" hidden onclick=')
+     .replaceAll("this.hidden=true\"",highlight?`${highlight==='chosen'?"this.id='p-highlighted-option';":highlight==='other-id'?"this.id='pn_id_7_0';":"document.querySelector('.ui-state-highlight').id='p-highlighted-option';"}this.setAttribute('aria-selected','true');this.hidden=true\"`:"this.hidden=true\"")
      // rerender: choosing a value re-mounts the other dropdown's label (same, or with changed text).
      .replaceAll("this.hidden=true\"",rerender?`this.hidden=true;{const all=[...document.querySelectorAll('.p-dropdown-label')],o=all.find(l=>!this.parentElement.contains(l));if(o){const c=o.cloneNode(true);${rerender==='changed'?"c.textContent='Other';":''}o.replaceWith(c);}}\"`:"this.hidden=true\""), home=homeMarkup(report);
  const markup=['inline','named','bound-blank','blank-inline','stale-blank-inline'].includes(processMode)?baseForm:baseForm.replace(' onclick="window.run()"','');
