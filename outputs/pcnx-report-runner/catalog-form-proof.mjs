@@ -116,7 +116,16 @@ function pin({formId,title,blockers,provider,program}){
       element.value===expected&&e.value===expected&&/^\d{2}\/\d{2}\/\d{4}$/.test(expected)||list(e)||
       kind==='clear'&&['',' search'].some(suffix=>name(e)===label+suffix)||
       kind==='open'&&dropdownPart(group,e)||kind==='choose'&&(dropdownPart(dropdown.group,e)||dropdown.options.has(e));
-    const appeared=live?.controls.filter(([e])=>!options.has(e)).map(([e])=>e)??[];
+    const appearedAll=live?.controls.filter(([e])=>!options.has(e)).map(([e])=>e)??[];
+    // Angular may re-render a control without changing it: a control that left is matched one-to-one
+    // with a newly mounted control of exactly the same recorded state (shape, flags and value).
+    const remounted=new Set(),replacing=new Set();
+    for(const [e,state] of baseline){
+      if(after.has(e))continue;
+      const twin=appearedAll.find(a=>!replacing.has(a)&&after.get(a)?.[1]===state);
+      if(twin){remounted.add(e);replacing.add(twin);}
+    }
+    const appeared=appearedAll.filter(e=>!replacing.has(e));
     // Selecting the provider mounts the program list's empty accessibility input.
     // Bind its one-time appearance to the original program widget and its new options.
     const programClear=program&&single(start.buttons,program+' Clear');
@@ -138,7 +147,7 @@ function pin({formId,title,blockers,provider,program}){
       (group.contains(e)||[...overlay,...groupOptions].some(o=>e.closest('.p-dropdown-panel,.p-overlay')?.contains(o)))):[];
     const panelFilter=panelFilters.length===1?panelFilters[0]:null;
     const choice=kind==='choose'&&dropdown.group.querySelector('.p-dropdown-label');
-    const changedBaseline=baseline.find(([e,state,,shape])=>after.get(e)?.[1]!==state&&(!permitted(e)||
+    const changedBaseline=baseline.find(([e,state,,shape])=>!remounted.has(e)&&after.get(e)?.[1]!==state&&(!permitted(e)||
         (after.has(e)?after.get(e)[3]!==shape&&!(kind==='choose'&&e===choice):!option(e))));
     const strayAppeared=appeared.find(e=>!(list(e)||overlay.has(e)||e===panelFilter||e===programHelper&&!e.value&&!e.getClientRects().length));
     const endWhy=!live?'end_unread':!formIntact(live)?'end_form':live.dialogs.length?'end_dialog':!overlayClear?'end_overlay':
@@ -146,7 +155,7 @@ function pin({formId,title,blockers,provider,program}){
       strayAppeared?(strayAppeared.matches('[role="option"]')?'end_new_option':strayAppeared.matches('input,textarea,select')?'end_new_input':'end_new_other'):
       success&&kind==='text'&&element.value!==expected?'end_text_value':success&&kind==='choose'&&normalize(choice?.innerText)!==expected?'end_choice_label':null;
     const invalid=removedAnchor(observer.takeRecords())||!formIntact(live)||live.dialogs.length||!overlayClear||
-      baseline.some(([e,state,,shape])=>after.get(e)?.[1]!==state&&(!permitted(e)||
+      baseline.some(([e,state,,shape])=>!remounted.has(e)&&after.get(e)?.[1]!==state&&(!permitted(e)||
         (after.has(e)?after.get(e)[3]!==shape&&!(kind==='choose'&&e===choice):!option(e))))||
       appeared.some(e=>!(list(e)||overlay.has(e)||e===panelFilter||e===programHelper&&!e.value&&!e.getClientRects().length))||
       success&&kind==='text'&&element.value!==expected||
