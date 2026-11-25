@@ -174,7 +174,7 @@ const leaves=(value,out=new Set(),depth=0)=>{
 const parsed=text=>{try{return JSON.parse(text);}catch{return undefined;}};
 const formPattern=/(?:\[MSO\])?USER_Report\d+/g;
 // The sent urlencoded body as the same field-wise proof the page computes from NavigateEvent.formData.
-export function formBodyProof(body){
+export function formBodyProof(body,list=false){
   const sha=t=>createHash('sha256').update(t).digest('hex');
   const decode=t=>{
     const bytes=[];
@@ -187,7 +187,14 @@ export function formBodyProof(body){
   };
   const text=Buffer.from(body).toString('latin1');
   const proof=text===''?[]:text.split('&').map(pair=>{const k=pair.indexOf('=');return k<0?[decode(pair),decode('')]:[decode(pair.slice(0,k)),decode(pair.slice(k+1))];});
-  return sha(JSON.stringify(proof));
+  return list?proof:sha(JSON.stringify(proof));
+}
+export function formBodyFields(body){
+  const sha=t=>createHash('sha256').update(t).digest('hex');
+  const text=Buffer.from(body).toString('latin1');
+  return text===''?[]:text.split('&').map(pair=>{const k=pair.indexOf('=');const raw=k<0?pair:pair.slice(0,k);
+    let name;try{name=decodeURIComponent(raw.replace(/\+/g,' '));}catch{name='other';}
+    return /^[\w$.:\[\]-]{1,60}$/.test(name)?name:'other';});
 }
 export function namesForm(body,formId){
   if(typeof body!=='string'||!formId)return false;
@@ -885,7 +892,11 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
       const body=root.postDataBuffer();
       if(root.headers()['content-type']?.split(';',1)[0]!=='application/x-www-form-urlencoded')return no('post_type');
       if(!body||body.length>maxPostProofBytes)return no('post_body');
-      return formBodyProof(body)===destination.bodyHash||no('post_hash');
+      if(formBodyProof(body)===destination.bodyHash)return true;
+      rc.sent_names=formBodyFields(body);
+      const sent=formBodyProof(body,true),page=rc.page_proof??[];
+      rc.value_differs=rc.page_fields?.filter((n,i)=>n===rc.sent_names[i]&&page[i]?.[1]!==sent[i]?.[1]).slice(0,12)??null;
+      return no('post_hash');
     };
     ctx.on('request',request);ctx.on('requestfailed',failed);viewer.on('download',download);viewer.on('console',dispatch);
     stopReceipt=()=>{
@@ -903,7 +914,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
           /^function submit\(\) \{ \[native code\] \}$/.test(Function.prototype.toString.call(nativeSubmit));
         const values=()=>[...document.querySelectorAll('select,input:not([type="hidden"])')].filter(e=>e.checkVisibility({visibilityProperty:true})).map(e=>[e,e.value,e.checked,e.selectedIndex]);
         const state=values(),originalLabel=(el.getAttribute('aria-label')||el.innerText||el.value||'').trim();
-        let armed=true,accepted,handling=false,destination,postback,ambiguous=false;
+        let armed=true,accepted,handling=false,destination,postback,ambiguous=false,fieldProof=null;
         const emit=console.debug.bind(console);
         const wrapped=function(event){
           if(!armed||event!==accepted||event.currentTarget!==el||this!==el)return Reflect.apply(handler,this,arguments);
@@ -936,6 +947,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
           const ascii=t=>/^[\x00-\x7f]*$/.test(t);
           const proof=[];
           for(const [name,value] of pairs)proof.push([ascii(name)?await hex(name):'non-ascii',ascii(value)?await hex(value):'non-ascii']);
+          fieldProof={proof,names:pairs.map(([n])=>/^[\w$.:\[\]-]{1,60}$/.test(n)?n:'other')};
           return await hex(JSON.stringify(proof));
         }
         const navigate=event=>{
@@ -964,6 +976,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
         nav.addEventListener('navigate',navigate,true);
         window.addEventListener('click',observe,true);
         return {
+          fields:()=>fieldProof,
           state:()=>({accepted:!!accepted,ambiguous,destination:!!destination,postback:!!postback,pin_submit:!!pinSubmit,handler:!!handler,form:!!form}),
           async destination(){
             if(!accepted||ambiguous||!destination)return null;
@@ -991,7 +1004,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
         // Only inspect the candidate attachment after Chromium delivers it.
         const dl=await arrival;
         destination=await activation.evaluate(a=>a.destination());
-        rc.state=await activation.evaluate(a=>a.state()).catch(()=>null);rc.destination=destination?destination.method.toLowerCase():'none';
+        rc.state=await activation.evaluate(a=>a.state()).catch(()=>null);rc.page_fields=await activation.evaluate(a=>a.fields()?.names??null).catch(()=>null);rc.page_proof=await activation.evaluate(a=>a.fields()?.proof??null).catch(()=>null);rc.destination=destination?destination.method.toLowerCase():'none';
         if(!destination||!approved(destination.url)){rc.fail??=destination?'destination_origin':'no_destination';return null;}
         if(!provenance(dl)||!await clear()||await dl.failure())return null;
         const latest=await activation.evaluate(a=>a.destination());
