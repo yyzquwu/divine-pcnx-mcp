@@ -347,13 +347,13 @@ test('a dropdown that mounts one empty search box when opened is part of the own
   });
 });
 
-test('choosing a value may re-mount another control unchanged but not change it', {timeout:90000}, async t=>{
+test('choosing a value may redraw another dropdown label but a changed chosen value is refused', {timeout:90000}, async t=>{
   const census=reportById('census'),request={report:'census',start_date:'2026-10-01',end_date:'2026-10-02',programs:['ALL'],format:'csv'};
   for(const [mode,held] of [['same',false],['changed',true]])await t.test(mode,async t=>{
     const {r}=await runFixture(t,{report:census,rerender:mode,processMode:'pcnx-chain',download:()=>scoped()});
     const {q}=queue(t,r);
     const job=await q.wait(q.submit(request).id,{timeoutMs:20000});
-    if(held)assert.equal(job.report_failure?.review_reason,'catalog_form_changed',JSON.stringify(job.report_failure));
+    if(held){assert.equal(job.state,'failed');assert.ok(job.report_failure?.review_reason==='catalog_form_changed'||job.code==='FILTER_MISMATCH',JSON.stringify([job.code,job.report_failure]));}
     else assert.notEqual(job.report_failure?.review_reason,'catalog_form_changed',JSON.stringify(job.report_failure));
   });
 });

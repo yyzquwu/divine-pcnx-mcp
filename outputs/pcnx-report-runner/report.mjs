@@ -1157,7 +1157,8 @@ export class Runner {
       const picked = opts.filter(x => x.selected).map(x => x.name);
       if ((spec.program && !live.length) || !selectedMatches(picked, spec.program && !(all && spec.all_blank) ? [provider, ...(all ? live : v.programs)] : [provider]))
         fail('FILTER_MISMATCH', 'The selected provider/programs could not be verified. Nothing was exported.', 502);
-      if (criteria) await verifyChoice(...criteria);
+      // Dependent re-rendering may redraw dropdown labels; every chosen value must still be displayed.
+      for (const [label, value] of choices) await verifyChoice(label, value);
       const formDefaults = spec.default_controls ? await readControlDefaults(p, spec) : null; // workstream J: left untouched, recorded
       mark('report_filters_ms','Running PCNX report');
       const popupDeadline=Date.now()+180000;

@@ -125,7 +125,12 @@ function pin({formId,title,blockers,provider,program}){
       const twin=appearedAll.find(a=>!replacing.has(a)&&after.get(a)?.[1]===state);
       if(twin){remounted.add(e);replacing.add(twin);}
     }
-    const appeared=appearedAll.filter(e=>!replacing.has(e));
+    // A dropdown choice may re-render dependent display labels. They carry no value; every value that
+    // matters is re-verified before Process. Value-carrying fields still may not change.
+    const displayOnly=e=>kind==='choose'&&e.matches('.p-dropdown-label,.p-multiselect-label')&&
+      !e.matches('input,select,textarea,[contenteditable]:not([contenteditable="false"]),[role]');
+    for(const [e] of baseline)if(!after.has(e)&&displayOnly(e))remounted.add(e);
+    const appeared=appearedAll.filter(e=>!replacing.has(e)&&!displayOnly(e));
     // Selecting the provider mounts the program list's empty accessibility input.
     // Bind its one-time appearance to the original program widget and its new options.
     const programClear=program&&single(start.buttons,program+' Clear');
