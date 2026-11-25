@@ -419,3 +419,16 @@ test('an independently titled table needs its own printed scope for the viewer f
   assert.equal((await verify(scoped()+continued)).scopeVerified,true);
   assert.equal((await verify(scoped()+csv.replace('00123','00456'))).scopeVerified,false);
 });
+
+test('the OK postback body proof is field-wise and independent of the form charset', async () => {
+  const {formBodyProof}=await import('./report-viewer-proof.mjs');
+  const {createHash}=await import('node:crypto');
+  const pairs=[['__VIEWSTATE','abc/+=='],['FormatOptions','Separated Values (CSV)'],['Delimiter','"'],['Label','\u00e9']];
+  const hex=t=>createHash('sha256').update(t).digest('hex'),ascii=t=>/^[\x00-\x7f]*$/.test(t);
+  const page=hex(JSON.stringify(pairs.map(([n,v])=>[ascii(n)?hex(n):'non-ascii',ascii(v)?hex(v):'non-ascii'])));
+  const utf8=new URLSearchParams(pairs).toString();
+  assert.equal(formBodyProof(Buffer.from(utf8)),page);
+  assert.equal(formBodyProof(Buffer.from(utf8.replace('%C3%A9','%E9'))),page);
+  assert.notEqual(formBodyProof(Buffer.from(utf8.replace('abc','abd'))),page);
+  assert.notEqual(formBodyProof(Buffer.from(utf8+'&Extra=1')),page);
+});

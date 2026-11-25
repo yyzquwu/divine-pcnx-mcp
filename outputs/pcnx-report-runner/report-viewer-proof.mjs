@@ -173,6 +173,22 @@ const leaves=(value,out=new Set(),depth=0)=>{
 };
 const parsed=text=>{try{return JSON.parse(text);}catch{return undefined;}};
 const formPattern=/(?:\[MSO\])?USER_Report\d+/g;
+// The sent urlencoded body as the same field-wise proof the page computes from NavigateEvent.formData.
+export function formBodyProof(body){
+  const sha=t=>createHash('sha256').update(t).digest('hex');
+  const decode=t=>{
+    const bytes=[];
+    for(let i=0;i<t.length;i++){
+      if(t[i]==='+')bytes.push(32);
+      else if(t[i]==='%'&&/^[0-9a-fA-F]{2}$/.test(t.slice(i+1,i+3))){bytes.push(parseInt(t.slice(i+1,i+3),16));i+=2;}
+      else bytes.push(t.charCodeAt(i)&0xff);
+    }
+    return bytes.every(b=>b<0x80)?sha(Buffer.from(bytes).toString('latin1')):'non-ascii';
+  };
+  const text=Buffer.from(body).toString('latin1');
+  const proof=text===''?[]:text.split('&').map(pair=>{const k=pair.indexOf('=');return k<0?[decode(pair),decode('')]:[decode(pair.slice(0,k)),decode(pair.slice(k+1))];});
+  return sha(JSON.stringify(proof));
+}
 export function namesForm(body,formId){
   if(typeof body!=='string'||!formId)return false;
   const found=body.match(formPattern)??[];
@@ -869,7 +885,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
       const body=root.postDataBuffer();
       if(root.headers()['content-type']?.split(';',1)[0]!=='application/x-www-form-urlencoded')return no('post_type');
       if(!body||body.length>maxPostProofBytes)return no('post_body');
-      return createHash('sha256').update(body).digest('hex')===destination.bodyHash||no('post_hash');
+      return formBodyProof(body)===destination.bodyHash||no('post_hash');
     };
     ctx.on('request',request);ctx.on('requestfailed',failed);viewer.on('download',download);viewer.on('console',dispatch);
     stopReceipt=()=>{
@@ -914,10 +930,13 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
             if(typeof value!=='string'||(size+=name.length+value.length)>maxPostProofBytes)return null;
             pairs.push([lines(name),lines(value)]);
           }
-          const body=new URLSearchParams(pairs).toString();
-          if(body.length>maxPostProofBytes)return null;
-          return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(body))),
-            b=>b.toString(16).padStart(2,'0')).join('');
+          // Field-wise proof, independent of the browser's serializer and the form charset:
+          // each ASCII name and value by digest, a non-ASCII one by position.
+          const hex=async t=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(t))),b=>b.toString(16).padStart(2,'0')).join('');
+          const ascii=t=>/^[\x00-\x7f]*$/.test(t);
+          const proof=[];
+          for(const [name,value] of pairs)proof.push([ascii(name)?await hex(name):'non-ascii',ascii(value)?await hex(value):'non-ascii']);
+          return await hex(JSON.stringify(proof));
         }
         const navigate=event=>{
           if(!armed||!event.isTrusted||event.destination.sameDocument)return;
