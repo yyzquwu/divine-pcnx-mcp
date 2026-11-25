@@ -142,7 +142,7 @@ function pin({formId,title,blockers,provider,program}){
         (after.has(e)?after.get(e)[3]!==shape&&!(kind==='choose'&&e===choice):!option(e))));
     const strayAppeared=appeared.find(e=>!(list(e)||overlay.has(e)||e===panelFilter||e===programHelper&&!e.value&&!e.getClientRects().length));
     const endWhy=!live?'end_unread':!formIntact(live)?'end_form':live.dialogs.length?'end_dialog':!overlayClear?'end_overlay':
-      changedBaseline?(changedBaseline[0].matches('[role="option"]')?'end_changed_option':changedBaseline[0].matches('input,textarea,select')?'end_changed_input':'end_changed_other'):
+      changedBaseline?(changedBaseline[0].matches('[role="option"]')?'end_changed_option':changedBaseline[0].matches('input,textarea,select')?'end_changed_input':'end_changed_'+String(changedBaseline[0].getAttribute('role')||changedBaseline[0].localName).replace(/[^a-z]/g,'').slice(0,12)+((scope?.group??dropdown?.group??group)?.contains?.(changedBaseline[0])?'_group':'_out')+(after.has(changedBaseline[0])?(after.get(changedBaseline[0])[3]!==changedBaseline[3]?'_shape':'_state'):'_gone')):
       strayAppeared?(strayAppeared.matches('[role="option"]')?'end_new_option':strayAppeared.matches('input,textarea,select')?'end_new_input':'end_new_other'):
       success&&kind==='text'&&element.value!==expected?'end_text_value':success&&kind==='choose'&&normalize(choice?.innerText)!==expected?'end_choice_label':null;
     const invalid=removedAnchor(observer.takeRecords())||!formIntact(live)||live.dialogs.length||!overlayClear||
