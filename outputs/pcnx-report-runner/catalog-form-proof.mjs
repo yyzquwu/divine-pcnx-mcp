@@ -76,7 +76,7 @@ function pin({formId,title,blockers,provider,program}){
   for(const event of [...inputEvents,'click'])window.addEventListener(event,watch,true);
 
   // Diagnostics only: the fixed rule that refused the last edit.
-  let why=null;
+  let why=null,returnText=null;
   const no=code=>{why=code;return false;};
   const begin=(element,{kind,label,expected})=>{
     why=null;
@@ -218,7 +218,7 @@ function pin({formId,title,blockers,provider,program}){
     if(retWhy){why=retWhy;return {reason:'catalog_return_unverified'};}
     const body=dialog.cloneNode(true);
     for(const e of body.querySelectorAll(actions+',h1,h2,h3,[role="heading"]'))if(e.matches(actions)||normalize(e.textContent)==='Form Return')e.remove();
-    if(normalize(body.textContent)!==`${title} has completed. Do you wish to return to form?`){why='return_text';return {reason:'catalog_return_unverified'};}
+    if(normalize(body.textContent)!==`${title} has completed. Do you wish to return to form?`){why='return_text';const t=normalize(body.textContent);returnText=/^[A-Za-z ().?,:'-]{1,200}$/.test(t)?t:null;return {reason:'catalog_return_unverified'};}
     const expected=new Map(submitted);
     if(controls.some(([e,state])=>!expected.has(e)||expected.get(e)!==state))return {reason:'catalog_form_changed'};
     return {yes};
@@ -245,6 +245,7 @@ function pin({formId,title,blockers,provider,program}){
       return 'clear';
     },
     why:()=>why,
+    returnText:()=>returnText,
     dispose:()=>{
       observer.disconnect();
       for(const event of [...inputEvents,'click'])window.removeEventListener(event,watch,true);
@@ -279,6 +280,7 @@ export async function catalogFormProof(page,spec,blockers,provider){
       finally{await handle.dispose().catch(()=>{});}
     },
     why:()=>receipt.evaluate(r=>r.why()).catch(()=>null),
+    returnText:()=>receipt.evaluate(r=>r.returnText()).catch(()=>null),
     async check(operation){
       if(!await opaqueShadowClear(page))return 'catalog_form_unverified';
       const deadline=Date.now()+2500;
