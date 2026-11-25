@@ -103,6 +103,7 @@ export function reportFailure(v){
  if(obj(v.dialog))r.dialog=dialogShape(v.dialog);
  if(obj(v.header))r.header=headerShape(v.header); // workstream J (report-header.mjs)
  if(obj(v.viewer_chain))r.viewer_chain=chainShape(v.viewer_chain);
+ if(typeof v.form_why==='string'&&/^[a-z_]{1,40}$/.test(v.form_why))r.form_why=v.form_why;
  // Printed-scope proof per CSV section: flags and the catalog's own rule names only.
  if(Array.isArray(v.scope_sections))r.scope_sections=v.scope_sections.slice(0,8).filter(obj).map(x=>({table:x.table===true,title:x.title===true,dates:x.dates===true,defaults:x.defaults===true,
    missing:Array.isArray(x.missing)?x.missing.filter(s=>typeof s==='string'&&/^[a-z_ ()-]{1,40}$/i.test(s)).slice(0,8):[],seen:Array.isArray(x.seen)?x.seen.filter(s=>typeof s==='string'&&/^[a-z_ ()-]{1,40}$/i.test(s)).slice(0,8):[]})); // Process chain structure: flags, counts and key names only

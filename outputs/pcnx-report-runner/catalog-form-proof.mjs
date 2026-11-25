@@ -75,21 +75,29 @@ function pin({formId,title,blockers,provider,program}){
   observer.observe(document,{subtree:true,childList:true});
   for(const event of [...inputEvents,'click'])window.addEventListener(event,watch,true);
 
+  // Diagnostics only: the fixed rule that refused the last edit.
+  let why=null;
+  const no=code=>{why=code;return false;};
   const begin=(element,{kind,label,expected})=>{
-    if(dirty||submitted||scope||removedAnchor(observer.takeRecords())||!matchesBaseline(read())||!enabled(element))return false;
+    why=null;
+    if(dirty)return no('begin_dirty');if(submitted||scope)return no('begin_busy');
+    if(removedAnchor(observer.takeRecords()))return no('begin_anchor');
+    {const s=read();if(!formIntact(s))return no('begin_form');if(s.dialogs.length)return no('begin_dialog');if(!signatureMatches(s.controls,baseline,true))return no('begin_baseline');}
+    if(!enabled(element))return no('begin_disabled');
     const inBaseline=baseline.some(([e])=>e===element);
     const button=start.buttons.includes(element);
     let group;
-    if(kind==='text'&&(!inBaseline||!element.matches('input,textarea')||name(element)!==label))return false;
-    if(['provider','program'].includes(kind)&&!(button&&name(element)===label||inBaseline&&listOption(element,kind)&&name(element)===label))return false;
-    if(kind==='clear'&&(!button||name(element)!==label+' Clear'))return false;
+    if(kind==='text'&&(!inBaseline||!element.matches('input,textarea')||name(element)!==label))return no('begin_text');
+    if(['provider','program'].includes(kind)&&!(button&&name(element)===label||inBaseline&&listOption(element,kind)&&name(element)===label))return no('begin_'+kind);
+    if(kind==='clear'&&(!button||name(element)!==label+' Clear'))return no('begin_clear');
     if(kind==='open'){
       group=fieldOf(element,label);
-      if(dropdown||!group||!button||name(element)!=='dropdown trigger'||
-        baseline.filter(([e])=>visible(e)&&option(e)&&name(e)===expected).length)return false;
+      if(dropdown)return no('begin_open_pending');if(!group)return no('begin_open_group');if(!button)return no('begin_open_button');
+      if(name(element)!=='dropdown trigger')return no('begin_open_name');
+      if(baseline.filter(([e])=>visible(e)&&option(e)&&name(e)===expected).length)return no('begin_open_visible');
     }
     if(kind==='choose'&&(!dropdown||dropdown.label!==label||dropdown.expected!==expected||!dropdown.options.has(element)||
-      !visible(element)||name(element)!==expected))return false;
+      !visible(element)||name(element)!==expected))return no('begin_choose');
     scope={element,kind,label,expected,group,options:new Set(baseline.map(([e])=>e))};
     return true;
   };
@@ -125,13 +133,20 @@ function pin({formId,title,blockers,provider,program}){
     const overlayClear=overlayRoots.size<=1&&(!overlayRoots.has(null)||overlay.size===1&&name([...overlay][0])===expected);
     const groupOptions=kind==='open'?live?.controls.filter(([e])=>visible(e)&&option(e)&&group.contains(e)).map(([e])=>e)??[]:[];
     const choice=kind==='choose'&&dropdown.group.querySelector('.p-dropdown-label');
+    const changedBaseline=baseline.find(([e,state,,shape])=>after.get(e)?.[1]!==state&&(!permitted(e)||
+        (after.has(e)?after.get(e)[3]!==shape&&!(kind==='choose'&&e===choice):!option(e))));
+    const strayAppeared=appeared.find(e=>!(list(e)||overlay.has(e)||e===programHelper&&!e.value&&!e.getClientRects().length));
+    const endWhy=!live?'end_unread':!formIntact(live)?'end_form':live.dialogs.length?'end_dialog':!overlayClear?'end_overlay':
+      changedBaseline?(changedBaseline[0].matches('[role="option"]')?'end_changed_option':changedBaseline[0].matches('input,textarea,select')?'end_changed_input':'end_changed_other'):
+      strayAppeared?(strayAppeared.matches('[role="option"]')?'end_new_option':strayAppeared.matches('input,textarea,select')?'end_new_input':'end_new_other'):
+      success&&kind==='text'&&element.value!==expected?'end_text_value':success&&kind==='choose'&&normalize(choice?.innerText)!==expected?'end_choice_label':null;
     const invalid=removedAnchor(observer.takeRecords())||!formIntact(live)||live.dialogs.length||!overlayClear||
       baseline.some(([e,state,,shape])=>after.get(e)?.[1]!==state&&(!permitted(e)||
         (after.has(e)?after.get(e)[3]!==shape&&!(kind==='choose'&&e===choice):!option(e))))||
       appeared.some(e=>!(list(e)||overlay.has(e)||e===programHelper&&!e.value&&!e.getClientRects().length))||
       success&&kind==='text'&&element.value!==expected||
       success&&kind==='choose'&&normalize(choice?.innerText)!==expected;
-    if(dirty||invalid){dirty=true;return false;}
+    if(dirty||invalid){why=(dirty?'end_dirty':endWhy??'end_anchor')+'_'+kind;dirty=true;return false;}
     if(kind==='open')dropdown={label,expected,group,options:new Set([...overlay,...groupOptions])};
     if(kind==='choose')dropdown=null;
     if(kind==='text')authoredText=element;
@@ -199,6 +214,7 @@ function pin({formId,title,blockers,provider,program}){
       }
       return 'clear';
     },
+    why:()=>why,
     dispose:()=>{
       observer.disconnect();
       for(const event of [...inputEvents,'click'])window.removeEventListener(event,watch,true);
@@ -232,6 +248,7 @@ export async function catalogFormProof(page,spec,blockers,provider){
       try{return await viewerGuard.process(handle.asElement(),receipt);}
       finally{await handle.dispose().catch(()=>{});}
     },
+    why:()=>receipt.evaluate(r=>r.why()).catch(()=>null),
     async check(operation){
       if(!await opaqueShadowClear(page))return 'catalog_form_unverified';
       const deadline=Date.now()+2500;

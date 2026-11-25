@@ -1115,7 +1115,7 @@ export class Runner {
       if(!formProof)throw catalogReview('catalog_form_unverified');
       viewerGuard=watchReportViewer(this,p,v.report,HOME_BLOCKERS,{format:v.format,formId:spec.form_id,request:v});
       const edit=async(operation,locator,action=element=>element.click({timeout:5000}))=>{
-        if(!await formProof.edit(locator,operation,action))throw catalogReview('catalog_form_changed');
+        if(!await formProof.edit(locator,operation,action))throw Object.assign(catalogReview('catalog_form_changed'),{form_why:await formProof.why()});
       };
       const button=(label,kind='program')=>edit({kind,label},p.getByRole('button',{name:kind==='clear'?label+' Clear':label,exact:true}));
       const option=(label,kind='program',action)=>edit({kind,label},p.getByRole('option',{name:label,exact:true}),action);
@@ -1293,7 +1293,7 @@ export class Runner {
       }
       if(catalogRejected(e.code)||e.code===catalogEvidenceCode||isValidationUnavailable(e.code))captureFailure=e;
       primary={primary_stage:stage,interrupted_stage:interruptedStage,confirmation_reason:confirmationReason,
-        review_reason:e.review_reason??viewerGuard?.refusal(),primary_code:reportCode(e instanceof ReportError?e.code:e.name==='TimeoutError'?'PCNX_TIMEOUT':'PCNX_ERROR'),...(e.mismatch?{mismatch:e.mismatch}:{}),...(e.header?{header:e.header}:{}),...(e.scope_sections?{scope_sections:e.scope_sections}:{})};
+        review_reason:e.review_reason??viewerGuard?.refusal(),primary_code:reportCode(e instanceof ReportError?e.code:e.name==='TimeoutError'?'PCNX_TIMEOUT':'PCNX_ERROR'),...(e.mismatch?{mismatch:e.mismatch}:{}),...(e.header?{header:e.header}:{}),...(e.scope_sections?{scope_sections:e.scope_sections}:{}),...(e.form_why?{form_why:e.form_why}:{})};
       if(e.worker_review_required){
         preserveSurface=true;
         viewerGuard?.retain(e.review_reason);
