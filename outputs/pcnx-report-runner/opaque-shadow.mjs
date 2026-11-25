@@ -68,7 +68,10 @@ export async function opaqueShadowClear(page,{frameUrls,frameProbe,frameInputs,o
       }
       if(!current())return fail('expired');
       if(!collect(frameTree)||frameUrls&&frames.length!==frameUrls.length)return fail('tree');
-      if(frameUrls&&frames.some((f,i)=>f.url+(f.urlFragment??'')!==frameUrls[i]))return fail('frame_url');
+      // A script-written frame may carry its writer's URL in the browser's frame tree.
+      const writer=i=>frameInputs?.[i]?.written?frameInputs[i].writerHref:null;
+      const bad=frameUrls?frames.findIndex((f,i)=>{const u=f.url+(f.urlFragment??'');return u!==frameUrls[i]&&!(writer(i)&&u===writer(i));}):-1;
+      if(bad>=0)return fail('frame_url_'+bad);
       const scans=await Promise.all(frames.map(async(frame,i)=>{
         if(!frame.id||!frame.loaderId)return false;
         const {executionContextId}=await session.send('Page.createIsolatedWorld',{frameId:frame.id,worldName:'pcnx-opaque-shadow'});
