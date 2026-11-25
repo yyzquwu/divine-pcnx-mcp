@@ -340,10 +340,10 @@ test('a dropdown that mounts one empty search box when opened is part of the own
   const census=reportById('census'),request={report:'census',start_date:'2026-10-01',end_date:'2026-10-02',programs:['ALL'],format:'csv'};
   for(const [boxes,held] of [[1,false],[2,true]])await t.test(boxes+' search box(es)',async t=>{
     const {r}=await runFixture(t,{report:census,dropdownFilter:boxes,processMode:'pcnx-chain',download:()=>scoped()});
-    const {q}=queue(t,r);
+    // Own store: stop the queue and let held-job bookkeeping settle before closing it.
+    const store=new Store(':memory:'),q=new Queue(store,r,r.dir);
+    t.after(async()=>{q.closing=true;for(let i=0;i<100&&r.busy;i++)await new Promise(done=>setTimeout(done,50));await new Promise(done=>setTimeout(done,2000));store.close();});
     const job=await q.wait(q.submit(request).id,{timeoutMs:20000});
-    for(let i=0;i<200&&r.busy;i++)await new Promise(done=>setTimeout(done,50));
-    q.closing=true;await new Promise(done=>setTimeout(done,1500));
     if(held)assert.deepEqual([job.report_failure?.review_reason,job.report_failure?.form_why],['catalog_form_changed','end_new_input_open'],JSON.stringify(job.report_failure));
     else assert.notEqual(job.report_failure?.review_reason,'catalog_form_changed',JSON.stringify(job.report_failure));
   });
@@ -353,10 +353,10 @@ test('choosing a value may redraw another dropdown label but a changed chosen va
   const census=reportById('census'),request={report:'census',start_date:'2026-10-01',end_date:'2026-10-02',programs:['ALL'],format:'csv'};
   for(const [mode,held] of [['same',false],['changed',true]])await t.test(mode,async t=>{
     const {r}=await runFixture(t,{report:census,rerender:mode,processMode:'pcnx-chain',download:()=>scoped()});
-    const {q}=queue(t,r);
+    // Own store: stop the queue and let held-job bookkeeping settle before closing it.
+    const store=new Store(':memory:'),q=new Queue(store,r,r.dir);
+    t.after(async()=>{q.closing=true;for(let i=0;i<100&&r.busy;i++)await new Promise(done=>setTimeout(done,50));await new Promise(done=>setTimeout(done,2000));store.close();});
     const job=await q.wait(q.submit(request).id,{timeoutMs:20000});
-    for(let i=0;i<200&&r.busy;i++)await new Promise(done=>setTimeout(done,50));
-    q.closing=true;await new Promise(done=>setTimeout(done,1500));
     if(held){assert.equal(job.state,'failed');assert.ok(job.report_failure?.review_reason==='catalog_form_changed'||job.code==='FILTER_MISMATCH',JSON.stringify([job.code,job.report_failure]));}
     else assert.notEqual(job.report_failure?.review_reason,'catalog_form_changed',JSON.stringify(job.report_failure));
   });
