@@ -14,7 +14,7 @@ import { isBlankProgramRequest } from './program-scope.mjs';
 
 export const MAX_MATCHES = 8, MAX_TEXT = 4000, MAX_TEMPLATE = 120, MAX_LINES = 12, MAX_SHAPES = 8;
 const MAX_VIEWER_HEADINGS = 512, MAX_VIEWER_ROWS = 8192;
-const VIEWER_DOM_TEXT = 8192, VIEWER_DOM_LINES = 96;
+const VIEWER_DOM_TEXT = 8192;
 export const HEADER_WORDS = ['Date', 'Dates', 'Range', 'Report', 'Reports', 'Type', 'Review', 'Update', 'Begin', 'End', 'Start', 'Enter',
   'to', 'through', 'thru', 'Parameters', 'Parameter', 'Selected', 'Select', 'Program', 'Programs', 'Provider', 'Providers', 'Counselor',
   'All', 'From', 'Document', 'Documents', 'Status', 'Draft', 'Ready', 'Submit', 'Routed', 'Approval', 'Rejected', 'Co', 'Signature',
@@ -239,7 +239,9 @@ function viewerRecordLine(line, spec, dates) {
 }
 
 function viewerDateValue(raw, spec, structural = false) {
-  const maxText = structural ? VIEWER_DOM_TEXT : MAX_TEXT, maxLines = structural ? VIEWER_DOM_LINES : MAX_PARENT_LINES;
+  // Structural scopes are bounded by VIEWER_DOM_TEXT and every line within it is examined; a line cutoff
+  // would only refuse real reports whose header region carries detail rows (live: well past 96 lines).
+  const maxText = structural ? VIEWER_DOM_TEXT : MAX_TEXT, maxLines = structural ? Infinity : MAX_PARENT_LINES;
   const rows = lines(raw.slice(0, maxText)), kept = [], columns = columnLabels(spec);
   const checkPatientScope = hasCatalogPatientScope(spec.id);
   const supplementalPair = checkPatientScope && supplementalPatientPair(spec);

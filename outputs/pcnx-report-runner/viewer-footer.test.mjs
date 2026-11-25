@@ -503,3 +503,13 @@ test('viewer date precision and explicit bounds still reject contradictory filte
     assert.deepEqual([h.ok,h.catalog_scope_regions_revision],[ok,ok ? 8 : undefined],text);
   }
 });
+
+test('a structural header scope carrying many detail rows is examined to its end', () => {
+  const spec = reportById('progress-note-status');
+  const v = { report: spec.id, start_date: '2026-11-10', end_date: '2026-11-23', programs: ['Synthetic Site'], format: 'csv' };
+  const head = 'Program: (), Date Range: 11/10/2026 - 11/23/2026\nPatient ID\tPatient Name\tDate of Service\tStatus\n';
+  const rows = Array.from({ length: 120 }, (_, i) => `00${100 + i}\tFictional Person\t11/12/2026\tFinal`).join('\n');
+  assert.equal(headerChecks(head + rows, v, spec, true).ok, true);
+  assert.equal(headerChecks(head + rows + '\nDate Range: 10/01/2025 - 10/02/2025', v, spec, true).ok, false);
+  assert.equal(headerChecks(head.replace('11/10/2026', '11/01/2026') + rows, v, spec, true).ok, false);
+});
