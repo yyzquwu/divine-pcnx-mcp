@@ -30,10 +30,13 @@ const bounded=async action=>{
 };
 
 // Inspect each document without transferring values, report text or URLs from the DOM.
-function clearDocument({href,child,control,blockers,xlsx,format,target,hidden=false,expectOrigin=null,diag=false}){
+function clearDocument({href,child,control,blockers,xlsx,format,target,hidden=false,expectOrigin=null,written=false,diag=false}){
   // diag: return a fixed failure code instead of false (structure only, never page text).
   const F=code=>diag?code:false;
-  if(location.href!==href||document.readyState==='loading'||document.contentType!=='text/html')return F('c1');
+  // A script-written content frame (written) may still be open for writing.
+  if(location.href!==href)return F('c1h');
+  if(document.readyState==='loading'&&!written)return F('c1r');
+  if(document.contentType!=='text/html')return F('c1t');
   // A secondary frame the parent proves invisible cannot present a prompt; the parent rechecks it on every probe.
   if(hidden)return true;
   if(href==='about:blank'&&expectOrigin&&self.origin!==expectOrigin)return F('c1o');
@@ -61,8 +64,8 @@ function clearDocument({href,child,control,blockers,xlsx,format,target,hidden=fa
   // One form at most, holding the export control (control frame) or the viewer frame (page).
   // The ASP.NET postback form is required only where the OK receipt relies on it.
   if(forms.length>1)return F('c5n');
-  if(forms.length&&!forms[0].contains(control?exports[0]:primary[0]??frames[0]))return F('c5c');
-  if(forms.length&&control&&(!forms[0].matches('form#form1,form#aspnetForm')||!forms[0].querySelector('input[type="hidden"][name="__VIEWSTATE"]')))return F('c5i');
+  // In the control frame that form must hold the Export control; the OK receipt checks its own form.
+  if(forms.length&&control&&!forms[0].contains(exports[0]))return F('c5c');
   const choices=q('select#FormatOptions');
   const options=control&&choices.length===1;
   if(options&&(all('#FormatOptions').length!==1||choices[0].multiple||choices[0].getRootNode()!==document))return F('c6');
@@ -578,8 +581,8 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     return live.length===frames.length&&frames.every((f,i)=>live.includes(f)&&!f.isDetached()&&f.url()===urls[i]);
   }
   // roles: main page, control frame (#Viewer), report content frame, invisible secondary frames.
-  let roles=[];
-  const frameInput=(href,i)=>({href,control:roles[i]==='control',blockers,xlsx,format,hidden:roles[i]==='secondary',expectOrigin:viewerOrigin,
+  let roles=[],writtenOrigin=false;
+  const frameInput=(href,i)=>({href,control:roles[i]==='control',blockers,xlsx,format,hidden:roles[i]==='secondary',expectOrigin:viewerOrigin,written:roles[i]==='content'&&writtenOrigin,
     child:roles[i]==='main'?{href:urls[roles.indexOf('control')],selector:'iframe#Viewer',extras:[]}:
       roles[i]==='control'&&roles.includes('content')?{href:urls[roles.indexOf('content')],selector:'iframe[id$="_iframe"]',extras:urls.filter((u,j)=>roles[j]==='secondary')}:null});
   const probe=()=>bounded(async()=>{
@@ -664,14 +667,14 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     // Live PCNX writes the report into an about:blank content frame that inherits the viewer
     // origin from its creator; it never navigates. Wait briefly for a navigation, then admit a
     // blank content frame only when its document has the viewer origin.
-    let writtenContent=false;
+    let writtenContent=false;writtenOrigin=false;
     if(content&&blank(content.url())){
       await wait(content.waitForURL(url=>url.origin===viewerOrigin,{waitUntil:'domcontentloaded',timeout:Math.min(5000,remaining())})).catch(error=>{if(error?.name!=='TimeoutError')throw error;});
       if(blank(content.url())){
         const origin=await bounded(()=>content.evaluate(()=>self.origin));
         attemptCheck.content_origin=origin===viewerOrigin?'viewer':typeof origin==='string'?'other':'unreadable';
         if(origin!==viewerOrigin){attemptCheck.controls='content_origin';return null;}
-        writtenContent=true;
+        writtenContent=true;writtenOrigin=true;
       }
     }
     if(content&&!writtenContent)await wait(content.waitForLoadState('domcontentloaded',{timeout:remaining()}));
