@@ -218,7 +218,9 @@ function pin({formId,title,blockers,provider,program}){
     if(retWhy){why=retWhy;return {reason:'catalog_return_unverified'};}
     const body=dialog.cloneNode(true);
     for(const e of body.querySelectorAll(actions+',h1,h2,h3,[role="heading"]'))if(e.matches(actions)||normalize(e.textContent)==='Form Return')e.remove();
-    if(normalize(body.textContent)!==`${title} has completed. Do you wish to return to form?`){why='return_text';const t=normalize(body.textContent);returnText=/^[A-Za-z ().?,:'-]{1,200}$/.test(t)?t:null;return {reason:'catalog_return_unverified'};}
+    // The live dialog keeps its title in plain text ahead of the message.
+    const returnMessage=`${title} has completed. Do you wish to return to form?`;
+    if(![returnMessage,`Form Return ${returnMessage}`].includes(normalize(body.textContent))){why='return_text';const t=normalize(body.textContent);returnText=/^[A-Za-z ().?,:'-]{1,200}$/.test(t)?t:null;return {reason:'catalog_return_unverified'};}
     const expected=new Map(submitted);
     if(controls.some(([e,state])=>!expected.has(e)||expected.get(e)!==state))return {reason:'catalog_form_changed'};
     return {yes};

@@ -343,6 +343,7 @@ test('a dropdown that mounts one empty search box when opened is part of the own
     const {q}=queue(t,r);
     const job=await q.wait(q.submit(request).id,{timeoutMs:20000});
     for(let i=0;i<200&&r.busy;i++)await new Promise(done=>setTimeout(done,50));
+    q.closing=true;await new Promise(done=>setTimeout(done,1500));
     if(held)assert.deepEqual([job.report_failure?.review_reason,job.report_failure?.form_why],['catalog_form_changed','end_new_input_open'],JSON.stringify(job.report_failure));
     else assert.notEqual(job.report_failure?.review_reason,'catalog_form_changed',JSON.stringify(job.report_failure));
   });
@@ -355,6 +356,7 @@ test('choosing a value may redraw another dropdown label but a changed chosen va
     const {q}=queue(t,r);
     const job=await q.wait(q.submit(request).id,{timeoutMs:20000});
     for(let i=0;i<200&&r.busy;i++)await new Promise(done=>setTimeout(done,50));
+    q.closing=true;await new Promise(done=>setTimeout(done,1500));
     if(held){assert.equal(job.state,'failed');assert.ok(job.report_failure?.review_reason==='catalog_form_changed'||job.code==='FILTER_MISMATCH',JSON.stringify([job.code,job.report_failure]));}
     else assert.notEqual(job.report_failure?.review_reason,'catalog_form_changed',JSON.stringify(job.report_failure));
   });
