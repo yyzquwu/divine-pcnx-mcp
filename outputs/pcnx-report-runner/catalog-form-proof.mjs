@@ -209,14 +209,16 @@ function pin({formId,title,blockers,provider,program}){
     }
     if(!submitted||returned||!dialogs.length||!formActionsClear(surface,process))return {reason:'catalog_form_unverified'};
     const roots=dialogs.filter(e=>!dialogs.some(parent=>parent!==e&&parent.contains(e)));
-    if(roots.length!==1||!dialogs.some(e=>name(e)==='Form Return'))return {reason:'catalog_return_unverified'};
-    const dialog=roots[0],choices=buttons.filter(e=>dialog.contains(e)),yes=single(choices,'Yes');
-    if(!enabled(yes)||choices.length>2||choices.some(e=>!['Yes','No'].includes(name(e)))||
-      dialog.querySelector(editors+',a[href],[role="link"]')||submits.some(e=>e!==process)||
-      buttons.some(e=>name(e)==='Discard'&&e!==discard))return {reason:'catalog_return_unverified'};
+    if(roots.length!==1){why='return_roots_'+Math.min(roots.length,9);return {reason:'catalog_return_unverified'};}
+    if(!dialogs.some(e=>name(e)==='Form Return')){why='return_name';return {reason:'catalog_return_unverified'};}
+    // The live dialog also carries its own title-bar Close button; only Yes is ever clicked.
+    const dialog=roots[0],choices=buttons.filter(e=>dialog.contains(e)&&!(name(e)==='Close'&&e.closest('.p-dialog-header,.ui-dialog-titlebar,[class*="header"]'))),yes=single(choices,'Yes');
+    const retWhy=!enabled(yes)?'return_yes':choices.length>2?'return_choices':choices.some(e=>!['Yes','No'].includes(name(e)))?'return_other_button':
+      dialog.querySelector(editors+',a[href],[role="link"]')?'return_field':submits.some(e=>e!==process)?'return_submit':buttons.some(e=>name(e)==='Discard'&&e!==discard)?'return_discard':null;
+    if(retWhy){why=retWhy;return {reason:'catalog_return_unverified'};}
     const body=dialog.cloneNode(true);
     for(const e of body.querySelectorAll(actions+',h1,h2,h3,[role="heading"]'))if(e.matches(actions)||normalize(e.textContent)==='Form Return')e.remove();
-    if(normalize(body.textContent)!==`${title} has completed. Do you wish to return to form?`)return {reason:'catalog_return_unverified'};
+    if(normalize(body.textContent)!==`${title} has completed. Do you wish to return to form?`){why='return_text';return {reason:'catalog_return_unverified'};}
     const expected=new Map(submitted);
     if(controls.some(([e,state])=>!expected.has(e)||expected.get(e)!==state))return {reason:'catalog_form_changed'};
     return {yes};

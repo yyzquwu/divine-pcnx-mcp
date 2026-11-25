@@ -1061,17 +1061,22 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
       scopeAccepted=true;
       return true;
     },
+    finishWhy:()=>attemptCheck.finish??null,
     async finish({preserve=false}={}){
+      const no=code=>{attemptCheck.finish??=code;blocked=true;return false;};
       try{
         if(openingSeen&&!opened.size&&!pending.size)await bounded(()=>firstPage);
         if(!processDispatched&&!opened.size&&!openingSeen&&inventory())return !changed;
-        if(!resultScopeClear()||!await clear()||!current()){blocked=true;return false;}
+        if(!resultScopeClear())return no('scope');
+        if(!await clear())return no('surface_'+String(reason??'none').replace(/[^a-z_]/g,'').slice(0,30));
+        if(!current())return no('current');
         if(preserve)return true;
         closing=true;await viewer.close();
         const closed=closedDuringCleanup&&viewer.isClosed();
         if(closed)pending.delete(viewer);
-        return closed&&!changed&&inventory();
-      }catch{blocked=true;return false;}
+        if(!closed)return no('close');if(changed)return no('changed');if(!inventory())return no('inventory');
+        return true;
+      }catch{return no('error');}
       finally{if(!processDispatched&&!opened.size&&!openingSeen||!changed&&closedDuringCleanup)stop();}
     }
   };

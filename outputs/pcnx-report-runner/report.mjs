@@ -1301,7 +1301,7 @@ export class Runner {
       }
       if(e.review_reason?.startsWith('catalog_'))retainCatalogForm(p);
       if(stage==='wait_report_viewer'||stage==='wait_report_popup')primary.viewer=viewerWaitState(viewer,viewerFrom); // workstream J
-      if(viewerGuard)primary.viewer_chain=await viewerGuard.chainDiagnostics().catch(()=>null);
+      if(viewerGuard&&(e.worker_review_required||viewerGuard.refusal()||e.name==='TimeoutError'))primary.viewer_chain=await viewerGuard.chainDiagnostics().catch(()=>null);
       // Snapshot before cleanup can close a popup or change the owned page.
       if(e.name==='TimeoutError'||e.code==='REPORT_DATE_REVIEW_REQUIRED'){
         let ownedPopupCount;try{ownedPopupCount=task.ownedPopupCount?.();}catch{}
@@ -1320,21 +1320,22 @@ export class Runner {
     } finally {
       confirmation.dispose();
       // Keep the authenticated tab and context; restore Home after success or failure.
-      let cleanup;
+      let cleanup,cleanupWhy=null;
       if(viewerGuard&&!preserveSurface&&formProof){
         const state=await formProof.check().catch(()=>'catalog_form_unverified');
-        if(state!=='clear'){retainCatalogForm(p);preserveSurface=true;cleanup=catalogReview(state);}
+        if(state!=='clear'){retainCatalogForm(p);preserveSurface=true;cleanup=catalogReview(state);cleanupWhy='form_'+state+'_'+(await formProof.why().catch(()=>null)??'none');}
       }
       try{
         if(viewerGuard&&!await viewerGuard.finish({preserve:preserveSurface})){
           if(!preserveSurface)cleanup??=viewerReview();
+          cleanupWhy??='viewer_'+(viewerGuard.finishWhy()??'unknown');
           preserveSurface=true;
         }
-      }catch{preserveSurface=true;cleanup??=viewerReview();}
-      try{await task.release({preserveSurface,formProof});}catch(e){cleanup=e;}
+      }catch{preserveSurface=true;cleanup??=viewerReview();cleanupWhy??='viewer_error';}
+      try{await task.release({preserveSurface,formProof});}catch(e){cleanup=e;cleanupWhy??='release_'+String(e?.code??'error').toLowerCase().replace(/[^a-z_]/g,'').slice(0,30);}
       finally{await formProof?.dispose();this.busy=false;runDone();}
       if(cleanup){
-        if(result&&!primary){result.cleanup_warning='The verified report was saved, but PCNX could not finish returning Home. The browser was kept open for review.';if(cleanup.worker_review_required)result.review_required=true;if(cleanup.review_reason)result.review_reason=cleanup.review_reason;}
+        if(result&&!primary){result.cleanup_warning='The verified report was saved, but PCNX could not finish returning Home. The browser was kept open for review.';if(cleanupWhy&&/^[a-z_]{1,60}$/.test(cleanupWhy))result.cleanup_proof=cleanupWhy;if(cleanup.worker_review_required)result.review_required=true;if(cleanup.review_reason)result.review_reason=cleanup.review_reason;}
         else {
           const failure=captureFailure??cleanup;
           if(cleanup.worker_review_required)failure.worker_review_required=true;
