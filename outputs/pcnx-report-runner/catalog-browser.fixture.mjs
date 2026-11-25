@@ -26,7 +26,7 @@ export const catalogBrowser=()=>chromium.launch({channel:'chrome',headless:true,
 
 export async function fixture(t,{report=spec,homeDelay=0,parallel=false,holdControls,retainQuery=false,download=()=>csv,missingPopup=false,
  browser:provided,processMode='inline',attachment,heading=()=>'<p>Date Range: 10/01/2026 - 10/02/2026</p>',
- okAction="location.href='/download'",controlScript='',nativeSubmit=false,viewerForm=false,controlExtra='',viewerExtra=''}={}){
+ okAction="location.href='/download'",controlScript='',nativeSubmit=false,viewerForm=false,controlExtra='',viewerExtra='',writtenContent=null}={}){
  const browser=provided??await catalogBrowser();
  const dir=await mkdtemp(path.join(tmpdir(),'pcnx-catalog-fixture-'));
  const ctx=await browser.newContext({acceptDownloads:true,serviceWorkers:'block'});
@@ -86,7 +86,9 @@ export async function fixture(t,{report=spec,homeDelay=0,parallel=false,holdCont
   </script>`:'';
   const query=u.search==='?old'?u.search:'';
   return route.fulfill({contentType:'text/html',body:u.origin===origin?app+retained:
-    u.pathname==='/controls'?options.replace('src="/heading"',`src="/heading${query}"`)+controlExtra:
+    u.pathname==='/controls'?(writtenContent?options.replace('<iframe id="report_iframe" src="/heading"></iframe>',
+      `<iframe id="report_iframe"${writtenContent==='sandboxed'?' sandbox="allow-same-origin"':''}></iframe><script>setTimeout(()=>{document.getElementById('report_iframe').contentDocument.body.innerHTML=${JSON.stringify(heading(u))};},50)</script>`):
+      options.replace('src="/heading"',`src="/heading${query}"`))+controlExtra:
     u.pathname==='/heading'?heading(u):viewerForm?`<form id="viewerPage" method="post"><iframe id="Viewer" src="/controls${query}"></iframe></form>${viewerExtra}`:`<iframe id="Viewer" src="/controls${query}"></iframe>`});
  };
  const routePage=async context=>{

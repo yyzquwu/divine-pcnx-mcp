@@ -30,12 +30,13 @@ const bounded=async action=>{
 };
 
 // Inspect each document without transferring values, report text or URLs from the DOM.
-function clearDocument({href,child,control,blockers,xlsx,format,target,hidden=false,diag=false}){
+function clearDocument({href,child,control,blockers,xlsx,format,target,hidden=false,expectOrigin=null,diag=false}){
   // diag: return a fixed failure code instead of false (structure only, never page text).
   const F=code=>diag?code:false;
   if(location.href!==href||document.readyState==='loading'||document.contentType!=='text/html')return F('c1');
   // A secondary frame the parent proves invisible cannot present a prompt; the parent rechecks it on every probe.
   if(hidden)return true;
+  if(href==='about:blank'&&expectOrigin&&self.origin!==expectOrigin)return F('c1o');
   const roots=[document];
   for(const root of roots)for(const el of root.querySelectorAll('*'))if(el.shadowRoot)roots.push(el.shadowRoot);
   const all=selector=>roots.flatMap(root=>[...root.querySelectorAll(selector)]);
@@ -47,7 +48,8 @@ function clearDocument({href,child,control,blockers,xlsx,format,target,hidden=fa
   // frame; each must be pinned by its address, invisible and without inline or sandboxed content.
   const primary=child?frames.filter(f=>f.matches(child.selector)):[];
   if(!child&&frames.length)return F('c2');
-  if(child&&(primary.length!==1||primary[0].src!==child.href||primary[0].hasAttribute('srcdoc')||primary[0].hasAttribute('sandbox')||!visible(primary[0])))return F('c2');
+  const pinned=f=>f.src===child.href||(child.href==='about:blank'&&['','about:blank'].includes(f.getAttribute('src')??''));
+  if(child&&(primary.length!==1||!pinned(primary[0])||primary[0].hasAttribute('srcdoc')||primary[0].hasAttribute('sandbox')||!visible(primary[0])))return F('c2');
   const secondary=frames.filter(f=>!primary.includes(f)),extras=[...(child?.extras??[])];
   if(child&&secondary.length!==extras.length)return F('c2n');
   if(child&&secondary.some(f=>visible(f)||f.hasAttribute('srcdoc')||!(extras.includes(f.src)||f.src===''&&extras.includes('about:blank'))))return F('c2x');
@@ -577,7 +579,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
   }
   // roles: main page, control frame (#Viewer), report content frame, invisible secondary frames.
   let roles=[];
-  const frameInput=(href,i)=>({href,control:roles[i]==='control',blockers,xlsx,format,hidden:roles[i]==='secondary',
+  const frameInput=(href,i)=>({href,control:roles[i]==='control',blockers,xlsx,format,hidden:roles[i]==='secondary',expectOrigin:viewerOrigin,
     child:roles[i]==='main'?{href:urls[roles.indexOf('control')],selector:'iframe#Viewer',extras:[]}:
       roles[i]==='control'&&roles.includes('content')?{href:urls[roles.indexOf('content')],selector:'iframe[id$="_iframe"]',extras:urls.filter((u,j)=>roles[j]==='secondary')}:null});
   const probe=()=>bounded(async()=>{
@@ -659,8 +661,20 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     if(control.parentFrame()!==main)return null;
     attemptCheck.controls='past_parent';
     attemptCheck.controls='content_load';
-    if(content&&blank(content.url()))await wait(content.waitForURL(url=>url.origin===viewerOrigin,{waitUntil:'domcontentloaded',timeout:remaining()}));
-    if(content)await wait(content.waitForLoadState('domcontentloaded',{timeout:remaining()}));
+    // Live PCNX writes the report into an about:blank content frame that inherits the viewer
+    // origin from its creator; it never navigates. Wait briefly for a navigation, then admit a
+    // blank content frame only when its document has the viewer origin.
+    let writtenContent=false;
+    if(content&&blank(content.url())){
+      await wait(content.waitForURL(url=>url.origin===viewerOrigin,{waitUntil:'domcontentloaded',timeout:Math.min(5000,remaining())})).catch(error=>{if(error?.name!=='TimeoutError')throw error;});
+      if(blank(content.url())){
+        const origin=await bounded(()=>content.evaluate(()=>self.origin));
+        attemptCheck.content_origin=origin===viewerOrigin?'viewer':typeof origin==='string'?'other':'unreadable';
+        if(origin!==viewerOrigin){attemptCheck.controls='content_origin';return null;}
+        writtenContent=true;
+      }
+    }
+    if(content&&!writtenContent)await wait(content.waitForLoadState('domcontentloaded',{timeout:remaining()}));
     frames=[main,control,...children];urls=frames.map(f=>f.url());
     roles=['main','control',...children.map(f=>f===content?'content':'secondary')];
     attemptCheck.secondary_frames=secondary.length;
@@ -669,7 +683,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     attemptCheck.controls='surface';
     attemptCheck.frame_urls=urls.map(u=>approved(u)?'viewer':blank(u)?'blank':!URL.canParse(u)?'unparsable':new URL(u).origin===formOrigin?'pcnx':new URL(u).protocol==='https:'?'other_https':'other');
     attemptCheck.content_frame=!!content;attemptCheck.control_children=control.childFrames().length;
-    if(!urls.every((u,i)=>approved(u)||roles[i]==='secondary'&&blank(u))||!await clear()){blocked=true;return null;}
+    if(!urls.every((u,i)=>approved(u)||(roles[i]==='secondary'||roles[i]==='content'&&writtenContent)&&blank(u))||!await clear()){blocked=true;return null;}
     registered.set(viewer,{kind,clear:()=>resultScopeClear()&&clear(),current:()=>resultScopeClear()&&current()});
     return control;
   };
