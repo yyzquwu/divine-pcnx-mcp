@@ -1246,11 +1246,11 @@ export class Runner {
       stage='validate_report';
       mark('report_download_ms','Validating downloaded report');
       const field = spec.date_field ? scopeField(spec, v) : spec.id === 'medication-history' ? 'Medication Review Date' : spec.id === 'diagnosis-history' ? (v.date_basis === 'diagnosis-date' ? 'Diagnosis Date' : 'Dx Form Submission Date') : spec.id === 'financial-eligibility-change' ? 'Date of Change' : spec.id === 'county-aid-code' ? '271 Posted Date' : spec.id === 'census' ? 'Site Admission Date' : spec.id === 'discharge-reason' ? 'Date of Discharge' : spec.id === 'authorization-status' ? ({ 'authorization-end': 'End Date', 'authorization-start': 'Begin Date' })[v.date_basis] : 'Date of Service';
-      const {data,bytes,sha256,csv,scopeVerified,dateScope:scope,patientSelector} = await inspectCatalogFile(await dl.path(),v0,spec,{
+      const {data,bytes,sha256,csv,scopeVerified,scopeSections,dateScope:scope,patientSelector} = await inspectCatalogFile(await dl.path(),v0,spec,{
         programs:all?live:v.programs,defaults:formDefaults,scopeRequired:viewerGuard.requiresResultScope(),dateField:field
       });
       if(!scopeVerified){
-        throw Object.assign(viewerReview(),{review_reason:'catalog_result_scope_unverified'});
+        throw Object.assign(viewerReview(),{review_reason:'catalog_result_scope_unverified',scope_sections:scopeSections});
       }
       const patientScope = hasCatalogPatientScope(spec.id) ? { viewer:viewerPatientSelector, attachment:patientSelector } : undefined;
       if(patientScope&&!patientScopeProved(patientScope)) {
@@ -1291,7 +1291,7 @@ export class Runner {
       }
       if(catalogRejected(e.code)||e.code===catalogEvidenceCode||isValidationUnavailable(e.code))captureFailure=e;
       primary={primary_stage:stage,interrupted_stage:interruptedStage,confirmation_reason:confirmationReason,
-        review_reason:e.review_reason??viewerGuard?.refusal(),primary_code:reportCode(e instanceof ReportError?e.code:e.name==='TimeoutError'?'PCNX_TIMEOUT':'PCNX_ERROR'),...(e.mismatch?{mismatch:e.mismatch}:{}),...(e.header?{header:e.header}:{})};
+        review_reason:e.review_reason??viewerGuard?.refusal(),primary_code:reportCode(e instanceof ReportError?e.code:e.name==='TimeoutError'?'PCNX_TIMEOUT':'PCNX_ERROR'),...(e.mismatch?{mismatch:e.mismatch}:{}),...(e.header?{header:e.header}:{}),...(e.scope_sections?{scope_sections:e.scope_sections}:{})};
       if(e.worker_review_required){
         preserveSurface=true;
         viewerGuard?.retain(e.review_reason);

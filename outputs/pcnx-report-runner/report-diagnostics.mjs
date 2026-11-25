@@ -102,7 +102,10 @@ export function reportFailure(v){
  }
  if(obj(v.dialog))r.dialog=dialogShape(v.dialog);
  if(obj(v.header))r.header=headerShape(v.header); // workstream J (report-header.mjs)
- if(obj(v.viewer_chain))r.viewer_chain=chainShape(v.viewer_chain); // Process chain structure: flags, counts and key names only
+ if(obj(v.viewer_chain))r.viewer_chain=chainShape(v.viewer_chain);
+ // Printed-scope proof per CSV section: flags and the catalog's own rule names only.
+ if(Array.isArray(v.scope_sections))r.scope_sections=v.scope_sections.slice(0,8).filter(obj).map(x=>({table:x.table===true,title:x.title===true,dates:x.dates===true,defaults:x.defaults===true,
+   missing:Array.isArray(x.missing)?x.missing.filter(s=>typeof s==='string'&&/^[a-z_ ()-]{1,40}$/i.test(s)).slice(0,8):[],seen:Array.isArray(x.seen)?x.seen.filter(s=>typeof s==='string'&&/^[a-z_ ()-]{1,40}$/i.test(s)).slice(0,8):[]})); // Process chain structure: flags, counts and key names only
  if(obj(v.viewer))r.viewer=viewerShape(v.viewer); // workstream J (report-viewer-wait.mjs): blank report window diagnosis
  // 0.18.9 billing: the bounded wait after the mode pick, and the check list's fixed read state (no entry text).
  if(Number.isSafeInteger(v.after_mode_wait_ms)&&v.after_mode_wait_ms>=0)r.after_mode_wait_ms=Math.min(600000,v.after_mode_wait_ms);

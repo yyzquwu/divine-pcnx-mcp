@@ -854,6 +854,8 @@ export function inspectCatalogParameters(source, spec, v, { provider, programs, 
   const historyCsv = spec.history && !workbook;
   let patientSelector = patientLabels.length ? 'omitted' : undefined;
   let metadataProof = false, metadataDates = false, tables = 0, uncoveredTable = false, uncoveredDates = false, historyDates = false, workbookSchema;
+  // Which part of the printed scope each section proved (fixed flags and rule names only).
+  const scopeSections = [];
   const sheets = workbook ? source.map(rows => scanCatalogSections(rows, spec, true)) : [source];
   const censusRecords = sheets.some(sheet => sheet.layout.censusRecords);
   const censusSites = resolveProgram ? new Map() : undefined;
@@ -930,6 +932,8 @@ export function inspectCatalogParameters(source, spec, v, { provider, programs, 
       const datesKnown = start && (end || spec.end === null);
       if (rangeHeading && !datesKnown) return { matches: false };
       const verified = title && datesKnown && defaultsKnown && [...required].every(name => seen.has(name));
+      if (scopeSections.length < 8) scopeSections.push({ table: !!table, title: !!title, dates: !!datesKnown, defaults: !!defaultsKnown,
+        missing: [...required].filter(name => !seen.has(name)).slice(0, 8), seen: [...seen].slice(0, 8) });
       if (table) {
         if (!tables && historyCsv) historyDates = headerMatches(rows.flat().join(' '), v);
         if (title) { tableScope = verified; tableDates = datesKnown; }
@@ -939,7 +943,7 @@ export function inspectCatalogParameters(source, spec, v, { provider, programs, 
       } else { metadataProof ||= verified; metadataDates ||= !!title && datesKnown; }
     }
   }
-  return { matches: !historyCsv || historyDates, complete: tables ? !uncoveredTable : metadataProof,
+  return { scopeSections, matches: !historyCsv || historyDates, complete: tables ? !uncoveredTable : metadataProof,
     datesComplete: tables ? !uncoveredDates : metadataDates,
     ...(censusSites && { censusSites }), ...(patientSelector && { patientSelector }) };
 }

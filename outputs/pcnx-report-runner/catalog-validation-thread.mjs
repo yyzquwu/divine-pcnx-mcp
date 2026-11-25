@@ -37,6 +37,7 @@ try {
       throw error;
     }
     result.scopeVerified = !scopeRequired || proof.complete;
+    if (!result.scopeVerified) result.scopeSections = proof.scopeSections;
     result.attachmentDatesComplete = proof.datesComplete;
     if (proof.patientSelector) result.patientSelector = proof.patientSelector;
     result.dateScope = csv ? dateScope(csv,dateField,filters) : null;
