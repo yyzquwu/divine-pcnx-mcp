@@ -298,7 +298,7 @@ test('catalog accepts the live PCNX Process chain and refuses stale, foreign or 
   });
 });
 
-test('catalog accepts the live viewer frame layout and refuses an extra visible frame', {timeout:90000}, async t=>{
+test('catalog accepts the live viewer frame layout and refuses an extra visible frame', {timeout:240000}, async t=>{
   const hidden='<iframe id="secondary" style="display:none"></iframe>';
   for(const [name,options,expected] of [
     ['page form around the viewer and a hidden secondary frame',{viewerForm:true,controlExtra:hidden},null],
@@ -308,6 +308,8 @@ test('catalog accepts the live viewer frame layout and refuses an extra visible 
     ['sandboxed blank content frame',{viewerForm:true,writtenContent:'sandboxed'},'viewer_surface_unverified'],
     ['Export re-renders the control frame by a viewer postback',{viewerForm:true,exportPostback:'control'},null],
     ['format list posts the control frame back on change',{viewerForm:true,exportPostback:'select'},null],
+    ['live CSV section radio groups',{viewerForm:true,namedSections:'live'},null],
+    ['an extra option in a section radio group',{viewerForm:true,namedSections:'extra'},'viewer_surface_unverified'],
     ['Export navigates the viewer page itself',{viewerForm:true,exportPostback:'page'},'viewer_ownership_changed'],
     ['visible secondary frame in the control frame',{viewerForm:true,controlExtra:'<iframe id="secondary" src="/heading"></iframe>'},'viewer_surface_unverified'],
     ['two forms on the viewer page',{viewerForm:true,controlExtra:hidden,viewerExtra:'<form id="other"><input type="hidden"></form><p>x</p>'},'viewer_surface_unverified']
@@ -328,7 +330,7 @@ test('catalog accepts the live viewer frame layout and refuses an extra visible 
     assert.equal(requested,0);
     assert.deepEqual(store.snapshots(),[]);
     assert.deepEqual(await files(r),[]);
-    if(expected==='viewer_surface_unverified')assert.ok(job.report_failure.viewer_chain.surface?.frames.some(c=>['c2','c2x','c3','c5n','c1o','c13'].includes(c))||job.report_failure.viewer_chain.controls==='content_origin',JSON.stringify(job.report_failure.viewer_chain.surface));
+    if(expected==='viewer_surface_unverified')assert.ok(job.report_failure.viewer_chain.surface?.frames.some(c=>['c2','c2x','c3','c5n','c1o','c13','c11n'].includes(c))||job.report_failure.viewer_chain.controls==='content_origin',JSON.stringify(job.report_failure.viewer_chain.surface));
   });
 });
 

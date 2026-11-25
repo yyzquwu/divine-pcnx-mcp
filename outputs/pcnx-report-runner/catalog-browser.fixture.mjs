@@ -26,7 +26,7 @@ export const catalogBrowser=()=>chromium.launch({channel:'chrome',headless:true,
 
 export async function fixture(t,{report=spec,homeDelay=0,parallel=false,holdControls,retainQuery=false,download=()=>csv,missingPopup=false,
  browser:provided,processMode='inline',attachment,heading=()=>'<p>Date Range: 10/01/2026 - 10/02/2026</p>',
- okAction="location.href='/download'",controlScript='',nativeSubmit=false,viewerForm=false,controlExtra='',viewerExtra='',writtenContent=null,exportPostback=null}={}){
+ okAction="location.href='/download'",controlScript='',nativeSubmit=false,viewerForm=false,controlExtra='',viewerExtra='',writtenContent=null,exportPostback=null,namedSections=null}={}){
  const browser=provided??await catalogBrowser();
  const dir=await mkdtemp(path.join(tmpdir(),'pcnx-catalog-fixture-'));
  const ctx=await browser.newContext({acceptDownloads:true,serviceWorkers:'block'});
@@ -65,7 +65,11 @@ export async function fixture(t,{report=spec,homeDelay=0,parallel=false,holdCont
    `window.open('about:blank','pcnxReportViewer');window.open(${JSON.stringify(viewer)},'pcnxReportViewer');`:
    `window.open(${JSON.stringify(viewer)}${processMode==='named'?",'pcnxReportViewer'":''})`;
  const main=`<script>${processMode.includes('-captured')?'window.capturedSend=XMLHttpRequest.prototype.send;':''}${previous}window.home=()=>{location.hash='/home';document.body.innerHTML=${JSON.stringify(home)}};window.form=()=>{location.hash='/form/report';document.body.innerHTML=${JSON.stringify(markup)};${bind}};window.run=()=>{document.body.innerHTML=${JSON.stringify(dialogMarkup(report))};${missingPopup?'':open}};onload=home;</script>`;
- const options=(nativeSubmit?`<form id="aspnetForm" method="post" action="/download">
+ // namedSections: the live CSV panel's section radio groups (name attribute, lower-case "not").
+ const sectionGroups=extra=>['ReportPageSections','Isolate Page/Report Sections','GroupSections','Isolate Group Sections'].reduce((html,_,i,a)=>i%2?html:
+   html+['Export',a[i+1],'Do not export',...(extra&&i===0?['Archive']:[])].map(l=>'<label><input type="radio" name="'+a[i]+'">'+l+'</label>').join(''),'');
+ const sectioned=html=>namedSections?html.replace('<label><input type="radio">Isolate Page/Report Sections</label><label><input type="radio">Isolate Group Sections</label>',sectionGroups(namedSections==='extra')):html;
+ const options=sectioned(nativeSubmit?`<form id="aspnetForm" method="post" action="/download">
     <input type="hidden" name="__VIEWSTATE" value="fixture">${controls.replace(/<button onclick="location[^>]+>Ok/,'<button id="submit" type="submit">Ok').replace('<button onclick=', '<button type="button" onclick=')}</form>`:
     controls.replace("location.href='/download'",okAction))+controlScript;
  const routeHandler=async route=>{

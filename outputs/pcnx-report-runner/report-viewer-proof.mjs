@@ -103,6 +103,17 @@ function clearDocument({href,child,control,blockers,xlsx,format,target,hidden=fa
       const candidates=editors.filter(e=>e.matches('input[type="radio"]'));
       const grouped=groups.some(e=>Object.values(sections).some(([name])=>groupName(e)===name));
       for(const [key,[name,isolate]] of Object.entries(sections)){
+        // Live PCNX: each section is one radio group named ReportPageSections or GroupSections with
+        // exactly Export, the Isolate option and "Do not export" (any case), in one form.
+        const named=candidates.filter(e=>e.name===(key==='report'?'ReportPageSections':'GroupSections'));
+        if(named.length){
+          const lower=e=>label(e).toLowerCase();
+          const yes=named.find(e=>lower(e)==='export'),no=named.find(e=>lower(e)==='do not export'),iso=named.find(e=>lower(e)===isolate.toLowerCase());
+          if(!yes||!no||named.length!==(iso?3:2)||new Set(named.map(lower)).size!==named.length||named.some(e=>e.form!==yes.form))return F('c11n');
+          for(const member of named)allowed.add(member);
+          targets.set(key,iso??yes);
+          continue;
+        }
         const section=groups.filter(e=>groupName(e)===name);
         if(section.length>1)return F('c10');
         const legacy=candidates.filter(e=>label(e)===isolate);
