@@ -160,7 +160,17 @@ function pin({formId,title,blockers,provider,program}){
       const [a,b]=[JSON.parse(s0),JSON.parse(s1)];
       return a.every((v,i)=>i===2?highlightedId.includes(v)&&highlightedId.includes(b[i]):v===b[i]);
     };
-    const shapeChanged=(e,shape)=>after.get(e)[3]!==shape&&!(kind==='choose'&&e===choice)&&!highlightMove(e,shape,after.get(e)[3]);
+    // The live program checklist is virtually scrolled: clicking a program scrolls it and re-uses an off-screen
+    // row for another program. Only during a program pick, only inside that checklist, and only for a row that is
+    // unselected before and after may the row's program name change, to another program name; nothing else may
+    // move. Every selected program is re-verified by name before Process.
+    const recycledRow=e=>{
+      if(kind!=='program'||!option(e)||!checklist?.contains(e)||!listOption(e,'program'))return false;
+      const row=baseline.find(([x])=>x===e),[b,a]=[JSON.parse(row[1]),JSON.parse(after.get(e)[1])],[s0,s1]=[JSON.parse(b[0]),JSON.parse(a[0])];
+      return s0.every((v,i)=>i===5||v===s1[i])&&[s0[5],s1[5]].every(n=>String(n).startsWith('DIVI '))&&
+        b.every((v,i)=>i===0||i===9||v===a[i])&&b[8]===false&&a[8]===false;
+    };
+    const shapeChanged=(e,shape)=>after.get(e)[3]!==shape&&!(kind==='choose'&&e===choice)&&!highlightMove(e,shape,after.get(e)[3])&&!recycledRow(e);
     // Live PrimeNG keeps a chosen dropdown's overlay mounted until a later choice, then removes it whole. Controls
     // admitted as that overlay when it opened may leave with it: options, and its search box only while empty.
     // Each chosen value is re-verified on its own dropdown label before Process. Nothing else may leave.

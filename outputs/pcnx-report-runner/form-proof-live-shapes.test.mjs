@@ -76,3 +76,31 @@ test('a field outside the overlay may not leave with it, and a search box with t
     assert.deepEqual(steps.at(-1),['choose',false,why],JSON.stringify(steps));
   });
 });
+
+// Program pick: the click re-uses one off-screen row for another program (live: one row's site name changes).
+const programPick=async(t,recycle)=>{
+  const {page,proof}=await proofPage(t);
+  const ok=await proof.edit(page.getByRole('option',{name:'DIVI 2 Beta Ave',exact:true}),{kind:'program',label:'DIVI 2 Beta Ave'},async el=>{
+    await el.click();
+    await page.evaluate(recycle=>{
+      const [a,b]=document.querySelectorAll('.nx-checklist-container li');
+      b.classList.add('ui-state-highlight');
+      if(recycle==='unselected')document.querySelectorAll('.nx-checklist-container li')[2].textContent='DIVI 9 Omega Way';
+      if(recycle==='selected')a.textContent='DIVI 9 Omega Way';
+      if(recycle==='not-a-site')document.querySelectorAll('.nx-checklist-container li')[2].textContent='Other text';
+      if(recycle==='other-attribute'){const c=document.querySelectorAll('.nx-checklist-container li')[2];c.textContent='DIVI 9 Omega Way';c.setAttribute('aria-selected','true');}
+    },recycle);
+  });
+  return [ok,ok?null:await proof.why()];
+};
+
+test('a program pick may re-use an unselected checklist row for another program', {timeout:60000}, async t=>{
+  for(const mode of [null,'unselected'])await t.test(mode??'no recycle',async t=>assert.deepEqual(await programPick(t,mode),[true,null]));
+});
+
+test('a re-used row that was selected, stops naming a program, or moves anything else is refused', {timeout:60000}, async t=>{
+  for(const mode of ['selected','not-a-site','other-attribute'])await t.test(mode,async t=>{
+    const [ok,why]=await programPick(t,mode);
+    assert.equal(ok,false);assert.match(why,/^end_changed_option_/);
+  });
+});
