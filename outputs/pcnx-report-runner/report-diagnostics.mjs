@@ -47,7 +47,7 @@ function chainShape(c){
   if(Array.isArray(c[k]))o[k]=c[k].slice(0,3).map(x=>typeof x==='boolean'?x:null);
  // Applied again to an already shaped failure: read each field from admission or from the top level.
  const A={...c,...(obj(c.admission)?c.admission:{})};
- if(obj(A.surface)){const x=A.surface;o.surface={current:x.current===true,opener:x.opener===true,shadow:x.shadow===true,probe_shadow:x.probe_shadow===true,selects:n(x.selects),sections:n(x.sections),live_frames:n(x.live_frames),known_frames:n(x.known_frames),frames_same:x.frames_same===true,
+ if(obj(A.surface)){const x=A.surface;o.surface={current:x.current===true,opener:x.opener===true,shadow:x.shadow===true,probe_shadow:x.probe_shadow===true,selects:n(x.selects),sections:n(x.sections),panel_fields:Array.isArray(x.panel_fields)?x.panel_fields.slice(0,24).filter(obj).map(f=>Object.fromEntries(['tag','type','id','name','label'].map(k=>[k,typeof f[k]==='string'?f[k].replace(/[^A-Za-z0-9 _.:()/-]/g,'').slice(0,40):'']))):[],live_frames:n(x.live_frames),known_frames:n(x.known_frames),frames_same:x.frames_same===true,
   frames:Array.isArray(x.frames)?x.frames.slice(0,4).map(v=>typeof v==='string'&&/^[a-z0-9_]{1,24}$/.test(v)?v:'other'):[]};}
  if(Array.isArray(A.frame_urls))o.frame_urls=A.frame_urls.slice(0,4).map(v=>['viewer','blank','unparsable','pcnx','other_https','other'].includes(v)?v:'other');
  {const x=A;o.content_frame=x.content_frame===true;o.control_children=n(x.control_children);o.viewer_frames=n(x.viewer_frames);o.secondary_frames=n(x.secondary_frames);if(['viewer','other','unreadable'].includes(x.content_origin))o.content_origin=x.content_origin;

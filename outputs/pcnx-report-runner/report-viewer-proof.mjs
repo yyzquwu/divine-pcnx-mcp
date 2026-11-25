@@ -610,6 +610,13 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     if(!ok){
       if(!attemptCheck.surface&&frames)attemptCheck.surface={current:!!current(),opener:await bounded(async()=>await viewer.opener()===opener),
         frames:await Promise.all(frames.map((f,i)=>bounded(()=>f.evaluate(clearDocument,{...frameInput(urls[i],i),diag:true})).then(v=>v===true?'clear':typeof v==='string'?v:'unreadable',()=>'unreadable'))),
+        // Export-panel field inventory: element kind and the vendor's UI label only.
+        panel_fields:await bounded(()=>control.evaluate(()=>{
+          const vis=e=>e.checkVisibility({visibilityProperty:true});
+          const label=e=>(e.getAttribute('aria-label')||e.labels?.[0]?.innerText||e.closest('label')?.innerText||e.parentElement?.innerText||'').trim().replace(/\s+/g,' ').replace(/\d/g,'9').slice(0,40);
+          return [...document.querySelectorAll('input:not([type="hidden"]):not([type="button"]):not([type="submit"]):not([type="image"]),textarea,select,[contenteditable]:not([contenteditable="false"]),[role="textbox"],[role="combobox"],[role="checkbox"],[role="radio"]')]
+            .filter(vis).slice(0,24).map(e=>({tag:e.localName,type:e.type||e.getAttribute('role')||'',id:(e.id||'').replace(/\d/g,'9').slice(0,40),name:(e.name||'').replace(/\d/g,'9').slice(0,40),label:label(e)}));
+        })),
         selects:selects.length,sections:csvSections.length,live_frames:viewer.frames().length,known_frames:frames.length,frames_same:samePagesForFrames(),
         shadow:await bounded(()=>opaqueShadowClear(viewer,{frameUrls:urls,frameProbe:()=>true,frameInputs:urls.map(frameInput),onFail:code=>{attemptCheck.shadow_fail??=code;}})),
         probe_shadow:await bounded(()=>opaqueShadowClear(viewer,{frameUrls:urls,frameProbe:clearDocument,frameInputs:urls.map(frameInput),onFail:code=>{attemptCheck.probe_shadow_fail??=code;}}))};
