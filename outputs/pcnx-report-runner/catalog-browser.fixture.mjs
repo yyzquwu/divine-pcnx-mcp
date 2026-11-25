@@ -26,7 +26,7 @@ export const catalogBrowser=()=>chromium.launch({channel:'chrome',headless:true,
 
 export async function fixture(t,{report=spec,homeDelay=0,parallel=false,holdControls,retainQuery=false,download=()=>csv,missingPopup=false,
  browser:provided,processMode='inline',attachment,heading=()=>'<p>Date Range: 10/01/2026 - 10/02/2026</p>',
- okAction="location.href='/download'",controlScript='',nativeSubmit=false,viewerForm=false,controlExtra='',viewerExtra='',writtenContent=null,exportPostback=null,namedSections=null,dropdownFilter=0,rerender=null,highlight=null}={}){
+ okAction="location.href='/download'",controlScript='',nativeSubmit=false,viewerForm=false,controlExtra='',viewerExtra='',writtenContent=null,exportPostback=null,namedSections=null,dropdownFilter=0,rerender=null,highlight=null,returnDelay=0}={}){
  const browser=provided??await catalogBrowser();
  const dir=await mkdtemp(path.join(tmpdir(),'pcnx-catalog-fixture-'));
  const ctx=await browser.newContext({acceptDownloads:true,serviceWorkers:'block'});
@@ -73,7 +73,7 @@ export async function fixture(t,{report=spec,homeDelay=0,parallel=false,holdCont
    `const popup=window.open('about:blank');setTimeout(()=>{popup.location.href=${JSON.stringify(viewer)};},80);`:processMode==='bound-blank'?
    `window.open('about:blank','pcnxReportViewer');window.open(${JSON.stringify(viewer)},'pcnxReportViewer');`:
    `window.open(${JSON.stringify(viewer)}${processMode==='named'?",'pcnxReportViewer'":''})`;
- const main=`<script>${processMode.includes('-captured')?'window.capturedSend=XMLHttpRequest.prototype.send;':''}${previous}window.home=()=>{location.hash='/home';document.body.innerHTML=${JSON.stringify(home)}};window.form=()=>{location.hash='/form/report';document.body.innerHTML=${JSON.stringify(markup)};${bind}};window.run=()=>{document.body.innerHTML=${JSON.stringify(dialogMarkup(report))};${missingPopup?'':open}};onload=home;</script>`;
+ const main=`<script>${processMode.includes('-captured')?'window.capturedSend=XMLHttpRequest.prototype.send;':''}${previous}window.home=()=>{location.hash='/home';document.body.innerHTML=${JSON.stringify(home)}};window.form=()=>{location.hash='/form/report';document.body.innerHTML=${JSON.stringify(markup)};${bind}};${returnDelay?`window.returning=()=>{document.body.innerHTML='<div aria-hidden="true">'+${JSON.stringify(markup)}+'</div>'+${JSON.stringify(dialogMarkup(report))};setTimeout(window.form,${returnDelay});};`:''}window.run=()=>{document.body.innerHTML=${JSON.stringify(returnDelay?dialogMarkup(report).replace('onclick="window.form()"','onclick="window.returning()"'):dialogMarkup(report))};${missingPopup?'':open}};onload=home;</script>`;
  // namedSections: the live CSV panel's section radio groups (name attribute, lower-case "not").
  const sectionGroups=extra=>['ReportPageSections','Isolate Page/Report Sections','GroupSections','Isolate Group Sections'].reduce((html,_,i,a)=>i%2?html:
    html+['Export',a[i+1],'Do not export',...(extra&&i===0?['Archive']:[])].map(l=>'<label><input type="radio" name="'+a[i]+'">'+l+'</label>').join(''),'');

@@ -324,6 +324,22 @@ export async function findReport(r,p,spec,{timeout=8000}={}){
   }
 }
 
+// Why a post-return sign-in check failed: counts and flags only, no page text beyond fixed dialog titles.
+async function cleanupAuthShape(page){
+  try{
+    return await page.evaluate(({dialogs,login})=>{
+      const shown=e=>e.checkVisibility({visibilityProperty:true});
+      const ds=[...document.querySelectorAll(dialogs)].filter(shown);
+      const logout=[...document.querySelectorAll('button,[role="button"],a')].filter(e=>e.textContent.trim()==='Logout');
+      return {route:location.hash.slice(0,20).replace(/[^#/a-z]/gi,''),dialogs:ds.length,
+        dialog_titles:ds.map(e=>e.querySelector('.p-dialog-title,.p-dialog-header,[role="heading"]')?.textContent.trim()).filter(t=>t&&/^[A-Za-z ]{1,40}$/.test(t)).slice(0,4),
+        logout:logout.length,logout_shown:logout.filter(shown).length,logout_aria_hidden:logout.filter(e=>e.closest('[aria-hidden="true"],[inert]')).length,
+        login_controls:document.querySelectorAll(login).length,banner:/AVPM\s*\|\s*DIVI\s*\|/.test(document.body.innerText),
+        submits:document.querySelectorAll('[id^="nxSubmitButton_"]').length};
+    },{dialogs:HOME_BLOCKERS.dialogs,login:HOME_BLOCKERS.login});
+  }catch{return {read:false};}
+}
+
 async function liveAuthenticated(page){
   return !!page&&!page.isClosed()&&new URL(page.url()).origin===origin&&await page.locator(HOME_LOGIN_SELECTOR).count()===0&&await page.getByRole('button',{name:'Logout',exact:true}).isVisible()&&/AVPM\s*\|\s*DIVI\s*\|/.test(await page.locator('body').innerText());
 }
@@ -480,9 +496,18 @@ export class Runner {
         if(preserveSurface)return;
         step='return_form';
         const returned=await check(formProof,'return');
-        if(returned==='returned')await p.locator('[id^="nxSubmitButton_"]:visible').or(
-          p.getByRole('textbox',{name:'What can I help you find?',exact:true})).first().waitFor({state:'visible',timeout:5000});
-        if(!await this.isAuthenticated(p)){const held=await this.modalError(p);if(held)throw held;fail('SIGN_IN_REQUIRED','PCNX requires verification. The browser was kept open.',409);}
+        if(returned==='returned'){
+          await p.locator('[id^="nxSubmitButton_"]:visible').or(
+            p.getByRole('textbox',{name:'What can I help you find?',exact:true})).first().waitFor({state:'visible',timeout:5000});
+          // The form stays visible behind Form Return, so it is found at once. Yes closes the dialog (and its mask)
+          // asynchronously; until then Logout is outside the accessibility tree and the page reads as a dialog
+          // over a signed-out page. Wait for PCNX's own close. A dialog that stays open is still a hold below.
+          await p.locator(DIALOG_SELECTOR).first().waitFor({state:'hidden',timeout:10000}).catch(()=>{});
+        }
+        if(!await this.waitAuthenticated(p,returned==='returned'?5000:0)){
+          console.error(JSON.stringify({event:'report_cleanup_auth',...await cleanupAuthShape(p)}));
+          const held=await this.modalError(p);if(held)throw held;fail('SIGN_IN_REQUIRED','PCNX requires verification. The browser was kept open.',409);
+        }
         if(!await home()){
           step='return_home';
           if(await check(formProof,'discard')!=='discarded')throw catalogReview('catalog_form_unverified');
@@ -494,7 +519,7 @@ export class Runner {
         if(!await this.waitAuthenticated(p)||!await home()||!await homeDomVerified(p))throw catalogReview('catalog_home_unverified');
         this.noteAuth('report_home_returns');
         try{await this.saveSession();}catch{/* A cache failure must not invalidate the downloaded report. */}
-      }catch(e){retainCatalogForm(p);this.noteAuth('report_cleanup_failed');console.error(JSON.stringify({event:'report_cleanup_failed',step,code:e.code||e.name||'Error'}));throw e.worker_review_required?e:catalogReview(step==='return_form'?'catalog_return_unverified':'catalog_form_unverified');}
+      }catch(e){retainCatalogForm(p);this.noteAuth('report_cleanup_failed');const why=await formProof?.why?.().catch?.(()=>null)??null;console.error(JSON.stringify({event:'report_cleanup_failed',step,code:e.code||e.name||'Error',review:e.review_reason??null,why}));throw e.worker_review_required?e:catalogReview(step==='return_form'?'catalog_return_unverified':'catalog_form_unverified');}
       finally{p.off('popup',track);for(const page of popups)page.off('popup',track);}
     }};
   }

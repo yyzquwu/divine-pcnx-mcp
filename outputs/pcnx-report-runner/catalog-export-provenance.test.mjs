@@ -379,6 +379,21 @@ test('the chosen option may take PrimeNG\'s highlight id; other identity changes
   });
 });
 
+// Round 25 live cleanup: after Yes on Form Return the dialog stays over the restored (aria-hidden) form for a moment,
+// so Logout is briefly outside the accessibility tree. A finished export still returns its page to Home.
+test('a Form Return dialog that closes after Yes does not hold a finished export', {timeout:90000}, async t=>{
+  for(const returnDelay of [0,400])await t.test(returnDelay+' ms',async t=>{
+    const {r}=await runFixture(t,{processMode:'pcnx-chain',download:()=>scoped(),returnDelay});
+    const {q}=queue(t,r);
+    const job=await q.wait(q.submit(filters).id,{timeoutMs:30000});
+    assert.equal(job.state,'complete',JSON.stringify(job.report_failure));
+    assert.equal(job.result.records,1);
+    assert.equal(job.result.cleanup_proof,undefined,JSON.stringify([job.result.cleanup_proof,job.result.review_reason]));
+    assert.equal(job.result.review_reason,undefined);
+    assert.equal(new URL(r.page.url()).hash,'#/home');
+  });
+});
+
 test('interrupting the current catalog attempt before admission saves no file or snapshot', {timeout:20000}, async t=>{
   const {r}=await runFixture(t);
   const {q,store}=queue(t,r),run=r.run.bind(r);
