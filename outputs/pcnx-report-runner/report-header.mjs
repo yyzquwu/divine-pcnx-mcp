@@ -244,6 +244,9 @@ function viewerDateValue(raw, spec, structural = false) {
   const checkPatientScope = hasCatalogPatientScope(spec.id);
   const supplementalPair = checkPatientScope && supplementalPatientPair(spec);
   let detail = false, afterPair = false, patientParameters = false, invalid = raw.length > maxText || rows.length > maxLines;
+  // Which rule marked the scope invalid (diagnostics only).
+  const why = new Set(invalid ? [raw.length > maxText ? 'too_long' : 'too_many_lines'] : []);
+  const mark = (code, bad) => { if (bad) why.add(code); return bad; };
   for (const [i, row] of rows.slice(0, maxLines).entries()) {
     let line = withoutViewerPageSuffix(row.trim());
     if (!line || operationalViewerInterval(line)) continue;
@@ -258,14 +261,14 @@ function viewerDateValue(raw, spec, structural = false) {
       const prose = !actor && !valid && stamp.index > 0 && /^(?:printed|generated)$/i.test(stamp[0].trim()) &&
         !/\d/.test(line.slice(0, stamp.index)) && /^\p{L}/u.test(value);
       if (!prose) {
-        invalid ||= !valid;
+        invalid ||= mark(actor ? 'printed_by' : 'print_stamp', !valid);
         line = withoutViewerPageSuffix(line.slice(0, stamp.index).trimEnd());
       }
     }
     if (!line || viewerAddress.test(line)) continue;
     line = viewerScopeDates(line).replace(viewerBoundComparison, (_, label, operator) => {
       const end = viewerEndName.test(label) || isEnd(label);
-      invalid ||= !(end ? /^(?:<=|≤)$/ : /^(?:>=|≥)$/).test(operator);
+      invalid ||= mark('bound_operator', !(end ? /^(?:<=|≤)$/ : /^(?:>=|≥)$/).test(operator));
       return (viewerBoundName.test(label) ? (end ? 'End Date' : 'Start Date') : label) + ': ';
     });
     line = normalizeViewerExtension(line).replace(viewerPeriodAlias, 'Reporting Period: ').replace(viewerBarePeriod, '$1: ')
@@ -288,7 +291,7 @@ function viewerDateValue(raw, spec, structural = false) {
     const windowLabel = viewerOtherWindow.exec(line);
     const otherWindow = !!windowLabel && (dates.length > 0 || /:\s*$/.test(line) ||
       (windowLabel[0] === line && !/^(?:admission|discharge)/i.test(line)));
-    if (otherWindow && !dateField) invalid = true;
+    if (otherWindow && !dateField) invalid = mark('other_window', true);
     const labelled = patientField || pair || dateField || otherWindow || viewerScopeLabel.test(line);
     const continuation = viewerContinuation.test(line) || cells.slice(1).some(c => viewerContinuation.test(c) &&
       (c.search(DATE_LIKE) >= 0 || dates[0]?.index === 0));
@@ -303,13 +306,13 @@ function viewerDateValue(raw, spec, structural = false) {
     if (detail) {
       const next = rows[i + 1]?.trim() ?? '';
       if (/^program:\s+\S/i.test(line) && dates.length === 0 && viewerRecordLine(next, spec, [...next.matchAll(DATE_LIKE)])) continue;
-      if (labelled || dates.length > 1 || continuation && dates.length || bareClock) invalid = true;
+      if (labelled || dates.length > 1 || continuation && dates.length || bareClock) invalid = mark(labelled ? 'detail_labelled' : dates.length > 1 ? 'detail_dates' : bareClock ? 'detail_clock' : 'detail_continuation', true);
       continue;
     }
     // A split provider/program row does not supply a date, even in a
     // legacy Parameters Selected heading with an unlabelled interval.
     afterPair = pair || (afterPair && !dateField);
-    if ((pair && dates.length) || (afterPair && bareClock)) { invalid = true; continue; }
+    if ((pair && dates.length) || (afterPair && bareClock)) { invalid = mark(pair ? 'pair_dates' : 'pair_clock', true); continue; }
 
     const last = dates.at(-1);
     if (last) {
@@ -324,7 +327,7 @@ function viewerDateValue(raw, spec, structural = false) {
     }
     if (line) kept.push(line);
   }
-  return { text: kept.join('\n'), invalid };
+  return { text: kept.join('\n'), invalid, invalid_why: [...why] };
 }
 
 function viewerDateParameters(text, spec, v) {
@@ -938,7 +941,7 @@ export function inspectCatalogParameters(source, spec, v, { provider, programs, 
 }
 // The verdict on the combined header text and which part failed (booleans; null = not applicable to this report).
 export function headerChecks(text, v, spec, structural = false) {
-  const { text: t, invalid } = viewerDateValue(String(text ?? ''), spec, structural);
+  const { text: t, invalid, invalid_why } = viewerDateValue(String(text ?? ''), spec, structural);
   const { valid, start_date, end_date } = viewerDateParameters(t, spec, v);
   let basis = null;
   if (spec.date_bases && v.date_basis) {
@@ -949,7 +952,7 @@ export function headerChecks(text, v, spec, structural = false) {
   const patient_selector = hasCatalogPatientScope(spec.id) ? viewerPatientSelector(t, spec) : undefined;
   const matched = headerMatches(t, v);
   const ok = !invalid && valid && basis !== false && patient_selector !== 'conflict' && matched;
-  return { ok, start_date, end_date, basis, ...(patient_selector && { patient_selector }), why: { invalid: !!invalid, valid: !!valid, header_matches: !!matched } };
+  return { ok, start_date, end_date, basis, ...(patient_selector && { patient_selector }), why: { invalid: !!invalid, valid: !!valid, header_matches: !!matched, invalid_why } };
 }
 function supplementalHeaderChecks(text, v, spec, patientScope) {
   const { text: scope, invalid } = viewerDateValue(text, spec, true);
@@ -995,7 +998,7 @@ export function headerShape(h) {
   const c = h.checks && typeof h.checks === 'object' ? h.checks : {};
   const sm = h.summary && typeof h.summary === 'object' ? h.summary : null, b = x => x === true;
   const summary = sm ? { complete: b(sm.complete), verified: b(sm.verified), matched: n(sm.matched, 64), additions: n(sm.additions, 64), mismatch: Number.isSafeInteger(sm.mismatch) ? Math.max(-1, Math.min(64, sm.mismatch)) : -1,
-    limited: b(sm.limited), ambiguous: b(sm.ambiguous), elements: Array.isArray(sm.elements) ? sm.elements.slice(0, 8).filter(e => e && typeof e === 'object').map(e => Object.fromEntries(['ok','invalid','valid','header_matches','agrees','intervals','months','supplemental'].filter(k => typeof e[k] === 'boolean').map(k => [k, e[k]]))) : [] } : null;
+    limited: b(sm.limited), ambiguous: b(sm.ambiguous), elements: Array.isArray(sm.elements) ? sm.elements.slice(0, 8).filter(e => e && typeof e === 'object').map(e => Object.fromEntries(['ok','invalid','valid','header_matches','agrees','intervals','months','supplemental'].filter(k => typeof e[k] === 'boolean').map(k => [k, e[k]]).concat(Array.isArray(e.invalid_why) ? [['invalid_why', e.invalid_why.filter(c => typeof c === 'string' && /^[a-z_]{1,24}$/.test(c)).slice(0, 8)]] : []))) : [] } : null;
   return { ...(summary && { summary }), matches: n(h.matches, 1000), read: n(h.read, MAX_MATCHES), no_data_marker: h.no_data_marker === true, parent_read: h.parent_read === true,
     ...(Object.hasOwn(h, 'examined') && { examined: n(h.examined, MAX_VIEWER_HEADINGS), scan_limited: h.scan_limited === true }),
     ...(h.scan_ambiguous === true && { scan_ambiguous: true }),
