@@ -42,6 +42,8 @@ function pin({formId,title,blockers,provider,program}){
   const process=start?.submits[0],discard=start&&single(start.buttons,'Discard');
   if(!start||start.dialogs.length||start.submits.length!==1||process.id!==`nxSubmitButton_${formId}`||name(process)!=='Process'||!discard)return null;
   let baseline=start.controls,scope,dropdown,authoredText,submitted,dirty=false,returned=false,returnedForm;
+  // The overlay controls (options and the one empty search box) this proof admitted when a dropdown opened.
+  const panelControls=new WeakSet();
   const inputEvents=['beforeinput','input','change'];
   const targetOf=event=>event.composedPath().find(e=>e instanceof Element&&e.matches(editors+','+actions));
   const watch=event=>{
@@ -159,14 +161,18 @@ function pin({formId,title,blockers,provider,program}){
       return a.every((v,i)=>i===2?highlightedId.includes(v)&&highlightedId.includes(b[i]):v===b[i]);
     };
     const shapeChanged=(e,shape)=>after.get(e)[3]!==shape&&!(kind==='choose'&&e===choice)&&!highlightMove(e,shape,after.get(e)[3]);
+    // Live PrimeNG keeps a chosen dropdown's overlay mounted until a later choice, then removes it whole. Controls
+    // admitted as that overlay when it opened may leave with it: options, and its search box only while empty.
+    // Each chosen value is re-verified on its own dropdown label before Process. Nothing else may leave.
+    const panelClosed=(e,state)=>panelControls.has(e)&&!e.isConnected&&(option(e)||JSON.parse(JSON.parse(state)[9])[0]==='');
     const appearedAll=live?.controls.filter(([e])=>!options.has(e)).map(([e])=>e)??[];
     // Angular may re-render a control without changing it: a control that left is matched one-to-one
     // with a newly mounted control of exactly the same recorded state (shape, flags and value).
-    const remounted=new Set(),replacing=new Set();
+    const remounted=new Set(),replacing=new Set(),inherit=[];
     for(const [e,state] of baseline){
       if(after.has(e))continue;
       const twin=appearedAll.find(a=>!replacing.has(a)&&after.get(a)?.[1]===state);
-      if(twin){remounted.add(e);replacing.add(twin);}
+      if(twin){remounted.add(e);replacing.add(twin);inherit.push([e,twin]);}
     }
     // A dropdown choice may re-render dependent display labels. They carry no value; every value that
     // matters is re-verified before Process. Value-carrying fields still may not change.
@@ -195,7 +201,7 @@ function pin({formId,title,blockers,provider,program}){
       (group.contains(e)||[...overlay,...groupOptions].some(o=>e.closest('.p-dropdown-panel,.p-overlay')?.contains(o)))):[];
     const panelFilter=panelFilters.length===1?panelFilters[0]:null;
     const choice=kind==='choose'&&dropdown.group.querySelector('.p-dropdown-label');
-    const changedBaseline=baseline.find(([e,state,,shape])=>!remounted.has(e)&&after.get(e)?.[1]!==state&&(!permitted(e)||
+    const changedBaseline=baseline.find(([e,state,,shape])=>!remounted.has(e)&&!panelClosed(e,state)&&after.get(e)?.[1]!==state&&(!permitted(e)||
         (after.has(e)?shapeChanged(e,shape):!option(e))));
     const strayAppeared=appeared.find(e=>!(list(e)||overlay.has(e)||e===panelFilter||e===programHelper&&!e.value&&!e.getClientRects().length));
     const endWhy=!live?'end_unread':!formIntact(live)?'end_form':live.dialogs.length?'end_dialog':!overlayClear?'end_overlay':
@@ -203,13 +209,13 @@ function pin({formId,title,blockers,provider,program}){
       strayAppeared?(strayAppeared.matches('[role="option"]')?'end_new_option':strayAppeared.matches('input,textarea,select')?'end_new_input':'end_new_other'):
       success&&kind==='text'&&element.value!==expected?'end_text_value':success&&kind==='choose'&&normalize(choice?.innerText)!==expected?'end_choice_label':null;
     const invalid=removedAnchor(observer.takeRecords())||!formIntact(live)||live.dialogs.length||!overlayClear||
-      baseline.some(([e,state,,shape])=>!remounted.has(e)&&after.get(e)?.[1]!==state&&(!permitted(e)||
+      baseline.some(([e,state,,shape])=>!remounted.has(e)&&!panelClosed(e,state)&&after.get(e)?.[1]!==state&&(!permitted(e)||
         (after.has(e)?shapeChanged(e,shape):!option(e))))||
       appeared.some(e=>!(list(e)||overlay.has(e)||e===panelFilter||e===programHelper&&!e.value&&!e.getClientRects().length))||
       success&&kind==='text'&&element.value!==expected||
       success&&kind==='choose'&&normalize(choice?.innerText)!==expected;
     const admittedAs=e=>list(e)?'list':overlay.has(e)?'overlay':e===panelFilter?'panel_filter':e===programHelper?'program_helper':'stray';
-    if(trace.length<24)trace.push({kind,label:safeText(label),ok:!(dirty||invalid),gone:baseline.filter(([e])=>!after.has(e)&&!remounted.has(e)).map(([e])=>e.localName+(option(e)?':option':'')).slice(0,12),
+    if(trace.length<24)trace.push({kind,label:safeText(label),ok:!(dirty||invalid),gone:baseline.filter(([e])=>!after.has(e)&&!remounted.has(e)).map(([e])=>e.localName+(option(e)?':option':'')+(panelControls.has(e)?':admitted':'')).slice(0,12),
       remounted:remounted.size,appeared:appeared.map(e=>e.localName+':'+(e.getAttribute('type')||e.getAttribute('role')||'')+':'+admittedAs(e)).slice(0,12),panel_filters:kind==='open'?panelFilters.length:undefined});
     if(dirty||invalid){
       why=(dirty?'end_dirty':endWhy??'end_anchor')+'_'+kind;dirty=true;
@@ -220,9 +226,11 @@ function pin({formId,title,blockers,provider,program}){
       }catch{diff={kind,error:true};}
       return false;
     }
-    if(kind==='open'){dropdown={label,expected,group,options:new Set([...overlay,...groupOptions])};}
+    if(kind==='open'){dropdown={label,expected,group,options:new Set([...overlay,...groupOptions])};for(const e of [...overlay,panelFilter])if(e)panelControls.add(e);}
     if(kind==='choose')dropdown=null;
     if(kind==='text')authoredText=element;
+    // A twin that replaced an admitted overlay control is that control (same recorded state) and may leave with its overlay.
+    for(const [e,twin] of inherit)if(panelControls.has(e))panelControls.add(twin);
     baseline=live.controls;
     return true;
   };
