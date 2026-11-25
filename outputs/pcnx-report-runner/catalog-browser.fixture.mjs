@@ -87,6 +87,10 @@ export async function fixture(t,{report=spec,homeDelay=0,parallel=false,holdCont
   const query=u.search==='?old'?u.search:'';
   return route.fulfill({contentType:'text/html',body:u.origin===origin?app+retained:
     // exportPostback: the live viewer re-renders its control frame by a postback when Export is clicked.
+    // exportPostback 'select': the format list posts the whole control form back on change.
+    u.pathname==='/controls'&&exportPostback==='select'?'<form id="form1" method="post" action="/controls?format">'+
+      (route.request().method()==='POST'?options.replace('<div id="options" hidden>','<div id="options">').replace('<option>Separated Values (CSV)</option>','<option selected>Separated Values (CSV)</option>'):options)
+        .replace('<select id="FormatOptions">','<select id="FormatOptions" onchange="this.form.submit()"><option>Choose</option>').replace(/<button onclick=/g,'<button type="button" onclick=').replace('src="/heading"',`src="/heading${query}"`)+'</form>':
     u.pathname==='/controls'&&exportPostback&&route.request().method()==='POST'?
       options.replace('<div id="options" hidden>','<div id="options">').replace('src="/heading"',`src="/heading${query}"`):
     u.pathname==='/controls'&&exportPostback?

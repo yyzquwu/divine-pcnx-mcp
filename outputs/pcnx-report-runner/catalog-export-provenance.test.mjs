@@ -307,6 +307,7 @@ test('catalog accepts the live viewer frame layout and refuses an extra visible 
     ['password field in the control frame',{viewerForm:true,controlExtra:'<input type="password" aria-label="Password">'},'viewer_surface_unverified'],
     ['sandboxed blank content frame',{viewerForm:true,writtenContent:'sandboxed'},'viewer_surface_unverified'],
     ['Export re-renders the control frame by a viewer postback',{viewerForm:true,exportPostback:'control'},null],
+    ['format list posts the control frame back on change',{viewerForm:true,exportPostback:'select'},null],
     ['Export navigates the viewer page itself',{viewerForm:true,exportPostback:'page'},'viewer_ownership_changed'],
     ['visible secondary frame in the control frame',{viewerForm:true,controlExtra:'<iframe id="secondary" src="/heading"></iframe>'},'viewer_surface_unverified'],
     ['two forms on the viewer page',{viewerForm:true,controlExtra:hidden,viewerExtra:'<form id="other"><input type="hidden"></form><p>x</p>'},'viewer_surface_unverified']

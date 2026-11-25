@@ -670,6 +670,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     if(content&&!writtenContent)await wait(content.waitForLoadState('domcontentloaded',{timeout:remaining()}));
     frames=[main,control,...children];urls=frames.map(f=>f.url());
     controlSrc??=urls[1];
+    await repinSelects();
     roles=['main','control',...children.map(f=>f===content?'content':'secondary')];
     attemptCheck.secondary_frames=secondary.length;
     attemptCheck.controls='requests';
@@ -720,6 +721,41 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
       [...el.options].filter(o=>o.label===label||o.value===value).length===1&&
       (!selected||el.selectedOptions.length===1&&el.selectedOptions[0]===option);
   },{pin,selector,label,selected});
+  // Run one action (the Export click) that may re-render the admitted control frame by a
+  // viewer-origin postback, then re-admit the same popup, page and #Viewer frame from scratch.
+  async function ownedPostback(action,timeout=60000){
+    if(!frames||stopped||changed)return false;
+    postbackWindow=true;postbackRequests=0;
+    const start=performance.now(),remaining=()=>Math.max(1,timeout-(performance.now()-start));
+    // The control frame's next committed navigation, armed before the action.
+    let onCommit;const committed=new Promise(resolve=>{onCommit=f=>{if(f===control)resolve();};viewer.on('framenavigated',onCommit);});
+    try{
+      await wait(action());
+      // A change handler's postback can start just after the action returns.
+      for(const until=performance.now()+1500;!postbackRequests&&performance.now()<until&&!changed;)await new Promise(r=>setTimeout(r,50));
+      if(postbackRequests){
+        await wait(Promise.race([committed,new Promise((_,no)=>setTimeout(()=>no(Object.assign(new Error('Postback did not commit.'),{name:'TimeoutError'})),remaining()))]));
+        await wait(control.waitForLoadState('load',{timeout:remaining()}));
+      }
+    }finally{postbackWindow=false;viewer.off('framenavigated',onCommit);}
+    attemptCheck.postbacks=postbackRequests;
+    const main=viewer.mainFrame();
+    if(changed||viewer.isClosed()||viewer.url()!==href||control.isDetached()||control.parentFrame()!==main||
+      main.childFrames().length!==1||main.childFrames()[0]!==control){invalidate();return false;}
+    if(!postbackRequests)return await clear();
+    controlHref=control.url();
+    if(!approved(controlHref)){invalidate();return false;}
+    return await admitFrames(main,remaining);
+  }
+  // A postback replaces the pinned select; pin its successor by the same selector and option label.
+  async function repinSelects(){
+    for(const b of selects){
+      if(await bounded(()=>b.element.evaluate(e=>e.isConnected))===true)continue;
+      const element=await control.locator(b.selector).elementHandle({timeout:2500});
+      const pin=await element.evaluateHandle((el,label)=>{const option=[...el.options].find(o=>o.label===label);return {option,value:option?.value};},b.label);
+      Object.assign(b,{element,pin});
+    }
+  }
   async function select(selector,label){
     if(!current())return false;
     try{
@@ -733,7 +769,8 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
       const option=await pin.getProperty('option');
       try{
         if(!await clear())return false;
-        await wait(element.selectOption(option.asElement(),{timeout:2500}));
+        // The live format list posts back on change; the selection is then re-proved on the new document.
+        if(!await ownedPostback(()=>element.selectOption(option.asElement(),{timeout:2500})))return false;
       }finally{await option.dispose();}
       bound.selected=true;
       return await clear();
@@ -937,25 +974,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
     waitForControls,
     clear,
     refusal:()=>reason,
-    // Run one action (the Export click) that may re-render the admitted control frame by a
-    // viewer-origin postback, then re-admit the same popup, page and #Viewer frame from scratch.
-    async postback(action,timeout=60000){
-      if(!frames||stopped||changed)return false;
-      postbackWindow=true;postbackRequests=0;
-      const start=performance.now(),remaining=()=>Math.max(1,timeout-(performance.now()-start));
-      try{
-        await wait(action());
-        if(postbackRequests)await wait(control.waitForLoadState('load',{timeout:remaining()}));
-      }finally{postbackWindow=false;}
-      attemptCheck.postbacks=postbackRequests;
-      const main=viewer.mainFrame();
-      if(changed||viewer.isClosed()||viewer.url()!==href||control.isDetached()||control.parentFrame()!==main||
-        main.childFrames().length!==1||main.childFrames()[0]!==control){invalidate();return false;}
-      if(!postbackRequests)return await clear();
-      controlHref=control.url();
-      if(!approved(controlHref)){invalidate();return false;}
-      return await admitFrames(main,remaining);
-    },
+    postback:(action,timeout)=>ownedPostback(action,timeout),
     step:name=>{attemptCheck.step=name;},
     chainDiagnostics:()=>formId?chainShape():Promise.resolve(null),
     retain:code=>{reason??=code;blocked=true;},
