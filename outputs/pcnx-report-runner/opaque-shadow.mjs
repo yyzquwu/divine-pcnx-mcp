@@ -5,8 +5,9 @@ const html='http://www.w3.org/1999/xhtml';
 // Run in an isolated Chromium world. Return only eligible, opaque author hosts to the
 // native serializer. Its zero DOM depth includes the root mode even for an empty
 // declarative root, and excludes all descendants, field contents and markup.
-function candidates({href,limits,html}){
-  if(location.href!==href||!document.documentElement)return null;
+function candidates({href,alt,limits,html}){
+  // alt: the writer's URL a script-written frame reports after document.open().
+  if(location.href!==href&&!(alt&&location.href===alt)||!document.documentElement)return null;
   const roots=[document],hosts=[];
   const standard=new Set('article aside blockquote body div footer h1 h2 h3 h4 h5 h6 header main nav p section span'.split(' '));
   let nodes=0,chars=0;
@@ -43,7 +44,8 @@ function clear(result,loaderId){
 
 // A short, read-only proof over Playwright's existing private connection. At most
 // one scan can be in flight per page, even if its caller has already timed out.
-export async function opaqueShadowClear(page,{frameUrls,frameProbe,frameInputs}={}){
+export async function opaqueShadowClear(page,{frameUrls,frameProbe,frameInputs,onFail}={}){
+  const fail=code=>{try{onFail?.(code);}catch{}return false;};
   let ctx,href;
   try{
     if(!page||page.isClosed())return false;
@@ -64,24 +66,29 @@ export async function opaqueShadowClear(page,{frameUrls,frameProbe,frameInputs}=
         frames.push(tree.frame);
         return !frameUrls||(!tree.childFrames||tree.childFrames.every(collect));
       }
-      if(!current()||!collect(frameTree)||frameUrls&&(frames.length!==frameUrls.length||frames.some((f,i)=>f.url+(f.urlFragment??'')!==frameUrls[i])))return false;
+      if(!current())return fail('expired');
+      if(!collect(frameTree)||frameUrls&&frames.length!==frameUrls.length)return fail('tree');
+      if(frameUrls&&frames.some((f,i)=>f.url+(f.urlFragment??'')!==frameUrls[i]))return fail('frame_url');
       const scans=await Promise.all(frames.map(async(frame,i)=>{
         if(!frame.id||!frame.loaderId)return false;
         const {executionContextId}=await session.send('Page.createIsolatedWorld',{frameId:frame.id,worldName:'pcnx-opaque-shadow'});
         if(!current()||!Number.isSafeInteger(executionContextId))return false;
-        const scan=`(${candidates})(${JSON.stringify({href:frameUrls?.[i]??href,limits,html})})`;
+        const scan=`(${candidates})(${JSON.stringify({href:frameUrls?.[i]??href,alt:frameInputs?.[i]?.writerHref&&frameInputs[i].written?frameInputs[i].writerHref:null,limits,html})})`;
         // The optional viewer probe and its closed-shadow scan share one renderer turn per frame.
         const expression=frameProbe?`(()=>{const hosts=${scan};return hosts&&(${frameProbe})(${JSON.stringify(frameInputs[i])})?hosts:null;})()`:scan;
         const {result,exceptionDetails}=await session.send('Runtime.evaluate',{
           expression,contextId:executionContextId,
           silent:true,timeout:limits.ms,serializationOptions:{serialization:'deep',maxDepth:1,additionalParameters:{maxNodeDepth:0,includeShadowTree:'none'}}
         });
-        return current()&&!exceptionDetails&&clear(result,frame.loaderId);
+        if(!current())return fail('expired');
+        if(exceptionDetails)return fail('exception');
+        if(result?.subtype==='null'||result?.type==='object'&&result?.deepSerializedValue?.type==='null')return fail('probe_or_limits_'+i);
+        return clear(result,frame.loaderId)||fail('serialized_'+i);
       }));
       return scans.every(Boolean);
-    }catch{return false;}
+    }catch{return fail('error');}
   };
-  const timeout=new Promise(resolve=>{timer=setTimeout(()=>{expired=true;resolve(false);},limits.ms);});
+  const timeout=new Promise(resolve=>{timer=setTimeout(()=>{expired=true;fail('time_budget');resolve(false);},limits.ms);});
   try{
     for(let active; (active=pending.get(page));){
       await Promise.race([active,timeout]);

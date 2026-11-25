@@ -601,7 +601,8 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
       if(!attemptCheck.surface&&frames)attemptCheck.surface={current:!!current(),opener:await bounded(async()=>await viewer.opener()===opener),
         frames:await Promise.all(frames.map((f,i)=>bounded(()=>f.evaluate(clearDocument,{...frameInput(urls[i],i),diag:true})).then(v=>v===true?'clear':typeof v==='string'?v:'unreadable',()=>'unreadable'))),
         selects:selects.length,sections:csvSections.length,live_frames:viewer.frames().length,known_frames:frames.length,frames_same:samePagesForFrames(),
-        shadow:await bounded(()=>opaqueShadowClear(viewer,{frameUrls:urls,frameProbe:()=>true,frameInputs:urls.map(()=>({}))}))};
+        shadow:await bounded(()=>opaqueShadowClear(viewer,{frameUrls:urls,frameProbe:()=>true,frameInputs:urls.map(frameInput),onFail:code=>{attemptCheck.shadow_fail??=code;}})),
+        probe_shadow:await bounded(()=>opaqueShadowClear(viewer,{frameUrls:urls,frameProbe:clearDocument,frameInputs:urls.map(frameInput),onFail:code=>{attemptCheck.probe_shadow_fail??=code;}}))};
       reason??='viewer_surface_unverified';blocked=true;
     }
     return ok;
