@@ -1332,7 +1332,7 @@ export class Runner {
           preserveSurface=true;
         }
       }catch{preserveSurface=true;cleanup??=viewerReview();cleanupWhy??='viewer_error';}
-      try{await task.release({preserveSurface,formProof});}catch(e){cleanup=e;cleanupWhy??='release_'+String(e?.code??'error').toLowerCase().replace(/[^a-z_]/g,'').slice(0,30);}
+      try{await task.release({preserveSurface,formProof});}catch(e){cleanup=e;cleanupWhy??='release_'+String(e?.review_reason??e?.code??'error').toLowerCase().replace(/[^a-z_]/g,'').slice(0,40);}
       finally{await formProof?.dispose();this.busy=false;runDone();}
       if(cleanup){
         if(result&&!primary){result.cleanup_warning='The verified report was saved, but PCNX could not finish returning Home. The browser was kept open for review.';if(cleanupWhy&&/^[a-z_]{1,60}$/.test(cleanupWhy))result.cleanup_proof=cleanupWhy;if(cleanupWhy?.endsWith('_return_text')){const t=cleanupText;if(typeof t==='string'&&/^[A-Za-z ().?,:'-]{1,200}$/.test(t))result.cleanup_return_text=t;}if(cleanup.worker_review_required)result.review_required=true;if(cleanup.review_reason)result.review_reason=cleanup.review_reason;}
