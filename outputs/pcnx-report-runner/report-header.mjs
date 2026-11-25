@@ -800,7 +800,10 @@ function censusProgramScope(expectedPrograms = [], observedPrograms = []) {
   };
 }
 
-export function inspectCatalogParameters(source, spec, v, { provider, programs, defaults }) {
+// viewerDates: the requested dates were already proved by the verified header of the admitted viewer that
+// produced this attachment; the attachment must still prove its title and required parameters, and any
+// date it prints must still agree.
+export function inspectCatalogParameters(source, spec, v, { provider, programs, defaults, viewerDates = false }) {
   const workbook = v.format === 'xlsx';
   const rules = new Map(), required = new Set();
   const add = (names, expect, mandatory = true) => {
@@ -931,7 +934,7 @@ export function inspectCatalogParameters(source, spec, v, { provider, programs, 
       }
       const datesKnown = start && (end || spec.end === null);
       if (rangeHeading && !datesKnown) return { matches: false };
-      const verified = title && datesKnown && defaultsKnown && [...required].every(name => seen.has(name));
+      const verified = title && (datesKnown || viewerDates === true && !rangeHeading) && defaultsKnown && [...required].every(name => seen.has(name));
       if (scopeSections.length < 8) scopeSections.push({ table: !!table, title: !!title, dates: !!datesKnown, defaults: !!defaultsKnown,
         missing: [...required].filter(name => !seen.has(name)).slice(0, 8), seen: [...seen].slice(0, 8) });
       if (table) {

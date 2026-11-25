@@ -260,6 +260,7 @@ test('catalog accepts the live PCNX Process chain and refuses stale, foreign or 
     ['live chain with printed scope','pcnx-chain',()=>scoped(),null],
     ['live chain without printed scope','pcnx-chain',()=>csv,'catalog_result_scope_unverified'],
     ['live chain returning a previous-year result','pcnx-chain',()=>scoped(2025),'catalog_result_mismatch'],
+    ['live chain whose CSV prints provider and program, dates proved by the viewer header','pcnx-chain',()=>csv.replace('\r\n','\r\n"Provider: '+provider+'","Program(s): All"\r\n'),null],
     ['viewer token the chain did not issue','pcnx-chain-stale-token',()=>scoped(),'viewer_attempt_unverified'],
     ['token request for another report form','pcnx-chain-other-form',()=>scoped(),'viewer_attempt_unverified'],
     ['two chains from one click','pcnx-chain-double',()=>scoped(),'viewer_attempt_unverified'],

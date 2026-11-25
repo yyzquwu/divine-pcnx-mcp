@@ -231,8 +231,8 @@ export async function inspectExportAsync(data,format='xlsx',spec,catalogWorkbook
 export function readExport(file,format='xlsx',spec){
   return withCatalogFile(file,format,data=>runValidator(data,{format,spec},{transfer:true}));
 }
-function catalogOptions(v,spec,{programs=v.programs,defaults,scopeRequired=false,dateField}={}){
-  return {format:v.format,spec,catalog:{filters:v,scope:{provider,programs,defaults},scopeRequired,dateField}};
+function catalogOptions(v,spec,{programs=v.programs,defaults,scopeRequired=false,dateField,viewerDates=false}={}){
+  return {format:v.format,spec,catalog:{filters:v,scope:{provider,programs,defaults,viewerDates},scopeRequired,dateField}};
 }
 export async function inspectCatalogResult(data,v,spec=reportById(v.report),scope){
   if(data.length>catalogLimit(v.format))throw validationUnavailable(v.format);
@@ -1182,10 +1182,11 @@ export class Runner {
       const content = frame.frameLocator('iframe[id$="_iframe"]:visible');
       update('Verifying report date header');
       stage='verify_report_header';
-      let empty = false, viewerPatientSelector;
+      let empty = false, viewerPatientSelector, headerDates = false;
       if (spec.header_combine) { // workstream J (report-header.mjs): all heading matches combined; structure-only diagnostic on failure
         const h = await readCatalogHeader(content, spec, v);
         empty = h.empty;
+        headerDates = h.ok === true;
         if (!h.ok) {
           // 0.18.48 (integration review): shapes and counts only in combine mode; never the dates themselves.
           console.error(JSON.stringify({ event: 'date_header_mismatch', date_shapes: dateShapes(h.text), date_count: (h.text.match(/\d{1,2}\/\d{1,2}\/\d{4}/g) || []).length, characters: h.characters }));
@@ -1195,6 +1196,7 @@ export class Runner {
       } else if (!spec.history || v.format === 'xlsx') {
         const h = await readCatalogHeader(content, spec, v);
         empty = h.empty;
+        headerDates = h.ok === true;
         viewerPatientSelector = h.patient_selector;
         if (!h.ok) {
           if (viewerPatientSelector === 'conflict') {
@@ -1247,7 +1249,7 @@ export class Runner {
       mark('report_download_ms','Validating downloaded report');
       const field = spec.date_field ? scopeField(spec, v) : spec.id === 'medication-history' ? 'Medication Review Date' : spec.id === 'diagnosis-history' ? (v.date_basis === 'diagnosis-date' ? 'Diagnosis Date' : 'Dx Form Submission Date') : spec.id === 'financial-eligibility-change' ? 'Date of Change' : spec.id === 'county-aid-code' ? '271 Posted Date' : spec.id === 'census' ? 'Site Admission Date' : spec.id === 'discharge-reason' ? 'Date of Discharge' : spec.id === 'authorization-status' ? ({ 'authorization-end': 'End Date', 'authorization-start': 'Begin Date' })[v.date_basis] : 'Date of Service';
       const {data,bytes,sha256,csv,scopeVerified,scopeSections,dateScope:scope,patientSelector} = await inspectCatalogFile(await dl.path(),v0,spec,{
-        programs:all?live:v.programs,defaults:formDefaults,scopeRequired:viewerGuard.requiresResultScope(),dateField:field
+        programs:all?live:v.programs,defaults:formDefaults,scopeRequired:viewerGuard.requiresResultScope(),dateField:field,viewerDates:headerDates
       });
       if(!scopeVerified){
         throw Object.assign(viewerReview(),{review_reason:'catalog_result_scope_unverified',scope_sections:scopeSections});
