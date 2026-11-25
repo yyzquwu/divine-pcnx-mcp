@@ -1203,7 +1203,7 @@ export class Runner {
           }
           console.error(JSON.stringify({ event: 'date_header_mismatch', date_shapes: dateShapes(h.text), characters: h.characters }));
           throw Object.assign(new ReportError('REPORT_MISMATCH', 'The report header did not confirm the requested date range and basis.', 502),
-            {worker_review_required:true,review_reason:'catalog_result_mismatch'});
+            {header:h.diagnostic,worker_review_required:true,review_reason:'catalog_result_mismatch'});
         }
         if((hasCatalogPatientScope(spec.id)||hasCatalogPeriodScope(spec.id))&&(h.catalog_scope_regions_checked!==true||h.catalog_scope_regions_revision!==catalogViewerProofRevision)) {
           throw Object.assign(new ReportError('REPORT_MISMATCH', 'The report viewer did not confirm all header and footer scopes.', 502),
