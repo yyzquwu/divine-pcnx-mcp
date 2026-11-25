@@ -303,6 +303,8 @@ test('catalog accepts the live viewer frame layout and refuses an extra visible 
   for(const [name,options,expected] of [
     ['page form around the viewer and a hidden secondary frame',{viewerForm:true,controlExtra:hidden},null],
     ['script-written blank content frame and a hidden helper on the viewer origin',{viewerForm:true,writtenContent:'written',controlExtra:'<iframe id="helper" style="display:none" src="/heading"></iframe>'},null],
+    ['viewer toolbar fields beside the export control',{viewerForm:true,writtenContent:'written',controlExtra:'<input type="text" aria-label="Page"><select aria-label="Zoom"><option>100%</option></select>'},null],
+    ['password field in the control frame',{viewerForm:true,controlExtra:'<input type="password" aria-label="Password">'},'viewer_surface_unverified'],
     ['sandboxed blank content frame',{viewerForm:true,writtenContent:'sandboxed'},'viewer_surface_unverified'],
     ['visible secondary frame in the control frame',{viewerForm:true,controlExtra:'<iframe id="secondary" src="/heading"></iframe>'},'viewer_surface_unverified'],
     ['two forms on the viewer page',{viewerForm:true,controlExtra:hidden,viewerExtra:'<form id="other"><input type="hidden"></form><p>x</p>'},'viewer_surface_unverified']
@@ -323,7 +325,7 @@ test('catalog accepts the live viewer frame layout and refuses an extra visible 
     assert.equal(requested,0);
     assert.deepEqual(store.snapshots(),[]);
     assert.deepEqual(await files(r),[]);
-    assert.ok(job.report_failure.viewer_chain.surface?.frames.some(c=>['c2','c2x','c5n','c1o'].includes(c))||job.report_failure.viewer_chain.controls==='content_origin',JSON.stringify(job.report_failure.viewer_chain.surface));
+    assert.ok(job.report_failure.viewer_chain.surface?.frames.some(c=>['c2','c2x','c3','c5n','c1o','c13'].includes(c))||job.report_failure.viewer_chain.controls==='content_origin',JSON.stringify(job.report_failure.viewer_chain.surface));
   });
 });
 

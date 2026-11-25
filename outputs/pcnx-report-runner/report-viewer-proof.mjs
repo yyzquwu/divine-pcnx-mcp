@@ -30,11 +30,12 @@ const bounded=async action=>{
 };
 
 // Inspect each document without transferring values, report text or URLs from the DOM.
-function clearDocument({href,child,control,blockers,xlsx,format,target,hidden=false,expectOrigin=null,written=false,diag=false}){
+function clearDocument({href,child,control,blockers,xlsx,format,target,hidden=false,expectOrigin=null,written=false,writerHref=null,diag=false}){
   // diag: return a fixed failure code instead of false (structure only, never page text).
   const F=code=>diag?code:false;
   // A script-written content frame (written) may still be open for writing.
-  if(location.href!==href)return F('c1h');
+  // document.open() gives a written document its writer's URL; accept exactly the control frame's.
+  if(location.href!==href&&!(written&&writerHref&&location.href===writerHref))return F('c1h');
   if(document.readyState==='loading'&&!written)return F('c1r');
   if(document.contentType!=='text/html')return F('c1t');
   // A secondary frame the parent proves invisible cannot present a prompt; the parent rechecks it on every probe.
@@ -75,6 +76,10 @@ function clearDocument({href,child,control,blockers,xlsx,format,target,hidden=fa
     [...width.options].filter(o=>o.label==='Page Header').length!==1))return F('c7');
   const editors=q('input:not([type="hidden"]):not([type="button"]):not([type="submit"]):not([type="image"]),textarea,select,[contenteditable]:not([contenteditable="false"]),[role="textbox"],[role="combobox"],[role="checkbox"],[role="radio"],[role="switch"],[role="spinbutton"],[role="slider"]');
   const allowed=new Set(options?[choices[0],width]:[]);
+  // The live viewer toolbar (page number, zoom, search) has benign fields outside the export panel.
+  // Credential-like or free-form fields are never benign.
+  const benign=e=>control&&(e.matches('select:not([multiple])')||e.matches('input')&&['text','number','search','checkbox'].includes(e.type)&&
+    !/password|one-time-code|username|email/i.test(e.getAttribute('autocomplete')??''));
   const sections={report:['Report and Page Sections','Isolate Page/Report Sections'],group:['Group Sections','Isolate Group Sections']};
   const targets=new Map();
   if(options){
@@ -82,7 +87,7 @@ function clearDocument({href,child,control,blockers,xlsx,format,target,hidden=fa
     const oks=buttons.filter(e=>/^ok$/i.test(label(e)));
     let panel=choices[0].parentElement;
     while(panel&&oks.length===1&&!panel.contains(oks[0]))panel=panel.parentElement;
-    if(oks.length!==1||!panel||panel===document.body||panel===document.documentElement||panel.contains(exports[0])||!editors.every(e=>panel.contains(e)))return F('c8');
+    if(oks.length!==1||!panel||panel===document.body||panel===document.documentElement||panel.contains(exports[0])||!editors.every(e=>panel.contains(e)||benign(e)))return F('c8');
     for(const e of editors){
       if(csv&&e.matches('input')&&e.type==='text'&&/^(Delimiter|Separator)$/.test(e.id)&&all('#'+e.id).length===1)allowed.add(e);
       if(e.matches('input[type="checkbox"]')&&(csv&&/^Preserve (Date|Number) Formatting$/i.test(label(e))||
@@ -120,9 +125,9 @@ function clearDocument({href,child,control,blockers,xlsx,format,target,hidden=fa
         }
       }
     }
-    if(editors.some(e=>!allowed.has(e)))return F('c12');
+    if(editors.some(e=>!allowed.has(e)&&(panel.contains(e)||!benign(e))))return F('c12');
     targets.set('ok',oks[0]);
-  }else if(editors.length)return F('c13');
+  }else if(editors.some(e=>!benign(e)))return F('c13');
   const attention=/^(?:(?:sign|log)\s*(?:in|on)|(?:verify|confirm) (?:your )?(?:identity|account)|verification(?: required| code)?|enter (?:your )?(?:security |verification |access )?code|authentication required|access denied|session expired|continue to sign in|(?:save|submit|discard|finali[sz]e)\b)/i;
   const notice=/^(?:report (?:warning|error)|verification required|authentication required|session (?:has )?expired|access denied)[.!]?$/i;
   const clean=!buttons.some(e=>attention.test(label(e)))&&!q('h1,h2,h3,[role="heading"]').some(e=>attention.test(label(e)))&&
@@ -582,7 +587,7 @@ export function watchReportViewer(r,opener,kind,blockers,{format='pdf',xlsx=form
   }
   // roles: main page, control frame (#Viewer), report content frame, invisible secondary frames.
   let roles=[],writtenOrigin=false;
-  const frameInput=(href,i)=>({href,control:roles[i]==='control',blockers,xlsx,format,hidden:roles[i]==='secondary',expectOrigin:viewerOrigin,written:roles[i]==='content'&&writtenOrigin,
+  const frameInput=(href,i)=>({href,control:roles[i]==='control',blockers,xlsx,format,hidden:roles[i]==='secondary',expectOrigin:viewerOrigin,written:roles[i]==='content'&&writtenOrigin,writerHref:urls[roles.indexOf('control')]??null,
     child:roles[i]==='main'?{href:urls[roles.indexOf('control')],selector:'iframe#Viewer',extras:[]}:
       roles[i]==='control'&&roles.includes('content')?{href:urls[roles.indexOf('content')],selector:'iframe[id$="_iframe"]',extras:urls.filter((u,j)=>roles[j]==='secondary')}:null});
   const probe=()=>bounded(async()=>{
