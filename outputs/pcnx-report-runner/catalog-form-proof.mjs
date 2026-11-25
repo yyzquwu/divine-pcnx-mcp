@@ -115,7 +115,16 @@ function pin({formId,title,blockers,provider,program}){
     const permitted=e=>kind==='text'&&e===element||e===dateMirror&&success&&!visible(e)&&
       element.value===expected&&e.value===expected&&/^\d{2}\/\d{2}\/\d{4}$/.test(expected)||list(e)||
       kind==='clear'&&['',' search'].some(suffix=>name(e)===label+suffix)||
-      kind==='open'&&dropdownPart(group,e)||kind==='choose'&&(dropdownPart(dropdown.group,e)||dropdown.options.has(e));
+      kind==='open'&&dropdownPart(group,e)||kind==='choose'&&(dropdownPart(dropdown.group,e)||dropdown.options.has(e)||siblingOption(e));
+    // Choosing an option deselects its siblings in the same list; only their selection state may change.
+    function siblingOption(e){
+      const list=element.closest('[role="listbox"],.p-dropdown-items,.p-dropdown-panel');
+      if(!list||!option(e)||!list.contains(e))return false;
+      const b=baseline.find(([x])=>x===e),n=after.get(e);
+      if(!b||!n)return false;
+      const [s0,s1]=[JSON.parse(b[1]),JSON.parse(n[1])];
+      return s0.every((v,i)=>i===6||i===8||v===s1[i]);
+    }
     const appearedAll=live?.controls.filter(([e])=>!options.has(e)).map(([e])=>e)??[];
     // Angular may re-render a control without changing it: a control that left is matched one-to-one
     // with a newly mounted control of exactly the same recorded state (shape, flags and value).
