@@ -803,7 +803,9 @@ function censusProgramScope(expectedPrograms = [], observedPrograms = []) {
 // viewerDates: the requested dates were already proved by the verified header of the admitted viewer that
 // produced this attachment; the attachment must still prove its title and required parameters, and any
 // date it prints must still agree.
-export function inspectCatalogParameters(source, spec, v, { provider, programs, defaults, viewerDates = false }) {
+// formChoices: the dropdown choices were read back on the owned form right before the Process that produced this
+// attachment (catalog-form-proof + verifyChoice). Used only for a census Report Criteria that the CSV never prints.
+export function inspectCatalogParameters(source, spec, v, { provider, programs, defaults, viewerDates = false, formChoices = false }) {
   const workbook = v.format === 'xlsx';
   const rules = new Map(), required = new Set();
   const add = (names, expect, mandatory = true) => {
@@ -877,7 +879,7 @@ export function inspectCatalogParameters(source, spec, v, { provider, programs, 
       workbookSchema ??= new Set(canonical);
     }
     let tableScope = false, tableDates = false;
-    for (const { title, rows, table } of sections) {
+    for (const { title, titleKey: sectionTitle, rows, table } of sections) {
       const seen = new Set();
       let start = false, end = false, rangeHeading = false, rangeContinuation;
       if (workbook && (table?.includes(workbookFormulaScope) || rows.some(row => row.includes(workbookFormulaScope)))) return { matches: false };
@@ -931,6 +933,21 @@ export function inspectCatalogParameters(source, spec, v, { provider, programs, 
         if (!rule || !rule.expect(value)) return { matches: false };
         if (patientNames.has(label)) patientSelector = 'all';
         seen.add(rule.name);
+      }
+      // Live census CSV (round 25): title "Census Report", one "Provider Site Admission Dates:" line, then one flat table
+      // whose every row prints its own Provider and Program. No provider, program, output or criteria lines are printed.
+      // Provider: every row names the requested provider. Program: every row's site already resolved to the request
+      // (layout.censusPrograms above). Report Output: the exact "Census Report" title. Report Criteria: never printed;
+      // only the form read-back counts, and only while no printed value contradicts it (a wrong printed value fails above).
+      if (spec.id === 'census' && table && title && layout.censusFlatRows > 0 && layout.censusRecords) {
+        const providers = [...layout.censusProviders];
+        if (providers.length && providers.every(name => equal(providerName(name), providerName(provider)))) seen.add(key(providerLabels[0]));
+        if (spec.program && layout.censusPrograms.size && [...layout.censusPrograms].every(name => resolveProgram && resolveProgram(name))) seen.add(key(programLabels[0]));
+        for (const [label, value] of choicesFor(spec)) {
+          if (seen.has(key(label))) continue;
+          if (label === 'Report Output' && equal(value, 'Census Report') && sectionTitle === 'census') seen.add(key(label));
+          if (label === 'Report Criteria' && formChoices === true) seen.add(key(label));
+        }
       }
       const datesKnown = start && (end || spec.end === null);
       if (rangeHeading && !datesKnown) return { matches: false };

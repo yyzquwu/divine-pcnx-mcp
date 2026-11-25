@@ -155,7 +155,8 @@ export function scanCatalogSections(rows, spec, workbook = false) {
   const ids = new Set((workbook ? catalogWorkbookIdentifierLabels(spec) : catalogIdentifierLabels(spec)).map(norm));
   const recordId = catalogRecordIdentifier(spec);
   const sectionRecord = catalogSectionRecord(spec);
-  const sections = [], details = [], summaryHeaders = new Set(), groupPrograms = new Map(), censusPrograms = new Set(), censusGroupBindings = new Map();
+  const sections = [], details = [], summaryHeaders = new Set(), groupPrograms = new Map(), censusPrograms = new Set(), censusGroupBindings = new Map(), censusProviders = new Set();
+  let censusFlatRows = 0, providerColumn = -1;
   const bindPrograms = (label, observed) => {
     if (label === observed) return;
     if (!comparableProgramLabels(label, observed)) throw new CatalogSectionMismatch('A Census row differs from its program group.');
@@ -190,6 +191,8 @@ export function scanCatalogSections(rows, spec, workbook = false) {
       if (census) {
         const program = norm(row[programColumn] ?? '');
         censusPrograms.add(program);
+        // Live census CSV: one flat table whose rows print their own Provider and Program.
+        if (providerColumn >= 0 && programColumn >= 0) { censusProviders.add(norm(row[providerColumn] ?? '')); censusFlatRows++; }
         if (group) bindPrograms(group, program);
         if (censusTable && program && row[censusTable.status]?.trim()) censusRecords = true;
       }
@@ -210,6 +213,7 @@ export function scanCatalogSections(rows, spec, workbook = false) {
     if (rowTitles.length && !printedOutput) {
       if (section.title || header >= 0) finish();
       section.title = sawTitle = true;
+      section.titleKey = joinedTitle;
       group = undefined;
       summary = undefined;
     }
@@ -250,6 +254,7 @@ export function scanCatalogSections(rows, spec, workbook = false) {
       if (header < 0) header = i;
       columns = names;
       programColumn = census ? names.indexOf('program') : -1;
+      providerColumn = census ? names.indexOf('provider') : -1;
       recordFields = { dates: names.flatMap((name, index) => /\bdate\b/.test(name) ? [index] : []),
         status: census ? names.indexOf('patient status') : -1 };
       censusTable = census && censusKeys.every(name => names.includes(name)) ?
@@ -328,7 +333,7 @@ export function scanCatalogSections(rows, spec, workbook = false) {
     section.rows.push(rowTitles.some(title => title.field) ? metadata : row);
   }
   finish();
-  return { sections, details, header, sawTitle, canonical, layout: { summaryHeaders, groupPrograms, censusRecords, censusPrograms, censusGroupBindings } };
+  return { sections, details, header, sawTitle, canonical, layout: { summaryHeaders, groupPrograms, censusRecords, censusPrograms, censusGroupBindings, censusProviders, censusFlatRows } };
 }
 
 const importColumns = {

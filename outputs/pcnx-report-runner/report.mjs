@@ -231,8 +231,8 @@ export async function inspectExportAsync(data,format='xlsx',spec,catalogWorkbook
 export function readExport(file,format='xlsx',spec){
   return withCatalogFile(file,format,data=>runValidator(data,{format,spec},{transfer:true}));
 }
-function catalogOptions(v,spec,{programs=v.programs,defaults,scopeRequired=false,dateField,viewerDates=false}={}){
-  return {format:v.format,spec,catalog:{filters:v,scope:{provider,programs,defaults,viewerDates},scopeRequired,dateField}};
+function catalogOptions(v,spec,{programs=v.programs,defaults,scopeRequired=false,dateField,viewerDates=false,formChoices=false}={}){
+  return {format:v.format,spec,catalog:{filters:v,scope:{provider,programs,defaults,viewerDates,formChoices:formChoices===true},scopeRequired,dateField}};
 }
 export async function inspectCatalogResult(data,v,spec=reportById(v.report),scope){
   if(data.length>catalogLimit(v.format))throw validationUnavailable(v.format);
@@ -1255,7 +1255,9 @@ export class Runner {
       mark('report_download_ms','Validating downloaded report');
       const field = spec.date_field ? scopeField(spec, v) : spec.id === 'medication-history' ? 'Medication Review Date' : spec.id === 'diagnosis-history' ? (v.date_basis === 'diagnosis-date' ? 'Diagnosis Date' : 'Dx Form Submission Date') : spec.id === 'financial-eligibility-change' ? 'Date of Change' : spec.id === 'county-aid-code' ? '271 Posted Date' : spec.id === 'census' ? 'Site Admission Date' : spec.id === 'discharge-reason' ? 'Date of Discharge' : spec.id === 'authorization-status' ? ({ 'authorization-end': 'End Date', 'authorization-start': 'Begin Date' })[v.date_basis] : 'Date of Service';
       const {data,bytes,sha256,csv,scopeVerified,scopeSections,dateScope:scope,patientSelector} = await inspectCatalogFile(await dl.path(),v0,spec,{
-        programs:all?live:v.programs,defaults:formDefaults,scopeRequired:viewerGuard.requiresResultScope(),dateField:field,viewerDates:headerDates
+        programs:all?live:v.programs,defaults:formDefaults,scopeRequired:viewerGuard.requiresResultScope(),dateField:field,viewerDates:headerDates,
+        // Every dropdown choice was read back on this owned form right before its bound Process.
+        formChoices:choices.length>0
       });
       if(!scopeVerified){
         throw Object.assign(viewerReview(),{review_reason:'catalog_result_scope_unverified',scope_sections:scopeSections});
