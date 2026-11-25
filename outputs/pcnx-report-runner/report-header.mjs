@@ -308,7 +308,9 @@ function viewerDateValue(raw, spec, structural = false) {
     if (detail) {
       const next = rows[i + 1]?.trim() ?? '';
       if (/^program:\s+\S/i.test(line) && dates.length === 0 && viewerRecordLine(next, spec, [...next.matchAll(DATE_LIKE)])) continue;
-      if (labelled || dates.length > 1 || continuation && dates.length || bareClock) invalid = mark(labelled ? 'detail_labelled' : dates.length > 1 ? 'detail_dates' : bareClock ? 'detail_clock' : 'detail_continuation', true);
+      // A row's own time cell is a line with a clock and no date; it cannot state a date scope.
+      const datedClock = bareClock && dates.length > 0;
+      if (labelled || dates.length > 1 || continuation && dates.length || datedClock) invalid = mark(labelled ? 'detail_labelled' : dates.length > 1 ? 'detail_dates' : datedClock ? 'detail_clock' : 'detail_continuation', true);
       continue;
     }
     // A split provider/program row does not supply a date, even in a
