@@ -226,9 +226,10 @@ function pin({formId,title,blockers,provider,program}){
     const expected=new Map(submitted),live=new Map(controls),spare=[...submitted].filter(([e])=>!live.has(e)).map(([,state])=>state);
     for(const [e,state] of controls){
       if(expected.has(e)){
-        // A modal dialog may mark the page behind it aria-hidden; no other part of the state may differ.
+        // While the dialog is open PCNX locks the form (readonly) and may mark it aria-hidden; no other
+        // part of the state, values included, may differ.
         const [b,n]=[JSON.parse(expected.get(e)),JSON.parse(state)],diff=b.map((v,i)=>v===n[i]?-1:i).filter(i=>i>=0);
-        if(diff.length&&!(diff.length===1&&diff[0]===4)){why='return_state_'+(e.matches('[role="option"]')?'option':e.matches('input,textarea,select')?'input':'other')+'_'+['shape','shown','disabled','readonly','hidden','expanded','selected','checked','highlight','value'][diff[0]];return {reason:'catalog_form_changed'};}
+        if(diff.some(i=>i!==3&&i!==4)){why='return_state_'+(e.matches('[role="option"]')?'option':e.matches('input,textarea,select')?'input':'other')+'_'+['shape','shown','disabled','readonly','hidden','expanded','selected','checked','highlight','value'][diff[0]];return {reason:'catalog_form_changed'};}
         continue;
       }
       const k=spare.indexOf(state);if(k<0){why='return_new_'+(e.matches('[role="option"]')?'option':e.matches('input,textarea,select')?'input':'other');return {reason:'catalog_form_changed'};}
