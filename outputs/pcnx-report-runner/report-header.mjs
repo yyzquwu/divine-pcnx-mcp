@@ -947,8 +947,9 @@ export function headerChecks(text, v, spec, structural = false) {
     else basis = headerBasisMatches(t, v);
   }
   const patient_selector = hasCatalogPatientScope(spec.id) ? viewerPatientSelector(t, spec) : undefined;
-  const ok = !invalid && valid && basis !== false && patient_selector !== 'conflict' && headerMatches(t, v);
-  return { ok, start_date, end_date, basis, ...(patient_selector && { patient_selector }) };
+  const matched = headerMatches(t, v);
+  const ok = !invalid && valid && basis !== false && patient_selector !== 'conflict' && matched;
+  return { ok, start_date, end_date, basis, ...(patient_selector && { patient_selector }), why: { invalid: !!invalid, valid: !!valid, header_matches: !!matched } };
 }
 function supplementalHeaderChecks(text, v, spec, patientScope) {
   const { text: scope, invalid } = viewerDateValue(text, spec, true);
@@ -972,7 +973,7 @@ function supplementalHeaderChecks(text, v, spec, patientScope) {
       end?.date === v.end_date && (end.seconds === 0 || end.seconds === 86399);
   });
   return { ok: !invalid && agrees && intervalsAgree && monthsAgree && basis !== false && patient_selector !== 'conflict',
-    start_date, end_date, basis, ...(patient_selector && { patient_selector }) };
+    start_date, end_date, basis, ...(patient_selector && { patient_selector }), why: { invalid: !!invalid, agrees: !!agrees, intervals: !!intervalsAgree, months: !!monthsAgree, supplemental: true } };
 }
 const block = (text, ownTemplate) => {
   const s = String(text ?? '').slice(0, MAX_TEXT);
@@ -992,7 +993,10 @@ export function headerShape(h) {
   const tpl = x => validTemplate(x) ? x : '?', shapes = a => Array.isArray(a) ? a.slice(0, MAX_SHAPES).filter(validShape) : [];
   const blk = (b, own) => b && typeof b === 'object' ? { length: n(b.length, 1000000), ...(own ? { template: tpl(b.template) } : { lines: Array.isArray(b.lines) ? b.lines.slice(0, MAX_LINES).map(tpl) : [] }), date_shapes: shapes(b.date_shapes) } : null;
   const c = h.checks && typeof h.checks === 'object' ? h.checks : {};
-  return { matches: n(h.matches, 1000), read: n(h.read, MAX_MATCHES), no_data_marker: h.no_data_marker === true, parent_read: h.parent_read === true,
+  const sm = h.summary && typeof h.summary === 'object' ? h.summary : null, b = x => x === true;
+  const summary = sm ? { complete: b(sm.complete), verified: b(sm.verified), matched: n(sm.matched, 64), additions: n(sm.additions, 64), mismatch: Number.isSafeInteger(sm.mismatch) ? Math.max(-1, Math.min(64, sm.mismatch)) : -1,
+    limited: b(sm.limited), ambiguous: b(sm.ambiguous), elements: Array.isArray(sm.elements) ? sm.elements.slice(0, 8).filter(e => e && typeof e === 'object').map(e => Object.fromEntries(['ok','invalid','valid','header_matches','agrees','intervals','months','supplemental'].filter(k => typeof e[k] === 'boolean').map(k => [k, e[k]]))) : [] } : null;
+  return { ...(summary && { summary }), matches: n(h.matches, 1000), read: n(h.read, MAX_MATCHES), no_data_marker: h.no_data_marker === true, parent_read: h.parent_read === true,
     ...(Object.hasOwn(h, 'examined') && { examined: n(h.examined, MAX_VIEWER_HEADINGS), scan_limited: h.scan_limited === true }),
     ...(h.scan_ambiguous === true && { scan_ambiguous: true }),
     checks: { start_date: tri(c.start_date), end_date: tri(c.end_date), basis: tri(c.basis),
@@ -1773,7 +1777,7 @@ export async function readCatalogHeader(content, spec, v, { emptyText = 'No Data
   const mismatch = selectorConflict >= 0 ? selectorConflict : checked.findIndex(c => !c.ok);
   const complete = !limited && !ambiguous && examined === count;
   const representative = mismatch < 0 ? 0 : mismatch;
-  const { ok: verified, ...checks } = checked[representative] ?? headerChecks('', v, spec);
+  const { ok: verified, why: _why, ...checks } = checked[representative] ?? headerChecks('', v, spec);
   const patient_selector = checkPatientScope ? (selectorConflict >= 0 ? 'conflict' :
     complete && matches.length > 0 && checked.slice(0, matches.length).every(c => c.patient_selector === 'all') ? 'all' : 'omitted') : undefined;
   if (checkPatientScope) checks.patient_selector = patient_selector;
@@ -1783,7 +1787,9 @@ export async function readCatalogHeader(content, spec, v, { emptyText = 'No Data
   return { ok, empty, text, characters: text.length, ...(checkPatientScope && { patient_selector }),
     ...(ok && checkCatalogScope && expandedScan && { catalog_scope_regions_checked: true,
       catalog_scope_regions_revision: CATALOG_SCOPE_REGIONS_REVISION }), diagnostic: ok ? null :
-    headerDiagnostic({ spec, count, matches: (ambiguous ? [ambiguous, ...samples] : samples).slice(0, MAX_MATCHES), empty, checks, scan }) };
+    { ...headerDiagnostic({ spec, count, matches: (ambiguous ? [ambiguous, ...samples] : samples).slice(0, MAX_MATCHES), empty, checks, scan }),
+      summary: { complete, verified: !!verified, matched: matches.length, additions: additions.length, mismatch, limited: !!limited, ambiguous: !!ambiguous,
+        elements: checked.slice(0, 8).map(c => ({ ok: !!c.ok, ...(c.why ?? {}) })) } } };
 }
 
 // The value of a form control left at its PCNX default (spec.default_controls), as form vocabulary or withheld. Read before Process.
