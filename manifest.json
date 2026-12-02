@@ -1,8 +1,8 @@
 {
-  "version": "0.18.52",
+  "version": "0.18.54",
   "repository": "yyzquwu/divine-pcnx-mcp",
-  "built_at": "2026-11-21T01:44:17.0000000Z",
-  "source_date_epoch": 1795225457,
+  "built_at": "2026-12-02T10:24:03.0000000Z",
+  "source_date_epoch": 1796207043,
   "files": [
     {
       "path": ".gitignore",
@@ -78,7 +78,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/README.md",
-      "sha256": "9b288f9a6e9ac60c0d66b7e8731b6b93ec2eb0c36854b68d9766715c0655f9a4"
+      "sha256": "41171ae5a6615f856888b46bb7daf1279c039fbd7c453e9878fa9bb919489e1e"
     },
     {
       "path": "outputs/pcnx-report-runner/Start PCNX Reports.cmd",
@@ -122,7 +122,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/auth.mjs",
-      "sha256": "1b75dd835a038b96045261108d30f1cfa940a137bb17500cf95abfd918df0c19"
+      "sha256": "73257c19274c3722ddb7e25a2dede1d3e85f3f02554d49f1406847bdb80c057e"
     },
     {
       "path": "outputs/pcnx-report-runner/authorization-review.mjs",
@@ -498,7 +498,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/browser-workers.mjs",
-      "sha256": "d3fb1434f8f4f6453fd062ea8f1baf986f5e93fdf0d7520236715c7945977007"
+      "sha256": "6ddd46a84bc4c7614abf7f99ffa65378343bcd78e0f393d6f297f459d0ca00ed"
     },
     {
       "path": "outputs/pcnx-report-runner/cached-fetch.mjs",
@@ -694,7 +694,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/document-webnow.mjs",
-      "sha256": "4ed1b1c65107da0e038ce597113747ee1eb43ded943d37153f75dc734c723a5f"
+      "sha256": "5f3021cc482fec339b63f8eaab7d28acdfea4332fe719192503621500044c8a6"
     },
     {
       "path": "outputs/pcnx-report-runner/document-webnow.test.mjs",
@@ -706,7 +706,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/documents.mjs",
-      "sha256": "9c7b02ce9f919310bd0eccc17ab00f2b7440cd055b677523bf86e8c98c3eb428"
+      "sha256": "5f62874c63e18b0c55979272c80ccc92efa6689b47932c200666a76d0e44fa11"
     },
     {
       "path": "outputs/pcnx-report-runner/documents.test.mjs",
@@ -754,7 +754,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/hold-policy.mjs",
-      "sha256": "c60af01bdf879d62c2b2c94aa136d9047ba41ebb4884eab9ae760f61c6aae880"
+      "sha256": "b8de1fe7363be41567178d2de0a82a8cb79c356ddf4f3b4b88e0a90a9d4b3789"
     },
     {
       "path": "outputs/pcnx-report-runner/home-readiness-regression.test.mjs",
@@ -814,7 +814,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/jobs-read.test.mjs",
-      "sha256": "0b961310897a107b90bcdc904ae641ab4438ec8787154c8b509cedda145ff99a"
+      "sha256": "0e0e8522c0bb0f48c2b6e8420dc25da8f93c6d7fd5488e62cd288bbc8c7c54a5"
     },
     {
       "path": "outputs/pcnx-report-runner/keep-alive.mjs",
@@ -922,7 +922,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/package-lock.json",
-      "sha256": "4b052b37c7f9d951232a57a2781feec9b786a622f69433a17b00308acd85d9b5"
+      "sha256": "7052dd5859538337aabaaa0310b2fae38dd41a9abb97d48e23ec1fde5d7a95d9"
     },
     {
       "path": "outputs/pcnx-report-runner/package-release.test.mjs",
@@ -930,11 +930,11 @@
     },
     {
       "path": "outputs/pcnx-report-runner/package.json",
-      "sha256": "2957192f1cdb6bd17f0107322122230fd29cd03c8fbffdb9e3af10f77b08e037"
+      "sha256": "2564a5a8dd60825ca3250be4518365ce0771aa7c4bbaf4d7820c0d4d5128a12e"
     },
     {
       "path": "outputs/pcnx-report-runner/parallel-browser.test.mjs",
-      "sha256": "d65750743f53a272f069aca401b5839ba4c90460ac19bffdee0343c970b270aa"
+      "sha256": "844a58cb140fc5d8c80b560786dd3b022f78664a56dfba3e2c882bf123eb8b25"
     },
     {
       "path": "outputs/pcnx-report-runner/parallel-queue.test.mjs",
@@ -1046,7 +1046,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/queue.mjs",
-      "sha256": "7277cc2a16961c7755d1570762b0a177c69e942b0578e39c95cd177d69021516"
+      "sha256": "6588559f35329e02f5171b4bf3fe5574a94753d53dab1b40d3979e805b1538ee"
     },
     {
       "path": "outputs/pcnx-report-runner/reconciliation-integration.test.mjs",
@@ -1074,7 +1074,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/reliability-wait.test.mjs",
-      "sha256": "27e963ff189d47c9e2b4e801e7816e0c7f37949630a2265a72ae6cf8bc55cfcc"
+      "sha256": "7572329cfe806629d24c98c5c6ae43512a6196171fec5976b4b27de39b78572f"
     },
     {
       "path": "outputs/pcnx-report-runner/reliability-workflow.test.mjs",
@@ -1102,7 +1102,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/report-diagnostics.mjs",
-      "sha256": "e4011d3c5c680fe1c7fead40d61543088a8d81e4231aacea53d8145026c0672f"
+      "sha256": "42112fc01f836f43683236f205498a48cfb4c37d7410e0cdfb7ada10ba215c8b"
     },
     {
       "path": "outputs/pcnx-report-runner/report-diagnostics.test.mjs",
@@ -1146,7 +1146,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/report.mjs",
-      "sha256": "c299ec8ebd9a459b51c8884cf11394006858bda4f6fc5915d7a907b73fae88ce"
+      "sha256": "f9e13f7c5527bf40a53e7a12068ed84e502fb7dbe5818e076eaa3ef28c93f558"
     },
     {
       "path": "outputs/pcnx-report-runner/request-keys.test.mjs",
@@ -1174,7 +1174,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/review-a-fixes.test.mjs",
-      "sha256": "d179e8aaf9d6857416820dd62cf8af22732f0755593ed39642cd49594aac4691"
+      "sha256": "b4d7ea4817b3e1ad2b13ae931be9a66de6209d7ce4a3873bd1f000a127e1f97f"
     },
     {
       "path": "outputs/pcnx-report-runner/runner-lifecycle.test.mjs",
@@ -1198,7 +1198,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/server.mjs",
-      "sha256": "0b02bf3a93a4078f8f392686b3f40fd321554d7203d1f68ed724f628cd86a741"
+      "sha256": "c33041c98a40859c18c6de3baeb78cb3f9961f9b6ce817a9ba26a7b7be9bfe28"
     },
     {
       "path": "outputs/pcnx-report-runner/session-reuse-only.test.mjs",
@@ -1350,7 +1350,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/worker-isolation.test.mjs",
-      "sha256": "7403446c4aa29f032a6da216da90d579c6d8cd03e2ac89d878c86c1089ebdd42"
+      "sha256": "3417afead52673668e42a00e8897e4e4309317989ce50a1da56f59b3d75ca473"
     },
     {
       "path": "outputs/pcnx-report-runner/worker-lifecycle.test.mjs",
