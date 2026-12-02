@@ -256,12 +256,20 @@ export class Runner {
       finally{p.off('popup',track);for(const page of popups)page.off('popup',track);}
     }};
   }
-  async acquireTaskPage(){
+  async acquireTaskPage({readOnly=false}={}){
     try{await this.background();}catch(e){throw this.preserveTaskReview?e:mainSurface(e);} // 0.18.45: main window not clean before this task opened anything
     const context=this.ctx,anchor=this.page;
     if(!context||!await this.isAuthenticated(anchor))fail('SIGN_IN_REQUIRED','PCNX sign-in is required before opening a task page.',409);
     const baseline={...this.auth?.session?.session_storage,...await sessionStorage(context,anchor,{pages:[]})},seed=this.mergeTaskSeed(baseline,anchor,context),page=await context.newPage();let released=false,acquired=false,preserved=false,popups=[];
     this.authStats.task_pages++;
+    const annotate=async(e,finish)=>{
+      if(!readOnly)return e;
+      try{
+        const ownedPopupCount=context.pages().filter(p=>popups.includes(p)&&!p.isClosed()).length;
+        e.report_failure={primary_stage:finish?'report_cleanup':'report_setup',primary_code:reportCode(e.code),surface:await reportSurface(page,{ownedPopupCount})};
+      }catch{/* Observation cannot replace the operation's error. */}
+      return e;
+    };
     const reviewError=async({finish=false,ownedSubmitId,requiredHome=false}={})=>{
       if(page.isClosed())return null;
       if(requiredHome){
@@ -269,11 +277,11 @@ export class Runner {
         try{safe=page.url()===`${origin}/#/home`&&await this.isAuthenticated(page)&&await page.getByRole('textbox',{name:'What can I help you find?',exact:true}).isVisible()&&!await page.locator(DIALOG_SELECTOR).count()&&!await page.getByRole('button',{name:'Discard',exact:true}).isVisible()&&!await page.locator('[id^="nxSubmitButton_"]:visible').count()&&context.pages().every(p=>p===anchor||p===page||p.isClosed());}catch{/* An unreadable owned surface must be retained for review. */}
         if(!safe){const e=new ReportError('WORKER_REVIEW_REQUIRED','The owned read-only task did not return to clean Home; its original window was preserved.',409);e.worker_review_required=true;return e;}
       }
-      if(!this.preserveTaskReview)return null;
+      if(!this.preserveTaskReview&&!readOnly)return null;
       const modal=await this.modalError(page),authenticated=await this.isAuthenticated(page);
       const submits=await page.locator('[id^="nxSubmitButton_"]:visible').evaluateAll(es=>es.map(e=>e.id)),ownedForm=finish&&ownedSubmitId&&submits.length===1&&submits[0]===ownedSubmitId;
       if(finish&&acquired&&new URL(page.url()).origin!==origin||modal&&modal.code!=='SIGN_IN_REQUIRED'||!ownedForm&&(await page.getByRole('button',{name:'Discard',exact:true}).isVisible()||submits.length)||!finish&&authenticated&&page.url()!==`${origin}/#/home`||context.pages().some(p=>p!==anchor&&p!==page&&!p.isClosed())){
-        const e=modal&&modal.code!=='SIGN_IN_REQUIRED'?modal:new ReportError('WORKER_REVIEW_REQUIRED','The document task opened an unexpected form or popup. Review its original window before continuing.',409);e.worker_review_required=true;return e;
+        const e=modal&&modal.code!=='SIGN_IN_REQUIRED'?modal:new ReportError('WORKER_REVIEW_REQUIRED','The document task opened an unexpected form or popup. Review its original window before continuing.',409);e.worker_review_required=true;return annotate(e,finish);
       }
       return null;
     };
@@ -302,6 +310,10 @@ export class Runner {
         if(this.page===page)this.page=anchor&&!anchor.isClosed()?anchor:null;
         for(const popup of popups)await popup.close().catch(()=>{});
         await page.close().catch(()=>{});
+        if(readOnly&&[page,...popups].some(p=>!p.isClosed())){
+          const e=new ReportError('WORKER_CLEANUP_FAILED','The owned read-only task did not close. Review its original window.',409);
+          throw await annotate(e,true);
+        }
       }
     };
     try{
@@ -309,8 +321,11 @@ export class Runner {
       await page.goto(`${origin}/#/home`,{waitUntil:'domcontentloaded'});
       // Propagation: the anchor was verified authenticated above; this routes a new owned tab of the same context.
       const result=await this.bootstrapTaskSession(page,()=>this.isAuthenticated(page),{propagate:true,allowedPages:[anchor]});popups=result.popups;this.taskAuthDiagnostics=result.diagnostics;
+      const settled=readOnly&&!result.ready&&result.reason==='timeout'&&await settleOpeningOverlay(this,
+        new ReportError('WORKER_REVIEW_REQUIRED','The owned sign-in transition did not finish.',409),
+        {restoredPopups:popups,allowedPages:[anchor]})===null;
       const review=await reviewError();if(review){preserved=true;throw review;}
-      if(!result.ready){this.noteAuth('task_session_failed');this.taskAuthInvalid={context,anchor};this.authMessage='The task could not reuse the PCNX session. Check pcnx_status for retry timing or a verification prompt.';const error=new ReportError('SIGN_IN_REQUIRED','The owned task page could not reuse the verified PCNX session.',409);error.auth_diagnostics=result.diagnostics;throw error;}
+      if(!result.ready&&!settled){this.noteAuth('task_session_failed');this.taskAuthInvalid={context,anchor};this.authMessage='The task could not reuse the PCNX session. Check pcnx_status for retry timing or a verification prompt.';const error=new ReportError('SIGN_IN_REQUIRED','The owned task page could not reuse the verified PCNX session.',409);error.auth_diagnostics=result.diagnostics;throw await annotate(error,false);}
       acquired=true;this.noteAuth('task_session_restored');
       return {page,release};
     }catch(e){const review=await reviewError().catch(()=>null);if(review){preserved=true;e=review;}await release();throw e;}
@@ -391,6 +406,21 @@ export class Runner {
     }
     if(status.state==='ready'){await this.background();return this.status();}
     return status;
+  }
+  async restoreClosedReviewHome(canAdopt){
+    const context=this.ctx,previous=this.page;
+    if(this.busy||this.authPending||this.passwordSubmission||this.taskAuthInvalid||
+      previous&&!previous.isClosed()||!canAdopt())return;
+    if(!context){await this.restoreSessionOnly(canAdopt);return;}
+    // Reuse an empty owned context without closing any browser or page. This attempt only opens Home.
+    const saved=sessionState(this.auth?.session);
+    if(!saved||context.pages().length!==0)return;
+    const page=await context.newPage();
+    const owns=()=>canAdopt()&&this.ctx===context&&!page.isClosed()&&context.pages().length===1&&context.pages()[0]===page;
+    if(!owns()||this.page!==previous)return;
+    this.page=page;
+    await installSessionStorage(page,saved.session_storage,{replace:true});
+    if(owns()&&this.page===page&&page.url()==='about:blank')await page.goto(`${origin}/#/home`,{waitUntil:'domcontentloaded',timeout:15000});
   }
   async restoreSessionOnly(canAdopt) {
     const refused = () => new ReportError('SESSION_REUSE_UNAVAILABLE','No reusable PCNX session was verified at clean Home.',409);

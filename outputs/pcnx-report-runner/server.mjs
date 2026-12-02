@@ -37,7 +37,7 @@ import {ensureUsage,withCallers,usageReport,statusExtras} from './usage.mjs';
 const root = path.dirname(fileURLToPath(import.meta.url));
 // package.json is the single version source; the MCP worker reads the same file.
 const version = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')).version;
-export async function createServer({ port = 4127, stateDir = path.resolve(root, '../../work/pcnx-runner'), downloads = path.join(root, 'downloads'), runner, inquiry, workflowBridge, token = randomBytes(32).toString('hex'), alertWebhook = process.env.PCNX_ALERT_WEBHOOK, workflowAnswerMs = WORKFLOW_RESUME_ANSWER_MS, onStop, autoRecoverDelays = [60000, 300000, 900000], autoRecoverPollMs = 15000, autoRecoverHourly = 6, ownershipKernel = new BillingKernel(), browserWorkers = process.env.PCNX_BROWSER_WORKERS || 4, shutdownGraceMs = 30000, shutdownAbortMs = 15000, autoReconnect } = {}) {
+export async function createServer({ port = 4127, stateDir = path.resolve(root, '../../work/pcnx-runner'), downloads = path.join(root, 'downloads'), runner, inquiry, workflowBridge, token = randomBytes(32).toString('hex'), alertWebhook = process.env.PCNX_ALERT_WEBHOOK, workflowAnswerMs = WORKFLOW_RESUME_ANSWER_MS, onStop, autoRecoverDelays = [60000, 300000, 900000], autoRecoverPollMs = 15000, autoRecoverHourly = 6, ownershipKernel = new BillingKernel(), browserWorkers = process.env.PCNX_BROWSER_WORKERS || 4, shutdownGraceMs = 30000, shutdownAbortMs = 15000, statusProbeMs = 4000, autoReconnect } = {}) {
   const capacity=workerCount(browserWorkers);
   for(const ms of [shutdownGraceMs,shutdownAbortMs])if(!Number.isSafeInteger(ms)||ms<0||ms>300000)throw new ReportError('INVALID_CONFIG','Shutdown time limits must be integers from 0 to 300000 milliseconds.');
   // Bind FIRST: duplicate launches cannot touch state, reconstruct jobs or recover browsers.
@@ -96,6 +96,21 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
     if(retainedWorkerReview())return workerReviewMessage;
     if(store.queueHold()?.code==='REPORT_DATE_REVIEW_REQUIRED')return 'Review the report date warning in the dedicated PCNX window and return to Home before using Connect PCNX to resume queued reports.';
     return 'PCNX browser review is required. Review the dedicated PCNX window and return to clean authenticated Home before connecting again.';
+  };
+  const statusProbes=new Map();
+  const browserStatus=async()=>{
+    const reviewing=reviewPaused();
+    if(!statusProbes.has(reviewing)){
+      statusProbes.set(reviewing,Promise.resolve().then(()=>reviewing?runner.reportReviewStatus?.():runner.status())
+        .then(value=>({value}),()=>({browser_status:'unavailable'})).finally(()=>statusProbes.delete(reviewing)));
+    }
+    let timer,observed;
+    try{observed=await Promise.race([statusProbes.get(reviewing),new Promise(resolve=>{
+      timer=setTimeout(()=>resolve({browser_status:'timed_out'}),statusProbeMs);
+    })]);}finally{clearTimeout(timer);}
+    const {value,...diagnostic}=reviewing===reviewPaused()?observed:{browser_status:'changed'};
+    if(reviewPaused())return {state:'report_review_required',message:reviewMessage(),...(value?{report_review_surface:value}:diagnostic)};
+    return value??{state:'status_unavailable',message:'PCNX browser status could not be verified. Queue and hold status are available.',...diagnostic};
   };
   const nextSteps={report_review:'Open the visible PCNX window, resolve the dialog without discarding forms, return to Home, then call pcnx_connect.',sign_in:'In the dedicated PCNX window, complete sign-in and any verification prompt, then return to Home. The existing queue resumes automatically after clean authenticated Home is verified; use pcnx_connect if the window is not visible.',dialog_open:'A PCNX dialog is open on the signed-in dedicated page. Do not discard or submit anything: open the visible PCNX window, resolve the dialog, return to Home, then call pcnx_connect.'};
   // Hold details are durable: report-date holds are stored with the hold row, sign-in holds on the waiting job.
@@ -476,7 +491,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
         send(200,store.history(u.pathname.endsWith('/medications')?'medication-history':'diagnosis-history',await readBody(req)));return;
       }
       if (req.method === 'GET' && u.pathname === '/api/status') {
-        const status = reviewPaused()?{state:'report_review_required',message:reviewMessage(),...(runner.reportReviewStatus?{report_review_surface:await runner.reportReviewStatus()}: {})}:await runner.status();
+        const status = await browserStatus();
         const current = store.first(['running']);
           send(200, { ...status, version, session_reuse_idle:true, browser_workers:workers?.status()??{limit:1,active:queue.active.size,review_required:0,isolation:'serial'},current_jobs:[...queue.active.keys()], billing_auth:authTelemetry(current?.performance?.auth || (store.queueHold()?.job_id ? store.job(store.queueHold().job_id)?.performance?.auth : null) || runner.billingAuthTelemetry), database_archive:archive?.status()??{enabled:false}, ...pauseStatus(), queued: store.count(['queued']), hold: holdStatus(), ...(queue.paused && !reviewPaused() && status.state === 'ready' ? { message: 'Signed in. Return to clean Home; the existing queue resumes automatically after verification.' } : {}), ...(current ? { current_job: current.id, message: current.message,...(!queue.paused?{state:'running'}:{}) } : {}), auto_reconnect: reconnect.snapshot(), keep_alive: {...keepAlive.state}, hold_policy: {...queue.policy, ...holdWatch.state}, lock_repair: {...lockRepair.state}, ...statusExtras(store,[...queue.active.keys()]), ...(reconnectMessage(status.state, current) ? { message: reconnectMessage(status.state, current) } : {}) }); return;
       }
@@ -669,7 +684,15 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
           if(!match[2]&&(Object.hasOwn(args,'limit')||Object.hasOwn(args,'offset')))throw new ReportError('INVALID_REQUEST','Row paging requires the data endpoint.');
           if(match[2]&&job.filters.format!=='csv')throw new ReportError('UNSUPPORTED_RESULT','This endpoint reads validated CSV report rows.',400);
           await waitJob(job.id,options.wait_ms);if(res.destroyed)return;
-          if(match[2])sendData(jobData(store,job.id,options));else send(200,withCallers(store,store.job(job.id)));return;
+          if(match[2])sendData(jobData(store,job.id,options));
+          else{
+            const current=store.job(job.id);
+            if(current.state==='failed'&&current.filters?.report==='patient-documents'){
+              current.filters=Object.fromEntries(Object.entries(current.filters).filter(([key])=>['report','action','form','format','start_date','end_date'].includes(key)));
+            }
+            send(200,withCallers(store,current));
+          }
+          return;
         }
         if (job.filters.format === 'json') throw new ReportError('NOT_DOWNLOAD','Read this result through the job endpoint.',400);
         if (job.state !== 'complete') throw new ReportError('NOT_READY', 'The export has not completed.', 409);

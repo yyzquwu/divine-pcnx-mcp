@@ -240,7 +240,7 @@ function surfaceFence(el,action) {
 
 // An existing signed-in Home may still be painting its Enterprise transition when a request arrives.
 // Observe the same owned page. Two verified Home reads settle it without starting another sign-in.
-export async function settleOpeningOverlay(r,held,{restoredPopups,canContinue=()=>true}={}){
+export async function settleOpeningOverlay(r,held,{restoredPopups,allowedPages=[],canContinue=()=>true}={}){
   const codes=['UNEXPECTED_OPEN_FORM','SIGN_IN_REQUIRED'];
   if(restoredPopups)codes.push('WORKER_REVIEW_REQUIRED');
   if(!codes.includes(held?.code))return held;
@@ -248,13 +248,14 @@ export async function settleOpeningOverlay(r,held,{restoredPopups,canContinue=()
   if(!page||!ctx||typeof page.url!=='function')return held;
   let popup=null;
   if(restoredPopups)try{
-    const initial=ctx.pages().filter(p=>p!==page&&!p.isClosed());
+    const initial=ctx.pages().filter(p=>p!==page&&!allowedPages.includes(p)&&!p.isClosed());
     if(initial.length===1&&restoredPopups.includes(initial[0])&&r.ownedPages?.has(initial[0]))popup=initial[0];
   }catch{return held;}
   const owns=()=>{
     if(!canContinue()||r.page!==page||r.ctx!==ctx||page.isClosed()||r.authPending||r.passwordSubmission||page.url()!=='https://lasapcpcnx.netsmartcloud.com/#/home')return false;
     const pages=ctx.pages();
-    return popup?pages.includes(page)&&pages.every(p=>p===page||p===popup):pages.length===1&&pages[0]===page;
+    return pages.includes(page)&&allowedPages.every(p=>pages.includes(p)&&!p.isClosed())&&
+      pages.every(p=>p===page||p===popup||allowedPages.includes(p));
   };
   const popupClear=async()=>{
     if(!popup||popup.isClosed())return true;
@@ -290,7 +291,7 @@ export async function settleOpeningOverlay(r,held,{restoredPopups,canContinue=()
       if(modal||!active)return last;
       if(popup&&!popup.isClosed()){clean=0;continue;}
       if(!owns())return changed();
-      if(!await r.reportReviewResolved()){clean=0;continue;}
+      if(!await r.reportReviewResolved(allowedPages.length?{allowedPages:[page,...allowedPages]}:undefined)){clean=0;continue;}
       if(++clean>=2&&active&&owns()){
         const final=await read();
         if(active&&owns()&&final==='none')return null;

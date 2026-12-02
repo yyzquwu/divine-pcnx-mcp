@@ -78,7 +78,8 @@ export async function settleWorkerHold(queue,j,key,error){
     j.cleanup_warning??='A parallel worker window requires review before more work can start.';
     j.worker_hold={scope:'global',reason,since};queue.store.save(j);
     queue.workerHoldGlobal=true;
-    if(!queue.startHold('report_review',{code,job:j}))j.message='The report requires review. Its queue hold could not be saved; keep this service open until the owned window is reviewed.';
+    const autoRelease=code==='WORKER_REVIEW_REQUIRED'&&['second_worker_within_window','no_worker_left'].includes(reason)&&queue.pauseReason!=='report_review';
+    if(!queue.startHold('report_review',{code,job:j,autoRelease}))j.message='The report requires review. Its queue hold could not be saved; keep this service open until the owned window is reviewed.';
     queue.store.save(j);
   };
   if(!capable||!policy.isolate_worker_holds)return global('isolation_disabled');
@@ -98,7 +99,7 @@ export async function settleWorkerHold(queue,j,key,error){
     }
   }
   // 2. Out of the pool, unless the fallback rules require today's global hold.
-  const recent=w.recentOuts(policy.worker_hold_window_minutes*60000);
+  const recent=w.recentOuts(policy.worker_hold_window_minutes*60000,Date.now(),{retainedOnly:true});
   if(w.held.size>=w.limit)return global('no_worker_left');
   if(!auth&&recent>=1)return global('second_worker_within_window');
   w.markOut(key,{job_id:j.id,code:auth?'SIGN_IN_REQUIRED':code,report,since,auth});
@@ -114,7 +115,7 @@ export async function settleWorkerHold(queue,j,key,error){
 // - releases a main-surface hold once the main PCNX window has been verified at clean authenticated Home on two
 //   consecutive checks, the same evidence Connect PCNX requires, so a person who fixed the window need not click again.
 export function startHoldWatch({queue,runner,workers,resume,reconnect=null,isConnecting=()=>false,pollMs=15000,now=()=>Date.now()}){
-  const state=queue.holdStats;let running=false,streak=0;
+  const state=queue.holdStats;let running=false,streak=0,observed=null,restoreAttempt=null;
   // Review fix 1 (lasting rule, after workstream H): a self-releasing review hold never resumes the queue while any job is in
   // waiting_sign_in, while a sign-in prompt only a person can finish is pending (H: reconnect.personNeeded), or before a verified
   // clean authenticated Home (two checks below plus status ready). Sign-in pauses keep their own release (latchReleased in server.mjs).
@@ -127,13 +128,31 @@ export function startHoldWatch({queue,runner,workers,resume,reconnect=null,isCon
       escalateStarved(queue,{now:now()});
       if(workers?.outs?.size&&!isConnecting()){const n=await workers.resolveOuts?.();if(n){state.returned_to_pool+=n;setImmediate(()=>queue.pump());}}
       const hold=queue.store.queueHold?.();
-      if(queue.holdAutoRelease&&queue.paused&&queue.pauseReason==='report_review'&&hold&&signInClear()&&!isConnecting()&&!queue.busy&&!(queue.workerHoldGlobal&&workers?.held?.size)){
+      const token=JSON.stringify(hold);
+      if(token!==observed){streak=0;observed=token;}
+      const eligible=()=>queue.holdAutoRelease&&queue.paused&&queue.pauseReason==='report_review'&&signInClear()&&!isConnecting()&&!queue.closing;
+      const same=()=>JSON.stringify(queue.store.queueHold?.())===token;
+      if(hold&&eligible()&&!queue.busy&&queue.workerHoldGlobal&&workers?.held?.size){
+        await queue.exclusive(async()=>{
+          if(eligible()&&same())state.returned_to_pool+=await workers.resolveClosed();
+        });
+      }
+      const closedWorkerReview=()=>eligible()&&same()&&queue.workerHoldGlobal&&workers?.held?.size===0;
+      if(hold&&closedWorkerReview()&&!queue.busy&&(!runner.page||runner.page.isClosed())&&runner.restoreClosedReviewHome&&
+        restoreAttempt!==token&&!reconnect?.check?.('session_reuse_cold')){
+        await queue.exclusive(async()=>{
+          if(!closedWorkerReview())return;
+          restoreAttempt=token;
+          await runner.restoreClosedReviewHome(closedWorkerReview);
+        });
+      }
+      if(hold&&eligible()&&same()&&!queue.busy&&!(queue.workerHoldGlobal&&workers?.held?.size)){
         const ok=await runner.reportReviewResolved?.().catch(()=>false)&&(await runner.status?.().catch(()=>({})))?.state==='ready';
         streak=ok?streak+1:0;
         if(streak>=2){
           streak=0;
           const done=await queue.exclusive(async()=>{
-            if(!queue.holdAutoRelease||!queue.paused||queue.pauseReason!=='report_review'||!signInClear()||isConnecting()||!await runner.reportReviewResolved?.())return false;
+            if(!eligible()||!same()||!await runner.reportReviewResolved?.()||!eligible()||!same())return false;
             await resume();return true;
           });
           // Review fix 10: not "hold" in the event name (internal-db Watch-Health.ps1 counts /hold|sign.?in/ as a new hold).

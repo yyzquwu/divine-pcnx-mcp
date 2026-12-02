@@ -2,6 +2,7 @@ import {mkdir,writeFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import path from 'node:path';
 import {ReportError,origin} from './report.mjs';
+import {reportCode,reportSurface} from './report-diagnostics.mjs';
 import {validateSageRequest as validateSage} from './sage-client-search.mjs';
 
 export function guard(p){if(new URL(p.url()).origin!==origin)throw new ReportError('UNVERIFIED_ORIGIN','Document access stopped: the browser is not on the approved PCNX origin.',403);}
@@ -55,7 +56,7 @@ export async function documents(r,v,id,dir,update,store){
  if((await r.status()).state!=='ready')throw new ReportError('SIGN_IN_REQUIRED','Complete normal PCNX verification.',409);
  await r.guardReportForm();
  mark('preflight_ms','Preparing a dedicated PCNX page');
- const task=await r.acquireTaskPage(),p=task.page;let identity=null,chartSummary=null;
+ const task=await r.acquireTaskPage({readOnly:!v.form}),p=task.page;let identity=null,chartSummary=null;
  r.busy=true;
  try{
   mark('task_page_ms','Inspecting approved PCNX document controls');
@@ -134,7 +135,7 @@ export async function documents(r,v,id,dir,update,store){
   return {source_file:file,sha256:createHash('sha256').update(b).digest('hex'),url:data.url,generated_at:data.generated_at,identity,form:data.form,...(chartSummary?{chart_summary:chartSummary}:{})};
  }catch(e){
   // A detached/redirected owned page must not hide the operation's original error.
-  try{guard(p);await mkdir(dir,{recursive:true});await writeFile(path.join(dir,`${id}.failure.json`),JSON.stringify({url:p.url(),controls:await p.locator('body').ariaSnapshot(),error:String(e.message),...(e.document_diagnostics?{document_diagnostics:e.document_diagnostics}:{}),generated_at:new Date().toISOString()},null,2));}catch{}
+  try{await mkdir(dir,{recursive:true});await writeFile(path.join(dir,`${id}.failure.json`),JSON.stringify({code:reportCode(e.code),surface:await reportSurface(p),...(e.document_diagnostics?{document_diagnostics:e.document_diagnostics}:{}),generated_at:new Date().toISOString()},null,2));}catch{}
   throw e;
  }finally{try{await task.release({ownedSubmitId,ownedForm:v.form});}finally{r.busy=false;}}
 }

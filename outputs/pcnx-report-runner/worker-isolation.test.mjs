@@ -53,6 +53,15 @@ test('a second worker taken out within the window falls back to the global revie
   assert.equal(s.job(c.id).state,'queued');assert.throws(()=>q.resume({reviewed:true}),e=>e.code==='WORKER_REVIEW_REQUIRED');
   for(const k of [...workers.held.keys()])workers.forget(k);q.resume({reviewed:true});await q.wait(c.id);assert.equal(s.job(c.id).state,'complete');assert.equal(q.workerHoldGlobal,false);
 });
+test('a resolved worker does not make the next single retained window global',async t=>{
+  const {q,s,workers}=await fixture(t);
+  q.documents=async()=>{throw review();};
+  const a=q.submit({...f,query:'A'});q.paused=false;await q.pump();await q.wait(a.id);
+  workers.forget(workers.heldKey(a.id));
+  const b=q.submit({...f,query:'B'});await q.wait(b.id);
+  assert.equal(s.job(b.id).worker_hold.scope,'worker');
+  assert.equal(workers.held.size,1);assert.equal(q.paused,false);
+});
 test('outs further apart than the window stay local until no worker is left',async t=>{
   const {q,s,workers}=await fixture(t,{limit:2});
   q.documents=async v=>{if(v.query!=='OK')throw review();return {};};

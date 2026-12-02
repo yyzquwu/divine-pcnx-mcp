@@ -71,8 +71,10 @@ export class BrowserWorkers {
       return true;
     }catch{return false;}
   }
-  // Outs (sign-in outs included) taken within ms, whether or not the window is still out.
-  recentOuts(ms,now=Date.now()){return this.outLog.filter(m=>now-Date.parse(m.since)<=ms).length;}
+  recentOuts(ms,now=Date.now(),{retainedOnly=false}={}){
+    const outs=retainedOnly?[...this.outs.values()]:this.outLog;
+    return outs.filter(m=>now-Date.parse(m.since)<=ms).length;
+  }
   capacity(){return Math.max(0,this.limit-this.held.size);}
   invalidateAuth(){const r=this.owner;if(r.ctx&&r.page)r.taskAuthInvalid={context:r.ctx,anchor:r.page};}
   async reviewBrowser(seed){
@@ -144,15 +146,13 @@ export class BrowserWorkers {
       r.page=await r.ctx.newPage();await r.page.goto(`${origin}/#/home`,{waitUntil:'domcontentloaded'});
       // Propagation: prepare() verified the owner at authenticated clean Home; this routes a new worker context.
       const restored=await r.bootstrapTaskSession(r.page,()=>r.isAuthenticated(),{propagate:true});
-      if(!restored.ready){
-        await this.requireHome(r);
-        throw Object.assign(new ReportError('WORKER_REVIEW_REQUIRED','The authenticated worker did not finish safe startup. Review its original window.',409),{worker_review_required:true});
-      }
       // An owned authentication transition may briefly remain after Home reports a restored session.
       const ctx=r.ctx,page=r.page;
       const canContinue=()=>!this.stopping&&this.active.get(id)===slot&&r.ctx===ctx&&r.page===page&&!page.isClosed()&&
         owner.browser===seed.browser&&owner.ctx===seed.context&&owner.page===seed.page;
-      await this.requireHome(r,{restoredPopups:restored.popups??[],canContinue});
+      const observe=restored.ready||restored.reason==='timeout';
+      await this.requireHome(r,observe?{restoredPopups:restored.popups??[],canContinue}:undefined);
+      if(!observe)throw Object.assign(new ReportError('WORKER_REVIEW_REQUIRED','The authenticated worker did not finish safe startup. Review its original window.',409),{worker_review_required:true});
       if(!canContinue())throw Object.assign(new ReportError('WORKER_REVIEW_REQUIRED','The worker session changed during startup. Review its original window.',409),{worker_review_required:true});
       return r;
     }catch(e){
@@ -205,14 +205,21 @@ export class BrowserWorkers {
   async resolveOuts(){
     return this.serial(async()=>{let n=0;for(const key of [...this.outs.keys()])if(await this.resolveOne(key))n++;return n;});
   }
-  async resolveOne(key){
+  async resolveClosed(){
+    return this.serial(async()=>{
+      let count=0;
+      if(!this.active.size)for(const key of [...this.held.keys()])if(await this.resolveOne(key,{closedOnly:true}))count++;
+      return count;
+    });
+  }
+  async resolveOne(key,{closedOnly=false}={}){
     const r=this.held.get(key);
     if(!r?.ctx||typeof r.ctx.pages!=='function'||typeof r.workerTeardownHome!=='function')return false;
     let pages;
-    try{pages=[...r.ctx.pages()];if(new Set(pages).size!==pages.length||pages.some(p=>p.isClosed())||!pages.length&&!r.page?.isClosed())return false;}catch{return false;}
+    try{pages=[...r.ctx.pages()];if(closedOnly&&pages.length||new Set(pages).size!==pages.length||pages.some(p=>p.isClosed())||!pages.length&&!r.page?.isClosed())return false;}catch{return false;}
     const ctx=r.ctx,page=r.page,x={id:key,r,ctx,page,pages};
     const same=()=>{try{return this.held.get(key)===r&&r.ctx===ctx&&r.page===page&&ctx.pages().length===pages.length&&ctx.pages().every(p=>pages.includes(p)&&!p.isClosed())&&(pages.length>0||page?.isClosed());}catch{return false;}};
-    try{if(!await this.proveHeld(x,same))return false;}catch{return false;}
+    try{if(!await this.proveHeld(x,same)||!same())return false;}catch{return false;}
     if(pages.length&&(!await teardownFence(pages)||!same()||pages.some(p=>p.url()!==origin+'/#/home')))return false;
     try{await r.close({context:ctx});}catch{return false;}
     if(this.held.get(key)!==r||!(r.ctx===null&&r.page===null||r.ctx===ctx&&r.page===page))return false;

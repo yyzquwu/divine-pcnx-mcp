@@ -91,12 +91,12 @@ export class Queue {
   startHold(reason,{code,job,since=new Date().toISOString(),autoRelease=false}={}){
     if(this.pauseReason==='report_review'&&reason!=='report_review')return true;
     const fresh=this.pauseReason!==reason,report=job?.filters?.report??null;
-    // 0.18.45: only a review hold that began, and stayed, as a main-window surface may release on verified clean Home.
+    // Auto-release is opt-in for a proved main-window surface or a recoverable cluster of owned workers.
     // Review fix 1: never on top of a sign-in pause (evaluated before pauseReason changes): sign-in keeps its own release.
     if(reason==='report_review')this.holdAutoRelease=fresh?(!!autoRelease&&this.pauseReason!=='sign_in'):this.holdAutoRelease&&!!autoRelease;
     this.paused=true;this.pauseReason=reason;
     let saved=true;
-    if(reason==='report_review'){try{this.store.queueReview?.(true,{hold_since:since,code,job_id:job?.id??null,report});}catch{saved=false;}}
+    if(reason==='report_review'){try{this.store.queueReview?.(true,{hold_since:since,code,job_id:job?.id??null,report});}catch{saved=false;this.holdAutoRelease=false;}}
     if(fresh)alertHold(this.alerts,{event:'pcnx_hold_started',code,since,report});
     return saved;
   }

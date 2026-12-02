@@ -8,7 +8,8 @@ import {chromium} from 'playwright';
 import {Store} from './store.mjs';
 import {Queue} from './queue.mjs';
 import {Runner,ReportError,origin} from './report.mjs';
-import {holdPolicy,expireWaiting,startHoldWatch,MAX_SURFACE_REQUEUES,HOLD_DEFAULTS} from './hold-policy.mjs';
+import {BrowserWorkers} from './browser-workers.mjs';
+import {holdPolicy,expireWaiting,startHoldWatch,settleWorkerHold,MAX_SURFACE_REQUEUES,HOLD_DEFAULTS} from './hold-policy.mjs';
 
 // 0.18.45 workstream A: a request that meets a surface it did not open waits instead of failing, and waits are bounded.
 const census={report:'census',start_date:'2026-10-01',end_date:'2026-10-20',programs:['ALL'],format:'xlsx'};
@@ -62,6 +63,33 @@ test('a review hold this connector cannot explain never auto-releases, and a lat
   q.resume({reviewed:true});q.startHold('report_review',{code:'UNEXPECTED_OPEN_FORM',job:a,autoRelease:true});assert.equal(q.holdAutoRelease,true);
   q.startHold('report_review',{code:'WORKER_REVIEW_REQUIRED',job:a});assert.equal(q.holdAutoRelease,false);
   for(let i=0;i<4;i++)await watch.tick();assert.equal(q.paused,true);assert.equal(s.queueHold().code,'UNEXPECTED_OPEN_FORM');
+});
+test('a worker cluster releases after every retained page closes and the main Home is verified',async t=>{
+  const {q,s,runner}=await fixture(t,{policy:{auto_close_harmless_windows:false}});
+  let opened=0;runner.page={isClosed:()=>true};
+  runner.restoreClosedReviewHome=async current=>{assert.ok(current());opened++;runner.page={isClosed:()=>false};};
+  const workers=q.workers=new BrowserWorkers(runner,4);
+  const add=id=>{
+    let closed=false;const page={isClosed:()=>closed},ctx={pages:()=>closed?[]:[page]};
+    workers.keep(id,{page,ctx,workerTeardownHome:async()=>false,close:async()=>assert.ok(closed)},'startup_surface');
+    return ()=>{closed=true;};
+  };
+  const first=add('first'),second=add('second');
+  const j=id=>({id,filters:census,state:'failed',attempts:1,code:'WORKER_REVIEW_REQUIRED'});
+  const error=new ReportError('WORKER_REVIEW_REQUIRED','Synthetic worker hold.',409);
+  await settleWorkerHold(q,j('first'),'first',error);
+  await settleWorkerHold(q,j('second'),'second',error);
+  assert.equal(s.queueHold().job_id,'second');
+  const watch=startHoldWatch({queue:q,runner,workers,resume:async()=>q.resume({reviewed:true}),pollMs:3600000});
+  t.after(()=>watch.stop());
+  runner.home=true;first();await watch.tick();await watch.tick();
+  assert.equal(q.paused,true);assert.ok(workers.held.has('second'));
+  assert.equal(opened,0);
+  second();runner.home=false;await watch.tick();assert.equal(q.paused,true);
+  assert.equal(opened,1);
+  runner.home=true;await watch.tick();assert.equal(q.paused,true);await watch.tick();
+  assert.equal(workers.held.size,0);assert.equal(q.paused,false);assert.equal(watch.state.auto_released,1);
+  assert.equal(s.job('second').state,'failed');assert.equal(s.job('second').attempts,1);
 });
 test('sign-in waits keep their state names and expire after the bound; unblocked work never expires',async t=>{
   const {q,s,runner}=await fixture(t,{policy:{hold_wait_max_hours:2}});

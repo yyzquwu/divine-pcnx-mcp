@@ -11,6 +11,7 @@ import {BrowserWorkers} from './browser-workers.mjs';
 import {watchDownload} from './download.mjs';
 import {documents,validateDocuments} from './documents.mjs';
 import {createServer} from './server.mjs';
+import {captureSession} from './session.mjs';
 
 const home='<div>AVPM | DIVI | Fictional provider</div><button>Logout</button><input aria-label="What can I help you find?" oninput="candidate.hidden=!this.value;candidate.textContent=(this.value===\'123\'?\'ALPHA EXAMPLE (000123)\':\'BETA EXAMPLE (000456)\')"><table hidden id="candidate" role="row"></table>';
 async function fixture(t,limit=2){
@@ -32,6 +33,52 @@ test('simultaneous contexts isolate cookies, storage, patient searches and file 
   for(let i=0;i<2;i++){const saved=JSON.parse(await readFile(result[i].source_file,'utf8'));assert.equal(saved.candidates[0].patid,i?'456':'123');}
   assert.equal(await f.page.evaluate(()=>localStorage.getItem('patient')),'NONE');assert.equal(await f.page.evaluate(()=>sessionStorage.getItem('auth')),'seed');assert.equal(f.owner.page,f.page);assert.equal(f.counts().saves,0);
   assert.deepEqual(await Promise.all(ids.map(id=>f.workers.release(id))),[true,true]);assert.deepEqual(f.browser.contexts(),[f.owner.ctx]);assert.equal(f.browser.isConnected(),true);
+});
+test('ambiguous chart lookup retains its own task if close cannot be verified',async t=>{
+  const f=await fixture(t),id=randomUUID(),r=await f.workers.acquire(id),anchor=r.page;
+  const acquire=r.acquireTaskPage.bind(r);let task;
+  r.acquireTaskPage=async options=>{
+    task=await acquire(options);
+    task.page.close=async()=>{throw Error('synthetic close failure');};
+    return task;
+  };
+  const request=validateDocuments({action:'chart',patid:'123',expected_name:'OTHER EXAMPLE'});
+  await assert.rejects(documents(r,request,id,f.dir,()=>{}),e=>e.code==='WORKER_CLEANUP_FAILED'&&e.report_failure.surface.route_class==='home');
+  assert.equal(r.page,anchor);assert.equal(task.page.isClosed(),false);
+  assert.equal(await f.workers.release(id,{preserve:true}),false);
+  assert.equal(f.page.isClosed(),false);
+});
+test('document failure diagnostics contain surface shape without patient identity or raw errors',async t=>{
+  const f=await fixture(t),id=randomUUID(),r=await f.workers.acquire(id);
+  const acquire=r.acquireTaskPage.bind(r);
+  r.acquireTaskPage=async options=>{
+    const task=await acquire(options),get=task.page.getByRole.bind(task.page);
+    task.page.getByRole=(role,opts)=>{
+      const loc=get(role,opts);
+      if(role==='textbox')loc.inputValue=async()=>{throw Error('ALPHA EXAMPLE (000123) synthetic error');};
+      return loc;
+    };
+    return task;
+  };
+  await assert.rejects(documents(r,validateDocuments({action:'chart',patid:'123'}),id,f.dir,()=>{}));
+  const raw=await readFile(path.join(f.dir,id+'.failure.json'),'utf8');
+  assert.equal(JSON.parse(raw).surface.route_class,'home');
+  assert.doesNotMatch(raw,/ALPHA EXAMPLE|000123|synthetic error|source_text|"url"|"controls"/);
+  assert.equal(await f.workers.release(id),true);
+});
+test('closed review Home uses the same empty context and leaves a surviving tab alone',async t=>{
+  const f=await fixture(t),r=f.owner,context=r.ctx;
+  r.auth.session=await captureSession(context,f.page,{pages:[]});
+  const foreign=await context.newPage();
+  await foreign.setContent('<textarea>unsaved synthetic entry</textarea>');
+  await f.page.close();
+  await r.restoreClosedReviewHome(()=>true);
+  assert.deepEqual(context.pages(),[foreign]);assert.equal(r.page,f.page);
+  assert.equal(await foreign.locator('textarea').inputValue(),'unsaved synthetic entry');
+  await foreign.close();
+  await r.restoreClosedReviewHome(()=>true);
+  assert.equal(r.ctx,context);assert.notEqual(r.page,f.page);
+  assert.equal(await r.reportReviewResolved(),true);
 });
 test('four browser contexts isolate patient storage and simultaneous downloads with identical filenames',async t=>{
   const f=await fixture(t,4),ids=Array.from({length:4},()=>randomUUID()),r=await Promise.all(ids.map(id=>f.workers.acquire(id)));
@@ -81,10 +128,12 @@ test('worker startup keeps the sign-in classification when a spinner times out w
   await assert.rejects(f.workers.acquire(id),{code:'SIGN_IN_REQUIRED',worker_auth_failed:true});
   assert.equal(f.workers.held.size,0);assert.equal(f.workers.active.size,0);assert.equal(f.page.isClosed(),false);
 });
-test('worker startup waits for the recognized Home overlay and its own auth popup to finish',async t=>{
+for(const mode of ['worker ready','worker timeout','chart task timeout'])test(`owned startup waits for a recognized Home overlay and its auth popup (${mode})`,async t=>{
   const f=await fixture(t),id='starting-worker';
+  const task=mode==='chart task timeout',ready=mode==='worker ready';
+  const worker=task?await f.workers.acquire(id):null,anchor=worker?.page;
   let popup,reads=0;
-  f.owner.bootstrapTaskSession=async page=>{
+  (worker||f.owner).bootstrapTaskSession=async page=>{
     await page.setContent(workerHome+'<div role="dialog">Logging you in...</div>');
     const opened=page.waitForEvent('popup');
     await page.evaluate(()=>{window.open('https://auth.netsmartcloud.com/fixture','_blank');});
@@ -102,9 +151,15 @@ test('worker startup waits for the recognized Home overlay and its own auth popu
       }
       return result;
     };
-    return {ready:true,popups:[popup]};
+    return {ready,reason:ready?'authenticated':'timeout',popups:[popup]};
   };
-  const r=await f.workers.acquire(id);
+  const r=worker||await f.workers.acquire(id);
+  if(task){
+    const owned=await r.acquireTaskPage({readOnly:true});
+    await owned.release();
+    assert.equal(owned.page.isClosed(),true);
+    assert.equal(r.page,anchor);
+  }
   assert.equal(popup.isClosed(),true);
   assert.ok(reads>=4,'recognized transition and two clean Home reads');
   assert.equal(f.workers.held.size,0);assert.equal(await r.reportReviewResolved(),true);assert.equal(f.counts().saves,0);

@@ -49,7 +49,7 @@ export async function captureWebnow(content,verify,dir,id){
   const images=await captureImages(b.main,check,dir,id);await check();
   if(images.length!==n)fail('DOCUMENT_PAGE_UNVERIFIED','Not every observed Netsmart page image was captured.');
   return {lines:[],fields:[],rendered_images:images,text_sha256:hash(''),source_extraction:{method:'verified_rendered_image_preview',viewer_kind:'netsmart_contentapps',image_count:images.length,observed_page_images:n,frame_sha256:b.frame_sha256,capture_method:'native_image_canvas',text_state:'unavailable_image_only',original_document_verified:false},coverage:{preview_only:true,full_document_completeness:false,longitudinal_completeness:false,text_available:false,image_preview:true,observed_page_images:n,original_document_verified:false,limitations:['Captured every loaded base page image in the selected Netsmart preview. This is not an original PDF download.','Viewer annotation overlays are not included; source image pages require visual reading and do not prove full-chart completeness.']}};
- }catch(e){try{e.document_pdf_diagnostics={webnow:{images:await b.main.locator('img').evaluateAll(es=>es.map(e=>({loaded:e.complete,width:e.naturalWidth,height:e.naturalHeight,classes:e.className,parent_tag:e.parentElement.tagName,list_item:!!e.closest('li,[role="listitem"]')}))),snapshot:await b.main.ariaSnapshot({timeout:2000})}};}catch{}throw e;}finally{await b.dispose();}
+ }catch(e){try{e.document_pdf_diagnostics={webnow:{images:await b.main.locator('img').evaluateAll(es=>es.slice(0,8).map(e=>({loaded:e.complete,width:e.naturalWidth,height:e.naturalHeight,list_item:!!e.closest('li,[role="listitem"]')})))}};}catch{}throw e;}finally{await b.dispose();}
 }
 
 export async function verifyWebnow(content,verify,captured){
