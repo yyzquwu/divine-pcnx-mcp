@@ -759,6 +759,8 @@ export class Runner {
     let viewerFrom=null;const runDone=runStarted(); // workstream J (report-viewer-wait.mjs)
     const reviewDate=reason=>{
       preserveSurface=true;interruptedStage??=stage;confirmationReason??=reason;stage='report_date_confirmation';
+      if(reason==='probe_timeout'&&interruptedStage==='wait_report_popup')
+        return new ReportError('REPORT_DATE_REVIEW_REQUIRED','The date-validation check timed out after Process. PCNX may have run the report. Its window was preserved for review.',409);
       return new ReportError('REPORT_DATE_REVIEW_REQUIRED',reason==='date_entry_rejected'?'PCNX did not register the requested report dates. The report form was preserved for review; no alternate dates or unverified export were accepted.':'The report date confirmation requires review in the dedicated PCNX window. No dates were changed and no unverified warning was accepted.',409);
     };
     const confirmation=reportDateConfirmation({runner:this,page:p,spec,request:v,origin,dateText,provider,review:reviewDate});

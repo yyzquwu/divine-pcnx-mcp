@@ -76,6 +76,27 @@ test('two complete CSV exports reuse one signed-in page and finish at Home witho
  assert.equal(f.r.authStats.task_pages,0);assert.equal(f.r.authStats.credential_fallback,0);assert.equal(f.r.authStats.browser_launches,0);
 });
 
+test('a date-validation probe timeout after Process explains the uncertainty and preserves Form Return',async t=>{
+ const f=await fixture(t),locate=f.p.locator.bind(f.p),waitForEvent=f.p.waitForEvent.bind(f.p);
+ let awaitingViewer=false;
+ await f.p.evaluate(html=>{window.run=()=>{window.processed=(window.processed||0)+1;document.body.insertAdjacentHTML('beforeend',html);};},dialog);
+ f.p.waitForEvent=(name,...args)=>{if(name==='popup')awaitingViewer=true;return waitForEvent(name,...args);};
+ f.p.locator=(selector,...args)=>{
+  const locator=locate(selector,...args);
+  if(awaitingViewer&&selector==='[id^="nxSubmitButton_"]:visible')locator.count=()=>new Promise(()=>{});
+  return locator;
+ };
+ await assert.rejects(f.r.run(filters,'slow-date-probe',()=>{}),e=>{
+  assert.equal(e.code,'REPORT_DATE_REVIEW_REQUIRED');
+  assert.equal(e.report_failure.interrupted_stage,'wait_report_popup');
+  assert.equal(e.report_failure.confirmation_reason,'probe_timeout');
+  assert.match(e.message,/after Process/);
+  return true;
+ });
+ assert.equal(await f.p.evaluate(()=>window.processed),1);
+ assert.equal(await f.p.getByRole('alertdialog',{name:'Form Return'}).isVisible(),true);
+});
+
 test('viewer timeout retries in the same session after restoring the completed-report dialog',async t=>{
  const f=await fixture(t),store=new Store(':memory:'),q=new Queue(store,f.r,f.r.dir);t.after(()=>{q.closing=true;store.close();});
  const run=f.r.run.bind(f.r);let attempts=0;
