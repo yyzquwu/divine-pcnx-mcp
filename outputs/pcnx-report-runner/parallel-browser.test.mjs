@@ -48,6 +48,14 @@ test('ambiguous chart lookup retains its own task if close cannot be verified',a
   assert.equal(await f.workers.release(id,{preserve:true}),false);
   assert.equal(f.page.isClosed(),false);
 });
+test('read-only chart cleanup preserves a task with an unexpected edited field',async t=>{
+  const f=await fixture(t),id=randomUUID(),r=await f.workers.acquire(id);
+  const task=await r.acquireTaskPage({readOnly:true});
+  await task.page.evaluate(()=>document.body.insertAdjacentHTML('beforeend','<textarea>unsaved synthetic entry</textarea>'));
+  await assert.rejects(task.release(),{code:'WORKER_REVIEW_REQUIRED'});
+  assert.equal(await task.page.locator('textarea').inputValue(),'unsaved synthetic entry');
+  assert.equal(f.page.isClosed(),false);
+});
 test('document failure diagnostics contain surface shape without patient identity or raw errors',async t=>{
   const f=await fixture(t),id=randomUUID(),r=await f.workers.acquire(id);
   const acquire=r.acquireTaskPage.bind(r);

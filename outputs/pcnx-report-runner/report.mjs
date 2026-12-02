@@ -140,6 +140,27 @@ export async function findReport(r,p,spec,{timeout=8000}={}){
 async function liveAuthenticated(page){
   return !!page&&!page.isClosed()&&new URL(page.url()).origin===origin&&await page.locator('#app-login-niam-unlock-button:visible,#app-login-niam-login-button:visible').count()===0&&await page.getByRole('button',{name:'Logout',exact:true}).isVisible()&&/AVPM\s*\|\s*DIVI\s*\|/.test(await page.locator('body').innerText());
 }
+function editedTaskField(page,ownedSearch){
+  return page.locator('input:visible,textarea:visible,select:visible,[contenteditable]:visible').evaluateAll((fields,ownedSearch)=>fields.some(field=>{
+    if(field.disabled||field.readOnly)return false;
+    if(field.isContentEditable)return !!field.innerHTML.trim();
+    if(field.tagName==='TEXTAREA')return !!field.value;
+    const name=(field.getAttribute('aria-labelledby')?.split(/\s+/).map(id=>document.getElementById(id)?.textContent).join(' ')||
+      field.getAttribute('aria-label')||[...(field.labels||[])].map(label=>label.textContent).join(' ')).trim();
+    if(field.tagName==='SELECT'){
+      if(['Header Episode','Chart View Episode'].includes(name))return false;
+      const options=[...field.options],defaults=options.filter(option=>option.defaultSelected);
+      if(field.multiple)return options.some(option=>option.selected!==option.defaultSelected);
+      return field.selectedOptions[0]!==(defaults.at(-1)||options.find(option=>!option.disabled));
+    }
+    if(field.tagName!=='INPUT')return false;
+    if(['button','submit','reset','image'].includes(field.type))return false;
+    if(['checkbox','radio'].includes(field.type))return field.checked!==field.defaultChecked;
+    if(field.type==='file')return !!field.files?.length;
+    if(name==='What can I help you find?'&&field.value===ownedSearch)return false;
+    return field.value!==field.defaultValue;
+  }),ownedSearch).catch(()=>true);
+}
 async function homeProof(r,{timeoutMs=3000,allowedPages}={},auth,clearAuth=async()=>true){
     const p=r.page,ctx=r.ctx;
     const budget=Number.isSafeInteger(timeoutMs)&&timeoutMs>=50&&timeoutMs<=3000?timeoutMs:3000,started=performance.now();
@@ -270,7 +291,7 @@ export class Runner {
       }catch{/* Observation cannot replace the operation's error. */}
       return e;
     };
-    const reviewError=async({finish=false,ownedSubmitId,requiredHome=false}={})=>{
+    const reviewError=async({finish=false,ownedSubmitId,requiredHome=false,ownedSearch}={})=>{
       if(page.isClosed())return null;
       if(requiredHome){
         let safe=false;
@@ -280,15 +301,16 @@ export class Runner {
       if(!this.preserveTaskReview&&!readOnly)return null;
       const modal=await this.modalError(page),authenticated=await this.isAuthenticated(page);
       const submits=await page.locator('[id^="nxSubmitButton_"]:visible').evaluateAll(es=>es.map(e=>e.id)),ownedForm=finish&&ownedSubmitId&&submits.length===1&&submits[0]===ownedSubmitId;
-      if(finish&&acquired&&new URL(page.url()).origin!==origin||modal&&modal.code!=='SIGN_IN_REQUIRED'||!ownedForm&&(await page.getByRole('button',{name:'Discard',exact:true}).isVisible()||submits.length)||!finish&&authenticated&&page.url()!==`${origin}/#/home`||context.pages().some(p=>p!==anchor&&p!==page&&!p.isClosed())){
+      if(finish&&acquired&&new URL(page.url()).origin!==origin||modal&&modal.code!=='SIGN_IN_REQUIRED'||!ownedForm&&(await page.getByRole('button',{name:'Discard',exact:true}).isVisible()||submits.length)||!finish&&authenticated&&page.url()!==`${origin}/#/home`||context.pages().some(p=>p!==anchor&&p!==page&&!p.isClosed())||
+        finish&&readOnly&&await editedTaskField(page,ownedSearch)){
         const e=modal&&modal.code!=='SIGN_IN_REQUIRED'?modal:new ReportError('WORKER_REVIEW_REQUIRED','The document task opened an unexpected form or popup. Review its original window before continuing.',409);e.worker_review_required=true;return annotate(e,finish);
       }
       return null;
     };
-    const release=async({ownedSubmitId,ownedForm,requiredHome=false}={})=>{
+    const release=async({ownedSubmitId,ownedForm,requiredHome=false,ownedSearch}={})=>{
       if(released||preserved)return;released=true;
       if(this.preserveTaskReview&&this.ctx===context&&this.page===page&&context.pages().every(p=>p===anchor||p===page||p.isClosed())&&await returnOwnedPrintout(page,DIALOG_SELECTOR,origin,{form:ownedForm,submitId:ownedSubmitId})&&!await this.waitAuthenticated(page))fail('SIGN_IN_REQUIRED','The owned printout page did not return to its authenticated state.',409);
-      const review=await reviewError({finish:true,ownedSubmitId,requiredHome});if(review){released=false;preserved=true;throw review;}
+      const review=await reviewError({finish:true,ownedSubmitId,requiredHome,ownedSearch});if(review){released=false;preserved=true;throw review;}
       try{
         if(this.ctx===context){
           let candidate=null,authLost=false;
@@ -307,6 +329,10 @@ export class Runner {
           }
         }
       }finally{
+        if(readOnly){
+          const confirm=await reviewError({finish:true,ownedSubmitId,requiredHome,ownedSearch});
+          if(confirm){preserved=true;throw confirm;}
+        }
         if(this.page===page)this.page=anchor&&!anchor.isClosed()?anchor:null;
         for(const popup of popups)await popup.close().catch(()=>{});
         await page.close().catch(()=>{});

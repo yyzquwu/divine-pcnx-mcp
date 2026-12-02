@@ -42,7 +42,7 @@ export function validateDocuments(v){
 export async function documents(r,v,id,dir,update,store){
  if(v.action==='sage_lookup')return (await import('./sage-client-search.mjs')).sageClientLookup(r,v,id,dir,update);
  let clock=Date.now();const mark=(key,message)=>{const now=Date.now();update(message,{[key]:Math.max(0,now-clock)});clock=now;};
- let parent,ownedSubmitId;
+ let parent,ownedSubmitId,ownedSearch;
  if(v.action==='document'){
   parent=await (await import('./document-detail.mjs')).resolveDocument(store,dir,v.index_snapshot_id,v.document_id);
   v={...v,patid:parent.identity.patid,expected_name:parent.identity.name};
@@ -64,7 +64,7 @@ export async function documents(r,v,id,dir,update,store){
   guard(p);if(!p.url().endsWith('/home')||await discard.isVisible())throw new ReportError('FORM_OPEN','The owned document page did not open at an empty PCNX Home.',409);
   if(['lookup','index','profile','document','documents','loc','chart'].includes(v.action)||v.patid){
    const query=v.patid||v.query,search=p.getByRole('textbox',{name:'What can I help you find?',exact:true});await search.fill('');
-   await p.getByRole('row').filter({hasText:/\(\d+\)/}).first().waitFor({state:'hidden'});await search.fill(query);
+   await p.getByRole('row').filter({hasText:/\(\d+\)/}).first().waitFor({state:'hidden'});await search.fill(query);ownedSearch=query;
    const resultPattern=v.patid?new RegExp(`\\(0*${canon(v.patid)}\\)`):/\(\d+\)/;
    await p.getByRole('row').filter({hasText:resultPattern}).first().waitFor({state:'visible',timeout:30000}).catch(()=>{});
    guard(p);if(await search.inputValue()!==query)throw new ReportError('SEARCH_CHANGED','Patient search changed before results were captured.',409);
@@ -137,5 +137,5 @@ export async function documents(r,v,id,dir,update,store){
   // A detached/redirected owned page must not hide the operation's original error.
   try{await mkdir(dir,{recursive:true});await writeFile(path.join(dir,`${id}.failure.json`),JSON.stringify({code:reportCode(e.code),surface:await reportSurface(p),...(e.document_diagnostics?{document_diagnostics:e.document_diagnostics}:{}),generated_at:new Date().toISOString()},null,2));}catch{}
   throw e;
- }finally{try{await task.release({ownedSubmitId,ownedForm:v.form});}finally{r.busy=false;}}
+ }finally{try{await task.release({ownedSubmitId,ownedForm:v.form,ownedSearch});}finally{r.busy=false;}}
 }
