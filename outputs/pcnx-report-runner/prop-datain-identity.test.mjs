@@ -47,17 +47,68 @@ test('B-DOC-141 | for every person (accented first, middle and hyphenated or two
     assert.notEqual(inputNameKey({last_name: x.last.join(x.joint), first_name: x.first}), inputNameKey({last_name: y.last.join(y.joint), first_name: y.first}));
   }));
 });
-test('B-DOC-141 | OPEN DEFECT | two people whose names differ only in a letter without an accent decomposition (ø, ł, đ, ß, æ, þ) never share a name key', {todo: 'DEFECT-DATAIN-13'}, () => {
+// Reference folding with the explicit table for letters that have no decomposition (the fix's rule, written independently
+// of identity-match.mjs): two names that differ after this folding are different names.
+const OPAQUE_FOLD = {ø: 'o', Ø: 'o', ł: 'l', Ł: 'l', đ: 'd', Đ: 'd', ß: 'ss', æ: 'ae', þ: 'th'};
+const foldT = s => fold([...s].map(c => OPAQUE_FOLD[c] ?? c).join(''));
+// Other scripts: whole letters (Cyrillic including й and ё, Greek, Han, Arabic, Hebrew, Hangul, Devanagari with vowel signs).
+const OTHER = ['д', 'и', 'й', 'е', 'ё', 'α', 'β', 'ά', '李', '王', '娜', 'ب', 'س', 'ש', 'ל', '김', '민', 'क', 'कि', 'का'];
+test('B-DOC-141 DEFECT-DATAIN-13 | PROVED-BOUNDED (fixed Dec 3 2026) | two people whose names differ after folding (accents removed; ø, ł, đ, ß, æ, þ folded to o, l, d, ss, ae, th) never share a name key, and a name and its folded spelling always do', () => {
   fc.assert(fc.property(person([...PLAIN, ...OPAQUE]), person([...PLAIN, ...OPAQUE]), (x, y) => {
-    fc.pre(fold(x.first) !== fold(y.first) || fold(x.last.join('')) !== fold(y.last.join('')));
+    fc.pre(foldT(x.first) !== foldT(y.first) || foldT(x.last.join('')) !== foldT(y.last.join('')));
     assert.notEqual(inputNameKey({last_name: x.last.join(x.joint), first_name: x.first}), inputNameKey({last_name: y.last.join(y.joint), first_name: y.first}));
   }), {examples: [[{first: 'ana', middle: [], last: ['Đang'], joint: '-'}, {first: 'ana', middle: [], last: ['ang'], joint: '-'}]]});
+  fc.assert(fc.property(person([...PLAIN, ...OPAQUE, ...Object.keys(ACCENT)]), x => {
+    const k = inputNameKey({last_name: x.last.join(x.joint), first_name: x.first});
+    assert.ok(k);
+    assert.equal(sourceNameKey(`${foldT(stripAccents(x.last.join(x.joint))).toUpperCase()},${foldT(stripAccents(x.first)).toUpperCase()}`), k);
+  }));
 });
-test('DEFECT-DATAIN-13 pin | "Đang, Ana" and "Ang, Ana" have the same pcnx_match key; "Søren" and "Sren" too; and "Ørsted" does not match a saved "ORSTED"', () => {
-  assert.equal(inputNameKey({name: 'Đang, Ana'}), 'ang|ana');
+test('B-DOC-141 DEFECT-DATAIN-13 | PROVED-BOUNDED (fixed Dec 3 2026) | names in other scripts are kept as letters: such a name has a key, equals only itself (any case), and never equals a name that differs in a letter', () => {
+  fc.assert(fc.property(person(OTHER), person(OTHER), (x, y) => {
+    const kx = inputNameKey({last_name: x.last.join(x.joint), first_name: x.first}), ky = inputNameKey({last_name: y.last.join(y.joint), first_name: y.first});
+    assert.ok(kx && ky);
+    assert.equal(sourceNameKey(`${x.last.join(x.joint).toUpperCase()},${x.first.toUpperCase()}`), kx);
+    assert.equal(kx === ky, x.first.toLowerCase() === y.first.toLowerCase() && x.last.join('').toLowerCase() === y.last.join('').toLowerCase());
+  }), {examples: [[{first: 'на', middle: [], last: ['ли'], joint: '-'}, {first: 'на', middle: [], last: ['лй'], joint: '-'}]]});
+  assert.notEqual(inputNameKey({name: '李, 娜'}), inputNameKey({name: '王, 伟'}));
+  assert.equal(inputNameKey({name: '李, 娜'}), '李|娜');
+});
+// Guard for the DEFECT-DATAIN-13 fix: a frozen copy of the pcnx_match name keys as they were before Dec 3 2026
+// (identity-match.mjs:15-28 at 7d0cf98). For every ASCII input (letters, digits, spaces, tabs, commas, hyphens, apostrophes,
+// periods, a trailing "(PATID)") the saved-name key and both input keys must be byte-for-byte the old ones, null included.
+const OLD_LETTERS = s => String(s ?? '').normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z\s,-]/g, '');
+const OLD_TOKENS = s => OLD_LETTERS(s).split(/[\s-]+/).filter(Boolean);
+const OLD_SOURCE = raw => { const s = String(raw ?? '').replace(/\(\s*\d+\s*\)\s*$/, ''), i = s.indexOf(','); if (i < 1) return null; const last = OLD_TOKENS(s.slice(0, i)).join(''), first = OLD_TOKENS(s.slice(i + 1))[0]; return last && first ? `${last}|${first}` : null; };
+const OLD_INPUT = r => {
+  if (r.last_name !== undefined || r.first_name !== undefined) { const last = OLD_TOKENS(r.last_name).join(''), first = OLD_TOKENS(r.first_name)[0]; return last && first ? `${last}|${first}` : null; }
+  if (r.name === undefined) return null; if (String(r.name).includes(',')) return OLD_SOURCE(r.name);
+  const w = OLD_LETTERS(r.name).split(/\s+/).filter(x => x.replace(/-/g, '')); if (w.length < 2) return null;
+  const last = w.at(-1).replace(/-/g, ''), first = OLD_TOKENS(w[0])[0]; return last && first ? `${last}|${first}` : null;
+};
+const A_WORD = fc.stringMatching(/^[A-Za-z]{1,9}$/);
+const A_SURNAME = fc.oneof(fc.constantFrom('Doe', 'SMITH', "O'Brien", 'De La Cruz', 'VAN DYKE', 'Smith-Jones', 'Mc Donald', 'St. John', "D'Angelo", 'Lee', 'del Rio', 'Le', 'Ng'), A_WORD, fc.tuple(A_WORD, fc.constantFrom('-', ' ', "'"), A_WORD).map(([a, j, b]) => a + j + b));
+const A_GIVEN = fc.oneof(fc.constantFrom('Ana', 'MARY ANN', 'Jo Ann', 'John Q.', 'Anne-Marie', 'J.', 'Maria del Carmen', 'JR'), A_WORD, fc.tuple(A_WORD, A_WORD).map(([a, b]) => `${a} ${b}`));
+const A_SUFFIX = fc.constantFrom('', ' JR', ' Jr.', ' SR', ' II', ' III', ' (000999)', ' ( 000999 )', ' 2nd');
+const A_GAP = fc.constantFrom(' ', '  ', '\t', ', ', ',');
+const A_ANY = fc.stringMatching(/^[A-Za-z0-9 \t,\-'.()]{0,30}$/);
+const A_TEXT = fc.oneof(A_ANY, fc.tuple(A_SURNAME, A_GAP, A_GIVEN, A_SUFFIX, fc.boolean()).map(([l, g, f, s, firstLast]) => firstLast ? `${f} ${l}${s}` : `${l}${g}${f}${s}`));
+test('B-DOC-141 DEFECT-DATAIN-13 | guard: for every ASCII name (particles, hyphens, apostrophes, suffixes, middle names, any case, extra spaces and tabs, both name orders, digits, punctuation, a trailing chart number) the saved-name key and both input keys are byte-for-byte the pre-fix keys', () => {
+  fc.assert(fc.property(A_TEXT, fc.oneof(A_SURNAME, A_ANY), fc.oneof(A_GIVEN, A_ANY), (text, last, first) => {
+    assert.equal(sourceNameKey(text), OLD_SOURCE(text), text);
+    assert.equal(inputNameKey({name: text}), OLD_INPUT({name: text}), text);
+    assert.equal(inputNameKey({last_name: last, first_name: first}), OLD_INPUT({last_name: last, first_name: first}), `${last} | ${first}`);
+    assert.equal(inputNameKey({last_name: last}), OLD_INPUT({last_name: last}));
+  }), {examples: [["O'Brien, Jo Ann (000999)", 'De La Cruz', 'Ana Maria'], ['  ana   sample ', 'St. John', 'J.'], ['Doe,,', '-', ',']]});
+});
+test('DEFECT-DATAIN-13 pin | fixed Dec 3 2026: "Đang, Ana" and "Ang, Ana" have different pcnx_match keys; "Søren" and "Sren" too; and "Ørsted" matches a saved "ORSTED"', () => {
+  assert.equal(inputNameKey({name: 'Đang, Ana'}), 'dang|ana');
   assert.equal(inputNameKey({name: 'Ang, Ana'}), 'ang|ana');
-  assert.equal(inputNameKey({last_name: 'Lee', first_name: 'Søren'}), inputNameKey({last_name: 'Lee', first_name: 'Sren'}));
-  assert.notEqual(inputNameKey({name: 'Ørsted, Ana'}), sourceNameKey('ORSTED,ANA'));
+  assert.notEqual(inputNameKey({last_name: 'Lee', first_name: 'Søren'}), inputNameKey({last_name: 'Lee', first_name: 'Sren'}));
+  assert.equal(inputNameKey({last_name: 'Lee', first_name: 'Søren'}), sourceNameKey('LEE,SOREN'));
+  assert.equal(inputNameKey({name: 'Ørsted, Ana'}), sourceNameKey('ORSTED,ANA'));
+  assert.equal(inputNameKey({name: 'Đang, Ana'}), sourceNameKey('DANG,ANA'));
+  assert.equal(inputNameKey({name: 'Strauß, Æsa'}), sourceNameKey('STRAUSS,AESA'));
 });
 
 // ---- B-DOC-232: Admission Client Search request and strict identity -------------------------------------------------------
