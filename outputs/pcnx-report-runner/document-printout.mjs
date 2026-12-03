@@ -13,17 +13,26 @@ import {setInquiryDates} from './inquiry.mjs';
 
 const viewerOrigin='https://lasapcnx.netsmartcloud.com';
 const iso=s=>{const [m,d,y]=s.split('/');return `${y}-${m.padStart(2,'0')}-${d.padStart(2,'0')}`;};
-// Patient headings on printout pages (DEFECT-DOCS-03): every "Patient Name (PATID):" label must yield the requested
-// chart number, and a name printed beside it must have the requested name's nameKey; otherwise the printout goes to
-// review. Each form can be switched off by removing its name here.
+// Patient designations a printout page may carry besides the Parameters line (DEFECT-DOCS-03/08). Any one naming
+// another chart number, or the requested number with another name (nameKey), sends the printout to review. Each
+// form can be switched off by removing its name here. Tier 1 = after a label; tier 2 = a whole line that is only
+// the designation (uppercase LAST, FIRST with a comma, at least 4 digits), never under a staff label, because staff
+// names with staff numbers look the same.
 export const PRINTOUT_DESIGNATION_FORMS=Object.freeze([
  'patid_label_number',        // every "Patient Name (PATID):" label must yield a chart number (else review)
  'patid_label_name',          // Patient Name (PATID): [DOB: [date]] NAME (digits) -> that name is compared too
  'patid_label_spaced',        // Patient Name (PATID): NAME ( digits )
  'patid_label_number_first',  // Patient Name (PATID): digits [NAME]   /   (digits) NAME
  'patid_label_bare_number',   // Patient Name (PATID): NAME digits
+ 'patient_label','client_label','mrn_label','id_label', // Patient: / Client: / MRN: / ID#: with LAST, FIRST and a number
+ 'line_name_parens',          // LAST, FIRST (digits) [Episode N | - Group Note | continued]
+ 'line_number_slash_name',    // digits / LAST, FIRST
+ // 'line_name_dash_number',  // LAST, FIRST - digits: OFF; real accepted printouts carry free text of this shape
 ]);
+export const PRINTOUT_DESIGNATION_FORMS_ALL=Object.freeze([...PRINTOUT_DESIGNATION_FORMS,'line_name_dash_number']);
 const NAME_ANY=String.raw`[A-Za-z](?:[A-Za-z .,'-]*[A-Za-z.])?`;
+const NAME_UC=String.raw`[A-Z][A-Z.'-]*(?:[ \t][A-Z][A-Z.'-]*){0,2}[ \t]*,[ \t]*[A-Z][A-Z.'-]*(?:[ \t][A-Z][A-Z.'-]*){0,2}`;
+const SUFFIX=String.raw`(?:[ \t]+(?:Episode[ \t]+\d{1,3}|[-–—][ \t]*Group[ \t]+Note|\(?continued\)?))?`;
 const DASH='[-–—]';
 const rxs=(...a)=>a.map(s=>new RegExp(s));
 const PATID_FORMS={
@@ -40,9 +49,21 @@ function patidLabelNumbers(text,on){
   if(p)return p[1];const rest=win.split('\n')[0].slice('Patient Name (PATID):'.length).trim();
   return rest&&Object.entries(PATID_FORMS).filter(([f])=>on.has(f)).map(([,[rx]])=>rest.match(rx)?.slice(1).find(x=>/^\d+$/.test(x??''))).find(Boolean)||null;});
 }
+// [regex, index of name group, index of number group] for labelled whole lines; the label word precedes or follows.
+const labelForms=label=>[[new RegExp(String.raw`^${label}[ \t]*(${NAME_UC})[ \t]*\([ \t]*(\d{3,})[ \t]*\)${SUFFIX}$`),1,2],
+ [new RegExp(String.raw`^${label}[ \t]*(\d{3,})[ \t]*(?:/|${DASH})?[ \t]*(${NAME_UC})$`),2,1],
+ [new RegExp(String.raw`^${label}[ \t]*(${NAME_UC})[ \t]*(?:${DASH})?[ \t]*(\d{3,})$`),1,2],
+ [new RegExp(String.raw`^(${NAME_UC})[ \t]+${label}[ \t]*(\d{3,})$`),1,2]];
+const LABEL_FORMS={patient_label:labelForms('Patient:'),client_label:labelForms('Client:'),mrn_label:labelForms('MRN:'),id_label:labelForms('ID#:')};
+const LINE_FORMS={line_name_parens:[new RegExp(String.raw`^(${NAME_UC})[ \t]*\([ \t]*(\d{4,})[ \t]*\)${SUFFIX}$`),1,2],
+ line_number_slash_name:[new RegExp(String.raw`^(\d{4,})[ \t]*/[ \t]*(${NAME_UC})$`),2,1],
+ line_name_dash_number:[new RegExp(String.raw`^(${NAME_UC})[ \t]*${DASH}[ \t]*(\d{4,})$`),1,2]};
+const STAFF_LABEL=/provider|signed|signature|staff|practitioner|counsel(?:or|er)|clinician|supervisor|co-?sign|entered|reviewed|approved|completed by|author|therapist|facilitator|physician|prescriber|nurse|case manager|witness|\bby\s*:|date\/time\s*:/i;
 // Pure: the patient designations recognised in printout text, as [{form, tier, patid, name}] (name null when absent).
+// Lines are trimmed; blank lines are skipped, so "the line before" is the previous non-blank line, across pages.
 export function printoutDesignations(text,enabled=PRINTOUT_DESIGNATION_FORMS){
  const on=new Set(enabled),out=[],lines=String(text??'').split('\n').map(s=>s.trim());
+ let staff=false;
  for(const line of lines){
   if(!line)continue;
   let hit=null;
@@ -51,8 +72,15 @@ export function printoutDesignations(text,enabled=PRINTOUT_DESIGNATION_FORMS){
    for(const [form,[rx]] of Object.entries(PATID_FORMS)){if(!on.has(form)||!rest)continue;const m=rest.match(rx);if(!m)continue;
     const g=m.slice(1).filter(x=>x!==undefined),num=g.find(x=>/^\d+$/.test(x)),name=g.find(x=>!/^\d+$/.test(x))?.trim()??null;
     if(num){hit={form,tier:1,patid:num,name};break;}}
+  }else{
+   for(const [form,list] of Object.entries(LABEL_FORMS))if(!hit&&on.has(form))for(const [rx,ni,di] of list){const m=line.match(rx);if(m){hit={form,tier:1,patid:m[di],name:m[ni].trim()};break;}}
+   if(!hit&&!staff)for(const [form,[rx,ni,di]] of Object.entries(LINE_FORMS)){if(!on.has(form))continue;const m=line.match(rx);
+    if(m){hit={form,tier:2,patid:m[di],name:m[ni].trim()};break;}}
   }
   if(hit)out.push(hit);
+  // After a line carrying a staff label, unlabelled lines are staff (a signer, a list of staff names) until the next
+  // line that carries any label (a colon).
+  staff=STAFF_LABEL.test(line)||staff&&!line.includes(':');
  }
  return out;
 }
@@ -63,8 +91,8 @@ export function verifyPrintout(pages,v,identity,{forms=PRINTOUT_DESIGNATION_FORM
  const on=new Set(forms),found=printoutDesignations(text,forms),labelIds=on.has('patid_label_number')?patidLabelNumbers(text,on):[];
  const other=d=>canon(d.patid)!==identity.patid||d.name!==null&&nameKey(d.name)!==nameKey(identity.name);
  const before=params.length>0&&params.every(m=>canon(m[2])===identity.patid&&nameKey(m[1])===nameKey(identity.name))&&ids.length>0&&ids.every(p=>p===identity.patid)&&providers.length>0&&providers.every(s=>s===provider)&&text.includes(v.form.toUpperCase());
- // Every heading label must yield the requested number, and a name beside it the requested name (DEFECT-DOCS-03).
- // This only adds refusals to the checks above.
+ // Every heading label must yield the requested number (DEFECT-DOCS-03), and no other designation may name another
+ // patient (DEFECT-DOCS-08). Both only add refusals to the checks above.
  const unnumbered=labelIds.filter(x=>x===null).length,mismatched=before?found.filter(other).length+labelIds.filter(x=>x!==null&&canon(x)!==identity.patid).length:null;
  const identity_ok=before&&unnumbered===0&&mismatched===0;
  const ranges_ok=params.length>0&&params.every(m=>iso(m[3])===v.start_date&&iso(m[4])===v.end_date);
