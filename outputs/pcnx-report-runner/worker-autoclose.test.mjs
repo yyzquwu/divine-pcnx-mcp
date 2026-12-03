@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,readFile} from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import {chromium} from 'playwright';
+import {sharedBrowser,releaseBrowser} from './browser-fixture.mjs';
 import {Runner,ReportError,origin} from './report.mjs';
 import {BrowserWorkers} from './browser-workers.mjs';
 import {ALLOW_LIST,classifyWorker,pageKind} from './harmless-close.mjs';
@@ -21,12 +21,12 @@ const tick=()=>new Promise(r=>setTimeout(r,10));
 const taskChart=(html='')=>async r=>{const p=await r.ctx.newPage();await p.goto(origin+'/#/docking/view/chart');if(html)await p.evaluate(h=>document.body.insertAdjacentHTML('beforeend',h),html);return p;};
 async function until(fn){const end=Date.now()+10000;while(Date.now()<end&&!await fn())await tick();assert.ok(await fn());}
 async function fixture(t,limit=4){
-  const browser=await chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true}),dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-autoclose-')),ctx=await browser.newContext();
+  const browser=await sharedBrowser({channel:'chrome',headless:true,chromiumSandbox:true}),dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-autoclose-')),ctx=await browser.newContext();
   const route=r=>r.fulfill({contentType:'text/html',body:home});
   await ctx.route('**/*',route);const page=await ctx.newPage();await page.goto(origin+'/#/home');
   const owner=new Runner(dir,{chromium:{launch:async()=>browser}});Object.assign(owner,{ctx,page,browser,headless:true,auth:{cfg:{reuse_session:false}}});owner.open=async()=>owner.status();
   const newContext=browser.newContext.bind(browser);browser.newContext=async options=>{const c=await newContext(options);await c.route('**/*',route);return c;};
-  const workers=new BrowserWorkers(owner,limit);t.after(async()=>{await workers.close();await browser.close();});
+  const workers=new BrowserWorkers(owner,limit);t.after(async()=>{await workers.close();await releaseBrowser(browser);});
   const retain=async(id,setup)=>{const r=await workers.acquire(id);await setup(r);assert.equal(await workers.release(id,{preserve:true}),false);return {r,key:workers.heldKey(id)};};
   return {workers,owner,browser,page,retain};
 }
@@ -106,13 +106,13 @@ test('a failed main Home proof after the close is reported unverified',async t=>
   assert.deepEqual(await f.workers.autoCloseHeld(key,{job:{id:'unverified',filters:docs}}),{closed:true,verified:false,rule:'own_chart_view'});
 });
 test('end to end: a document job\'s own chart page is closed, the queue never pauses, one alert line and a status count',async t=>{
-  const dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-autoclose-e2e-')),browser=await chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true});
+  const dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-autoclose-e2e-')),browser=await sharedBrowser({channel:'chrome',headless:true,chromiumSandbox:true});
   const route=r=>r.fulfill({contentType:'text/html',body:home});
   const nc=browser.newContext.bind(browser);browser.newContext=async o=>{const c=await nc(o);await c.route('**/*',route);return c;};
   const ctx=await browser.newContext(),page=await ctx.newPage();await page.goto(origin+'/#/home');
   const r=new Runner(dir,{chromium:{launch:async()=>browser}});Object.assign(r,{ctx,page,browser,headless:true,auth:{cfg:{reuse_session:false,auto_sign_in:false,headless:true}}});r.open=async()=>r.status();
   const app=await createServer({port:0,stateDir:dir,downloads:dir,runner:r,browserWorkers:4,alertWebhook:''});
-  t.after(async()=>{try{await app.close();}finally{await browser.close();}});
+  t.after(async()=>{try{await app.close();}finally{await releaseBrowser(browser);}});
   app.queue.documents=async(v,id,u,w)=>{await taskChart()(w);return {verified:true};};
   const j=app.queue.submit(docs),done=await app.queue.wait(j.id);await until(()=>!app.queue.busy);
   assert.equal(done.state,'complete');assert.equal(done.result.verified,true);assert.equal(app.queue.paused,false);assert.equal(app.workers.held.size,0);
@@ -162,13 +162,13 @@ test('review fix 11: home_clean needs Logout and the Divine banner, not only the
   const {key}=await f.retain('bare-home',async r=>{await r.page.setContent('<p>Some other page</p>');await r.page.evaluate(()=>{location.hash='/home';});await taskChart()(r);});
   assert.deepEqual(await f.workers.autoCloseHeld(key,{job:{id:'bare-home',filters:docs}}),{closed:false,reason:'not_on_list'});
 });test('review fix 5: Connect and the status hold block report worker windows still out of the pool',async t=>{
-  const dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-autoclose-out-')),browser=await chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true});
+  const dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-autoclose-out-')),browser=await sharedBrowser({channel:'chrome',headless:true,chromiumSandbox:true});
   const route=r=>r.fulfill({contentType:'text/html',body:home});
   const nc=browser.newContext.bind(browser);browser.newContext=async o=>{const c=await nc(o);await c.route('**/*',route);return c;};
   const ctx=await browser.newContext(),page=await ctx.newPage();await page.goto(origin+'/#/home');
   const r=new Runner(dir,{chromium:{launch:async()=>browser}});Object.assign(r,{ctx,page,browser,headless:true,auth:{cfg:{reuse_session:false,auto_sign_in:false,headless:true}}});r.open=async()=>r.status();r.connect=async()=>r.status();
   const app=await createServer({port:0,stateDir:dir,downloads:dir,runner:r,browserWorkers:4,alertWebhook:''});
-  t.after(async()=>{try{await app.close();}finally{await browser.close();}});
+  t.after(async()=>{try{await app.close();}finally{await releaseBrowser(browser);}});
   // A chart page with text a person typed is not harmless: the window goes out of the pool, the queue keeps running.
   app.queue.documents=async(v,id,u,w)=>{await taskChart('<textarea>typed</textarea>')(w);return {verified:true};};
   const j=app.queue.submit(docs);await app.queue.wait(j.id);await until(()=>!app.queue.busy);

@@ -2,7 +2,7 @@ import './test-routing-exemption.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {chromium} from 'playwright';
+import {sharedBrowser,releaseBrowser} from './browser-fixture.mjs';
 import {Runner,origin} from './report.mjs';
 import {bootstrapTaskSession} from './auth.mjs';
 import {lockedHome,reloadLockedHome} from './idle-session.mjs';
@@ -21,8 +21,8 @@ const login=`<button id="app-login-niam-login-button" onclick="window.open('${ia
 const next=`<label for="idp-discovery-username">Netsmart ID</label><input id="idp-discovery-username" value="fixture@example.test"><button id="idp-discovery-submit" onclick="opener.postMessage('ready','${origin}');setTimeout(()=>window.close(),150)">Next</button>`;
 
 test('idle repair resumes plain Enterprise Login on its pinned Home with no prior failure',async t=>{
-  const browser=await chromium.launch({channel:'chrome',headless:true});
-  t.after(()=>browser.close());
+  const browser=await sharedBrowser({channel:'chrome',headless:true});
+  t.after(()=>releaseBrowser(browser));
   const dir=await mkdtemp(join(tmpdir(),'pcnx-idle-login-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
   let elapsed=0;
@@ -75,7 +75,7 @@ test('idle repair resumes plain Enterprise Login on its pinned Home with no prio
 });
 
 test('locked Home reloads once and resumes through prefilled Next without credentials',async t=>{
-  const browser=await chromium.launch({channel:'chrome',headless:true});t.after(()=>browser.close());
+  const browser=await sharedBrowser({channel:'chrome',headless:true});t.after(()=>releaseBrowser(browser));
   const ctx=await browser.newContext();let loads=0,saves=0;
   await ctx.route('**/*',r=>r.fulfill({contentType:'text/html',body:new URL(r.request().url()).origin===iam?next:++loads===1?lock+controls:login}));
   const page=await ctx.newPage();await page.goto(origin+'/#/home');
@@ -89,7 +89,7 @@ test('locked Home reloads once and resumes through prefilled Next without creden
 });
 
 test('unsafe Home surfaces and ownership changes never reload',async t=>{
-  const browser=await chromium.launch({channel:'chrome',headless:true});t.after(()=>browser.close());
+  const browser=await sharedBrowser({channel:'chrome',headless:true});t.after(()=>releaseBrowser(browser));
   for(const [name,extra]of [['form','<button id="nxSubmitButton_1">Process</button>'],['discard','<button>Discard</button>'],['dialog','<div role="dialog">Review</div>'],['password','<input type="password">'],['MFA','<p>Verify your identity</p>'],['chart','<iframe></iframe>'],['editable','<textarea></textarea>'],['home_query',controls.replace('type="text"','type="text" value="unsaved"')],['customizing',controls.replace('type="checkbox"','type="checkbox" checked')]])await t.test(name,async()=>{
     const ctx=await browser.newContext();try{
       await ctx.route('**/*',r=>r.fulfill({contentType:'text/html',body:lock+extra}));const page=await ctx.newPage();await page.goto(origin+'/#/home');
@@ -113,14 +113,14 @@ test('unsafe Home surfaces and ownership changes never reload',async t=>{
 });
 
 test('atomic reload rechecks a form arriving after the first inspection',async t=>{
-  const browser=await chromium.launch({channel:'chrome',headless:true});t.after(()=>browser.close());const ctx=await browser.newContext();
+  const browser=await sharedBrowser({channel:'chrome',headless:true});t.after(()=>releaseBrowser(browser));const ctx=await browser.newContext();
   await ctx.route('**/*',r=>r.fulfill({contentType:'text/html',body:lock}));const page=await ctx.newPage();await page.goto(origin+'/#/home');
   assert.equal(await page.evaluate(lockedHome),true);await page.evaluate(()=>document.body.insertAdjacentHTML('beforeend','<button id="nxSubmitButton_1">Submit</button>'));
   assert.equal(await page.evaluate(lockedHome,{reload:true}),false);
 });
 
 test('Netsmart popup navigation and closure are observed without replaying Next',async t=>{
-  const browser=await chromium.launch({channel:'chrome',headless:true});t.after(()=>browser.close());
+  const browser=await sharedBrowser({channel:'chrome',headless:true});t.after(()=>releaseBrowser(browser));
   for(const step of ['inspect','empty_redirect','next'])await t.test(step,async()=>{
     const ctx=await browser.newContext();let injected=0;
     try{
@@ -152,7 +152,7 @@ test('Netsmart popup navigation and closure are observed without replaying Next'
 });
 
 test('tag-independent unlock lookup clicks only the exact unlock element',async t=>{
-  const browser=await chromium.launch({channel:'chrome',headless:true});t.after(()=>browser.close());const ctx=await browser.newContext();
+  const browser=await sharedBrowser({channel:'chrome',headless:true});t.after(()=>releaseBrowser(browser));const ctx=await browser.newContext();
   await ctx.route('**/*',r=>r.fulfill({contentType:'text/html',body:lock}));const page=await ctx.newPage();await page.goto(origin+'/#/home');
   await page.evaluate(h=>document.querySelector('#app-login-niam-unlock-button').onclick=()=>document.body.innerHTML=h,home);
   assert.equal((await bootstrapTaskSession(page,()=>page.getByRole('button',{name:'Logout',exact:true}).isVisible(),{timeout:2000})).ready,true);

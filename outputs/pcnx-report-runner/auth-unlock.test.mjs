@@ -1,7 +1,7 @@
 import './test-routing-exemption.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {chromium} from 'playwright';
+import {browserLease} from './browser-fixture.mjs';
 import {autoSignIn,bootstrapTaskSession} from './auth.mjs';
 import {createHash} from 'node:crypto';
 
@@ -10,7 +10,7 @@ const home='<div>AVPM | DIVI | Synthetic</div><button>Logout</button>';
 const locked=`<button id="app-login-niam-login-button" onclick="window.wrong=true">Login with Enterprise Credentials</button><h2>Locked</h2><button id="app-login-niam-unlock-button" onclick="window.unlocked=true;document.body.innerHTML=window.home">Login with Enterprise Credentials</button>`;
 
 test('locked Home routes through the exact unlock button without credential access',async t=>{
-  const browser=await chromium.launch({channel:'chrome',headless:true});t.after(()=>browser.close());
+  const browser=await browserLease({channel:'chrome',headless:true});t.after(()=>browser.close());
   for(const mode of ['bootstrap','automatic'])await t.test(mode,async()=>{
     const ctx=await browser.newContext();try{
       await ctx.route('**/*',r=>r.fulfill({contentType:'text/html',body:locked}));
@@ -27,7 +27,7 @@ test('locked Home routes through the exact unlock button without credential acce
 });
 
 test('saved Netsmart identifier continues once and refuses mismatches and challenges',async t=>{
-  const browser=await chromium.launch({channel:'chrome',headless:true});t.after(()=>browser.close());
+  const browser=await browserLease({channel:'chrome',headless:true});t.after(()=>browser.close());
   const hash=createHash('sha256').update('fixture@example.test').digest('hex');
   for(const [label,value,extra,expected]of [
     ['matching','fixture@example.test','',true],['wrong','someone@example.test','',false],['blank','','',false],

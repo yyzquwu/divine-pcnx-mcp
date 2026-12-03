@@ -1,13 +1,13 @@
 import './test-routing-exemption.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {chromium} from 'playwright';
+import {browserLease} from './browser-fixture.mjs';
 import {findReport,origin} from './report.mjs';
 import {reportById} from './catalog.mjs';
 const spec=reportById('progress-note-status');
 const row=`<div role="row"><button>Undock ${spec.form}</button><span onclick="window.opens=(window.opens||0)+1">${spec.form}</span></div>`;
 async function fixture(t,html){
-  const browser=await chromium.launch({channel:'chrome',headless:true});t.after(()=>browser.close());const ctx=await browser.newContext(),p=await ctx.newPage();let loads=0,restores=0;
+  const browser=await browserLease({channel:'chrome',headless:true});t.after(()=>browser.close());const ctx=await browser.newContext(),p=await ctx.newPage();let loads=0,restores=0;
   await p.route('**/*',route=>route.fulfill({contentType:'text/html',body:html(++loads)}));await p.goto(origin+'/#/home');
   const r={ctx,page:p,authStats:{},isAuthenticated:async()=>true,bootstrapTaskSession:async()=>{restores++;return {ready:true,popups:[]};}};
   return {p,r,loads:()=>loads,restores:()=>restores};

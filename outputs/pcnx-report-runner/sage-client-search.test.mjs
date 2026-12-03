@@ -5,7 +5,7 @@ import {mkdtemp,writeFile,mkdir,readFile} from 'node:fs/promises';
 import {createHash,randomUUID} from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
-import {chromium} from 'playwright';
+import {browserLease} from './browser-fixture.mjs';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {InMemoryTransport} from '@modelcontextprotocol/sdk/inMemory.js';
 import {buildServer} from './mcp-server.mjs';
@@ -58,7 +58,7 @@ function fixtureHtml(pages,{readOnly=true,badHeaders=false,clipped=false}={}){
  home();</script>`;
 }
 async function browserFixture(t,pages,options={}){
- const browser=await chromium.launch({channel:'chrome',headless:true});t.after(()=>browser.close());const ctx=await browser.newContext(),p=await ctx.newPage();let searchRequests=0,writes=0;
+ const browser=await browserLease({channel:'chrome',headless:true});t.after(()=>browser.close());const ctx=await browser.newContext(),p=await ctx.newPage();let searchRequests=0,writes=0;
  await ctx.route('**/*',route=>{
   const u=new URL(route.request().url());if(u.pathname==='/write'){writes++;return route.fulfill({status:500,body:'forbidden'});}
   if(u.pathname==='/clientSearch'){searchRequests++;return route.fulfill({status:options.httpError?503:200,contentType:'application/json',body:'{"done":true}'});}

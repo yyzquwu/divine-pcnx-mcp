@@ -1,5 +1,5 @@
 import './test-routing-exemption.mjs';
-import test from 'node:test';import assert from 'node:assert/strict';import {chromium} from 'playwright';import {Runner,origin,DIALOG_SELECTOR} from './report.mjs';import {returnOwnedPrintout} from './printout-return.mjs';
+import test from 'node:test';import assert from 'node:assert/strict';import {sharedBrowser,releaseBrowser} from './browser-fixture.mjs';import {Runner,origin,DIALOG_SELECTOR} from './report.mjs';import {returnOwnedPrintout} from './printout-return.mjs';
 const form='Progress Note Printout',submitId='nxSubmitButton_USER_Report108',home='<div>AVPM | DIVI | PRIVATE-SOURCE-TEXT</div><button>Logout</button>';
 async function fixture(t,browser,kind){
   const ctx=await browser.newContext();t.after(()=>ctx.close());await ctx.route('**/*',r=>r.fulfill({contentType:'text/html',body:home}));const anchor=await ctx.newPage();await anchor.goto(origin+'/#/home');let yes=0,no=0;await ctx.exposeFunction('countYes',()=>{yes++;});await ctx.exposeFunction('countNo',()=>{no++;});
@@ -32,11 +32,11 @@ async function fixture(t,browser,kind){
   return{r,task,page,anchor,counts:()=>({yes,no})};
 }
 test('open-shadow owned completion supports local names, composed ancestors, controls and slots',async t=>{
-  const browser=await chromium.launch({channel:'chrome',headless:true});t.after(()=>browser.close());
+  const browser=await sharedBrowser({channel:'chrome',headless:true});t.after(()=>releaseBrowser(browser));
   for(const kind of ['shadow-submit','local-label','all-shadow','shadow-buttons','slot-controls','slot-fallback','cross-root-wrapper','matching-names'])await t.test(kind,async t=>{const f=await fixture(t,browser,kind);assert.equal(await f.page.locator('[id^="nxSubmitButton_"]:visible').count(),1);await f.task.release({ownedForm:form,ownedSubmitId:submitId});assert.deepEqual(f.counts(),{yes:1,no:0});assert.equal(f.page.isClosed(),true);assert.equal(f.r.page,f.anchor);});
 });
 test('shadow warnings, slotted controls, naming conflicts and inspection limits preserve the original surface',async t=>{
-  const browser=await chromium.launch({channel:'chrome',headless:true});t.after(()=>browser.close());
+  const browser=await sharedBrowser({channel:'chrome',headless:true});t.after(()=>releaseBrowser(browser));
   const kinds=['slot-extra','nested-shadow-warning','shadow-wrapper-control','shadow-sibling-modal','hidden-host','inert-host','duplicate-shadow-submit','conflicting-alert-name','reference-name-override','descendant-name-override','button-name-override','disabled-fieldset','root-budget','depth-budget','node-budget','total-budget','name-cycle'];
   for(const kind of kinds)await t.test(kind,async t=>{const f=await fixture(t,browser,kind),logs=[];assert.equal(await returnOwnedPrintout(f.page,DIALOG_SELECTOR,origin,{form,submitId,diagnostic:e=>logs.push(e)}),false);assert.equal(logs.length,1);assert.equal(JSON.stringify(logs).includes('PRIVATE-SOURCE-TEXT'),false);for(const [k,v] of Object.entries(logs[0]))if(typeof v==='number')assert.ok(v>=0&&v<=64,k);if(kind.endsWith('budget'))assert.equal(logs[0].reason,'inspection_limit');await assert.rejects(f.task.release({ownedForm:form,ownedSubmitId:submitId}),e=>e.worker_review_required===true);assert.deepEqual(f.counts(),{yes:0,no:0});assert.equal(f.page.isClosed(),false);});
 });

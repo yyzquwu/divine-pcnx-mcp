@@ -1,7 +1,7 @@
 import './test-routing-exemption.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {chromium} from 'playwright';
+import {freshContext} from './browser-fixture.mjs';
 import {reportDateConfirmation,futureAuthorizationEnd,waitReportPopup} from './report-date-confirmation.mjs';
 import {Runner,ReportError,origin,dateText,headerMatches,provider,programs} from './report.mjs';
 import {reportById} from './catalog.mjs';
@@ -15,7 +15,7 @@ const decorated=()=>`<div role="dialog"><div role="alertdialog"><span>?</span><h
 const form=()=>`<input aria-label="${spec.start}" value="10/20/2026"><input aria-label="${spec.end}" value="11/19/2026"><input aria-label="${spec.patient}" value=""><div class="p-dropdown"><input role="combobox" aria-label="Date Selector"><span class="p-dropdown-label">End Date of Auth</span></div><div role="option" class="ui-state-highlight">${provider}</div><div role="option" class="ui-state-highlight">${programs[0]}</div><button id="nxSubmitButton_${spec.form_id}">Process</button>`;
 const completion=()=>`<div role="alertdialog" aria-label="Form Return"><h2>Form Return</h2><p>${spec.form} has completed. Do you wish to return to form?</p><button onclick="window.yes=(window.yes||0)+1">Yes</button><button onclick="window.no=(window.no||0)+1">No</button></div>`;
 async function fixture(t,html=form()+warning(),url=origin+'/#/form/report'){
- const browser=await chromium.launch({channel:'chrome',headless:true});t.after(()=>browser.close());const ctx=await browser.newContext(),page=await ctx.newPage();await ctx.route('**/*',r=>r.fulfill({contentType:'text/html',body:html}));await page.goto(url);
+ const ctx=await freshContext({channel:'chrome',headless:true});t.after(()=>ctx.close());const page=await ctx.newPage();await ctx.route('**/*',r=>r.fulfill({contentType:'text/html',body:html}));await page.goto(url);
  const runner={ctx,page},review=()=>new ReportError('REPORT_DATE_REVIEW_REQUIRED','Known report date confirmation requires review.',409);
  const make=(v=request,s=spec)=>reportDateConfirmation({runner,page,spec:s,request:v,origin,dateText,provider,review,today:'2026-10-20'});
  return {page,runner,make};

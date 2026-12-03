@@ -5,13 +5,13 @@ import {mkdtemp,readFile} from 'node:fs/promises';
 import {randomUUID} from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
-import {chromium} from 'playwright';
+import {sharedBrowser,releaseBrowser} from './browser-fixture.mjs';
 import {Runner,origin} from './report.mjs';
 import {documents,validateDocuments} from './documents.mjs';
 
 async function fixture(t){
- const browser=await chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true}),ctx=await browser.newContext(),anchor=await ctx.newPage(),dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-doc-life-'));
- t.after(()=>browser.close());
+ const browser=await sharedBrowser({channel:'chrome',headless:true,chromiumSandbox:true}),ctx=await browser.newContext(),anchor=await ctx.newPage(),dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-doc-life-'));
+ t.after(()=>releaseBrowser(browser));
  const html='<div>AVPM | DIVI | Fictional provider</div><button id="logout">Logout</button><input aria-label="What can I help you find?" oninput="candidate.hidden=!this.value;if(this.value&&window.changeSearch)this.value=\'changed\'"><table id="candidate" hidden><tr><td>ALPHA EXAMPLE (000123)</td></tr></table>';
  await ctx.route('**/*',route=>route.fulfill({contentType:'text/html',body:html}));await anchor.goto(origin+'/#/home');await anchor.evaluate(()=>sessionStorage.setItem('fixture_auth','synthetic-session'));
  const r=new Runner(dir);Object.assign(r,{browser,ctx,page:anchor,headless:true,auth:{cfg:{reuse_session:true,headless:true},vault:{save:async(kind,value)=>{saves.push({kind,value});if(cacheFault)throw Error('cache unavailable');}}},canAutoSignIn:async()=>false});

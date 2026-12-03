@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {chromium} from 'playwright';
+import {freshContext} from './browser-fixture.mjs';
 import {enterReportDates,verifyReportDates,rejectedReportDates} from './report-dates.mjs';
 import {reportDateConfirmation} from './report-date-confirmation.mjs';
 import {reportById} from './catalog.mjs';
@@ -10,7 +10,7 @@ const modal=`<div role="dialog"><div role="alertdialog"><span>?</span><hr><p>Fut
 const widget=(warning=modal)=>`<main><input id="start" aria-label="${spec.start}" value="10/20/2026"><input id="end" aria-label="${spec.end}" value="10/20/2026"><input aria-label="${spec.patient}" value=""><div class="p-dropdown"><input role="combobox" aria-label="Date Selector"><span class="p-dropdown-label">End Date of Auth</span></div><div role="option" class="ui-state-highlight">${provider}</div><div role="option" class="ui-state-highlight">${programs[0]}</div><button id="scope-clear">Clear</button><button id="scope-all">All</button><button id="nxSubmitButton_${spec.form_id}" onclick="window.processed=true">Process</button></main><script>(()=>{window.model={start:'10/20/2026',end:'10/20/2026'};window.keyups={start:0,end:0};for(const id of ['start','end']){const e=document.getElementById(id);e.onkeyup=k=>{if(!['Tab','Control','Meta'].includes(k.key)){window.keyups[id]++;window.model[id]=e.value;}};e.onblur=()=>{if(id==='end'&&window.model.end==='11/19/2026'&&!window.accepted){document.querySelector('main').setAttribute('aria-hidden','true');document.body.insertAdjacentHTML('beforeend',${JSON.stringify(warning)});}};}for(const id of ['scope-clear','scope-all'])document.getElementById(id).onclick=()=>{for(const key of ['start','end'])document.getElementById(key).value=window.model[key];};})()</script>`;
 const mismatch=()=>{throw new ReportError('FILTER_MISMATCH','Requested report dates and basis were not retained.',502);};
 async function fixture(t,html=widget()){
- const browser=await chromium.launch({channel:'chrome',headless:true});t.after(()=>browser.close());const ctx=await browser.newContext(),page=await ctx.newPage();await ctx.route('**/*',r=>r.fulfill({contentType:'text/html',body:html}));await page.goto(origin+'/#/form/report');
+ const ctx=await freshContext({channel:'chrome',headless:true});t.after(()=>ctx.close());const page=await ctx.newPage();await ctx.route('**/*',r=>r.fulfill({contentType:'text/html',body:html}));await page.goto(origin+'/#/form/report');
  const confirmation=reportDateConfirmation({runner:{ctx,page},page,spec,request,origin,dateText,provider,review:()=>new ReportError('REPORT_DATE_REVIEW_REQUIRED','Review exact report warning.',409),today:'2026-10-20'});t.after(()=>confirmation.dispose());return {page,options:{confirmation,dateText,mismatch}};
 }
 
@@ -26,7 +26,7 @@ test('the old fill path can pass an immediate DOM read then fail final verificat
 
 test('final pre-Process verification rejects changed dates, basis and duplicate or hidden date controls',async t=>{
  const changes=[()=>document.getElementById('end').value='10/20/2026',()=>document.getElementById('start').value='10/21/2026',()=>document.querySelector('.p-dropdown-label').textContent='Begin Date of Auth',()=>document.getElementById('end').style.display='none',()=>{const e=document.getElementById('end').cloneNode();e.style.display='none';document.querySelector('main').append(e);}];
- for(const change of changes){const {page,options}=await fixture(t);await enterReportDates(page,spec,request,options);await page.evaluate(change);await assert.rejects(verifyReportDates(page,spec,request,options),e=>e.code==='FILTER_MISMATCH');assert.equal(await page.evaluate(()=>window.processed),undefined);await page.context().browser().close();}
+ for(const change of changes){const {page,options}=await fixture(t);await enterReportDates(page,spec,request,options);await page.evaluate(change);await assert.rejects(verifyReportDates(page,spec,request,options),e=>e.code==='FILTER_MISMATCH');assert.equal(await page.evaluate(()=>window.processed),undefined);await page.context().close();}
 });
 
 test('keyboard entry never accepts an unknown blur warning or changes dates to bypass it',async t=>{
@@ -40,7 +40,7 @@ test('date entry clicks and clears both fields, paces keys and waits for commits
 
 test('final pre-Process verification holds repopulated, missing, hidden or duplicate ALL patient filters',async t=>{
  const changes=[e=>e.value='SYNTHETIC_SELECTED_PATIENT',e=>e.remove(),e=>e.style.display='none',e=>{const x=e.cloneNode();x.style.display='none';e.after(x);}];
- for(const change of changes){const {page,options}=await fixture(t);await enterReportDates(page,spec,request,options);const patient=page.getByRole('textbox',{name:spec.patient,exact:true});await patient.evaluate(change);await assert.rejects(verifyReportDates(page,spec,request,options),e=>e.code==='FILTER_MISMATCH');assert.equal(await page.evaluate(()=>window.processed),undefined);await page.context().browser().close();}
+ for(const change of changes){const {page,options}=await fixture(t);await enterReportDates(page,spec,request,options);const patient=page.getByRole('textbox',{name:spec.patient,exact:true});await patient.evaluate(change);await assert.rejects(verifyReportDates(page,spec,request,options),e=>e.code==='FILTER_MISMATCH');assert.equal(await page.evaluate(()=>window.processed),undefined);await page.context().close();}
 });
 
 test('a retained date that differs reports its field and both dates to the failure diagnostic, and nothing else',async()=>{

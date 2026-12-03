@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {chromium} from 'playwright';
+import {browserLease} from './browser-fixture.mjs';
 import {enterReportDates,verifyReportDates,rejectedReportDates,checkRejectedReportDates} from './report-dates.mjs';
 import {waitReportPopup} from './report-date-confirmation.mjs';
 import {reportById} from './catalog.mjs';
 import {origin,dateText,ReportError} from './report.mjs';
 const spec=reportById('census'),request={start_date:'2000-01-01',end_date:'2026-10-22'},confirmation={eligible:false,perform:f=>f(),dispose(){},pending:()=>false},mismatch=()=>{throw Error('dates changed');};
 const form=`<input id="a" aria-label="${spec.start}" value="01/01/2000"><input id="b" aria-label="${spec.end}" value="10/22/2026"><input aria-label="${spec.patient}" value=""><button id="nxSubmitButton_${spec.form_id}">Process</button>`;
-async function fixture(t,html){const b=await chromium.launch({channel:'chrome',headless:true});t.after(()=>b.close());const p=await b.newPage();await p.route('**/*',r=>r.fulfill({contentType:'text/html',body:html}));await p.goto(origin+'/#/form/test');return p;}
+async function fixture(t,html){const b=await browserLease({channel:'chrome',headless:true});t.after(()=>b.close());const p=await b.newPage();await p.route('**/*',r=>r.fulfill({contentType:'text/html',body:html}));await p.goto(origin+'/#/form/test');return p;}
 test('dates already displayed still commit both delayed click-initialized models before Process',async t=>{
  const p=await fixture(t,form+`<script>window.model={};for(const id of ['a','b']){const e=document.getElementById(id);let ready=false,timer;e.onclick=()=>setTimeout(()=>ready=true,100);e.oninput=()=>{if(ready){clearTimeout(timer);timer=setTimeout(()=>window.model[id]=e.value,200);}};}document.querySelector('button').onclick=()=>window.valid=window.model.a==='01/01/2000'&&window.model.b==='10/22/2026';</script>`);
  const a=p.getByRole('textbox',{name:spec.start,exact:true});await a.press('ControlOrMeta+A');await a.pressSequentially('01/01/2000');await a.press('Tab');assert.equal(await a.inputValue(),'01/01/2000');assert.equal(await p.evaluate(()=>window.model.a),undefined);

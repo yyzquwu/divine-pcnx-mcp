@@ -3,6 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
+import { freshContext } from './browser-fixture.mjs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -17,9 +18,8 @@ const locked = `<h1>Locked</h1><input id="homeviewSearchText" type="text" aria-l
 <button id="app-login-niam-unlock-button" onmousedown="window.onDown&&window.onDown()" onclick="window.clicks=(window.clicks||0)+1;document.body.innerHTML=${JSON.stringify(home).replaceAll('"', '&quot;')}">Login with Enterprise Credentials</button>`;
 const HASH = 'a'.repeat(64);
 async function fixture(t, body = locked) {
-  const browser = await chromium.launch({ channel: 'chrome', headless: true, chromiumSandbox: true });
-  t.after(() => browser.close());
-  const ctx = await browser.newContext();
+  const ctx = await freshContext({ channel: 'chrome', headless: true, chromiumSandbox: true }), browser = ctx.browser();
+  t.after(() => ctx.close());
   await ctx.route('**/*', r => r.fulfill({ contentType: 'text/html', body }));
   const page = await ctx.newPage();
   await page.goto(`${origin}/#/home`);

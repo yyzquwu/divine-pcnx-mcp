@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,readFile} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {chromium} from 'playwright';
+import {freshContext,releaseBrowser} from './browser-fixture.mjs';
 import {Runner,ReportError,origin,provider,programs} from './report.mjs';
 import {reportById} from './catalog.mjs';
 import {Store} from './store.mjs';
@@ -23,7 +23,7 @@ const main=`<script>window.home=()=>{location.hash='/home';document.body.innerHT
 const controls='<button onclick="document.querySelector(\'#options\').hidden=false">Export</button><iframe id="report_iframe" src="/heading"></iframe><div id="options" hidden><select id="FormatOptions"><option>Separated Values (CSV)</option></select><input id="Delimiter"><input id="Separator"><label><input type="radio">Isolate Page/Report Sections</label><label><input type="radio">Isolate Group Sections</label><label><input type="checkbox">Preserve Date Formatting</label><label><input type="checkbox">Preserve Number Formatting</label><button onclick="location.href=\'/download\'">Ok</button></div>';
 
 async function fixture(t,{homeDelay=0,parallel=false,holdControls}={}){
- const browser=await chromium.launch({channel:'chrome',headless:true}),ctx=await browser.newContext({acceptDownloads:true});t.after(()=>browser.close());
+ const ctx=await freshContext({channel:'chrome',headless:true},{acceptDownloads:true}),browser=ctx.browser();t.after(()=>releaseBrowser(browser));
  const routeHandler=async route=>{
   const u=new URL(route.request().url());
   if(u.pathname==='/controls')await holdControls?.();
