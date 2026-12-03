@@ -236,13 +236,26 @@ test('DEFECT-DATAIN-10 pin | the reproduction from the history review: a same-wi
 // ---- B-HIST-042 (open): an all-patient County and Aid Code file narrowed to one patient -------------------------------------
 const CA_HEAD = ['PATID-EP', 'Patient Name', 'Eligibility Period', '271 Posted Date', 'Eligibility Info'];
 const county = sentence => csvBytes([['County and Aid Code Report'], [`Parameters Selected: ${sentence}`], CA_HEAD, ['000999-1', 'Sample', '01/01/2026 - 01/31/2026', '01/05/2026', 'Eligible']]);
-const narrowed = fc.tuple(fc.constantFrom('PATID', 'Client ID', 'Client', 'Selected PATID', 'PATID [Leave Blank to Select All]'), idText, fc.constantFrom('', ', Provider: DIVINE HEALTHCARE SERVICES, INC.', ' Date Range: 01/01/2026 - 01/31/2026'))
+const narrowedBy = labels => fc.tuple(fc.constantFrom(...labels), idText, fc.constantFrom('', ', Provider: DIVINE HEALTHCARE SERVICES, INC.', ' Date Range: 01/01/2026 - 01/31/2026'))
   .map(([label, id, tail]) => `${label}: ${id}${tail}`);
-test('B-HIST-042 | OPEN DEFECT | for every all-patient County and Aid Code request, a returned file whose parameter line selects one patient (PATID/Client forms, padded IDs) is refused', {todo: 'DEFECT-DATAIN-11'}, async () => {
-  await fc.assert(fc.asyncProperty(narrowed, async s => { assert.equal(await accepted(P.ingest('county-aid-code', county(s))), false, s); }), {numRuns: 30});
+// Fixed part: the PATID label measured on every real County and Aid Code export ("PATID: N/A"), and the Patient label measured
+// on Authorization Status and Progress Note Status ("Patient: All Patients", "Patient:"), also as "LAST, FIRST (ID)".
+test('B-HIST-042 | TESTED, fixed Dec 3 2026 (PATID and Patient labels) | for every all-patient County and Aid Code request, a returned file whose PATID or Patient parameter names one patient (padded IDs, names with IDs, any tail) is refused as REPORT_MISMATCH and nothing is saved', async () => {
+  const forms = fc.oneof(narrowedBy(['PATID', 'Selected PATID', 'Patient']), fc.tuple(idText, fc.constantFrom('SAMPLE, ANA', 'Example-Name, B. Jr')).map(([id, name]) => `Patient: ${name} (${id})`));
+  await fc.assert(fc.asyncProperty(forms, async s => {
+    const before = batchCount();
+    await assert.rejects(full('county-aid-code', county(s)), e => e.code === 'REPORT_MISMATCH' && e.status === 502 && e.mismatch === undefined, s);
+    assert.equal(batchCount(), before);
+  }), {numRuns: 30});
 });
-test('DEFECT-DATAIN-11 pin | "Parameters Selected: PATID: 00123" is accepted for an all-patient County and Aid Code request, like the all-patient form', async () => {
-  for (const s of ['PATID: 00123', 'PATID: All', 'PATID:']) assert.equal((await P.ingest('county-aid-code', county(s))).records, 1, s);
+// Still open: "Client ID:", "Client:" and "PATID [Leave Blank to Select All]:" parameter lines. None was seen on a real export,
+// and "Client ID" is also a column heading, so they are not recognised.
+test('B-HIST-042 | OPEN DEFECT (Client ID, Client and bracketed PATID labels, still open) | for every all-patient County and Aid Code request, a returned file whose parameter line selects one patient with these labels is refused', {todo: 'DEFECT-DATAIN-11'}, async () => {
+  await fc.assert(fc.asyncProperty(narrowedBy(['Client ID', 'Client', 'PATID [Leave Blank to Select All]']), async s => { assert.equal(await accepted(full('county-aid-code', county(s))), false, s); }), {numRuns: 30});
+});
+test('DEFECT-DATAIN-11 pin (fixed Dec 3 2026) | "Parameters Selected: PATID: 00123" is refused for an all-patient County and Aid Code request; the all-patient forms PATID: N/A, PATID: All and PATID: are accepted', async () => {
+  await assert.rejects(full('county-aid-code', county('PATID: 00123')), e => e.code === 'REPORT_MISMATCH');
+  for (const s of ['PATID: N/A', 'PATID: All', 'PATID:', 'PATID: N/A, Provider: DIVINE HEALTHCARE SERVICES, INC. From: 1/1/2026 to 1/31/2026']) assert.equal((await full('county-aid-code', county(s))).records, 1, s);
 });
 
 // ---- B-HIST-043 (open): census rows for sites outside a site-scoped request ---------------------------------------------------
@@ -338,7 +351,11 @@ const noiseCell = fc.oneof(
   fc.integer({min: 1000, max: 9999}).map(n => `Printed by SAMPLE, STAFF LCSW #${n}`),
   fc.integer({min: 0, max: 9999}).map(n => `Phone: (555) 010-${String(n).padStart(4, '0')}`),
   fc.constantFrom('Address: 405 W Manchester Blvd, Ste A+4', 'Group: Relapse Prevention (12 wk) 4:00-5:30 PM', 'Dosage: 8 mg/2 mg SL daily x 30 days',
-    'Confidential', provider, 'Provider: ' + provider, 'Program: All Programs', 'Date: Diagnosis Date', 'Report Criteria: All Active Clients During Selected Date Range', ...programs),
+    'Confidential', provider, 'Provider: ' + provider, 'Program: All Programs', 'Date: Diagnosis Date', 'Report Criteria: All Active Clients During Selected Date Range', ...programs,
+    // All-patient selections and words that only look like the patient labels.
+    'PATID: N/A', 'PATID: All', 'PATID:', 'PATID: N/A, Provider: ' + provider, 'Patient: All Patients', 'Patient:', 'Patient: ALL', 'Parameters Selected:\nPatient:\nPATID: N/A',
+    'Patients Seen: 12', 'Patient Status: Active', 'Total Patients: 40', 'In-Patient: 2', 'Inpatient: 3', 'Patient Type: Outpatient', 'PATID [Leave Blank to Select All]:', 'PATIDs: 4'),
+  fc.integer({min: 0, max: 999}).map(n => `Patients: ${n}`), fc.integer({min: 0, max: 99}).map(n => `Patient:\nPage ${n} of ${n + 1}`),
   hardCell(12));
 const noiseRows = fc.array(fc.array(noiseCell, {minLength: 1, maxLength: 3}), {maxLength: 4});
 // Data-row free text that would be a contradiction if it were above the header.
@@ -431,6 +448,18 @@ test('B-HIST-040 | TESTED, fixed Dec 3 2026 | for every recognised printed range
     const off = printedScopeVerdict(preambleCells(parseCsv(decodeCsv(bytes)), inspectCsv(bytes, reportById(report)).header), req, reportById(report), PRINTED_SCOPE_LABELS.filter(l => l !== label));
     assert.equal(off.contradicts, false);
   }), {numRuns: 60});
+});
+test('DEFECT-DATAIN-11 | TESTED | the measured all-patient forms are recognised as all patients, a numbered one is a contradiction, and the verdict never repeats the patient value', () => {
+  const req = {start_date: '2026-11-01', end_date: '2026-11-30'}, spec = reportById('county-aid-code');
+  const kinds = cell => printedScopeVerdict([cell], req, spec).recognised.filter(r => r.kind === 'patient').map(r => `${r.label}:${r.one_patient}`);
+  assert.deepEqual(kinds('Parameters Selected: Patient: All Patients Date Selector: End Date Date Range: 11/1/2026 to 11/30/2026'), ['patient:false']);
+  assert.deepEqual(kinds(`Parameters Selected: PATID: N/A, Provider: ${provider} From: 11/1/2026 to 11/30/2026`), ['patid:false']);
+  assert.deepEqual(kinds('Parameters Selected:\nPatient:'), ['patient:false']);
+  fc.assert(fc.property(idText, fc.constantFrom('PATID: ', 'Patient: ', 'Patient: SAMPLE, ANA ('), (id, label) => {
+    const v = printedScopeVerdict([`Parameters Selected: ${label}${id}${label.endsWith('(') ? ')' : ''}`], req, spec);
+    assert.equal(v.contradicts, true);
+    assert.ok(!JSON.stringify(v).includes(id) && !JSON.stringify(v).includes('SAMPLE'), 'the patient value was repeated');
+  }));
 });
 test('DEFECT-DATAIN-09 | TESTED | "Print Date:" and "Run Date:" are never a range: any dates after them never contradict the request', () => {
   fc.assert(fc.property(requestArb, anyDay, anyDay, fc.constantFrom(' to ', ' - '), (req, a, b, sep) => {

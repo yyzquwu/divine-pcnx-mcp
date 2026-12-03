@@ -75,15 +75,15 @@ export function headerMatches(header, v) {
 export function selectedMatches(actual, expected) {
   return actual.length === expected.length && expected.every(p => actual.includes(p));
 }
-// request (optional, DEFECT-DATAIN-09): a CSV whose printed date range contradicts it is refused as REPORT_MISMATCH (csv.mjs
-// printedScopeVerdict).
+// request (optional, DEFECT-DATAIN-09/-11): a CSV whose printed date range or patient selection contradicts it is refused as
+// REPORT_MISMATCH (csv.mjs printedScopeVerdict).
 export async function readExport(file, format = 'xlsx', spec, request) {
   const size = (await stat(file)).size;
   if (size < 100) fail('INVALID_DOWNLOAD', 'PCNX returned an empty or incomplete file.', 502);
   const data = await readFile(file);
   if (format === 'csv') {
     try { return {bytes:size,csv:inspectCsv(data,spec,request)}; } catch (e) {
-      if (e.printed_scope) { const d = e.printed_scope.contradictions.find(c => c.field !== 'patient'); throw Object.assign(new ReportError('REPORT_MISMATCH', 'Source CSV parameters name a different date range than the request. Nothing was imported.', 502), d ? { mismatch: { field: d.field, expected: dateText(d.expected), observed: dateText(d.printed) } } : {}); }
+      if (e.printed_scope) { const d = e.printed_scope.contradictions.find(c => c.field !== 'patient'); throw Object.assign(new ReportError('REPORT_MISMATCH', 'Source CSV parameters name a different date range or patient selection than the request. Nothing was imported.', 502), d ? { mismatch: { field: d.field, expected: dateText(d.expected), observed: dateText(d.printed) } } : {}); }
       fail('INVALID_DOWNLOAD', spec?.history ? e.message : 'PCNX did not return a recognizable CSV report.', 502);
     }
   }

@@ -38,38 +38,51 @@ export function decodeCsv(data) {
   if (data[0] === 0xff && data[1] === 0xfe) return data.subarray(2).toString('utf16le');
   return new TextDecoder('utf-8', { fatal: true }).decode(data);
 }
-// DEFECT-DATAIN-09 (fixed Dec 3 2026): the scope a report prints above its column header is compared with the request. Only
-// these labels are recognised, each only inside one cell and on one line, and each can be switched off alone by removing it
-// here. Observed on real exports (Dec 3 2026, 995 readable files): census prints "Provider Site Admission Dates: M/D/YYYY to
-// M/D/YYYY"; authorization-status "... Date Range: M/D/YYYY to M/D/YYYY"; county-aid-code "... From: M/D/YYYY to M/D/YYYY";
-// medication-history "Date Range: M/D/YYYY to M/D/YYYY". Every printed range equalled the request. No program label and no
-// comparable provider value was observed, so neither is recognised. "Print Date:" and "Run Date:" are never a range.
+// DEFECT-DATAIN-09 and DEFECT-DATAIN-11 (fixed Dec 3 2026): the scope a report prints above its column header is compared with
+// the request. Only these labels are recognised, each only inside one cell and on one line, and each can be switched off alone
+// by removing it here. Observed on real exports (Dec 3 2026, 995 readable files): census prints "Provider Site Admission Dates:
+// M/D/YYYY to M/D/YYYY"; authorization-status "Patient: All Patients ... Date Range: M/D/YYYY to M/D/YYYY"; county-aid-code
+// "PATID: N/A, Provider: ... From: M/D/YYYY to M/D/YYYY"; medication-history "Date Range: M/D/YYYY to M/D/YYYY";
+// progress-note-status "Patient:" with nothing after it. Every printed range equalled the request; every PATID was N/A and
+// every Patient was All Patients or empty. No program label, no comparable provider value and no "Client ID:" parameter was
+// observed, so none is recognised. "Print Date:" and "Run Date:" are never a range.
 export const PRINTED_SCOPE_LABELS = Object.freeze([
   'admission_dates', // Provider Site Admission Dates: <date> to <date>
   'date_range',      // Date Range: <date> to <date>
   'from_range',      // From: <date> to <date>
+  'patid',           // PATID: <value>   a value with a digit names one patient; N/A, All or nothing is all patients
+  'patient',         // Patient: <value> a value with a digit names one patient; All Patients or nothing is all patients
 ]);
 const SCOPE_LABELS = {
-  admission_dates: ['range', 'Provider Site Admission Dates:'], date_range: ['range', 'Date Range:'], from_range: ['range', 'From:']
+  admission_dates: ['range', 'Provider Site Admission Dates:'], date_range: ['range', 'Date Range:'], from_range: ['range', 'From:'],
+  patid: ['patient', 'PATID:'], patient: ['patient', 'Patient:']
 };
 const DATE = String.raw`(\d{1,2})/(\d{1,2})/(\d{4})(?![\d/])`;
 const scopeRx = {};
 for (const [name, [kind, label]] of Object.entries(SCOPE_LABELS)) {
-  const head = String.raw`(?:^|[^A-Za-z0-9])` + label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/ /g, String.raw`[ \t]+`);
+  const head = String.raw`(?:^|[ \t,;(])` + label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/ /g, String.raw`[ \t]+`);
   scopeRx[name] = new RegExp(head + (kind === 'range' ? String.raw`[ \t]*${DATE}[ \t]*(?:to|through|thru|-|–|—)[ \t]*${DATE}` : String.raw`([^:\r\n]*)`), 'gi');
 }
 const isoOf = (m, d, y) => { const iso = `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`; return Number.isFinite(Date.parse(iso)) && new Date(iso).toISOString().slice(0, 10) === iso ? iso : null; };
 // The cells above the column header (the whole file when there is no header), as inspectCsv passes them to printedScopeVerdict.
 export const preambleCells = (rows, header) => rows.slice(0, header < 0 ? rows.length : header).flat();
-// Pure. preamble: a string, an array of cells, or an array of rows of cells. request: {start_date, end_date} as YYYY-MM-DD.
-// spec: the catalog entry (spec.end === null: the end date is not printed as a parameter, so only the start is compared).
-// Returns what was recognised and every positive contradiction. enabled: the labels to recognise (PRINTED_SCOPE_LABELS).
+// Pure. preamble: a string, an array of cells, or an array of rows of cells. request: {start_date, end_date} as YYYY-MM-DD
+// (a catalog request always selects all patients). spec: the catalog entry (spec.end === null: the end date is not printed
+// as a parameter, so only the start is compared). Returns what was recognised and every positive contradiction. A patient
+// value (the text after the label up to the next colon or line end) is never returned, only whether it names one patient.
+// enabled: the labels to recognise (PRINTED_SCOPE_LABELS).
 export function printedScopeVerdict(preamble, request, spec, enabled = PRINTED_SCOPE_LABELS) {
   const cells = typeof preamble === 'string' ? [preamble] : Array.isArray(preamble) ? preamble.flat() : [];
   const on = new Set(enabled), recognised = [], contradictions = [];
   for (const cell of cells) for (const line of String(cell ?? '').split(/\r\n|\r|\n/)) for (const name of Object.keys(SCOPE_LABELS)) {
     if (!on.has(name)) continue;
     for (const m of line.matchAll(scopeRx[name])) {
+      if (SCOPE_LABELS[name][0] === 'patient') {
+        const one = /\d/.test(m[1]);
+        recognised.push({label: name, kind: 'patient', one_patient: one});
+        if (one) contradictions.push({label: name, field: 'patient'});
+        continue;
+      }
       const start = isoOf(m[1], m[2], m[3]), end = isoOf(m[4], m[5], m[6]);
       if (!start || !end) { recognised.push({label: name, kind: 'range', readable: false}); continue; }
       recognised.push({label: name, kind: 'range', start, end});
