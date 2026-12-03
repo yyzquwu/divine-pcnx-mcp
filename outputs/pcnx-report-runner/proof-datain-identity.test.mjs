@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {fc, product, RUNS} from './prop.mjs';
 import {identityMatch, sourceNameKey, inputNameKey, idReports, nameDobReports} from './identity-match.mjs';
-import {sageDob, validateSageRequest, sageCriteria, parseSageGrid, sageIdentityMatch, sageMatchAgrees} from './sage-client-search.mjs';
+import {sageDob, validateSageRequest, sageCriteria, parseSageGrid, sageIdentityMatch, sageMatchAgrees, SAGE_NEAR_REASONS} from './sage-client-search.mjs';
 import {canon as documentsCanon, nameKey} from './documents.mjs';
 import {ReportError} from './report.mjs';
 import {seedSnapshot, memoryStore, permutations, validYmd, ymd} from './proof-datain-support.mjs';
@@ -316,7 +316,7 @@ const gridArb = fc.tuple(people, fc.array(fc.record({variant: fc.constantFrom(..
     return {q, l: rows.map(r => rowOf(p, r.variant, r.form, r.id, r.sameDob ? dob : '1985-03-04', r.k)), ex};
   });
 
-test('DEFECT-DATAIN-04 DEFECT-DATAIN-05 | guard: for every request and grid (rows printed FIRST [MIDDLE] LAST with no comma as real Sage rows are, and LAST,FIRST) the result without the additive fields is exactly today\'s, except when the exact rows print two Patient IDs for one chart number or a row printed LAST,FIRST splits the name differently', () => {
+test('DEFECT-DATAIN-04 DEFECT-DATAIN-05 DEFECT-DATAIN-06 | guard: for every request and grid (rows printed FIRST [MIDDLE] LAST with no comma as real Sage rows are, and LAST,FIRST) the result without the additive fields (exact_source_patids, near_candidates) is exactly today\'s, except when the exact rows print two Patient IDs for one chart number or a row printed LAST,FIRST splits the name differently', () => {
   let checked = 0, fixed = 0;
   fc.assert(fc.property(gridArb, ({q, l, ex}) => {
     const now = sageIdentityMatch(q, l, ex), old = OLD_SAGE(q, l, ex);
@@ -325,6 +325,22 @@ test('DEFECT-DATAIN-04 DEFECT-DATAIN-05 | guard: for every request and grid (row
     assert.deepEqual(strip(now), old, JSON.stringify([q, l, ex]));
   }), {numRuns: Math.max(RUNS, 2000)});
   assert.ok(checked > fixed);
+});
+test('DEFECT-DATAIN-06 near_candidates | TESTED | every listed near candidate is a row of the grid with the requested date of birth, is not an exact match, has a recognised reason, and is listed once; the list is empty without a first name and DOB', () => {
+  let listed = 0;
+  fc.assert(fc.property(gridArb, ({q, l, ex}) => {
+    const r = sageIdentityMatch(q, l, ex), keys = r.near_candidates.map(n => JSON.stringify([n.source_patid, n.name]));
+    if (!q.first_name || !q.dob) assert.deepEqual(r.near_candidates, []);
+    assert.equal(new Set(keys).size, keys.length); assert.deepEqual(keys, [...keys].sort());
+    for (const n of r.near_candidates) {
+      listed++;
+      assert.equal(n.dob, q.dob); assert.ok(SAGE_NEAR_REASONS.includes(n.reason));
+      assert.ok(l.some(c => c.source_patid === n.source_patid && c.name === n.name && c.dob === n.dob));
+      if (n.reason !== 'name_parts_differ') assert.notEqual(nameKey(n.name), nameKey(`${q.first_name} ${q.last_name}`));
+      else assert.ok(refSplitDiffers(q, n.name));
+    }
+  }), {numRuns: Math.max(RUNS, 2000)});
+  assert.ok(listed > 0);
 });
 
 // DEFECT-DATAIN-04: two result rows whose Patient IDs differ only by leading zeros (000999 and 999) were merged by canon() into
@@ -410,9 +426,42 @@ test('INV-DATAIN-35 | COUNTEREXAMPLE | the Sage match and pcnx_match agree on wh
   assert.equal(sourceNameKey('KING,MARK A'), inputNameKey({last_name: 'King', first_name: 'Mark'}));
   assert.notEqual(sageIdentityMatch({action: 'sage_lookup', last_name: 'King', first_name: 'Mark', dob: '2000-01-02'}, [{name: 'KING,MARK A', source_patid: '000999', patid: '999', dob: '2000-01-02'}], true).status, 'no_exact_match');
 });
-test('DEFECT-DATAIN-06 pin | a same-DOB chart with an added middle initial is no_exact_match in the Sage match but the same name key in pcnx_match', () => {
-  assert.equal(sageIdentityMatch({action: 'sage_lookup', last_name: 'King', first_name: 'Mark', dob: '2000-01-02'}, [{name: 'KING,MARK A', source_patid: '000999', patid: '999', dob: '2000-01-02'}], true).status, 'no_exact_match');
+test('DEFECT-DATAIN-06 pin | a same-DOB chart with an added middle initial is still no_exact_match in the Sage match (the status rule is the owner\'s open decision) but is now listed in near_candidates (Dec 3 2026); pcnx_match gives the same name key', () => {
+  const r = sageIdentityMatch({action: 'sage_lookup', last_name: 'King', first_name: 'Mark', dob: '2000-01-02'}, [{name: 'KING,MARK A', source_patid: '000999', patid: '999', dob: '2000-01-02'}], true);
+  assert.equal(r.status, 'no_exact_match');
+  assert.deepEqual(r.near_candidates, [{source_patid: '000999', name: 'KING,MARK A', dob: '2000-01-02', reason: 'middle_initial'}]);
   assert.equal(sourceNameKey('KING,MARK A'), 'king|mark');
+});
+
+// near_candidates (additive, Dec 3 2026): of the 37 saved real lookups that ended no_exact_match, 22 had the person in the grid
+// with the requested date of birth and a middle initial, a middle name or a two-part surname. The status is unchanged; the
+// rows are pointed out so the chart is read before anyone concludes the client is not in PCNX.
+test('DEFECT-DATAIN-06 near_candidates | TESTED | a same-DOB row printed FIRST [MIDDLE] LAST that adds a middle initial or middle name, or keeps the first name and shares a surname word, is listed with its reason; the status is today\'s; other rows are not listed', () => {
+  const q = {action: 'sage_lookup', last_name: 'Garcia Lopez', first_name: 'Ana', dob: '1990-01-02'};
+  const row = (name, dob = '1990-01-02', id = '000999') => ({name, source_patid: id, patid: documentsCanon(id), dob, source_dob: dob});
+  const reasons = l => sageIdentityMatch(q, l, true).near_candidates.map(n => `${n.name}:${n.reason}`);
+  assert.deepEqual(reasons([row('ANA M GARCIA LOPEZ')]), ['ANA M GARCIA LOPEZ:middle_initial']);
+  assert.deepEqual(reasons([row('ANA MARIA GARCIA LOPEZ')]), ['ANA MARIA GARCIA LOPEZ:middle_name']);
+  assert.deepEqual(reasons([row('ANA MARIA B GARCIA-LOPEZ')]), ['ANA MARIA B GARCIA-LOPEZ:middle_name']);
+  assert.deepEqual(reasons([row('ANA GARCIA')]), ['ANA GARCIA:surname_shares_word']);
+  assert.deepEqual(reasons([row('ANA LOPEZ')]), ['ANA LOPEZ:surname_shares_word']);
+  assert.deepEqual(reasons([row('ANA LOPEZ GARCIA')]), ['ANA LOPEZ GARCIA:surname_shares_word']);
+  assert.deepEqual(reasons([row('ANA M GARCIA LOPEZ', '1990-02-01'), row('ANA GARCIA LOPEZ'), row('ANA RUIZ'), row('BEA GARCIA LOPEZ'), row('ANAB GARCIA')]), []);
+  assert.equal(sageIdentityMatch(q, [row('ANA GARCIA LOPEZ')], true).status, 'unique_name_dob_match');
+  assert.equal(sageIdentityMatch(q, [row('ANA M GARCIA LOPEZ')], true).status, 'no_exact_match');
+  assert.deepEqual(sageIdentityMatch({...q, first_name: undefined}, [row('ANA M GARCIA LOPEZ')], true).near_candidates, []);
+  // Order and duplicates do not matter: entries are listed once, sorted by Patient ID and name.
+  assert.deepEqual(sageIdentityMatch(q, [row('ANA M GARCIA LOPEZ', undefined, '1001'), row('ANA GARCIA'), row('ANA GARCIA')], true).near_candidates.map(n => n.source_patid), ['000999', '1001']);
+  // Generated: the reason follows the shape of the row; the status is today's (checked by the guard above).
+  fc.assert(fc.property(people, fc.constantFrom('mi', 'mn', 'part'), fc.nat(63), fc.constantFrom('000999', '1001'), (p, variant, k, id) => {
+    const qq = requestOf(p, '1990-01-02'), c = rowOf(p, variant, 'real', id, '1990-01-02', k & ~16);
+    if (oldExact(qq, c)) return;
+    const r = sageIdentityMatch(qq, [c], true), reason = r.near_candidates[0]?.reason;
+    assert.equal(r.status, 'no_exact_match');
+    if (variant === 'mi') assert.equal(reason, 'middle_initial', c.name);
+    if (variant === 'mn') assert.equal(reason, 'middle_name', c.name);
+    if (variant === 'part' && p.last.length > 1) assert.ok(['surname_shares_word', 'middle_name'].includes(reason), c.name);
+  }), {numRuns: Math.max(RUNS, 1000)});
 });
 
 // Domain: names built from {ALPHA, BETA} x {EXAMPLE, SAMPLE} x suffix {'', JR, SR, Jr., III} x comma/no-comma form, compared

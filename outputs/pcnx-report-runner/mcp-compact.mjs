@@ -217,7 +217,7 @@ export function registerCompact(server, { api, readFile }) {
   });
 
   // ---- Patient search and chart (replace pcnx_patient_profile/documents/loc and rename pcnx_patients) ----
-  add('pcnx_sage_client_lookup', 'Read-only Admission (Outpatient) Client Search beyond Home. Never selects or creates clients. Only a unique exact name+DOB match is unambiguous. Poll pcnx_job, then read with snapshot_id.', {
+  add('pcnx_sage_client_lookup', 'Read-only Admission (Outpatient) Client Search. Never selects or creates clients. Only a unique exact name+DOB match is unambiguous. near_candidates: same-DOB rows off by a middle name/initial or two-part surname; read that chart before calling a client absent. Poll pcnx_job; read by snapshot_id.', {
     last_name: txt.optional(), first_name: txt.optional(), dob: date.optional().describe('Exact referral DOB, YYYY-MM-DD. Missing DOB never yields a verified match.'),
     snapshot_id: uuid.optional(), limit: limitField(100), offset: offsetField,
   }, async v => {

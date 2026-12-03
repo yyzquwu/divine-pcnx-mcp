@@ -44,10 +44,23 @@ export function sageSplitDiffers(request,name){
 // near_candidates: rows with the requested date of birth that are not exact matches but differ from the request only in a
 // recognised way, each with its reason. They never change the status; that chart must be read by hand. One switch per form:
 // a reason left out of this list is not reported.
-export const SAGE_NEAR_REASONS=['name_parts_differ'];
+//   name_parts_differ: a LAST,FIRST row whose letters match only when first and last name are run together (DEFECT-DATAIN-05);
+//   middle_initial: the row is the requested first-name words, one single-letter word, then the requested last-name words;
+//   middle_name: the same with one or more other words in between;
+//   surname_shares_word: the row begins with the requested first-name words and a remaining word is a word of the requested
+//   last name (two-part surnames).
+// Words are compared by name key (case, accents and punctuation ignored); hyphens and commas separate words, and a LAST,FIRST
+// row is read as FIRST LAST. Added Dec 3 2026 (the additive part of DEFECT-DATAIN-06; the status rule stays the owner's call).
+export const SAGE_NEAR_REASONS=['middle_initial','middle_name','surname_shares_word','name_parts_differ'];
+const wordsOf=s=>String(s).split(/[\s,-]+/).map(nameKey).filter(Boolean);
 export function sageNearReason(request,c){
  if(nameKey(c.name)===nameKey(`${request.first_name} ${request.last_name}`))return sageSplitDiffers(request,c.name)?'name_parts_differ':null;
- return null;
+ const w=wordsOf(String(c.name).split(',').reverse().join(' ')),first=wordsOf(request.first_name).join(''),last=wordsOf(request.last_name),lastKey=last.join('');
+ if(!first||!lastKey)return null;
+ let k=0,s='';while(k<w.length&&s.length<first.length)s+=w[k++];
+ if(s!==first)return null;
+ for(let m=w.length-1;m>k;m--)if(w.slice(m).join('')===lastKey)return m-k===1&&[...w[k]].length===1?'middle_initial':'middle_name';
+ const rest=new Set(w.slice(k));return last.some(x=>rest.has(x))?'surname_shares_word':null;
 }
 // Pure: the same request, rows and exhaustion give the same result. exact_source_patids lists the exact rows' Patient IDs as
 // printed, sorted. Two printed Patient IDs are never merged into one match, even when they differ only by leading zeros
