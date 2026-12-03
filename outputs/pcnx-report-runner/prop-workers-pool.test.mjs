@@ -1,0 +1,361 @@
+// Bug properties for the worker pool (browser-workers.mjs) and its hold decision (hold-policy.mjs settleWorkerHold).
+// The REAL BrowserWorkers runs against the fake browser world of proof-workers-support.mjs (extended in
+// prop-workers-support.mjs so that held-window teardown uses the REAL Runner.workerTeardownHome / homeProof).
+// Synthetic only.
+import test,{mock,before,after} from 'node:test';
+import assert from 'node:assert/strict';
+import {fc} from './prop.mjs';
+import {product} from './prop.mjs';
+import {Runner,origin} from './report.mjs';
+import {BrowserWorkers,parallelRead} from './browser-workers.mjs';
+import {reports} from './catalog.mjs';
+import {settleWorkerHold} from './hold-policy.mjs';
+import {armNoPage} from './proof-workers-support.mjs';
+import {makePool,patchProbes,retain,foreignPage,fakeQueue,personHome,personCloseWindow,HOME} from './prop-workers-support.mjs';
+
+// The real Runner.isAuthenticated, captured before the probes are patched (B-DOC-076 runs it on a real Runner).
+const realIsAuthenticated=Runner.prototype.isAuthenticated;
+let restore;
+before(()=>{restore=patchProbes({realTeardown:true});});
+after(()=>restore?.());
+
+const T0=Date.parse('2026-06-01T12:00:00.000Z');
+const coded=async p=>{try{return {value:await p};}catch(e){return {error:e};}};
+
+// ---- B-DOC-072 B-HIST-001 B-DOC-131: the settle decision -----------------------------------------------------------
+// Reference (README 0.18.45 + fix 9867ba8): for a newly retained window, the hold is global iff isolation is off, or the
+// pool has no worker left, or (not an authentication failure and) another window that is STILL retained as an out was
+// taken out within worker_hold_window_minutes. A window already returned to the pool never counts (B-HIST-001, the Dec 1
+// outage). The owner's auto-close is tried only when isolation and auto-close are on and it is not a sign-in failure.
+const step=fc.oneof(
+  {weight:4,arbitrary:fc.record({k:fc.constant('retain'),auth:fc.boolean()})},
+  {weight:3,arbitrary:fc.record({k:fc.constant('resolve'),i:fc.nat({max:3})})},
+  {weight:3,arbitrary:fc.record({k:fc.constant('advance'),d:fc.constantFrom('w-1','w','w+1','zero','half','big')})}
+);
+const settleCase=fc.record({limit:fc.integer({min:1,max:4}),isolate:fc.oneof({weight:4,arbitrary:fc.constant(true)},{weight:1,arbitrary:fc.constant(false)}),
+  windowMin:fc.constantFrom(5,30,240),autoclose:fc.boolean(),steps:fc.array(step,{minLength:1,maxLength:10})});
+// The Dec 1 shape: one out, returned to the pool, then a second retain inside the window.
+const DEC1={limit:4,isolate:true,windowMin:30,autoclose:false,steps:[{k:'retain',auth:false},{k:'resolve',i:0},{k:'advance',d:'half'},{k:'retain',auth:false}]};
+async function runSettle(c){
+  mock.timers.enable({apis:['Date'],now:T0});
+  try{
+    const {w}=makePool({limit:c.limit});
+    const q=fakeQueue(w,{isolate_worker_holds:c.isolate,worker_hold_window_minutes:c.windowMin,auto_close_harmless_windows:c.autoclose});
+    const autoCalls=[];const orig=w.autoCloseHeld.bind(w);w.autoCloseHeld=async(key,o)=>{autoCalls.push(key);return orig(key,o);};
+    const wms=c.windowMin*60000,model=[];let n=0;
+    for(const s of c.steps){
+      if(s.k==='advance'){const d={'w-1':wms-1,w:wms,'w+1':wms+1,zero:0,half:Math.floor(wms/2),big:3*wms}[s.d];mock.timers.setTime(Date.now()+d);continue;}
+      if(s.k==='resolve'){
+        const outs=model.filter(m=>m.out);if(!outs.length)continue;
+        const m=outs[s.i%outs.length];personHome(w.held.get(m.key));
+        assert.equal(await w.resolveOuts(),1,'a window returned to clean Home rejoins the pool');
+        model.splice(model.indexOf(m),1);continue;
+      }
+      if(model.length>=c.limit)continue;
+      const id=`job${++n}`,{key}=await retain(w,id);
+      const before=autoCalls.length,now=Date.now();
+      const j={id,filters:{report:'census'}},error=s.auth?{code:'SIGN_IN_REQUIRED'}:{code:'PCNX_TIMEOUT'};
+      const recent=model.filter(m=>m.out&&now-m.since<=wms).length;
+      const want=!c.isolate?'isolation_disabled':model.length+1>=c.limit?'no_worker_left':!s.auth&&recent>=1?'second_worker_within_window':'out';
+      await settleWorkerHold(q,j,key,error);
+      const ctx=JSON.stringify({c,step:s,model,want,got:j.worker_hold});
+      assert.equal(autoCalls.length-before,c.isolate&&c.autoclose&&!s.auth?1:0,'auto-close tried only when allowed and never after a sign-in failure: '+ctx);
+      if(want==='out'){assert.equal(j.worker_hold.scope,'worker',ctx);assert.ok(w.outs.has(key),ctx);model.push({key,out:true,since:now});}
+      else{assert.equal(j.worker_hold.scope,'global',ctx);assert.equal(j.worker_hold.reason,want,ctx);assert.ok(!w.outs.has(key),ctx);model.push({key,out:false,since:now});}
+      assert.equal(w.outsLocal(),model.every(m=>m.out),ctx);
+    }
+  }finally{mock.timers.reset();}
+}
+test('B-DOC-072 B-HIST-001 B-DOC-131 | for every trace of retained windows (review or sign-in), returns to the pool and clock moves, a new retained window is held globally exactly when isolation is off, no worker is left, or another window still out was taken out within the window; returned windows never count; auto-close is tried only when allowed and never after a sign-in failure',async()=>{
+  await fc.assert(fc.asyncProperty(settleCase,runSettle),{examples:[[DEC1]]});
+});
+
+// ---- B-DOC-073: closed retained windows release, open ones stay --------------------------------------------------------
+test('B-DOC-073 | resolveClosed releases exactly the retained windows a person has closed, never closes a window that is still open, and releases nothing while a lease is running',async()=>{
+  await fc.assert(fc.asyncProperty(fc.integer({min:2,max:4}),fc.array(fc.constantFrom('closed','form','home','dialog'),{minLength:1,maxLength:4}),fc.boolean(),async(limit,states,lease)=>{
+    states=states.slice(0,limit-(lease?1:0));if(!states.length)return;
+    const {world,w}=makePool({limit});
+    const wins=[];for(const [i,s] of states.entries()){const {key,r}=await retain(w,'h'+i,{surface:s==='closed'?'form':s});wins.push({key,r,ctx:r.ctx,s});if(s==='closed')personCloseWindow(r);}
+    if(lease)await w.acquire('busy');
+    const closesBefore=world.closeCalls.length;
+    const n=await w.resolveClosed();
+    const want=lease?[]:wins.filter(x=>x.s==='closed');
+    assert.equal(n,want.length);
+    for(const x of wins){
+      assert.equal(w.held.has(x.key),!want.includes(x),x.s);
+      if(x.s!=='closed')assert.ok(!world.closeCalls.slice(closesBefore).includes(x.ctx),'closed a window that is still open: '+x.s);
+    }
+    if(lease)assert.equal(world.closeCalls.length,closesBefore);
+  }));
+});
+
+// ---- B-DOC-074: release keeps every unsafe or unverifiable surface ----------------------------------------------------
+// Exhaustive over preserve x interrupted x surface {home, form, dialog, extra page, closed page} x close throws (40 cases).
+test('B-DOC-074 | release closes a worker only when it is interrupted or its surface is verified safe and the close succeeds; any other end state keeps the window with a fixed reason and no close attempt',async()=>{
+  let cases=0;
+  for(const [preserve,interrupted,surface,throws] of product([false,true],[false,true],['home','form','dialog','extra','closed'],[false,true])){
+    const {world,w}=makePool({limit:2});
+    const r=await w.acquire('a'),ctx=r.ctx;
+    if(surface==='form'||surface==='dialog')r.page.surface=surface;
+    if(surface==='extra'){const p=await ctx.newPage();p.url_=HOME;}
+    if(surface==='closed')r.page.closed=true;
+    ctx.closeThrowsOnce=throws;
+    const res=await w.release('a',{preserve,interrupted});
+    const unsafe={form:'form_open',dialog:'form_open',extra:'extra_pages_open',closed:'surface_unknown'}[surface];
+    const want=preserve&&!interrupted?'preserved':!interrupted&&unsafe?unsafe:throws?'close_failed':'closed';
+    const tag=JSON.stringify({preserve,interrupted,surface,throws});
+    assert.equal(w.active.size,0,tag);
+    if(want==='closed'){assert.equal(res,true,tag);assert.equal(w.held.size,0,tag);assert.ok(ctx.closed,tag);}
+    else{
+      assert.equal(res,false,tag);assert.equal(w.heldReason(w.heldKey('a')),want,tag);assert.ok(!ctx.closed,tag);
+      assert.equal(world.closeCalls.includes(ctx),want==='close_failed',tag);
+    }
+    cases++;
+  }
+  assert.equal(cases,40);
+});
+
+// ---- B-DOC-075: a stopping pool starts nothing ------------------------------------------------------------------------
+test('B-DOC-075 | once cancel() or close() has begun, every acquire (new, or in flight at any await) ends in an error, and cancel() leaves no worker context open',async()=>{
+  await fc.assert(fc.asyncProperty(fc.constantFrom('cancel','close'),fc.integer({min:0,max:2}),fc.nat({max:40}),fc.boolean(),async(stop,leases,at,inflight)=>{
+    const {world,w,owner}=makePool({limit:4});
+    for(let i=0;i<leases;i++)await w.acquire('l'+i);
+    let ticks=0,stopped=null;
+    if(inflight){
+      // cancel() at the at-th await of an in-flight acquire (close() mid-acquire is DEFECT-WORKERS-03, proof-workers-pool).
+      if(stop==='close')return;
+      world.tick=()=>{if(++ticks===at+1&&!stopped)stopped=w.cancel();return Promise.resolve();};
+      const res=await coded(w.acquire('x'));
+      world.tick=()=>Promise.resolve();
+      if(!stopped)return;
+      await stopped;
+      if(res.value){assert.fail('acquire succeeded after cancel() began');}
+      // Learned: the in-flight acquire may end with Playwright's own uncoded error (its context was closed under it); the
+      // queue turns any error of an interrupted job into INTERRUPTED (queue.mjs:212), so only 'ends in an error' is required.
+      assert.ok(res.error,'acquire neither succeeded nor failed');
+    }else await w[stop]();
+    const contexts=world.contexts.length;
+    for(const id of ['n1','n2']){const res=await coded(w.acquire(id));assert.equal(res.error?.code,'STOPPING');}
+    assert.equal(world.contexts.length,contexts,'a stopping pool created a context');
+    if(stop==='cancel'||!inflight){const open=world.contexts.filter(c=>c!==owner.ctx&&!c.closed&&![...w.held.values()].some(r=>r.ctx===c));assert.equal(open.length,0,'worker context left open');}
+  }));
+});
+
+// ---- B-DOC-076: no review proof while a lease runs; invalidateAuth pins the owner anchor -------------------------------
+test('B-DOC-076 | while any worker lease is running, reviewResolved and resolveClosed release and close nothing, whatever the retained windows show',async()=>{
+  await fc.assert(fc.asyncProperty(fc.integer({min:2,max:4}),fc.array(fc.constantFrom('home','form','closed'),{minLength:1,maxLength:3}),async(limit,states)=>{
+    states=states.slice(0,limit-1);
+    const {world,w}=makePool({limit});
+    for(const [i,s] of states.entries()){const {r}=await retain(w,'h'+i);if(s==='home')personHome(r);if(s==='closed')personCloseWindow(r);}
+    await w.acquire('busy');
+    const held=[...w.held.keys()],closes=world.closeCalls.length;
+    assert.equal(await w.reviewResolved(),false);
+    assert.equal(await w.resolveClosed(),0);
+    assert.deepEqual([...w.held.keys()],held);assert.equal(world.closeCalls.length,closes);
+  }));
+});
+test('B-DOC-076 | after invalidateAuth the owner reports its own anchor unauthenticated (without reading it) until its context or anchor changes',async()=>{
+  const page=(tag)=>({tag,reads:0,isClosed:()=>false,url(){this.reads++;return HOME;},locator:()=>({count:async()=>0,innerText:async()=>'AVPM | DIVI | Synthetic'}),getByRole:()=>({isVisible:async()=>true})});
+  await fc.assert(fc.asyncProperty(fc.array(fc.constantFrom('swap_page','swap_ctx','other_page','same'),{maxLength:5}),async ops=>{
+    const owner=new Runner('unused',null,{bootstrapTaskSession:Object.assign(async()=>({}),{__autoReconnectGated:true})});
+    const ctx0={},p0=page('p0');owner.ctx=ctx0;owner.page=p0;
+    new BrowserWorkers(owner,2).invalidateAuth();
+    for(const op of ops){
+      if(op==='swap_page')owner.page=page('p'+Math.random());
+      if(op==='swap_ctx')owner.ctx={};
+      const target=op==='other_page'?page('o'):owner.page;
+      const pinned=owner.ctx===ctx0&&target===p0;
+      const reads=target.reads;
+      assert.equal(await realIsAuthenticated.call(owner,target),!pinned,op);
+      if(pinned)assert.equal(target.reads,reads,'read the invalidated anchor');
+    }
+  }));
+});
+
+// ---- B-DOC-077: one fresh context per worker --------------------------------------------------------------------------
+test('B-DOC-077 | every leased worker gets its own fresh browser context from the session snapshot: never the main context, never another live worker\'s context',async()=>{
+  await fc.assert(fc.asyncProperty(fc.array(fc.tuple(fc.constantFrom('acq','rel'),fc.constantFrom('a','b','c','d')),{minLength:1,maxLength:12}),async ops=>{
+    const {world,owner,w}=makePool({limit:4});
+    const made=[];const nc=owner.browser.newContext.bind(owner.browser);owner.browser.newContext=async o=>{const c=await nc(o);made.push({c,o});return c;};
+    for(const [op,id] of ops){
+      if(op==='acq'&&!w.active.has(id))await coded(w.acquire(id));else if(op==='rel')await w.release(id);
+      const live=[...w.active.values()].map(s=>s.runner?.ctx).filter(Boolean),kept=[...w.held.values()].map(r=>r?.ctx).filter(c=>c&&!c.closed);
+      assert.equal(new Set([...live,...kept]).size,live.length+kept.length,'two workers (leased or set aside) share a context');
+      for(const c of live){assert.notEqual(c,owner.ctx);const m=made.find(x=>x.c===c);assert.ok(m,'a worker context not created for it');assert.equal(m.o.acceptDownloads,true);assert.ok(m.o.storageState,'no session snapshot');}
+    }
+    assert.ok(world.contexts.includes(owner.ctx));
+  }));
+});
+
+// ---- B-DOC-078 B-HIST-006 B-HIST-013: startup outcomes ----------------------------------------------------------------
+// Reference table for one acquire. timeout: the bootstrap gave up waiting (reason 'timeout') but the page is at verified
+// clean Home -> continue (B-HIST-006). timeout_dialog: same with a dialog left -> review. signout: no live authentication on
+// a page with no other surface -> plain sign-in loss, worker closed, owner untouched (base design, see bugs-workers.md on
+// B-HIST-013). Every review surface stays open and held; the main session is never closed or invalidated.
+const STARTUP={ok:'lease',timeout:'lease',surface:'review',timeout_dialog:'review',extra:'review',notready:'review',signout:'signin',cleanup_throws:'cleanup',nopage:'cleanup'};
+async function startup(w,world,owner,id,outcome){
+  if(outcome==='nopage')armNoPage(world);else world.arm(['timeout','timeout_dialog'].includes(outcome)?'ok':outcome);
+  const orig=owner.bootstrapTaskSession;
+  if(outcome.startsWith('timeout'))owner.bootstrapTaskSession=Object.assign(async p=>{await world.tick();if(outcome==='timeout_dialog')p.surface='dialog';return {ready:false,reason:'timeout',popups:[]};},{__autoReconnectGated:true});
+  const contexts=world.contexts.length;
+  try{return {res:await coded(w.acquire(id)),ctx:world.contexts[contexts]};}finally{owner.bootstrapTaskSession=orig;}
+}
+test('B-DOC-078 B-HIST-006 B-HIST-013 | every worker startup outcome has its one fixed result: verified Home (also after a propagation timeout) leases; any review surface is kept open and held without touching the owner\'s authentication; plain sign-in loss closes only the worker; a failed close is held',async()=>{
+  await fc.assert(fc.asyncProperty(fc.array(fc.constantFrom(...Object.keys(STARTUP)),{minLength:1,maxLength:4}),async outcomes=>{
+    const {world,owner,w}=makePool({limit:4});let n=0;
+    for(const o of outcomes){
+      const id='s'+(++n),{res,ctx}=await startup(w,world,owner,id,o),kind=STARTUP[o],key=w.heldKey(id),tag=o;
+      if(kind==='lease'){assert.ok(res.value,tag+' '+res.error?.code);assert.equal(key,null);await w.release(id,{interrupted:true});continue;}
+      assert.ok(res.error?.code,tag);assert.ok(!w.active.has(id),tag);
+      if(kind==='review'){assert.equal(res.error.worker_review_required,true,tag);assert.equal(w.heldReason(key),'startup_surface',tag);assert.ok(!ctx.closed,tag);}
+      if(kind==='signin'){assert.equal(res.error.code,'SIGN_IN_REQUIRED',tag);assert.equal(res.error.worker_auth_failed,true,tag);assert.equal(key,null,tag);assert.ok(ctx.closed,tag);}
+      if(kind==='cleanup'){assert.equal(res.error.code,'WORKER_CLEANUP_FAILED',tag);assert.equal(w.heldReason(key),'cleanup_failed',tag);}
+      assert.equal(owner.taskAuthInvalid,undefined,'startup invalidated the owner session');
+      assert.ok(!owner.page.closed&&!owner.ctx.closed&&!world.closeCalls.includes(owner.ctx),'startup closed the main session');
+      if(w.held.size>=w.limit)break;
+    }
+  }),{examples:[[['timeout']],[['surface']],[['signout']]]});
+});
+
+// ---- B-DOC-079 B-HIST-005: teardown fails closed on any change across its awaits ----------------------------------------
+// One mutation of a retained window, injected at every await (tick) of reviewResolved or resolveOuts: a page added (owned or
+// a person's tab), a page closed, a dialog, sign-out, or navigation away from Home. Oracle: reviewResolved starts no close
+// after any change to a window still held; resolveOuts never closes the changed window (other windows are independent).
+const MUTATIONS=['add_foreign','add_owned','close_page','dialog','signout','navigate'];
+function mutate(world,r,kind){
+  const ctx=r.ctx,pages=ctx.pages();
+  if(kind==='add_foreign'){foreignPage(world,ctx);}
+  if(kind==='add_owned'){const p=foreignPage(world,ctx);r.ownedPages?.add(p);r.createdPages?.add(p);}
+  if(kind==='close_page')pages[0].closed=true;
+  if(kind==='dialog')pages[0].surface='dialog';
+  if(kind==='signout')pages[0].authed=false;
+  if(kind==='navigate')pages[0].url_=origin+'/#/chart/000999';
+}
+async function teardownRun({n,op,target,kind,at}){
+  const {world,w}=makePool({limit:3});
+  const wins=[];for(let i=0;i<n;i++){const {key,r}=await retain(w,'h'+i);personHome(r);wins.push({key,r,ctx:r.ctx});if(op==='outs')w.markOut(key,{since:new Date().toISOString()});}
+  const t=wins[target%n];let ticks=0,mutated=null,started=op==='review';
+  // resolveOuts captures each window's inventory when its own resolveOne starts; a change before that is not a race.
+  const one=w.resolveOne.bind(w);w.resolveOne=(key,o)=>{if(key===t.key)started=true;return one(key,o);};
+  world.tick=()=>{if(++ticks===at&&at!==null&&!mutated&&started&&w.held.get(t.key)===t.r&&t.ctx&&!t.ctx.closed){mutate(world,t.r,kind);mutated={closes:world.closeCalls.length,began:world.closeCalls.includes(t.ctx)};}return Promise.resolve();};
+  if(op==='review')await w.reviewResolved();else await w.resolveOuts();
+  world.tick=()=>Promise.resolve();
+  return {world,w,wins,t,mutated,ticks};
+}
+// Exhaustive (bounded): n in 1..3 retained windows x op {review, outs} x every target window x 6 mutation kinds x EVERY
+// await (tick) of the run (the dry run counts them; about 3,100 runs in all). A random tick was too sparse: the critical
+// await (the final fence, 1 of ~11 per window) was often missed, so the revert of the post-fence recheck survived.
+test('B-DOC-079 B-HIST-005 | a retained window that changes at any await of review or out-resolution is never closed afterwards, and review starts no further close once any retained window changed',async()=>{
+  let runs=0,applied=0;
+  for(const n of [1,2,3])for(const op of ['review','outs'])for(let target=0;target<n;target++)for(const kind of MUTATIONS){
+    const c={n,op,target,kind};
+    const dry=await teardownRun({...c,at:null});
+    assert.equal(dry.w.held.size,0,'a clean pool at Home must fully release');
+    for(let at=1;at<=dry.ticks;at++){
+      const {world,w,t,mutated}=await teardownRun({...c,at});runs++;
+      // Learned: a change to a window whose own close has already begun is moot (the page dies with the context), so the
+      // oracle applies only to changes made before that window's close started.
+      if(!mutated||mutated.began)continue;applied++;
+      const tag=JSON.stringify({...c,at,mutated});
+      assert.ok(!t.ctx.closed,'closed a changed window: '+tag);assert.equal(w.held.get(t.key),t.r,'released a changed window: '+tag);
+      if(op==='review')assert.equal(world.closeCalls.length,mutated.closes,'review closed another window after a change: '+tag);
+    }
+  }
+  assert.ok(applied>runs/3,`mutations applied ${applied} of ${runs}`);
+  console.log(`[B-DOC-079] ${runs} runs, ${applied} with a mutation`);
+});
+
+// ---- B-HIST-010: cancel closes worker windows without proof (OPEN) ------------------------------------------------------
+const cancelCase=fc.array(fc.constantFrom('home','form','dialog','extra','signedout'),{minLength:1,maxLength:4});
+async function cancelRun(surfaces){
+  const {world,w}=makePool({limit:4});const ws=[];
+  for(const [i,s] of surfaces.entries()){const r=await w.acquire('a'+i);
+    if(s==='form'||s==='dialog')r.page.surface=s;if(s==='signedout')r.page.authed=false;if(s==='extra')foreignPage(world,r.ctx);
+    ws.push({s,ctx:r.ctx});}
+  await w.cancel();return ws;
+}
+test('B-HIST-010 | OPEN DEFECT | cancel() closes an active worker context only when that worker is a single page at verified clean authenticated Home; any other surface stays open for review',{todo:'DEFECT-WORKERS-04'},async()=>{
+  await fc.assert(fc.asyncProperty(cancelCase,async surfaces=>{
+    for(const x of await cancelRun(surfaces))if(x.s!=='home')assert.ok(!x.ctx.closed,'cancel closed a worker showing '+x.s);
+  }),{examples:[[['dialog']]]});
+});
+test('DEFECT-WORKERS-04 pin | current behaviour: cancel() closes an active worker whose page shows a dialog (or a form, or a second page)',async()=>{
+  for(const s of ['dialog','form','extra']){const [x]=await cancelRun([s]);assert.equal(x.ctx.closed,true,s);}
+});
+
+// ---- B-HIST-011: showReview ----------------------------------------------------------------------------------------------
+// Checked against the real code: in the base every worker runner is headed (browser-workers.mjs:129, r.headless=false, in a
+// visible browser, :80-86), so "headless workers brought to front" cannot arise. A person's own tab inside a retained window
+// IS brought forward; that is presentation only (bringToFront changes no page state) and is what review asks the person
+// to look at, so it is pinned here as intended, not reported as a defect (see bugs-workers.md).
+test('B-HIST-011 | showReview brings forward, one at a time, exactly the open pages of retained windows (including a person\'s own tab in one), never an active worker\'s page or the main session, and touches nothing else',async()=>{
+  await fc.assert(fc.asyncProperty(fc.array(fc.record({foreign:fc.boolean(),closeOne:fc.boolean()}),{minLength:1,maxLength:3}),fc.boolean(),async(spec,lease)=>{
+    const {world,owner,w}=makePool({limit:4});
+    for(const [i,s] of spec.entries()){const {r}=await retain(w,'h'+i);if(s.foreign)foreignPage(world,r.ctx);if(s.closeOne&&r.ctx.pages().length>1)r.ctx.pages()[1].closed=true;}
+    const busy=lease?await w.acquire('busy'):null;
+    const fronted=[];let inFlight=0;
+    for(const p of world.pages){p.bringToFront=async()=>{inFlight++;assert.equal(inFlight,1,'two pages brought forward at once');fronted.push(p);await world.tick();inFlight--;};}
+    const closes=world.closeCalls.length,urls=world.pages.map(p=>[p.url_,p.surface,p.closed]);
+    await w.showReview();
+    const want=[...w.held.values()].flatMap(r=>r.ctx.pages().filter(p=>!p.closed));
+    assert.deepEqual(new Set(fronted),new Set(want));assert.equal(fronted.length,want.length);
+    assert.ok(!fronted.includes(owner.page));if(busy)assert.ok(!fronted.some(p=>busy.ctx.pages_.includes(p)));
+    assert.equal(world.closeCalls.length,closes);assert.deepEqual(world.pages.map(p=>[p.url_,p.surface,p.closed]),urls);
+  }));
+});
+
+// ---- B-HIST-012: parallelRead admits unknown document actions (OPEN) ------------------------------------------------------
+// The supported worker document actions are documents.mjs:24's list minus sage_lookup (exclusive, documents.mjs:23).
+const WORKER_DOC_ACTIONS=['discover','lookup','index','printout','profile','document','documents','loc','chart'];
+const CATALOG=reports.map(r=>r.id);
+const filters=fc.oneof(
+  fc.record({report:fc.constant('patient-documents'),action:fc.oneof(fc.constantFrom(...WORKER_DOC_ACTIONS,'sage_lookup','bogus','Lookup',' lookup','lookup ','sage-lookup','retired_action','',null,0),fc.string(),fc.anything())}),
+  fc.record({report:fc.oneof(fc.constantFrom(...CATALOG,'check-eft','report-discovery','historical-eligibility'),fc.string()),action:fc.anything()},{requiredKeys:['report']})
+);
+const allowed=f=>CATALOG.includes(f.report)&&f.report!=='patient-documents'||f.report==='patient-documents'&&WORKER_DOC_ACTIONS.includes(f.action);
+test('B-HIST-012 | OPEN DEFECT | parallelRead admits a request to the worker pool only for a catalog report or a patient-documents request with a supported worker action',{todo:'DEFECT-WORKERS-05'},()=>{
+  fc.assert(fc.property(filters,f=>{assert.equal(parallelRead(f),allowed(f),JSON.stringify(f));}),{examples:[[{report:'patient-documents',action:'bogus'}]]});
+});
+test('DEFECT-WORKERS-05 pin | current behaviour: an unknown or retired patient-documents action is routed to a worker window',()=>{
+  for(const action of ['bogus','retired_action','Lookup','',null])assert.equal(parallelRead({report:'patient-documents',action}),true,String(action));
+  assert.equal(parallelRead({report:'patient-documents',action:'sage_lookup'}),false);
+});
+
+// ---- B-HIST-014: a page the connector did not open passes teardown (OPEN) --------------------------------------------------
+async function foreignRun({op,url,surface}){
+  const {world,w}=makePool({limit:2});
+  const {key,r}=await retain(w,'h');personHome(r);const tab=foreignPage(world,r.ctx,{url,surface});
+  if(op==='outs')w.markOut(key,{since:new Date().toISOString()});
+  if(op==='outs')await w.resolveOuts();else await w.reviewResolved();
+  return {w,key,r,tab};
+}
+test('B-HIST-014 | OPEN DEFECT | a retained window holding a page the connector did not open (a person\'s tab) is never closed or returned to the pool by review or out-resolution',{todo:'DEFECT-WORKERS-06'},async()=>{
+  await fc.assert(fc.asyncProperty(fc.record({op:fc.constantFrom('outs','review'),url:fc.constantFrom(HOME,'about:blank',origin+'/#/chart/000999'),surface:fc.constantFrom('home','form')}),async c=>{
+    const {w,key,tab}=await foreignRun(c);
+    assert.ok(w.held.has(key)&&!tab.closed,JSON.stringify(c));
+  }),{examples:[[{op:'outs',url:HOME,surface:'home'}]]});
+});
+test('DEFECT-WORKERS-06 pin | current behaviour: a person\'s tab at clean Home in a retained window passes the real Home proof; the window is closed with the tab and the worker rejoins the pool',async()=>{
+  for(const op of ['outs','review']){const {w,key,r,tab}=await foreignRun({op,url:HOME,surface:'home'});
+    assert.equal(w.held.has(key),false,op);assert.equal(tab.closed,true,op);assert.equal(r.ctx,null,op);assert.equal(r.ownedPages.has(tab),false,op);}
+  // A person's tab anywhere else keeps the window (the proof does require Home).
+  for(const url of ['about:blank',origin+'/#/chart/000999']){const {w,key,tab}=await foreignRun({op:'outs',url,surface:'home'});assert.ok(w.held.has(key)&&!tab.closed,url);}
+});
+
+// ---- B-DOC-150: heldApart -------------------------------------------------------------------------------------------------
+// Exhaustive: held windows 0..2, each window's browser {main, separate, none, throws} x out {yes,no}, owner.headless
+// {true,false}, loaded cfg.headless {true,false,absent}: 1+8+64 = 73 pool shapes x 6 owner configs = 438 cases.
+test('B-DOC-150 | heldApart is true exactly when every retained window is a local out in a browser other than the main one, or in the main browser while the main window is visible and configured to stay visible (0.18.49); anything unreadable is false',()=>{
+  const main={tag:'main'},other={tag:'other'};let cases=0;
+  const win=[];for(const b of ['main','separate','none','throws'])for(const out of [true,false])win.push({b,out});
+  const shapes=[[]];for(const a of win){shapes.push([a]);for(const b of win)shapes.push([a,b]);}
+  for(const shape of shapes)for(const [oh,ch] of product([true,false],[true,false,undefined])){
+    const owner={browser:main,headless:oh,auth:ch===undefined?{}:{cfg:{headless:ch}}};
+    const w=new BrowserWorkers(owner,4);
+    shape.forEach((s,i)=>{const r={ctx:s.b==='none'?{}:{browser:()=>{if(s.b==='throws')throw new Error('gone');return s.b==='main'?main:other;}}};const key=w.keep('k'+i,r,'preserved');if(s.out)w.markOut(key,{since:new Date().toISOString()});});
+    const stays=oh===false&&ch===false;
+    const want=shape.length>0&&shape.every(s=>s.out)&&shape.every(s=>s.b==='separate'||s.b==='main'&&stays);
+    assert.equal(w.heldApart(),want,JSON.stringify({shape,oh,ch}));cases++;
+  }
+  assert.equal(cases,73*6);
+});
