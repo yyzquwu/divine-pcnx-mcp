@@ -1,12 +1,11 @@
 import {patientSource} from './source-context.mjs';
 import {savedDate} from './patient-data.mjs';
 import {ReportError} from './report.mjs';
-import {rules as ruleTexts,daysRule,addBusinessDays,businessDaysBetween,authorizationGroup,submissionWindow,problemListGroup,planIntervals,isProgressNote,isCrisis,isReviewService} from './worklist-rules.mjs';
+import {rules as ruleTexts,daysRule,addDays,addBusinessDays,businessDaysBetween,authorizationGroup,submissionWindow,problemListGroup,planIntervals,isProgressNote,isCrisis,isReviewService} from './worklist-rules.mjs';
 
 // pcnx_worklist: agency-wide ready-made lists computed from saved snapshots only (no export, no browser, no writes).
 const obj=v=>v&&typeof v==='object'&&!Array.isArray(v),fail=(m,c='INVALID_QUERY')=>{throw new ReportError(c,m);};
 const ymd=v=>typeof v==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(v)&&savedDate(v)===v;
-const addDays=(d,n)=>new Date(Date.parse(d)+n*864e5).toISOString().slice(0,10);
 const daysBetween=(a,b)=>Math.round((Date.parse(a)-Date.parse(b))/864e5);
 const has=x=>x!=null&&String(x).trim()!=='';
 const same=(a,b)=>String(a??'').trim().toLowerCase()===String(b??'').trim().toLowerCase();

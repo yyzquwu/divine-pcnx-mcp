@@ -51,7 +51,7 @@ T('INV-SCRIPTS-37 | PROVED-BY-ARGUMENT | the saved PCNX login reaches the vault 
 // freshly built package: replaced content, added entries (declared or not; allowed, data or case-variant names), deleted
 // entries, wrong or duplicated manifest items, case changes, with SHA256SUMS always recomputed so content checks are reached.
 const DATA = /(^|\/)(work|downloads|node_modules|private|sessions?)\/|\.(sqlite(-wal|-shm)?|db|db-wal|wal|shm|dpapi|csv|xlsx)$|(^|\/)connection\.json$/i;
-const HELPERS = ['.gitignore', 'README.md', 'OPTIMIZATION.md', 'Install-PCNX.ps1', 'Install PCNX.cmd', 'Start PCNX.cmd', 'Update-PCNX.ps1', 'Update PCNX.cmd', 'requirements.txt', 'Build-PCNX.ps1', 'Verify-PCNXPackage.ps1', 'Test-PCNXInstall.ps1', 'Rollback-PCNX.ps1', 'Prune-PCNXReleases.ps1'];
+const HELPERS = ['.gitignore', 'README.md', 'Install-PCNX.ps1', 'Install PCNX.cmd', 'Start PCNX.cmd', 'Update-PCNX.ps1', 'Update PCNX.cmd', 'requirements.txt', 'Build-PCNX.ps1', 'Verify-PCNXPackage.ps1', 'Test-PCNXInstall.ps1', 'Rollback-PCNX.ps1', 'Prune-PCNXReleases.ps1'];
 const MUTATE = `
 Add-Type -AssemblyName System.IO.Compression
 Copy-Item -LiteralPath $c.base -Destination $c.zip -Force

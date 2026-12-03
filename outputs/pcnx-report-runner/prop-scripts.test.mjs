@@ -151,7 +151,7 @@ T('B-DOC-081 | building the same tree twice gives byte-identical packages, and c
   const dir = await fixture('prop-pkg'), src = path.join(dir, 'src'), a = path.join(src, 'outputs', 'pcnx-report-runner'), out = path.join(dir, 'out');
   t.after(() => cleanup(dir));
   await mkdir(a, {recursive: true});
-  for (const f of ['.gitignore', 'README.md', 'OPTIMIZATION.md', 'Install-PCNX.ps1', 'Install PCNX.cmd', 'Start PCNX.cmd', 'Update-PCNX.ps1', 'Update PCNX.cmd', 'requirements.txt', 'Build-PCNX.ps1', 'Verify-PCNXPackage.ps1', 'Test-PCNXInstall.ps1', 'Rollback-PCNX.ps1', 'Prune-PCNXReleases.ps1']) await copyFile(path.join(root, f), path.join(src, f));
+  for (const f of ['.gitignore', 'README.md', 'Install-PCNX.ps1', 'Install PCNX.cmd', 'Start PCNX.cmd', 'Update-PCNX.ps1', 'Update PCNX.cmd', 'requirements.txt', 'Build-PCNX.ps1', 'Verify-PCNXPackage.ps1', 'Test-PCNXInstall.ps1', 'Rollback-PCNX.ps1', 'Prune-PCNXReleases.ps1']) await copyFile(path.join(root, f), path.join(src, f));
   await copyFile(path.join(app, 'config.json'), path.join(a, 'config.json'));
   for (const f of ['mcp.mjs', 'server.mjs']) await writeFile(path.join(a, f), `// synthetic ${f}\n`);
   await writeFile(path.join(a, 'package.json'), JSON.stringify({version: '1.2.3'}));

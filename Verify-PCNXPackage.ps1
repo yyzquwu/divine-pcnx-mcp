@@ -2,7 +2,7 @@
 param([Parameter(Mandatory)][string]$PackagePath, [string]$ChecksumPath, [string]$SourceRoot)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression
-$helpers = @('.gitignore','README.md','OPTIMIZATION.md','Install-PCNX.ps1','Install PCNX.cmd','Start PCNX.cmd','Update-PCNX.ps1','Update PCNX.cmd','requirements.txt','Build-PCNX.ps1','Verify-PCNXPackage.ps1','Test-PCNXInstall.ps1','Rollback-PCNX.ps1','Prune-PCNXReleases.ps1')
+$helpers = @('.gitignore','README.md','Install-PCNX.ps1','Install PCNX.cmd','Start PCNX.cmd','Update-PCNX.ps1','Update PCNX.cmd','requirements.txt','Build-PCNX.ps1','Verify-PCNXPackage.ps1','Test-PCNXInstall.ps1','Rollback-PCNX.ps1','Prune-PCNXReleases.ps1')
 if (!$ChecksumPath) { $ChecksumPath = Join-Path (Split-Path $PackagePath) 'SHA256SUMS.txt' }
 $expected = @((Get-Content -LiteralPath $ChecksumPath) | Where-Object { $_ -match '^[a-fA-F0-9]{64}  pcnx-mcp-windows\.zip$' })
 if ($expected.Count -ne 1 -or (Get-FileHash -LiteralPath $PackagePath -Algorithm SHA256).Hash -ne $expected[0].Substring(0,64)) { throw 'Release checksum failed.' }

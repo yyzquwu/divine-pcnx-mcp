@@ -8,7 +8,7 @@ import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {createHash} from 'node:crypto';
 const run=promisify(execFile),root=fileURLToPath(new URL('../../',import.meta.url)),pwsh=process.env.PCNX_POWERSHELL??path.join(homedir(),'.cache/codex-runtimes/codex-primary-runtime/dependencies/native/powershell/pwsh.exe');
-const helpers=['.gitignore','README.md','OPTIMIZATION.md','Install-PCNX.ps1','Install PCNX.cmd','Start PCNX.cmd','Update-PCNX.ps1','Update PCNX.cmd','requirements.txt','Build-PCNX.ps1','Verify-PCNXPackage.ps1','Test-PCNXInstall.ps1','Rollback-PCNX.ps1','Prune-PCNXReleases.ps1'];
+const helpers=['.gitignore','README.md','Install-PCNX.ps1','Install PCNX.cmd','Start PCNX.cmd','Update-PCNX.ps1','Update PCNX.cmd','requirements.txt','Build-PCNX.ps1','Verify-PCNXPackage.ps1','Test-PCNXInstall.ps1','Rollback-PCNX.ps1','Prune-PCNXReleases.ps1'];
 const opts={timeout:30000,windowsHide:true,maxBuffer:1024*1024},hash=b=>createHash('sha256').update(b).digest('hex');
 test('source package is deterministic, complete and rejects altered manifests, undeclared data and private config',{skip:process.platform!=='win32'},async t=>{
  const dir=await mkdtemp(path.join(tmpdir(),'pcnx-release-')),app=path.join(dir,'outputs/pcnx-report-runner'),out=path.join(dir,'work/release');t.after(()=>rm(dir,{recursive:true,force:true}));await mkdir(app,{recursive:true});
