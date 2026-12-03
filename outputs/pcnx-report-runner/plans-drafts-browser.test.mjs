@@ -2,7 +2,7 @@
 import './test-routing-exemption.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chromium } from 'playwright';
+import { browserLease } from './browser-fixture.mjs';
 import { reportDateConfirmation } from './report-date-confirmation.mjs';
 import { verifyReportDates } from './report-dates.mjs';
 import { ReportError, origin, dateText, provider } from './report.mjs';
@@ -13,7 +13,7 @@ const request = { report: 'problem-list-reminder', date_basis: 'next-review', st
 const warning = () => '<div role="alertdialog"><p>Future date entered.</p><button onclick="window.ack=(window.ack||0)+1;this.parentNode.remove()">OK</button><button onclick="window.cancelled=true">Cancel</button></div>';
 const form = (basis = 'Review') => `<input aria-label="${spec.start}" value="11/12/2026"><input aria-label="${spec.end}" value="12/31/2026"><input aria-label="${spec.patient}" value=""><div class="p-dropdown"><input role="combobox" aria-label="${spec.basis_label}"><span class="p-dropdown-label">${basis}</span></div><div role="option" class="ui-state-highlight">${provider}</div><button id="nxSubmitButton_${spec.form_id}">Process</button>`;
 async function fixture(t, html) {
-  const browser = await chromium.launch({ channel: 'chrome', headless: true }); t.after(() => browser.close());
+  const browser = await browserLease({ channel: 'chrome', headless: true }); t.after(() => browser.close());
   const ctx = await browser.newContext(), page = await ctx.newPage();
   await ctx.route('**/*', r => r.fulfill({ contentType: 'text/html', body: html })); await page.goto(origin + '/#/form/report');
   const review = () => new ReportError('REPORT_DATE_REVIEW_REQUIRED', 'review', 409);

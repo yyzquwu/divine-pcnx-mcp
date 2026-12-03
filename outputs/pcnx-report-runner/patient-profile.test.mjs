@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {parseEpisode,parseProfile,pageEpisodes,captureProfile} from './patient-profile.mjs';
-import {chromium} from 'playwright';
+import {browserLease} from './browser-fixture.mjs';
 
 const identity={patid:'123',name:'ALPHA EXAMPLE'},option=(id,admit='01/02/2020',discharge='None',provider='PROVIDER A')=>({label:`Episode # ${id} Admit : ${admit} Discharge : ${discharge} Program : ${provider}`,value:`source-${id}`,selected:false});
 const raw={header:'ALPHA EXAMPLE (000123)',selected_client:'ALPHA EXAMPLE ID#: 000123\n',episode_options:[option('01'),{label:'All Episodes',value:'all',selected:true}],header_cells:['M, 40, 01/01/1980, Male','Phone Number: 555-0100','Communication Pref.: Cell Phone - 555-0100']};
@@ -46,13 +46,13 @@ test('demographics require exact meaningful labels and conflicts preserve every 
  const invalid=parseProfile({...raw,header_cells:['Date of Birth: 02/30/1980','Age: forty'],header_semantics:{cells:[{text:'01/02/1980',attributes:{'data-field':'birthDate'},descendants:[]}]}},identity);assert.equal(invalid.demographics.date_of_birth.state,'unreadable');assert.equal(invalid.demographics.age.value,null);assert.equal(invalid.demographics.date_of_birth.source_values.length,1);
 });
 test('header DOM capture keeps labeled cell semantics bounded and excludes controls and clinical body',async()=>{
- const browser=await chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true}),p=await browser.newPage();
+ const browser=await browserLease({channel:'chrome',headless:true,chromiumSandbox:true}),p=await browser.newPage();
  const html=`<table><tr><td><a href="#" aria-label="Client Name">ALPHA EXAMPLE (000123)</a></td></tr><tr><td><span title="Date of Birth">01/02/1980</span><input type="password" value="PASSWORD_SENTINEL"><textarea>TEXTAREA_SENTINEL</textarea></td><td aria-label="Age">46</td><td data-field="Sex">F</td><td>M, 46, 01/02/1980, Female</td><td hidden title="DOB">02/02/1980</td></tr></table><ul aria-label="Selected Client"><li>ALPHA EXAMPLE ID#: 000123</li></ul><select aria-label="Header Episode"><option>${option('1').label}</option><option selected>All Episodes</option></select><main><table><tr><td>CLINICAL_BODY_SENTINEL</td><td>Phone Number: OTHER_PATIENT_SENTINEL</td></tr></table></main>`;
  try{await p.route('**/*',route=>route.fulfill({contentType:'text/html',body:html}));await p.goto('https://lasapcpcnx.netsmartcloud.com/#/home');const d=await captureProfile(p,identity),s=d.source.header_semantics;assert.equal(s.available,true);assert.equal(s.scope,'nearest_table');assert.equal(s.cells.length,5);assert.equal(d.demographics.date_of_birth.value,'1980-01-02');assert.equal(d.demographics.age.value,46);assert.equal(d.demographics.sex.value,'F');assert.equal(d.demographics.phone_number.value,null);assert.equal(s.cells[1].descendants[0].attributes.title,'Date of Birth');assert.doesNotMatch(JSON.stringify(s),/PASSWORD_SENTINEL|TEXTAREA_SENTINEL|CLINICAL_BODY_SENTINEL|OTHER_PATIENT_SENTINEL|02\/02\/1980/);}finally{await browser.close();}
 });
 
 test('separate demographic table requires one exact patient identity and both observed contact labels',async()=>{
- const browser=await chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true}),p=await browser.newPage();
+ const browser=await browserLease({channel:'chrome',headless:true,chromiumSandbox:true}),p=await browser.newPage();
  const header=`<header><ul><li><div><a href="#" aria-label="Client Name">ALPHA EXAMPLE (000123)</a></div></li></ul></header><ul aria-label="Selected Client"><li>ALPHA EXAMPLE ID#: 000123</li></ul><select aria-label="Header Episode"><option>${option('1').label}</option><option selected>All Episodes</option></select>`;
  const table=(name='ALPHA EXAMPLE',id='000123')=>`<table><tr><td>${name} (${id})</td><td>Other label: source value</td><td>Another label: source value</td></tr><tr><td>M, 46, 01/02/1980, Male</td><td>Source label: source value</td><td>Communication Pref.: Cell Phone</td></tr><tr><td></td><td></td><td>Phone Number: 555-0100</td></tr><tr><td></td><td></td><td></td></tr></table>`;
  let body=header+table()+'<div role="tabpanel">'+table()+'</div>'+table('OTHER PERSON','999')+'<main>CLINICAL_BODY_SENTINEL</main>';

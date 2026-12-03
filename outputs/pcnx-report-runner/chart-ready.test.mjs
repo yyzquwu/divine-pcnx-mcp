@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {chromium} from 'playwright';
+import {browserLease} from './browser-fixture.mjs';
 import {waitChartReady} from './chart-ready.mjs';
 import {jobTiming} from './job-timing.mjs';
 
 const identity={patid:'123',name:'ALPHA EXAMPLE'},cats=['Patient Information','Admission/Intake','CalOMS','Financial Eligibility','Clinical Documentation','Discharge','ROI','Historical Forms'];
 async function fixture(){
- const browser=await chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true}),p=await browser.newPage();
+ const browser=await browserLease({channel:'chrome',headless:true,chromiumSandbox:true}),p=await browser.newPage();
  await p.route('**/*',r=>r.fulfill({contentType:'text/html',body:`<table><tr><td><a aria-label="Client Name" href="#" id="patient">ALPHA EXAMPLE (000123)</a></td><td id="phone">Phone Number: old</td><td>Communication Pref.: Unknown</td></tr></table><select id="episode" aria-label="Header Episode"><option selected>All Episodes</option><option>Episode # 1 Admit: 01/01/2026 Discharge: None Program: EXAMPLE</option></select><div role="tablist">${cats.map((c,i)=>`<button role="tab" aria-selected="${i===0}">${c}</button>`).join('')}</div><section id="panel" role="tabpanel" aria-label="Patient Information"><div id="rows">0 of 0 rows</div></section>`}));
  await p.goto('https://lasapcpcnx.netsmartcloud.com/#/home');return {browser,p};
 }

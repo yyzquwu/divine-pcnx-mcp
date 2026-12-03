@@ -3,7 +3,7 @@
 import './test-routing-exemption.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chromium } from 'playwright';
+import { browserLease, sharedBrowser, releaseBrowser } from './browser-fixture.mjs';
 import { maskTemplate, validTemplate, dateShapes, headingAlternatives, headerChecks, headerDiagnostic, headerShape, readCatalogHeader, readControlDefaults, vocabularyLabel, HEADER_WORDS } from './report-header.mjs';
 import { configureTitleOverrides, titleOverrides, withTitleOverride, validReportTitle as localTitleRule } from './report-title-overrides.mjs';
 import { validReportTitle, titleForms, titleAliases, readVocabulary, readSelectVocabulary, vocabularyResult } from './discovery.mjs';
@@ -89,7 +89,7 @@ test('diagnostic: built from hostile header texts it carries only templates, sha
 });
 
 async function browserPage(t, html) {
-  const browser = await chromium.launch({ channel: 'chrome', headless: true }); t.after(() => browser.close());
+  const browser = await browserLease({ channel: 'chrome', headless: true }); t.after(() => browser.close());
   const page = await (await browser.newContext()).newPage(); await page.setContent(html); return page;
 }
 // Invented report viewer layouts: the basis and the dates in different header lines, then a body with invented rows.
@@ -194,7 +194,7 @@ async function runFixture(t, heading, { popupUrl = `${vo}/AvatarNX-ReportViewer/
   const main = `<script>window.home=()=>{location.hash='/home';document.body.innerHTML=${JSON.stringify(home)}};window.form=()=>{location.hash='/form/report';document.body.innerHTML=${JSON.stringify(form)}};window.run=()=>{document.body.innerHTML=${JSON.stringify(dialog)};window.open('${popupUrl}')};onload=home;</script>`;
   const controls = '<button onclick="document.querySelector(\'#options\').hidden=false">Export</button><iframe id="report_iframe" src="/heading"></iframe><div id="options" hidden><select id="FormatOptions"><option>Separated Values (CSV)</option></select><input id="Delimiter"><input id="Separator"><label><input type="radio">Isolate Page/Report Sections</label><label><input type="radio">Isolate Group Sections</label><label><input type="checkbox">Preserve Date Formatting</label><label><input type="checkbox">Preserve Number Formatting</label><button onclick="location.href=\'/download\'">Ok</button></div>';
   const csv = `"${s.form}"\r\n"Enter Start Date: 1/1/2026","Enter End Date: 11/10/2026"\r\n"Patient Name (ID)","Episode","Form","Program","Form Status","Note Date"\r\n"Fictional,Ana (00123)","1","Progress Note","DIVI 1200 Walnut Ave","Draft","10/2/2026"\r\n`;
-  const browser = await chromium.launch({ channel: 'chrome', headless: true }), ctx = await browser.newContext({ acceptDownloads: true }); t.after(() => browser.close());
+  const browser = await sharedBrowser({ channel: 'chrome', headless: true }), ctx = await browser.newContext({ acceptDownloads: true }); t.after(() => releaseBrowser(browser));
   await ctx.route('**/*', route => { const u = new URL(route.request().url());
     if (u.pathname === '/download') return route.fulfill({ contentType: 'text/csv', headers: { 'Content-Disposition': 'attachment; filename="synthetic.csv"' }, body: csv });
     return route.fulfill({ contentType: 'text/html', body: u.origin === origin ? main : u.pathname === '/controls' ? controls : u.pathname === '/heading' ? heading : '<iframe id="Viewer" src="/controls"></iframe>' }); });

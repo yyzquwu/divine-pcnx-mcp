@@ -4,7 +4,7 @@ import {mkdtemp,writeFile,symlink,readFile} from 'node:fs/promises';
 import {randomUUID,createHash} from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
-import {chromium} from 'playwright';
+import {browserLease} from './browser-fixture.mjs';
 import {captureWebnow,verifyWebnow,webnowUrl} from './document-webnow.mjs';
 import {captureEmbeddedPdf} from './document-pdf.mjs';
 import {captureDetail} from './document-detail.mjs';
@@ -12,7 +12,7 @@ import {closeVerifiedPreview} from './document-batch.mjs';
 import {readDocuments} from './document-store.mjs';
 
 test('full ContentApps selection, saved paging across release junctions and owned cleanup',async t=>{
- const b=await chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true});t.after(()=>b.close());
+ const b=await browserLease({channel:'chrome',headless:true,chromiumSandbox:true});t.after(()=>b.close());
  const p=await b.newPage(),dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-webnow-full-')),id=randomUUID(),parent=randomUUID(),alias=dir+'-alias';
  await symlink(dir,alias,process.platform==='win32'?'junction':'dir');
  const hash=s=>createHash('sha256').update(s).digest('hex'),identity={patid:'123',name:'ALPHA EXAMPLE',episode_scope:'All Episodes',verified_in_chart_header:true},category='Clinical Documentation',cells=['Problem List/Treatment Plan','1','12/11/2025','10 AM','Synthetic Author','Final'],entry={document_id:parent+':1',category,document_type:cells[0],metadata_fingerprint:hash(JSON.stringify([category,cells])),source:{cells}};
@@ -37,7 +37,7 @@ test('Netsmart URL matching is exact and accepts normalized host casing only',()
 });
 
 test('ContentAppsNX captures source pixels, preserves read-only actions and detects changed sources',async t=>{
- const b=await chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true});t.after(()=>b.close());
+ const b=await browserLease({channel:'chrome',headless:true,chromiumSandbox:true});t.after(()=>b.close());
  const fixture=async(extra='')=>{
   const p=await b.newPage();
   const images=['red','green','blue'].map(color=>'data:image/svg+xml;base64,'+Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="80" height="100"><rect width="80" height="100" fill="${color}"/></svg>`).toString('base64'));
