@@ -111,18 +111,38 @@ test('DEFECT-REPORT-04 pin (fixed Dec 3 2026) | without a selector label a heade
   }
 });
 
-// INV-REPORT-24 COUNTEREXAMPLE (DEFECT-REPORT-05): headerMatches and headerChecks take only the text and the request's dates/basis. A
-// header naming another report, site, provider or a patient verifies as long as the dates and basis are there.
+// INV-REPORT-24 (DEFECT-REPORT-05, fixed in part Dec 3 2026). headerMatches and headerChecks took only the text and the request's
+// dates/basis. Now a header line that is exactly another catalog report's PCNX title (form or CSV title), or a "Patient:"/"PATID:"
+// parameter naming one patient (a number, or NAME (number)), is refused for every request (all requests are all-patients; "All
+// Patients", "N/A" and blank are the real all-patients forms). Domain: every report x 3 forms of each, all checked.
+// Still pending under the same id: site ("Program: ..."), provider ("Provider: ..."), a "Client:" label and a title after a "Report:"
+// label: none of those labels has been observed in a real header, so nothing is recognised for them; XLSX downloads still get no
+// title check (readExport is outside this change and the workbook's real layout is unobserved).
 const foreign = ['Report: Progress Note Status Report', `Program: ${programs[3]}`, 'Provider: OTHER AGENCY INC', 'Client: TESTPATIENT, SYNTHETIC (000999)'];
-test('INV-REPORT-24 | COUNTEREXAMPLE | a header whose report title, site, provider or patient differs from the request never verifies', { todo: 'DEFECT-REPORT-05' }, () => {
+const otherTitle = spec => reports.find(r => r.form !== spec.form && !(spec.csv_titles || []).includes(r.form)).form;
+const named = ['Patient: TESTPATIENT, SYNTHETIC (000999)', 'Patient: 000999', 'PATID: 000999'];
+test('INV-REPORT-24 | PROVED-EXHAUSTIVE, fixed Dec 3 2026 | a header whose title is another report\'s, or whose Patient:/PATID: names one patient, never verifies', () => {
+  let n = 0;
+  for (const spec of reports) for (const extra of [otherTitle(spec), ...named]) {
+    const v = { ...req(spec, '2026-11-01', '2026-11-30', basesOf(spec)[0]), programs: spec.agency_wide ? ['ALL'] : [programs[0]] };
+    assert.equal(verifies(spec, `${goodHeader(spec, v)}`, v), true, spec.id);
+    assert.equal(verifies(spec, `${extra}\n${goodHeader(spec, v)}`, v), false, `${spec.id} ${extra}`); n++;
+  }
+  assert.equal(n, reports.length * 4);
+});
+test('INV-REPORT-24 | OPEN DEFECT (rest) | a header whose site, provider, Client: or Report:-labelled title differs from the request never verifies', { todo: 'DEFECT-REPORT-05' }, () => {
   for (const spec of reports) for (const extra of foreign) {
     const v = { ...req(spec, '2026-11-01', '2026-11-30', basesOf(spec)[0]), programs: spec.agency_wide ? ['ALL'] : [programs[0]] };
     assert.equal(verifies(spec, `${extra}\n${goodHeader(spec, v)}`, v), false, `${spec.id} ${extra}`);
   }
 });
-test('DEFECT-REPORT-05 pin | the header check ignores title, site, provider and patient text', () => {
+test('DEFECT-REPORT-05 pin (fixed in part Dec 3 2026) | site, provider, Client: and Report:-labelled text are still ignored; another report\'s title line and a named patient are refused', () => {
   const spec = reportById('discharge-reason'), v = { ...req(spec, '2026-11-01', '2026-11-30'), programs: [programs[0]] };
   for (const extra of foreign) assert.equal(headerMatches(`${extra} Parameters Selected: 11/01/2026 - 11/30/2026`, v), true);
+  assert.equal(headerMatches('Progress Note Status Report\nParameters Selected: 11/01/2026 - 11/30/2026', v), false);
+  assert.equal(headerMatches('Discharge Reason Report\nParameters Selected: 11/01/2026 - 11/30/2026', v), true);
+  for (const p of named) assert.equal(headerMatches(`${p} Parameters Selected: 11/01/2026 - 11/30/2026`, v), false, p);
+  for (const p of ['Patient: All Patients', 'Patient:', 'PATID: N/A,', 'Patient: N/A']) assert.equal(headerMatches(`Parameters Selected: ${p} Date Range: 11/01/2026 - 11/30/2026`, v), true, p);
 });
 
 // GUARD for DEFECT-REPORT-02..05 (Dec 3 2026): the fix must not refuse any ordinary header that verified before it. The oracle is a

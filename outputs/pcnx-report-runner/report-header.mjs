@@ -30,6 +30,9 @@ export const HEADER_RULES = Object.freeze([
   'range_from',             // REPORT-02: "From: D1 to|- D2" (county-aid-code: "PATID: N/A, Provider: ... From: D1 to D2")
   'range_begin_end',        // REPORT-02: "Begin|Start Date: D1 [Enter] End Date: D2", nothing but spaces/commas between (combined reports)
   'selector_date_selector', // REPORT-04: "Date Selector: <value>" whose value starts with another basis name and not the requested one
+  'title_other_report',     // REPORT-05: a header line that is exactly the PCNX title (form or CSV title) of another catalog report
+  'patient_label',          // REPORT-05: "Patient: NAME (digits)" or "Patient: digits" on the same line (requests are all-patients)
+  'patid_label'             // REPORT-05: "PATID: digits" ("PATID: N/A" is the all-patients form)
 ]);
 export const HEADER_RULES_ALL = HEADER_RULES;
 const D = String.raw`(?<![\d/])(\d{1,2})/(\d{1,2})/(\d{4})(?![\d/])`, SEP = String.raw`(?:\s+to\s+|\s*[-–—]\s*)`;
@@ -40,10 +43,16 @@ const RANGE_RULES = {
   range_begin_end: new RegExp(String.raw`(?<![\p{L}\p{N}])(?:Begin|Start)\s*Date\s*:\s*${D}[\s,;]*(?:Enter\s+)?End\s*Date\s*:\s*${D}`, 'giu')
 };
 const SELECTOR_RULES = { selector_date_selector: /Date\s*Selector\s*:\s*/gi };
+const PATIENT_RULES = {
+  patient_label: [/(?<![\p{L}\p{N}])Patient\s*:[ \t]*\(?\d{3,}\)?(?![\d/])/giu, /(?<![\p{L}\p{N}])Patient\s*:[ \t]*([^:\n()]{1,80}?)[ \t]*\(\d{3,}\)/giu],
+  patid_label: [/(?<![\p{L}\p{N}])PATID\s*:[ \t]*\(?\d+\)?(?![\d/])/giu]
+};
+const ALL_PATIENTS = /^(?:all\b|n\/a\b|none\b)/i;
 // The basis names headerMatches has always looked for (the printed diagnosis-history names, else the catalog option text).
 export const HEADER_BASIS_NAMES = Object.freeze({ 'diagnosis-date': 'Diagnosis Date', 'diagnosis-entry': 'Submission Date' });
 const iso = (m, d, y) => `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
 const norm = s => s.replace(/\s+/g, ' ').trim().toLowerCase();
+const titlesOf = r => r ? [r.form, ...(r.csv_titles || [])].filter(t => typeof t === 'string' && t.trim().split(/\s+/).length >= 2).map(norm) : [];
 // The verdict on one header text for one request. Pure: no browser, clock or file access; the same input always gives the same
 // output. Returns { ok, legacy, recognised: [{ rule, contradicts }], contradictions: [rule] } and never any header text, so it can
 // be replayed over saved headers with counts only. legacy is today's rule (with date_boundaries applied when that rule is on).
@@ -65,6 +74,15 @@ export function headerVerdict(header, v, spec = reportById(v?.report), { rules =
       const isOwn = own.some(n => value.startsWith(n)), isOther = others.some(n => value.startsWith(n));
       if (isOwn || isOther) recognised.push({ rule, contradicts: isOther && !isOwn });
     }
+  }
+  if (on.has('title_other_report')) {
+    const mine = new Set([...titlesOf(spec), ...titlesOf(reportById(v.report))]);
+    const foreign = new Set(reports.filter(r => r.id !== v.report && r.id !== spec?.id).flatMap(titlesOf).filter(x => !mine.has(x)));
+    for (const line of t.split(/\r?\n/)) if (foreign.has(norm(line))) recognised.push({ rule: 'title_other_report', contradicts: true });
+  }
+  for (const [rule, list] of Object.entries(PATIENT_RULES)) if (on.has(rule)) for (const rx of list) for (const m of t.matchAll(rx)) {
+    if (m[1] !== undefined && ALL_PATIENTS.test(m[1].trim())) continue;
+    recognised.push({ rule, contradicts: true });
   }
   const contradictions = [...new Set(recognised.filter(r => r.contradicts).map(r => r.rule))];
   return { ok: legacy && !contradictions.length, legacy, recognised, contradictions };
