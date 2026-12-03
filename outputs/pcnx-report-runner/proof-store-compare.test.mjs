@@ -85,8 +85,9 @@ test('INV-STORE-22 | PROVED-BY-ARGUMENT | applying changes(A, B) to A gives B as
   }));
 });
 
-// Argument: the scan groups rows by patid (ORDER BY patid) and keeps only per-content counts, so the storage order of rows
-// (seq) affects only which source row numbers are quoted as examples, never a count or a classification.
+// Argument: the scan groups rows by patid (in a Map over rows read in stored order; the original ORDER BY patid scan is
+// the fallback) and keeps only per-content counts, so the storage order of rows (seq) affects only which source row
+// numbers are quoted as examples, never a count or a classification.
 test('INV-STORE-23 | PROVED-BY-ARGUMENT | the change list (counts and classification) does not depend on row order on either side', t => {
   const s = memStore(t);
   fc.assert(fc.property(sideArb, sideArb, fc.infiniteStream(fc.nat()), (A, B, rnd) => {
