@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
-import {createServer} from './server.mjs';
+import {createTestServer as createServer} from './test-vault.mjs';
 import {Runner,ReportError,origin,DIALOG_SELECTOR} from './report.mjs';
 
 // A synthetic signed-in PCNX page. With a dialog open, Logout drops out of role queries (as PCNX's modal does) while the banner

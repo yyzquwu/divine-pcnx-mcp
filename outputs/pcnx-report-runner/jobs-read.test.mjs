@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import { Store } from './store.mjs';
 import { jobsRead } from './jobs-read.mjs';
-import {createServer} from './server.mjs';
+import {createTestServer as createServer} from './test-vault.mjs';
 
 const make=t=>{const s=new Store(':memory:');t.after(()=>s.close());return s;};
 const save=(s,state,extra={})=>s.save({id:randomUUID(),filters:{report:'census',programs:['ALL']},state,message:state,created_at:'2026-10-14T00:00:00Z',...extra});

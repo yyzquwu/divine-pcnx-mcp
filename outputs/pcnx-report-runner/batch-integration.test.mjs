@@ -7,7 +7,7 @@ import {fileURLToPath} from 'node:url';
 import {createHash,randomUUID} from 'node:crypto';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
-import {createServer} from './server.mjs';
+import {createTestServer as createServer} from './test-vault.mjs';
 import {validateDocuments} from './documents.mjs';
 
 test('batch request bounds and selectors are validated before queue submission',()=>{

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
-import {createServer} from './server.mjs';
+import {createTestServer as createServer} from './test-vault.mjs';
 import {Runner,origin} from './report.mjs';
 import {autoSignIn} from './auth.mjs';
 

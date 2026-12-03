@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import {request} from 'node:http';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {createServer} from './server.mjs';
+import {createTestServer as createServer} from './test-vault.mjs';
 import {createClient} from './client.mjs';
 import {Queue} from './queue.mjs';
 import {provider,ReportError} from './report.mjs';

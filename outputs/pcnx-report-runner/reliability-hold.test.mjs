@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import {DatabaseSync} from 'node:sqlite';
-import {createServer} from './server.mjs';
+import {createTestServer as createServer} from './test-vault.mjs';
 import {Store} from './store.mjs';
 import {alertHold} from './queue.mjs';
 import {ReportError} from './report.mjs';

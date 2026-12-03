@@ -9,7 +9,7 @@ import {InMemoryTransport} from '@modelcontextprotocol/sdk/inMemory.js';
 import {Store,key} from './store.mjs';
 import {Queue} from './queue.mjs';
 import {validate,provider,programs} from './report.mjs';
-import {createServer} from './server.mjs';
+import {createTestServer as createServer} from './test-vault.mjs';
 import {buildServer} from './mcp-server.mjs';
 import {configureFreshness,policyFor,savedSnapshot,pacificDay,pacificDayBounds,policyAllows,freshnessConfig,DEFAULT_POLICY} from './freshness.mjs';
 import {callerSlug,withCaller} from './caller.mjs';
