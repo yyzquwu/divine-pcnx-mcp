@@ -61,17 +61,21 @@ test('DEFECT-REPORT-02 pin (fixed Dec 3 2026) | an extra date elsewhere in the h
   assert.equal(headerMatches('Changes for 11/01/2026 through 11/30/2026 Run Date: 12/03/2026 10:42:00 AM', req(reportById('financial-eligibility-change'), '2026-11-01', '2026-11-30')), true);
 });
 
-// INV-REPORT-22 COUNTEREXAMPLE (DEFECT-REPORT-03): report.mjs:71's pattern \d{1,2}\/\d{1,2}\/\d{4} has no boundaries, so a date glued to
-// other digits is read as a requested date in the single-element path. The combined path (report-header.mjs:76) has look-arounds.
-test('INV-REPORT-22 | COUNTEREXAMPLE | a date glued to other digits or slashes never confirms a requested date', { todo: 'DEFECT-REPORT-03' }, () => {
-  fc.assert(fc.property(fc.constantFrom(...SAMPLE_RANGES), fc.constantFrom('1', '9', '0', '/'), fc.boolean(), ([s, e], g, before) => {
+// INV-REPORT-22 (DEFECT-REPORT-03, fixed Dec 3 2026). report.mjs's pattern \d{1,2}\/\d{1,2}\/\d{4} had no boundaries, so a date glued to
+// other digits was read as a requested date in the single-element path. Now every date is read with the combined path's look-arounds
+// (no digit or slash on either side). Domain: 5 sample ranges x 4 glue characters x before/after = 40 cases, all checked.
+test('INV-REPORT-22 | PROVED-EXHAUSTIVE, fixed Dec 3 2026 | a date glued to other digits or slashes never confirms a requested date', () => {
+  let n = 0;
+  for (const [[s, e], g, before] of product(SAMPLE_RANGES, ['1', '9', '0', '/'], [true, false])) {
     const v = req(reportById('census'), s, e), glue = d => before ? g + dateText(d) : dateText(d) + g;
-    return !headerMatches(`Date Range: ${glue(s)} - ${glue(e)}`, v);
-  }));
+    assert.equal(headerMatches(`Date Range: ${glue(s)} - ${glue(e)}`, v), false, `${g} ${before} ${s}`); n++;
+  }
+  assert.equal(n, 40);
 });
-test('DEFECT-REPORT-03 pin | single-element path reads 111/01/2026 and 11/30/20261 as the requested dates; the combined path does not', () => {
+test('DEFECT-REPORT-03 pin (fixed Dec 3 2026) | neither path reads 111/01/2026 or 11/30/20261 as the requested dates', () => {
   const v = req(reportById('census'), '2026-11-01', '2026-11-30');
-  assert.equal(headerMatches('Date Range: 111/01/2026 - 11/30/20261', v), true);
+  assert.equal(headerMatches('Date Range: 111/01/2026 - 11/30/20261', v), false);
+  assert.equal(headerMatches('Date Range: 11/01/2026 - 11/30/2026', v), true);
   const d = reportById('documents-in-draft'), w = req(d, '2026-11-01', '2026-11-30');
   assert.equal(headerChecks('Start Date: 111/01/2026 End Date: 11/30/20261', w, d).ok, false);
   assert.equal(headerChecks('Start Date: 11/01/2026 End Date: 11/30/2026', w, d).ok, true);

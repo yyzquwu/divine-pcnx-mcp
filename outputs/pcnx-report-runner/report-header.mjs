@@ -24,6 +24,7 @@ import { reports, reportById } from './catalog.mjs';
 // recognises; a header in which no rule recognises anything verifies exactly as before. Each rule can be turned off alone by
 // removing its name here (HEADER_RULES_ALL lists every rule); headerVerdict(text, v, spec, { rules: [] }) is the old check.
 export const HEADER_RULES = Object.freeze([
+  'date_boundaries',        // REPORT-03: a date is M/D/YYYY with no digit or slash glued on either side (111/01/2026 is not a date)
   'range_date_range',       // REPORT-02: "Date Range: D1 to|- D2" (authorization-status, medication-history CSV, default viewer heading)
   'range_admission_dates',  // REPORT-02: "Provider Site Admission Dates: D1 to|- D2" (census)
   'range_from',             // REPORT-02: "From: D1 to|- D2" (county-aid-code: "PATID: N/A, Provider: ... From: D1 to D2")
@@ -45,7 +46,7 @@ const iso = (m, d, y) => `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
 // be replayed over saved headers with counts only. legacy is today's rule (with date_boundaries applied when that rule is on).
 export function headerVerdict(header, v, spec = reportById(v?.report), { rules = HEADER_RULES } = {}) {
   const on = new Set(rules), t = header;
-  const dates = (t.match(/\d{1,2}\/\d{1,2}\/\d{4}/g) || []).map(d => { const [m, day, y] = d.split('/'); return iso(m, day, y); });
+  const dates = (t.match(on.has('date_boundaries') ? /(?<![\d/])\d{1,2}\/\d{1,2}\/\d{4}(?![\d/])/g : /\d{1,2}\/\d{1,2}\/\d{4}/g) || []).map(d => { const [m, day, y] = d.split('/'); return iso(m, day, y); });
   const basis = HEADER_BASIS_NAMES[v.date_basis] || spec?.date_bases?.[v.date_basis];
   const legacy = dates.includes(v.start_date) && (dates.includes(v.end_date) || spec?.end === null) && (!basis || t.replace(/\s+/g, ' ').includes(basis));
   const recognised = [];
