@@ -30,19 +30,45 @@ export function parseSageGrid(headers,rows){
   return [{name,source_patid,patid:canon(source_patid),dob:sageDob(source_dob),source_dob}];
  });
 }
+// Name parts for the Sage match. nameKey (documents.mjs) is unchanged; partKey only adds the part boundary it does not keep.
+const partKey=s=>nameKey(s.replace(/\b(JR|SR)\.?\s*$/i,''));
+// DEFECT-DATAIN-05 (Dec 3 2026): a row printed "LAST,FIRST" (exactly one comma) shows where the surname ends, so it is an
+// exact match only if the surname and the given name each have the requested letters, the boundary pcnx_match keeps
+// (`last|first`). A row with no comma does not print the boundary; every real Sage row is printed "FIRST [MIDDLE] LAST"
+// with no comma, and those rows keep the whole-name rule unchanged. A part with no letters is not a contradiction.
+export function sageSplitDiffers(request,name){
+ const parts=String(name).split(',');if(parts.length!==2||!request.first_name)return false;
+ const [rowLast,rowFirst]=parts.map(partKey),last=partKey(request.last_name),first=partKey(request.first_name);
+ return !!(rowLast&&rowFirst&&last&&first)&&(rowLast!==last||rowFirst!==first);
+}
+// near_candidates: rows with the requested date of birth that are not exact matches but differ from the request only in a
+// recognised way, each with its reason. They never change the status; that chart must be read by hand. One switch per form:
+// a reason left out of this list is not reported.
+export const SAGE_NEAR_REASONS=['name_parts_differ'];
+export function sageNearReason(request,c){
+ if(nameKey(c.name)===nameKey(`${request.first_name} ${request.last_name}`))return sageSplitDiffers(request,c.name)?'name_parts_differ':null;
+ return null;
+}
 // Pure: the same request, rows and exhaustion give the same result. exact_source_patids lists the exact rows' Patient IDs as
 // printed, sorted. Two printed Patient IDs are never merged into one match, even when they differ only by leading zeros
-// (DEFECT-DATAIN-04, Dec 3 2026; pcnx_match follows the same rule).
+// (DEFECT-DATAIN-04, Dec 3 2026; pcnx_match follows the same rule). near_candidates is sorted by Patient ID and name.
 export function sageIdentityMatch(request,candidates,exhausted){
- const ids=new Set(),exact=candidates.filter(c=>request.first_name&&request.dob&&nameKey(c.name)===nameKey(`${request.first_name} ${request.last_name}`)&&c.dob===request.dob);
+ const full=request.first_name&&request.dob,whole=c=>full&&nameKey(c.name)===nameKey(`${request.first_name} ${request.last_name}`)&&c.dob===request.dob;
+ const ids=new Set(),exact=candidates.filter(c=>whole(c)&&!sageSplitDiffers(request,c.name));
  for(const c of exact)ids.add(c.patid);
  const sources=[...new Set(exact.map(c=>c.source_patid))].sort();
  const conflicting=exact.some(c=>candidates.some(x=>x.patid===c.patid&&(x.dob!==c.dob||nameKey(x.name)!==nameKey(c.name))));
  const status=!exhausted?'incomplete_search':!request.first_name||!request.dob?'missing_identifiers':conflicting?'identity_conflict':ids.size>1||sources.length>1?'ambiguous_ids':ids.size===1?'unique_name_dob_match':'no_exact_match';
- return {status,exact_candidate_ids:[...ids],...(status==='unique_name_dob_match'?{source_patid:exact[0].source_patid,name:exact[0].name,dob:exact[0].dob}:{}),clinical_identity_verified:false,exact_source_patids:sources};
+ const near=new Map();
+ if(full)for(const c of candidates){
+  if(c.dob!==request.dob||exact.includes(c))continue;
+  const reason=sageNearReason(request,c);if(reason&&SAGE_NEAR_REASONS.includes(reason))near.set(JSON.stringify([c.source_patid,c.name]),{source_patid:c.source_patid,name:c.name,dob:c.dob,reason});
+ }
+ const near_candidates=[...near].sort(([a],[b])=>a<b?-1:a>b?1:0).map(([,n])=>n);
+ return {status,exact_candidate_ids:[...ids],...(status==='unique_name_dob_match'?{source_patid:exact[0].source_patid,name:exact[0].name,dob:exact[0].dob}:{}),clinical_identity_verified:false,exact_source_patids:sources,near_candidates};
 }
 // Fields added to identity_match on Dec 3 2026. A lookup saved before then has none of them.
-const ADDED_MATCH_FIELDS=['exact_source_patids'];
+const ADDED_MATCH_FIELDS=['exact_source_patids','near_candidates'];
 // A saved lookup agrees with this code when its identity_match is what sageIdentityMatch gives now, or, for a lookup saved
 // before the added fields existed, what it gives now without them (same status, ids and fields).
 export function sageMatchAgrees(saved,now){

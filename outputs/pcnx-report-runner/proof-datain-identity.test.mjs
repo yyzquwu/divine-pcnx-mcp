@@ -278,8 +278,15 @@ const OLD_SAGE = (request, candidates, exhausted) => {
 };
 const strip = ({exact_source_patids, near_candidates, ...rest}) => rest;
 const oldExact = (q, c) => q.first_name && q.dob && nameKey(c.name) === nameKey(`${q.first_name} ${q.last_name}`) && c.dob === q.dob;
-// Fixed case 04: the exact rows print more than one Patient ID for one chart number.
-const fixedCase = (q, l) => { const ex = l.filter(c => oldExact(q, c)); return new Set(ex.map(c => c.source_patid)).size > new Set(ex.map(c => c.patid)).size; };
+// Independent reference for the DEFECT-DATAIN-05 case (ASCII names only, as generated below).
+const refLetters = s => s.toUpperCase().replace(/\b(JR|SR)\.?\s*$/, '').replace(/[^A-Z]/g, '');
+const refSplitDiffers = (q, name) => { const p = name.split(','); if (p.length !== 2 || !q.first_name) return false; const [l, f] = p.map(refLetters), ql = refLetters(q.last_name), qf = refLetters(q.first_name); return !!(l && f && ql && qf) && (l !== ql || f !== qf); };
+// Fixed case 05: a today-exact row printed LAST,FIRST whose split differs. Fixed case 04: the exact rows print more than one
+// Patient ID for one chart number.
+const fixedCase = (q, l) => {
+  const ex = l.filter(c => oldExact(q, c));
+  return ex.some(c => refSplitDiffers(q, c.name)) || new Set(ex.map(c => c.source_patid)).size > new Set(ex.map(c => c.patid)).size;
+};
 
 // Generated people, rendered the way real Sage rows are printed (FIRST [MIDDLE] LAST in capitals, no comma) and as LAST,FIRST.
 const SUR = ['Garcia', 'Lopez', 'Lee', 'De', 'La', 'Cruz', "O'Brien", 'St.', 'John', 'Van', 'Exa', 'Smith', 'Jones', 'Del', 'Rio', 'Ng'];
@@ -309,7 +316,7 @@ const gridArb = fc.tuple(people, fc.array(fc.record({variant: fc.constantFrom(..
     return {q, l: rows.map(r => rowOf(p, r.variant, r.form, r.id, r.sameDob ? dob : '1985-03-04', r.k)), ex};
   });
 
-test('DEFECT-DATAIN-04 | guard: for every request and grid (rows printed FIRST [MIDDLE] LAST with no comma as real Sage rows are, and LAST,FIRST) the result without the additive field is exactly today\'s, except when the exact rows print two Patient IDs for one chart number', () => {
+test('DEFECT-DATAIN-04 DEFECT-DATAIN-05 | guard: for every request and grid (rows printed FIRST [MIDDLE] LAST with no comma as real Sage rows are, and LAST,FIRST) the result without the additive fields is exactly today\'s, except when the exact rows print two Patient IDs for one chart number or a row printed LAST,FIRST splits the name differently', () => {
   let checked = 0, fixed = 0;
   fc.assert(fc.property(gridArb, ({q, l, ex}) => {
     const now = sageIdentityMatch(q, l, ex), old = OLD_SAGE(q, l, ex);
@@ -359,19 +366,42 @@ test('DEFECT-DATAIN-04 pin | fixed Dec 3 2026: Sage rows 000999 and 999 with the
   for (const bad of [null, undefined, [], 'x', {}]) assert.equal(sageMatchAgrees(bad, now), false);
 });
 
-// DEFECT-DATAIN-05: the Sage name key (documents.mjs:10-12) is all letters and digits of "First Last" run together, so the
-// boundary between given name and surname is lost: request first "Ana Belle", last "Cruz" matches a chart "CRUZ,ANABELLE", and
-// first "Ann", last "Marie Lee" matches "LEE,ANN MARIE". With the same DOB this is a confident unique match between different
-// name splits. pcnx_match keeps the boundary (`last|first`).
-test('INV-DATAIN-34 | COUNTEREXAMPLE | a unique Sage match never joins names whose surname differs', {todo: 'DEFECT-DATAIN-05'}, () => {
-  const q = {action: 'sage_lookup', last_name: 'Marie Lee', first_name: 'Ann', dob: '2000-01-02'};
-  assert.notEqual(sageIdentityMatch(q, [{name: 'LEE,ANN MARIE', source_patid: '000999', patid: '999', dob: '2000-01-02'}], true).status, 'unique_name_dob_match');
+// DEFECT-DATAIN-05: the Sage name key is all letters of "First Last" run together, so a row printed LAST,FIRST with a
+// different split ("LEE,ANN MARIE" for last "Marie Lee", first "Ann") was a unique match. Since Dec 3 2026 a row with exactly
+// one comma is an exact match only when the surname and the given name each have the requested letters (pcnx_match keeps
+// the same boundary, `last|first`); such a row is listed in near_candidates with reason name_parts_differ.
+// A row with no comma does not print the boundary. Every real Sage row is printed FIRST [MIDDLE] LAST with no comma
+// (615 of 615 saved rows, Dec 3 2026), so for those the whole-name rule is kept on purpose and pinned below.
+test('INV-DATAIN-34 DEFECT-DATAIN-05 | PROVED-BOUNDED, fixed Dec 3 2026 | a unique Sage match never joins a row printed LAST,FIRST whose surname differs from the request; that row is listed as a near candidate instead', () => {
+  const q = {action: 'sage_lookup', last_name: 'Marie Lee', first_name: 'Ann', dob: '2000-01-02'}, row = {name: 'LEE,ANN MARIE', source_patid: '000999', patid: '999', dob: '2000-01-02'};
+  const r = sageIdentityMatch(q, [row], true);
+  assert.equal(r.status, 'no_exact_match');
+  assert.deepEqual(r.near_candidates, [{source_patid: '000999', name: 'LEE,ANN MARIE', dob: '2000-01-02', reason: 'name_parts_differ'}]);
+  fc.assert(fc.property(gridArb, ({q, l, ex}) => {
+    const r = sageIdentityMatch(q, l, ex);
+    for (const c of l.filter(c => oldExact(q, c) && refSplitDiffers(q, c.name))) {
+      assert.ok(r.near_candidates.some(n => n.source_patid === c.source_patid && n.name === c.name && n.reason === 'name_parts_differ'));
+    }
+    if (r.status === 'unique_name_dob_match' && r.name.includes(',')) assert.ok(!refSplitDiffers(q, r.name));
+  }), {numRuns: Math.max(RUNS, 2000)});
 });
-test('DEFECT-DATAIN-05 pin | surname "Marie Lee" + first "Ann" uniquely matches the chart "LEE,ANN MARIE"; "Cruz"/"Ana Belle" matches "CRUZ,ANABELLE"', () => {
-  assert.equal(sageIdentityMatch({action: 'sage_lookup', last_name: 'Marie Lee', first_name: 'Ann', dob: '2000-01-02'}, [{name: 'LEE,ANN MARIE', source_patid: '000999', patid: '999', dob: '2000-01-02'}], true).status, 'unique_name_dob_match');
-  assert.equal(sageIdentityMatch({action: 'sage_lookup', last_name: 'Cruz', first_name: 'Ana Belle', dob: '2000-01-02'}, [{name: 'CRUZ,ANABELLE', source_patid: '000999', patid: '999', dob: '2000-01-02'}], true).status, 'unique_name_dob_match');
+test('DEFECT-DATAIN-05 pin | fixed Dec 3 2026 for rows printed LAST,FIRST; rows printed with no comma keep the whole-name rule on purpose (the real grid does not print where the first name ends)', () => {
+  const q1 = {action: 'sage_lookup', last_name: 'Marie Lee', first_name: 'Ann', dob: '2000-01-02'}, q2 = {action: 'sage_lookup', last_name: 'Cruz', first_name: 'Ana Belle', dob: '2000-01-02'};
+  const row = name => ({name, source_patid: '000999', patid: '999', dob: '2000-01-02'});
+  assert.equal(sageIdentityMatch(q1, [row('LEE,ANN MARIE')], true).status, 'no_exact_match');
+  assert.equal(sageIdentityMatch(q2, [row('BELLE CRUZ,ANA')], true).status, 'no_exact_match');
+  // Same surname, word gap only inside the given name ("ANA BELLE" / "ANABELLE"): still a match, the same deliberate
+  // tolerance as SMITH, JO ANN = SMITH, JOANN in nameKey (B-HIST-051). The line between surname and given name is the fix.
+  assert.equal(sageIdentityMatch(q2, [row('CRUZ,ANABELLE')], true).status, 'unique_name_dob_match');
+  // Comma rows that split the same way still match (spacing, case, hyphens and particles ignored inside each part).
+  assert.equal(sageIdentityMatch(q1, [row('MARIE LEE,ANN')], true).status, 'unique_name_dob_match');
+  assert.equal(sageIdentityMatch(q2, [row('CRUZ, ANA BELLE')], true).status, 'unique_name_dob_match');
+  assert.equal(sageIdentityMatch({...q1, last_name: 'Marie-Lee'}, [row('MARIE LEE,ANN')], true).status, 'unique_name_dob_match');
+  // No comma: the boundary is not printed, so "ANN MARIE LEE" stays a unique match for either split, as before.
+  assert.equal(sageIdentityMatch(q1, [row('ANN MARIE LEE')], true).status, 'unique_name_dob_match');
+  assert.equal(sageIdentityMatch({...q1, last_name: 'Lee', first_name: 'Ann Marie'}, [row('ANN MARIE LEE')], true).status, 'unique_name_dob_match');
+  assert.equal(sageIdentityMatch(q2, [row('ANABELLE CRUZ')], true).status, 'unique_name_dob_match');
 });
-
 // DEFECT-DATAIN-06 (consistency between the two matchers; may be intended strictness, owner's call): a Sage chart that differs from
 // the request only by a middle initial ("KING,MARK A" vs first "Mark", last "King", same DOB) is classified no_exact_match, the
 // same status as a search with no plausible candidate, while pcnx_match treats the same pair as one name (middle names
