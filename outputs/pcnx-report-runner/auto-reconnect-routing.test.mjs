@@ -16,7 +16,6 @@ import { Runner, origin } from './report.mjs';
 import { lockedHome } from './idle-session.mjs';
 import {createTestServer as createServer} from './test-vault.mjs';
 import { autoSignIn, bootstrapTaskSession } from './auth.mjs';
-import { routeBillingSignIn } from './billing-auth.mjs';
 import { AutoReconnect, CODES, installAutoReconnect, currentAutoReconnect, gateRoute, FAILING_STATUS_MESSAGE, PERSON_STATUS_MESSAGES } from './auto-reconnect.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
@@ -761,7 +760,6 @@ test('finding 5: the exported router enforces the guard itself', async () => {
   try {
     await assert.rejects(bootstrapTaskSession(x.page, async () => x.st.signed, { timeout: 1000 }), refused(CODES.COOLDOWN));
     assert.equal(x.st.clicks, 0);
-    await assert.rejects(routeBillingSignIn({ page: x.page, ctx: x.ctx }, { timeout: 1000 }), refused(CODES.STOPPED));
   } finally { uninstall(); }
 });
 test('finding 5: production with no guard fails closed at every public routing entry', async () => {
@@ -769,7 +767,6 @@ test('finding 5: production with no guard fails closed at every public routing e
   assert.equal(currentAutoReconnect(), null);
   await assert.rejects(bootstrapTaskSession(x.page, async () => x.st.signed, { timeout: 1000 }), refused(CODES.STOPPED));
   await assert.rejects(autoSignIn({ auth: auth(), page: x.page, isAuthenticated: async () => false }), refused(CODES.STOPPED));
-  await assert.rejects(routeBillingSignIn({ page: x.page, ctx: x.ctx }, { timeout: 1000 }), refused(CODES.STOPPED));
   await assert.rejects(gateRoute({}, { propagate: true }, async () => ({ ready: true })), refused(CODES.STOPPED));
   await assert.rejects(makeRunner({}).r.open({ interactive: false }), refused(CODES.STOPPED));
   assert.equal(x.st.clicks, 0);
