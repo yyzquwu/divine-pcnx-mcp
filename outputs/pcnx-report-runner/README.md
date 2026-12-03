@@ -229,7 +229,7 @@ The service listens on `http://127.0.0.1:4127` (loopback only) and checks Host, 
 | POST/GET | `/api/jobs/read`; `/api/jobs/{id}`, `/data`, `/download`, `/export` | Jobs |
 | POST | `/api/usage`, `/api/service/stop`, `/admin/shutdown` | Usage; graceful stop |
 
-Data reads answer 200 complete, 202 pending, 409 sign-in or conflict, 502 failed. A disconnected caller does not cancel a job. The MCP client retries a dropped connection once, and only for read-only routes; submissions are never replayed.
+Data reads answer 200 complete, 202 pending, 409 sign-in or conflict, 502 failed. A disconnected caller does not cancel a job. A download whose job recorded a SHA-256 for the file is hashed before sending; if the file changed it answers 409 `SOURCE_CHANGED` and sends none of it. Files without a recorded SHA-256 are served as they are. The MCP client retries a dropped connection once, and only for read-only routes; submissions are never replayed.
 
 `/api/service/stop` and `/admin/shutdown` refuse 409 `BUSY` (with `reason`) while a job or connect runs, a hold is active, or the window is not verified at Home. After a person has looked at the window, `{"force_after_review": true}` stops past a hold or unverified surface (never during a running export or connect).
 
