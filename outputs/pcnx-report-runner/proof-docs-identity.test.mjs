@@ -65,18 +65,23 @@ test('INV-DOCS-02 | PROVED-EXHAUSTIVE | same name with two chart numbers, or the
   assert.ok(checked>100);
 });
 
-// INV-DOCS-03: nameKey must tell different names apart. It does not: everything outside A-Z/0-9 is deleted
-// (documents.mjs:11), so names differing only in accented or non-Latin letters collide.
-test('INV-DOCS-03 | COUNTEREXAMPLE | two different patient names never share a name key',{todo:'DEFECT-DOCS-01'},()=>{
+// INV-DOCS-03: nameKey must tell different names apart. Until Dec 3 2026 everything outside A-Z/0-9 was deleted, so names
+// differing only in accented or non-Latin letters collided (DEFECT-DOCS-01). Letters are now folded, not deleted, and a
+// name with no letter matches nothing. Word boundaries still collapse on purpose (B-HIST-051 in prop-docs-identity).
+test('INV-DOCS-03 DEFECT-DOCS-01 | TESTED, fixed Dec 3 2026 | two names that differ in a letter after accent folding never share a name key, and a name with no letter matches nothing',()=>{
   assert.notEqual(nameKey('MÜLLER, ANA'),nameKey('MÖLLER, ANA'));
   assert.notEqual(nameKey('李娜'),nameKey('王伟'));
+  assert.equal(nameKey('MÜLLER, ANA'),nameKey('MULLER, ANA'));
+  for(const s of ['','  ',',','---','.',"'",'123','(000999)','JR','SR.'])assert.notEqual(nameKey(s),nameKey(s),JSON.stringify(s));
 });
-test('INV-DOCS-03 pin | current behaviour: accented and non-Latin names collide, so expected_name and name-only lookups accept another patient',()=>{
-  assert.equal(nameKey('MÜLLER, ANA'),nameKey('MÖLLER, ANA'));
-  assert.equal(nameKey('李娜'),'');assert.equal(nameKey('王伟'),'');
+test('INV-DOCS-03 pin | DEFECT-DOCS-01 fixed Dec 3 2026: accented and non-Latin names no longer collide, so expected_name and name-only lookups refuse the other patient',()=>{
+  assert.notEqual(nameKey('MÜLLER, ANA'),nameKey('MÖLLER, ANA'));
+  assert.equal(nameKey('李娜'),'李娜');assert.equal(nameKey('王伟'),'王伟');
   const moller={patid:'999',source_patid:'000999',name:'MÖLLER, ANA'};
-  assert.deepEqual(resolvePatient([moller],{query:'ANA MÜLLER'}),moller);
-  assert.equal(chartIdentityMatches('MÖLLER, ANA (000999)',moller,{patid:'000999',expected_name:'ANA MÜLLER'}),true);
+  assert.equal(resolvePatient([moller],{query:'ANA MÜLLER'}),null);
+  assert.equal(chartIdentityMatches('MÖLLER, ANA (000999)',moller,{patid:'000999',expected_name:'ANA MÜLLER'}),false);
+  assert.deepEqual(resolvePatient([moller],{query:'ANA MÖLLER'}),moller);
+  assert.equal(chartIdentityMatches('MÖLLER, ANA (000999)',moller,{patid:'000999',expected_name:'ANA MOLLER'}),true);
   assert.equal(code(()=>validateDocuments({action:'index',query:'李娜'})),'ok');
 });
 

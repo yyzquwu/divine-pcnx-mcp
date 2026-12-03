@@ -8,7 +8,13 @@ import {validateSageRequest as validateSage} from './sage-client-search.mjs';
 export function guard(p){if(new URL(p.url()).origin!==origin)throw new ReportError('UNVERIFIED_ORIGIN','Document access stopped: the browser is not on the approved PCNX origin.',403);}
 export const canon=s=>s.replace(/^0+(?=\d)/,'');
 const suffix=s=>s.toUpperCase().match(/\b(JR|SR)\.?\s*$/)?.[1]||'';
-const baseName=s=>s.replace(/\b(JR|SR)\.?\s*$/i,'').split(',').reverse().join(' ').toUpperCase().replace(/[^A-Z0-9]/g,'');
+// Name keys fold letters, never delete them (DEFECT-DOCS-01, Dec 3 2026): accents come off Latin letters (NFKD), Latin
+// letters with no decomposition fold by FOLD (Ø→O, ß→SS, Æ→AE …), letters of other scripts are kept with their marks.
+// ASCII names keep exactly the key they had. A name whose base has no letter gets a key equal to nothing, not even itself.
+const FOLD={Ø:'O',Ł:'L',Đ:'D',Ð:'D',Æ:'AE',Œ:'OE',Þ:'TH',ẞ:'SS'};
+const fold=s=>s.toUpperCase().normalize('NFKD').toUpperCase().replace(/[ØŁĐÐÆŒÞẞ]/g,c=>FOLD[c]).replace(/(^|[^\p{L}\p{M}]|[A-Z])\p{M}+/gu,'$1').replace(/[^\p{L}\p{M}0-9]/gu,'');
+let unmatched=0;
+const baseName=s=>{const k=fold(s.replace(/\b(JR|SR)\.?\s*$/i,'').split(',').reverse().join(' '));return /\p{L}/u.test(k)?k:`\0${++unmatched}`;};
 export const nameKey=s=>baseName(s)+suffix(s);
 const searchNameMatches=(a,b)=>nameKey(a)===nameKey(b)||(!suffix(a)&&!!suffix(b)&&baseName(a)===baseName(b));
 export function chartIdentityMatches(header,hit,v){
