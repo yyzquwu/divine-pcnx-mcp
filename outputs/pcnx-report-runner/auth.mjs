@@ -893,18 +893,6 @@ export async function restartOwnSignIn(runner,{now=restartClock(runner)}={}){
   return out;
 }
 
-// This function runs in the page's single DOM task: no await between final challenge check and click.
-export function billingEnterprise(el) {
-  const body=document.body?.innerText||'';
-  const visible=e=>!!e.getClientRects().length&&getComputedStyle(e).visibility!=='hidden';
-  let reason=/password is incorrect|incorrect password|account.*locked|too many.*attempts|rejected the saved login/i.test(body)?'rejected':
-    /Approve sign.in request|Verify your identity|Enter (the )?code|Check your.*app|Open your Authenticator/i.test(body)?'verification':
-    [...document.querySelectorAll('input[type="email"],input[type="password"],input[autocomplete="one-time-code"]')].some(visible)||/Pick an account|Choose an account|Stay signed in\?|Netsmart ID/i.test(body)?'credentials':null;
-  reason ||= globalThis.__pcnxBillingAuthPopup?'popup':null;
-  if(reason){globalThis.__pcnxBillingAuthStopped=true;return reason;}
-  if(globalThis.__pcnxBillingAuthStopped||!globalThis.__pcnxBilling?.valid()||location.origin!=='https://lasapcpcnx.netsmartcloud.com'||!el.isConnected||!visible(el)||el.disabled||el.getAttribute('aria-disabled')==='true'||(el.innerText||'').trim()!=='Login with Enterprise Credentials')return 'stopped';
-  el.click();return 'clicked';
-}
 export async function autoSignIn(runner,options={}) {
   const auth = runner.auth;
   // With saved-session routing, pending MFA or an unknown credential outcome means no routing at all: not an attempt.

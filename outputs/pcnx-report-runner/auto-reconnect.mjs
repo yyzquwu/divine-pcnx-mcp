@@ -89,8 +89,6 @@ const SKEW_MS = 120000;
 const REFUSE_JOURNAL_MS = 60000;
 
 export const FAILING_STATUS_MESSAGE = 'Automatic sign-in did not finish. It retries by itself on its schedule (see auto_reconnect.next_allowed_at); queued work resumes after PCNX Home is verified. A person can click Connect PCNX at any time.';
-// Deprecated name kept for importers; there is no stopped state any more.
-export const STOPPED_STATUS_MESSAGE = FAILING_STATUS_MESSAGE;
 export const PERSON_STATUS_MESSAGES = Object.freeze({
   mfa_required: 'A Microsoft verification prompt may be waiting in the PCNX window. Automatic sign-in does not start another attempt, because that could send another prompt. It keeps watching and resumes queued work by itself as soon as PCNX Home is verified: approve the prompt or sign in in the window, or click Connect PCNX.',
   identity_unresolved: 'PCNX sign-in sent the saved Netsmart ID and the sign-in window then stopped on a page the connector does not recognize, which may be a verification step. Automatic sign-in does not start another attempt, because that could send another prompt. It keeps watching and resumes queued work by itself as soon as PCNX Home is verified: finish or close the sign-in window, or click Connect PCNX.',
