@@ -29,6 +29,7 @@ export const HEADER_RULES = Object.freeze([
   'range_admission_dates',  // REPORT-02: "Provider Site Admission Dates: D1 to|- D2" (census)
   'range_from',             // REPORT-02: "From: D1 to|- D2" (county-aid-code: "PATID: N/A, Provider: ... From: D1 to D2")
   'range_begin_end',        // REPORT-02: "Begin|Start Date: D1 [Enter] End Date: D2", nothing but spaces/commas between (combined reports)
+  'selector_date_selector', // REPORT-04: "Date Selector: <value>" whose value starts with another basis name and not the requested one
 ]);
 export const HEADER_RULES_ALL = HEADER_RULES;
 const D = String.raw`(?<![\d/])(\d{1,2})/(\d{1,2})/(\d{4})(?![\d/])`, SEP = String.raw`(?:\s+to\s+|\s*[-–—]\s*)`;
@@ -38,9 +39,11 @@ const RANGE_RULES = {
   range_from: new RegExp(String.raw`(?<![\p{L}\p{N}])From\s*:\s*${D}${SEP}${D}`, 'giu'),
   range_begin_end: new RegExp(String.raw`(?<![\p{L}\p{N}])(?:Begin|Start)\s*Date\s*:\s*${D}[\s,;]*(?:Enter\s+)?End\s*Date\s*:\s*${D}`, 'giu')
 };
+const SELECTOR_RULES = { selector_date_selector: /Date\s*Selector\s*:\s*/gi };
 // The basis names headerMatches has always looked for (the printed diagnosis-history names, else the catalog option text).
 export const HEADER_BASIS_NAMES = Object.freeze({ 'diagnosis-date': 'Diagnosis Date', 'diagnosis-entry': 'Submission Date' });
 const iso = (m, d, y) => `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
+const norm = s => s.replace(/\s+/g, ' ').trim().toLowerCase();
 // The verdict on one header text for one request. Pure: no browser, clock or file access; the same input always gives the same
 // output. Returns { ok, legacy, recognised: [{ rule, contradicts }], contradictions: [rule] } and never any header text, so it can
 // be replayed over saved headers with counts only. legacy is today's rule (with date_boundaries applied when that rule is on).
@@ -53,6 +56,15 @@ export function headerVerdict(header, v, spec = reportById(v?.report), { rules =
   for (const [rule, rx] of Object.entries(RANGE_RULES)) if (on.has(rule)) for (const m of t.matchAll(rx)) {
     const start = iso(m[1], m[2], m[3]), end = iso(m[4], m[5], m[6]);
     recognised.push({ rule, contradicts: start !== v.start_date || (spec?.end !== null && end !== v.end_date) });
+  }
+  if (spec?.date_bases && Object.hasOwn(spec.date_bases, v.date_basis)) {
+    const names = k => [...new Set([HEADER_BASIS_NAMES[k], spec.date_bases[k]].filter(Boolean).map(norm))];
+    const own = names(v.date_basis), others = Object.keys(spec.date_bases).filter(k => k !== v.date_basis).flatMap(names);
+    for (const [rule, rx] of Object.entries(SELECTOR_RULES)) if (on.has(rule)) for (const m of t.matchAll(rx)) {
+      const value = norm(t.slice(m.index + m[0].length, m.index + m[0].length + 200));
+      const isOwn = own.some(n => value.startsWith(n)), isOther = others.some(n => value.startsWith(n));
+      if (isOwn || isOther) recognised.push({ rule, contradicts: isOther && !isOwn });
+    }
   }
   const contradictions = [...new Set(recognised.filter(r => r.contradicts).map(r => r.rule))];
   return { ok: legacy && !contradictions.length, legacy, recognised, contradictions };

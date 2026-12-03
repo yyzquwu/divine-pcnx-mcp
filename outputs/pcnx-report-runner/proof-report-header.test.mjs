@@ -81,22 +81,33 @@ test('DEFECT-REPORT-03 pin (fixed Dec 3 2026) | neither path reads 111/01/2026 o
   assert.equal(headerChecks('Start Date: 11/01/2026 End Date: 11/30/2026', w, d).ok, true);
 });
 
-// INV-REPORT-23 COUNTEREXAMPLE (DEFECT-REPORT-04): the single-element basis check (report.mjs:73) is substring presence, so a header
-// that names the other basis as well verifies. The combined path with basis_header is exclusive (INV-REPORT-25).
+// INV-REPORT-23 (DEFECT-REPORT-04, fixed Dec 3 2026). The single-element basis check is substring presence, so a header that names the
+// other basis as well verified. Now a recognised selector label ("Date Selector:", the label authorization-status prints) is read:
+// a value that starts with another basis name and not with the requested one is refused. Without a selector label the old rule
+// stays (a header that only lists names verifies as before). Domain: both two-basis single-element reports x every ordered pair of
+// distinct bases (3x2 + 2x1 = 8), all checked.
 const twoBases = [reportById('authorization-status'), reportById('diagnosis-history')];
-test('INV-REPORT-23 | COUNTEREXAMPLE | a header naming a different date basis never verifies the requested basis', { todo: 'DEFECT-REPORT-04' }, () => {
+test('INV-REPORT-23 | PROVED-EXHAUSTIVE, fixed Dec 3 2026 | a header naming a different date basis as the selected one never verifies the requested basis', () => {
+  let n = 0;
   for (const spec of twoBases) for (const [b, other] of product(Object.keys(spec.date_bases), Object.keys(spec.date_bases))) {
     if (b === other) continue;
     const v = req(spec, '2026-11-01', '2026-11-30', b);
     assert.equal(headerMatches(`Date Range: 11/01/2026 to 11/30/2026 Date Selector: ${basisText(spec, other)} ${basisText(spec, b)}`, v), false, `${spec.id} ${b}/${other}`);
+    assert.equal(headerMatches(`Date Range: 11/01/2026 to 11/30/2026 Date Selector: ${basisText(spec, b)} ${basisText(spec, other)}`, v), true, `${spec.id} ${b}/${other}`);
+    n++;
   }
+  assert.equal(n, 8);
 });
-test('DEFECT-REPORT-04 pin | a header showing both bases verifies for either; a header showing only the other basis does not', () => {
+test('DEFECT-REPORT-04 pin (fixed Dec 3 2026) | without a selector label a header showing several bases still verifies for any it shows; with "Date Selector:" only the selected basis verifies', () => {
   const spec = reportById('authorization-status');
   for (const b of Object.keys(spec.date_bases)) {
     const v = req(spec, '2026-11-01', '2026-11-30', b);
     assert.equal(headerMatches('Date Range: 11/01/2026 to 11/30/2026 Begin Date of Auth End Date of Auth Data Entry Date', v), true);
     for (const o of Object.keys(spec.date_bases)) if (o !== b) assert.equal(headerMatches(`Date Range: 11/01/2026 to 11/30/2026 ${spec.date_bases[o]}`, v), false);
+    for (const o of Object.keys(spec.date_bases)) {
+      const h = `Parameters Selected: Patient: All Patients Date Selector: ${spec.date_bases[o]} Date Range: 11/01/2026 to 11/30/2026 Begin Date of Auth End Date of Auth Data Entry Date`;
+      assert.equal(headerMatches(h, v), o === b, `${b} selected ${o}`);
+    }
   }
 });
 
