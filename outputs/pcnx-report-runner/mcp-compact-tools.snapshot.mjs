@@ -1,5 +1,6 @@
 // 0.18.15: the compact MCP surface (tools/list name and inputSchema, sorted by name) exactly as registered by the 0.17.15 base
 // (commit 50ccb21). mcp-compact-schema.test.mjs fails on any difference. Regenerate only with an approved surface change.
+// Dec 3 2026 (DEFECT-SURFACE-03, approved): every object schema gained additionalProperties:false (unknown arguments are refused); nothing else changed.
 export const compactToolsSnapshot = [
  {
   "name": "pcnx_authorization_review",
@@ -56,7 +57,8 @@ export const compactToolsSnapshot = [
     "patids",
     "as_of"
    ],
-   "$schema": "http://json-schema.org/draft-07/schema#"
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "additionalProperties": false
   }
  },
  {
@@ -76,7 +78,8 @@ export const compactToolsSnapshot = [
      "maxLength": 200
     }
    },
-   "$schema": "http://json-schema.org/draft-07/schema#"
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "additionalProperties": false
   }
  },
  {
@@ -119,7 +122,8 @@ export const compactToolsSnapshot = [
     "start_date",
     "end_date"
    ],
-   "$schema": "http://json-schema.org/draft-07/schema#"
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "additionalProperties": false
   }
  },
  {
@@ -178,7 +182,8 @@ export const compactToolsSnapshot = [
       "required": [
        "before",
        "after"
-      ]
+      ],
+      "additionalProperties": false
      }
     },
     "limit": {
@@ -196,7 +201,8 @@ export const compactToolsSnapshot = [
      "type": "boolean"
     }
    },
-   "$schema": "http://json-schema.org/draft-07/schema#"
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "additionalProperties": false
   }
  },
  {
@@ -212,7 +218,8 @@ export const compactToolsSnapshot = [
      ]
     }
    },
-   "$schema": "http://json-schema.org/draft-07/schema#"
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "additionalProperties": false
   }
  },
  {
@@ -248,7 +255,8 @@ export const compactToolsSnapshot = [
      "maxLength": 200
     }
    },
-   "$schema": "http://json-schema.org/draft-07/schema#"
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "additionalProperties": false
   }
  },
  {
@@ -292,7 +300,8 @@ export const compactToolsSnapshot = [
      "maxLength": 200
     }
    },
-   "$schema": "http://json-schema.org/draft-07/schema#"
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "additionalProperties": false
   }
  },
  {
@@ -329,7 +338,8 @@ export const compactToolsSnapshot = [
       "required": [
        "index_snapshot_id",
        "expected_patid"
-      ]
+      ],
+      "additionalProperties": false
      }
     },
     "rows_per_index": {
@@ -393,7 +403,8 @@ export const compactToolsSnapshot = [
      "maximum": 9007199254740991
     }
    },
-   "$schema": "http://json-schema.org/draft-07/schema#"
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "additionalProperties": false
   }
  },
  {
@@ -438,7 +449,8 @@ export const compactToolsSnapshot = [
      "maxLength": 200
     }
    },
-   "$schema": "http://json-schema.org/draft-07/schema#"
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "additionalProperties": false
   }
  },
  {
@@ -464,7 +476,8 @@ export const compactToolsSnapshot = [
     "patid",
     "month"
    ],
-   "$schema": "http://json-schema.org/draft-07/schema#"
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "additionalProperties": false
   }
  },
  {
@@ -525,7 +538,8 @@ export const compactToolsSnapshot = [
      }
     }
    },
-   "$schema": "http://json-schema.org/draft-07/schema#"
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "additionalProperties": false
   }
  },
  {
@@ -568,7 +582,8 @@ export const compactToolsSnapshot = [
         "type": "string",
         "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
        }
-      }
+      },
+      "additionalProperties": false
      }
     },
     "snapshot_ids": {
@@ -586,7 +601,8 @@ export const compactToolsSnapshot = [
    "required": [
     "rows"
    ],
-   "$schema": "http://json-schema.org/draft-07/schema#"
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "additionalProperties": false
   }
  },
  {
@@ -652,7 +668,8 @@ export const compactToolsSnapshot = [
     "patids",
     "as_of"
    ],
-   "$schema": "http://json-schema.org/draft-07/schema#"
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "additionalProperties": false
   }
  },
  {
@@ -745,7 +762,8 @@ export const compactToolsSnapshot = [
      "maxLength": 200
     }
    },
-   "$schema": "http://json-schema.org/draft-07/schema#"
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "additionalProperties": false
   }
  },
  {
@@ -819,7 +837,8 @@ export const compactToolsSnapshot = [
    "required": [
     "patids"
    ],
-   "$schema": "http://json-schema.org/draft-07/schema#"
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "additionalProperties": false
   }
  },
  {
@@ -913,7 +932,8 @@ export const compactToolsSnapshot = [
     "patid",
     "domain"
    ],
-   "$schema": "http://json-schema.org/draft-07/schema#"
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "additionalProperties": false
   }
  },
  {
@@ -981,7 +1001,8 @@ export const compactToolsSnapshot = [
      }
     }
    },
-   "$schema": "http://json-schema.org/draft-07/schema#"
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "additionalProperties": false
   }
  },
  {
@@ -1049,7 +1070,8 @@ export const compactToolsSnapshot = [
    "required": [
     "patid"
    ],
-   "$schema": "http://json-schema.org/draft-07/schema#"
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "additionalProperties": false
   }
  },
  {
@@ -1085,7 +1107,8 @@ export const compactToolsSnapshot = [
      "maxLength": 200
     }
    },
-   "$schema": "http://json-schema.org/draft-07/schema#"
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "additionalProperties": false
   }
  },
  {
@@ -1138,7 +1161,8 @@ export const compactToolsSnapshot = [
      "maxLength": 200
     }
    },
-   "$schema": "http://json-schema.org/draft-07/schema#"
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "additionalProperties": false
   }
  },
  {
@@ -1264,7 +1288,8 @@ export const compactToolsSnapshot = [
    "required": [
     "domain"
    ],
-   "$schema": "http://json-schema.org/draft-07/schema#"
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "additionalProperties": false
   }
  },
  {
@@ -1386,7 +1411,8 @@ export const compactToolsSnapshot = [
     "start_date",
     "end_date"
    ],
-   "$schema": "http://json-schema.org/draft-07/schema#"
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "additionalProperties": false
   }
  },
  {
@@ -1394,7 +1420,8 @@ export const compactToolsSnapshot = [
   "inputSchema": {
    "type": "object",
    "properties": {},
-   "$schema": "http://json-schema.org/draft-07/schema#"
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "additionalProperties": false
   }
  },
  {
@@ -1438,7 +1465,8 @@ export const compactToolsSnapshot = [
      "maxLength": 200
     }
    },
-   "$schema": "http://json-schema.org/draft-07/schema#"
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "additionalProperties": false
   }
  },
  {
@@ -1512,7 +1540,8 @@ export const compactToolsSnapshot = [
     "before_snapshot_id",
     "after_snapshot_id"
    ],
-   "$schema": "http://json-schema.org/draft-07/schema#"
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "additionalProperties": false
   }
  },
  {
@@ -1589,7 +1618,8 @@ export const compactToolsSnapshot = [
      "maximum": 9007199254740991
     }
    },
-   "$schema": "http://json-schema.org/draft-07/schema#"
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "additionalProperties": false
   }
  },
  {
@@ -1677,7 +1707,8 @@ export const compactToolsSnapshot = [
    "required": [
     "requests"
    ],
-   "$schema": "http://json-schema.org/draft-07/schema#"
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "additionalProperties": false
   }
  },
  {
@@ -1685,7 +1716,8 @@ export const compactToolsSnapshot = [
   "inputSchema": {
    "type": "object",
    "properties": {},
-   "$schema": "http://json-schema.org/draft-07/schema#"
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "additionalProperties": false
   }
  },
  {
@@ -1715,7 +1747,8 @@ export const compactToolsSnapshot = [
      "type": "boolean"
     }
    },
-   "$schema": "http://json-schema.org/draft-07/schema#"
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "additionalProperties": false
   }
  },
  {
@@ -1883,7 +1916,8 @@ export const compactToolsSnapshot = [
    "required": [
     "action"
    ],
-   "$schema": "http://json-schema.org/draft-07/schema#"
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "additionalProperties": false
   }
  },
  {
@@ -1891,7 +1925,8 @@ export const compactToolsSnapshot = [
   "inputSchema": {
    "type": "object",
    "properties": {},
-   "$schema": "http://json-schema.org/draft-07/schema#"
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "additionalProperties": false
   }
  },
  {
@@ -1961,7 +1996,8 @@ export const compactToolsSnapshot = [
     "list",
     "as_of"
    ],
-   "$schema": "http://json-schema.org/draft-07/schema#"
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "additionalProperties": false
   }
  }
 ];

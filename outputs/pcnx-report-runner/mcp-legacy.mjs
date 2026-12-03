@@ -2,7 +2,8 @@ import { z } from 'zod';
 import { txt, date, errorResult, docRead as sharedDocRead, detailRead as sharedDetailRead, chartRequest as sharedChartRequest, indexRequest as sharedIndexRequest } from './mcp-common.mjs';
 
 // Exact 0.14.x tool surface (39 tools), kept for rollback with PCNX_TOOLSET=legacy.
-// Names, descriptions, schemas, annotations and the two-copy response shape must not change.
+// Names, descriptions, schemas, annotations and the two-copy response shape must not change. Since Dec 3 2026 (DEFECT-SURFACE-03)
+// buildServer registers every schema strict, so unknown arguments are refused and the list says additionalProperties:false.
 export function registerLegacy(server, { api, readFile }) {
   const add = (name, description, inputSchema, fn, readOnly = true) => server.registerTool(name, { description, inputSchema, annotations: { readOnlyHint: readOnly, destructiveHint: false, openWorldHint: !readOnly } }, async v => {
     try { const {_images=[],...data} = await fn(v); return { content: [{ type: 'text', text: JSON.stringify(data) },..._images], structuredContent: data }; }

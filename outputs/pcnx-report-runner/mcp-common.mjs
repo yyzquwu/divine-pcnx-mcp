@@ -58,3 +58,75 @@ export const indexRequest = (api, v) => {
   if (['category', 'document_type', 'status'].some(k => v[k] !== undefined)) throw Object.assign(new Error('Metadata filters require a saved index snapshot_id.'), { code: 'INVALID_QUERY' });
   return chartRequest(api, 'index', v);
 };
+// DEFECT-SURFACE-03 (fixed Dec 3 2026): an argument a tool does not define is refused before any local API call, at every
+// object level the tool defines, instead of being stripped by the SDK. Open-on-purpose fields stay open: record keys
+// (filters, pins, snapshot_ids) and objects that already declare a catchall. The published schema gains
+// additionalProperties:false on each object that becomes strict and nothing else.
+const ARG_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+// True when a and b differ by one inserted, deleted or substituted character, or by two adjacent characters swapped.
+export function oneEditApart(a, b) {
+  if (a === b || Math.abs(a.length - b.length) > 1) return false;
+  if (a.length === b.length) {
+    const d = [...a].flatMap((c, i) => (c === b[i] ? [] : [i]));
+    return d.length === 1 || (d.length === 2 && d[1] === d[0] + 1 && a[d[0]] === b[d[1]] && a[d[1]] === b[d[0]]);
+  }
+  const [s, l] = a.length < b.length ? [a, b] : [b, a];
+  let i = 0;
+  while (i < s.length && s[i] === l[i]) i++;
+  return s.slice(i) === l.slice(i + 1);
+}
+// The message names unknown argument names only (never a value). A name that does not look like an argument name (it could
+// be an identifier typed in the wrong place) is not repeated.
+export function unknownArgumentsMessage(tool, keys, accepted, nested) {
+  const shown = keys.filter(k => ARG_NAME.test(k)), hidden = keys.length - shown.length;
+  const place = `for ${tool}${nested ? ' (inside a nested object)' : ''}`;
+  const withheld = n => `${n === 1 ? 'a name that does' : 'names that do'} not look like an argument name ${n === 1 ? 'is' : 'are'} not repeated`;
+  const hints = shown.flatMap(k => { const near = accepted.filter(a => oneEditApart(k, a)); return near.length ? [`"${k}" is one edit away from ${near.map(a => `"${a}"`).join(' or ')}.`] : []; });
+  return [
+    !shown.length ? `${hidden === 1 ? 'Unknown argument' : `${hidden} unknown arguments`} ${place} (${withheld(hidden)}).`
+      : `Unknown argument${keys.length === 1 ? '' : 's'} ${shown.map(k => `"${k}"`).join(', ')}${hidden ? ` and ${hidden} more` : ''} ${place}${hidden ? ` (${withheld(hidden)})` : ''}.`,
+    accepted.length ? `Accepted arguments${nested ? ' there' : ''}: ${accepted.join(', ')}.` : `${tool} accepts no arguments${nested ? ' there' : ''}.`,
+    ...hints,
+  ].join(' ');
+}
+const unknownKeysError = (tool, accepted, nested, previous) => iss =>
+  iss.code === 'unrecognized_keys' ? unknownArgumentsMessage(tool, iss.keys, accepted, nested) : previous?.(iss);
+
+const WRAPPERS = { optional: 'innerType', nullable: 'innerType', default: 'innerType', prefault: 'innerType', readonly: 'innerType', nonoptional: 'innerType', catch: 'innerType', array: 'element', record: 'valueType' };
+// Same schema with copied metadata (description) but a changed definition.
+const rebuilt = (s, def) => { const c = s.clone(def); const meta = z.globalRegistry.get(s); if (meta) z.globalRegistry.add(c, meta); return c; };
+function strictDeep(s, tool, nested) {
+  const def = s?._zod?.def;
+  if (!def) return s;
+  if (def.type === 'object') {
+    const shape = def.shape, out = {};
+    let changed = false;
+    for (const [k, v] of Object.entries(shape)) { out[k] = strictDeep(v, tool, true); changed ||= out[k] !== v; }
+    const error = unknownKeysError(tool, Object.keys(shape), nested, def.error);
+    if (def.catchall === undefined) return rebuilt(s, { ...def, shape: out, catchall: z.never(), error });
+    // Already strict (.strict()): same refusal, now with the same plain-words message.
+    if (def.catchall?._zod?.def?.type === 'never') return rebuilt(s, { ...def, shape: out, error });
+    // An object that declares an open catchall (passthrough or a value schema) stays open.
+    return changed ? rebuilt(s, { ...def, shape: out }) : s;
+  }
+  if (def.type === 'union') {
+    const options = def.options.map(o => strictDeep(o, tool, nested));
+    return options.some((o, i) => o !== def.options[i]) ? rebuilt(s, { ...def, options }) : s;
+  }
+  const field = WRAPPERS[def.type];
+  if (!field) return s;
+  const inner = strictDeep(def[field], tool, def.type === 'array' || def.type === 'record' ? true : nested);
+  return inner === def[field] ? s : rebuilt(s, { ...def, [field]: inner });
+}
+// The tool's input schema as a strict zod object. A raw shape (what every tool here registers) or a zod object is accepted.
+export function strictInputSchema(tool, inputSchema) {
+  const isZod = !!inputSchema?._zod;
+  return strictDeep(isZod ? inputSchema : z.object(inputSchema), tool, false);
+}
+// Wraps server.registerTool so every tool registered afterwards gets a strict input schema. Install it before any other
+// registerTool wrapper (tagServer adds requested_by to the raw shape, so it must see the shape first).
+export function strictRegistration(server) {
+  const register = server.registerTool.bind(server);
+  server.registerTool = (name, config, cb) => register(name, config?.inputSchema === undefined ? config : { ...config, inputSchema: strictInputSchema(name, config.inputSchema) }, cb);
+  return server;
+}
