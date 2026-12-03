@@ -12,7 +12,7 @@ try {
     foreach ($entry in $zip.Entries) {
         $rel = $entry.FullName
         if ($rel.Contains('\') -or $rel.StartsWith('/') -or $rel -match '(^|/)\.{1,2}(/|$)|:|(^|/)(work|downloads|node_modules|private|sessions?)/|\.(sqlite(?:-wal|-shm)?|db|dpapi|csv|pdf|png|xlsx|log|zip)$|(^|/)(connection|credentials?|session|login|archive-worker|workflow-bridge)\.json$') { throw 'Unexpected release file path.' }
-        $allowed = $rel -in @($helpers + 'manifest.json') -or $rel -match '^outputs/pcnx-report-runner/[^/]+\.(mjs|js|ps1|cmd|css|html|py)$' -or $rel -in @('outputs/pcnx-report-runner/README.md','outputs/pcnx-report-runner/THREAT-MODEL-0154.md','outputs/pcnx-report-runner/package.json','outputs/pcnx-report-runner/package-lock.json','outputs/pcnx-report-runner/config.json','outputs/pcnx-report-runner/requirements-pdf.txt')
+        $allowed = $rel -in @($helpers + 'manifest.json') -or $rel -match '^outputs/pcnx-report-runner/[^/]+\.(mjs|js|ps1|cmd|css|html|py)$' -or $rel -in @('outputs/pcnx-report-runner/README.md','outputs/pcnx-report-runner/package.json','outputs/pcnx-report-runner/package-lock.json','outputs/pcnx-report-runner/config.json','outputs/pcnx-report-runner/requirements-pdf.txt')
         if (!$allowed -or !$files.TryAdd($rel,$entry)) { throw 'Unexpected or duplicate release file.' }
     }
     function Read-Entry($entry) { $reader = [IO.StreamReader]::new($entry.Open(),[Text.Encoding]::UTF8); try { $reader.ReadToEnd() } finally { $reader.Dispose() } }

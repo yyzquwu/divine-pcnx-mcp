@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression
 $app = Join-Path $PSScriptRoot 'outputs\pcnx-report-runner'
 $helpers = @('.gitignore','README.md','Install-PCNX.ps1','Install PCNX.cmd','Start PCNX.cmd','Update-PCNX.ps1','Update PCNX.cmd','requirements.txt','Build-PCNX.ps1','Verify-PCNXPackage.ps1','Test-PCNXInstall.ps1','Rollback-PCNX.ps1','Prune-PCNXReleases.ps1')
-$source = @(Get-ChildItem -LiteralPath $app -File | Where-Object { $_.Extension -in '.mjs','.js','.ps1','.cmd','.css','.html','.py' -or $_.Name -in 'README.md','THREAT-MODEL-0154.md','package.json','package-lock.json','config.json','requirements-pdf.txt' })
+$source = @(Get-ChildItem -LiteralPath $app -File | Where-Object { $_.Extension -in '.mjs','.js','.ps1','.cmd','.css','.html','.py' -or $_.Name -in 'README.md','package.json','package-lock.json','config.json','requirements-pdf.txt' })
 if (!$source -or 'mcp.mjs' -notin $source.Name) { throw 'PCNX source not found.' }
 $paths = [string[]](@($helpers) + @($source | ForEach-Object { 'outputs/pcnx-report-runner/' + $_.Name }))
 [Array]::Sort($paths, [StringComparer]::Ordinal)
