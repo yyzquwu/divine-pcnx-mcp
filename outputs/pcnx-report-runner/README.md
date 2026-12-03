@@ -130,7 +130,7 @@ Installing, updating, rolling back and pruning releases are covered in the packa
 - Files are checked for size (100 B to 100 MB), byte format, and by `billing_file.py` for title, date range and, for Check/EFT, the check's identity. A mismatch is `REPORT_MISMATCH` and goes to `downloads\quarantine`; an empty check is `EMPTY_CHECK_REPORT` (quarantined, job continues). The blank-padded empty layout is accepted only with `check_eft_accept_padded_empty: true`.
 - Each verified file becomes one `batches` row (job id, or `<job id>-c<ordinal>`) queued for the archive, with ordinals, counts and hashes only. A failed job's completed checks stay in `partial`; `POST /api/reports/billing-capture {"job_id"}` (HTTP only) captures them after re-hashing, or answers 409 `BILLING_CAPTURE_REFUSED`.
 - A job that may have clicked Process is never replayed; it ends `INTERRUPTED` under a review hold, released by `pcnx_connect` at clean Home. `billing_recovery` is accepted and only verifies Home.
-- The isolated billing modules of earlier designs stay in the tree, off the live path; `THREAT-MODEL-0154.md` is their record.
+- Of the isolated billing browser of 0.15 to 0.17, only what live code still loads remains: `billing-kernel.mjs`/`billing-kernel.ps1` and `billing-lifetime.mjs` (instance lease, recovery of older Job Objects, the lifetime hold), the egress, DNS, WebRTC and CDP modules the kernel imports, and the telemetry sanitizer `billing-protocol-diagnostic.mjs`. Nothing launches an isolated billing browser any more.
 
 ## Holds, waits and what needs a person
 
@@ -294,7 +294,7 @@ Runtime order: Node `PCNX_NODE`, `$DIVINE_RUNTIME\node\bin\node.exe`, PATH, Code
 | `auto-reconnect.mjs`, `hold-policy.mjs`, `harmless-close.mjs`, `lock-repair.mjs`, `keep-alive.mjs` | Reconnect gate, holds, window rules |
 | `catalog*.mjs`, `freshness.mjs`, `export-policy.mjs` | Report catalog and reuse rules |
 | `archive-bridge.mjs`, `archive-scope.mjs`, `retention.mjs` | Archive outbox, retention |
-| `billing-*.mjs`, `billing_file.py`, `billing-jquery-3.5.0.min.js` | Billing exports and file checks |
+| `billing-*.mjs`, `billing_file.py` | Billing exports and file checks |
 | `vault.mjs`, `vault-worker.mjs`, `Vault.ps1`, `pdf_text.py` | DPAPI vault, PDF text |
 | `index.html`, `app.js`, `style.css` | Local page |
 | `Start.ps1`, `*.cmd`, `Connect-PCNX.ps1`, `Configure-Login.ps1`, `Export-*.ps1`, `PCNX-Common.ps1` | Scripts |
@@ -328,30 +328,5 @@ Runtime order: Node `PCNX_NODE`, `$DIVINE_RUNTIME\node\bin\node.exe`, PATH, Code
 
 - `npm test` runs `node --test --test-concurrency=1 test.mjs *.test.mjs` serially with synthetic data. `prop.mjs` with `fast-check` supports property tests.
 - `mcp-compact-tools.snapshot.mjs` and `mcp-legacy-tools.snapshot.mjs` pin the tool surfaces (`mcp-compact-surface.test.mjs`).
-- `Build-PCNX.ps1` packages the code with `README.md`, `THREAT-MODEL-0154.md`, `package.json`, `package-lock.json`, `config.json` and `requirements-pdf.txt`; `Verify-PCNXPackage.ps1` checks each file against `manifest.json` (SHA-256). Update `manifest.json` when this file changes.
+- `Build-PCNX.ps1` packages the code with `README.md`, `package.json`, `package-lock.json`, `config.json` and `requirements-pdf.txt`; `Verify-PCNXPackage.ps1` checks each file against `manifest.json` (SHA-256). Update `manifest.json` when this file changes.
 - Browser fixtures cannot prove PCNX server behaviour; confirm it at rollout.
-
-## Third-party software: bundled jQuery 3.5.0
-
-The byte-identical public script from https://code.jquery.com/jquery-3.5.0.min.js is included as billing-jquery-3.5.0.min.js. SHA-256: c4dccdd9ae25b64078e0c73f273de94f8894d5c99e4741645ece29aeefc9c5a4. Public HTML SRI: sha256-xNzN2a4ltkB44Mc/Jz3pT4iU1cmeR0FkXs4pru/JxaQ=. The original vendor banner remains intact. The following exact MIT notice accompanies this copy (official jQuery tag 3.5.0 LICENSE.txt):
-
-Copyright JS Foundation and other contributors, https://js.foundation/
-
-Permission is hereby granted, free of charge, to any person obtaining
-a copy of this software and associated documentation files (the
-"Software"), to deal in the Software without restriction, including
-without limitation the rights to use, copy, modify, merge, publish,
-distribute, sublicense, and/or sell copies of the Software, and to
-permit persons to whom the Software is furnished to do so, subject to
-the following conditions:
-
-The above copyright notice and this permission notice shall be
-included in all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
-NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
-LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
-WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

@@ -1,6 +1,6 @@
 import { localVault } from './vault.mjs';
 import {sessionState,sessionOrigin} from './session.mjs';
-import {routeBillingSignIn, ENTERPRISE, DIVINE} from './billing-auth.mjs';
+import {ENTERPRISE, DIVINE} from './billing-auth.mjs';
 import {createHash,randomUUID} from 'node:crypto';
 import {AsyncResource} from 'node:async_hooks';
 import {gateRoute,routingAttempt,routingScope,guardFor,routingExempt,noteRoutingFailure} from './auto-reconnect.mjs';
@@ -896,8 +896,6 @@ export async function restartOwnSignIn(runner,{now=restartClock(runner)}={}){
 export async function autoSignIn(runner,options={}) {
   const auth = runner.auth;
   // With saved-session routing, pending MFA or an unknown credential outcome means no routing at all: not an attempt.
-  // The retired isolated-billing mode refuses before it can reserve or latch anything (billing-auth.mjs).
-  if(options.routingOnly)return routeBillingSignIn(runner,options);
   if(auth?.cfg?.session_identifier_sha256&&(runner.passwordSubmission||runner.authPending))return;
   // 0.18.43: a call outside a routing scope (no caller reserved it) is its own unattended attempt: budgeted,
   // latched on anything but verified authentication. Runner.signIn calls this inside a scope.
