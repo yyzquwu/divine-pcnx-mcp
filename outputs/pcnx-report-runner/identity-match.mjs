@@ -11,8 +11,12 @@ const allSites=b=>Array.isArray(b?.filters?.programs)&&b.filters.programs.length
 // Reports whose saved rows carry a patient ID. Only census and financial-eligibility-change also carry date of birth.
 export const idReports=['census','authorization-status','discharge-reason','progress-note-status','county-aid-code','financial-eligibility-change','provider-services-closed','provider-services-submitted'];
 export const nameDobReports={census:{name:'Patient Name',dob:'Date of Birth'},'financial-eligibility-change':{name:'Client',dob:'DOB'}};
-// Letters only, accents removed, lower case.
-const letters=s=>String(s??'').normalize('NFKD').replace(/[̀-ͯ]/g,'').toLowerCase().replace(/[^a-z\s,-]/g,'');
+// Letters only, lower case, folded, never deleted (DEFECT-DATAIN-13, Dec 3 2026): accents come off Latin letters (NFKD),
+// Latin letters with no decomposition fold by FOLD (ø→o, ß→ss, æ→ae …), letters of other scripts are kept with their marks.
+// Digits and punctuation other than comma and hyphen are dropped. ASCII input gives exactly the key it gave before.
+const FOLD={ø:'o',ł:'l',đ:'d',ð:'d',ß:'ss',æ:'ae',œ:'oe',þ:'th',ı:'i'};
+const letters=s=>String(s??'').normalize('NFKD').toLowerCase().normalize('NFKD').replace(/[øłđðßæœþı]/g,c=>FOLD[c])
+  .replace(/(^|[^\p{L}\p{M}]|[a-z])\p{M}+/gu,'$1').replace(/[^\p{L}\p{M}\s,-]/gu,'');
 const tokens=s=>letters(s).split(/[\s-]+/).filter(Boolean);
 // Source names are "Last,First Middle" (census) or "Last, First Middle (PATID)" (financial eligibility).
 export function sourceNameKey(raw) {
