@@ -90,7 +90,7 @@ Installing, updating, rolling back and pruning releases are covered in the packa
 ### Report forms
 
 - The connector opens the form through Home search, verifies it by exact phrases and its single pinned Process control, fills only provider, report options, programs and dates (by keyboard), rechecks the dates, and clicks Process once.
-- The header must match the request: title, stand-alone M/D/YYYY dates read only above the column headings, basis (Problem List Reminder shows "Report Type: Review" or "Update"), and sites. A failure records `report_failure.header` as structure only.
+- The header must match the request: title, stand-alone M/D/YYYY dates read only above the column headings, basis (Problem List Reminder shows "Report Type: Review" or "Update"), and sites. It is refused when it states another range, or the requested dates reversed, under Date Range, Provider Site Admission Dates, From, or Begin/Start Date with End Date (a Print or Run date never stands in for the range). A failure records `report_failure.header` as structure only.
 - The exact future-authorization-end warning and the exact "Future date entered." prompt (reports meant for future dates) are acknowledged once each, only when form, dates, basis and the dialog's exact layout match. Any other, changed, repeated or native prompt starts a report-date hold. A date check that times out after Process ends `REPORT_DATE_REVIEW_REQUIRED` with the window kept, because PCNX may have run the report.
 - The Form Return dialog is observed, never answered. A blank viewer records `report_failure.viewer`. Downloads are accepted only from the viewer's popup chain; the connector then closes its own popups and returns to clean Home.
 

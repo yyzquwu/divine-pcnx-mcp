@@ -17,7 +17,7 @@ import {loginTransition} from './login-transition.mjs';
 import {returnOwnedPrintout} from './printout-return.mjs';
 import {reloadLockedHome,lockedHome} from './idle-session.mjs';
 import {gatedBootstrap,routingAttempt,guardFor,isRefusal,noteRoutingFailure,routingFailure} from './auto-reconnect.mjs';
-import {readCatalogHeader,readControlDefaults,dateShapes} from './report-header.mjs'; // workstream J
+import {readCatalogHeader,readControlDefaults,dateShapes,headerVerdict} from './report-header.mjs'; // workstream J
 import {withTitleOverride} from './report-title-overrides.mjs'; // workstream J
 import {runStarted,viewerWaitState} from './report-viewer-wait.mjs'; // workstream J: blank-viewer diagnosis
 import {isBlankProgramRequest,BLANK_PROGRAMS,blankProgramSelection} from './program-scope.mjs';
@@ -67,10 +67,10 @@ export function validate(v) {
   return { report: v.report, start_date: v.start_date, end_date: v.end_date, programs: [...v.programs], format, ...(spec.date_bases ? { date_basis: v.date_basis } : {}) };
 }
 export const dateText = d => `${d.slice(5, 7)}/${d.slice(8, 10)}/${d.slice(0, 4)}`;
+// Dec 3 2026 (DEFECT-REPORT-02..05): the decision is report-header.mjs headerVerdict (today's rule plus refusal on a recognised
+// contradiction: another labelled range, another selected basis, another report's title, a named patient; HEADER_RULES switches).
 export function headerMatches(header, v) {
-  const dates = (header.match(/\d{1,2}\/\d{1,2}\/\d{4}/g) || []).map(d => { const [m, day, y] = d.split('/'); return `${y}-${m.padStart(2, '0')}-${day.padStart(2, '0')}`; });
-  const basis = ({'diagnosis-date':'Diagnosis Date','diagnosis-entry':'Submission Date'})[v.date_basis] || reportById(v.report)?.date_bases?.[v.date_basis];
-  return dates.includes(v.start_date) && (dates.includes(v.end_date) || reportById(v.report)?.end === null) && (!basis || header.replace(/\s+/g, ' ').includes(basis));
+  return headerVerdict(header, v, reportById(v.report)).ok;
 }
 export function selectedMatches(actual, expected) {
   return actual.length === expected.length && expected.every(p => actual.includes(p));

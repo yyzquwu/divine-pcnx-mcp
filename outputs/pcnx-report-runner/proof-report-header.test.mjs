@@ -35,22 +35,30 @@ test('INV-REPORT-20 | PROVED-EXHAUSTIVE | a missing header, or one without the r
   assert.ok(n > 300);
 });
 
-// INV-REPORT-21 COUNTEREXAMPLE (DEFECT-REPORT-02): the date check is set membership. report.mjs:71-73 collects every M/D/YYYY in the
-// text and asks only that the requested start and end are among them; report-header.mjs:80-81 does the same. A header that states a
-// different range verifies when the requested end (or start) appears anywhere else in the header text, and the order is not checked.
+// INV-REPORT-21 (DEFECT-REPORT-02, fixed Dec 3 2026). Before the fix the date check was set membership: every M/D/YYYY in the text,
+// and only that the requested start and end were among them, so a header stating another range verified when the requested end
+// appeared anywhere else (a Printed/Run date), and the order was not checked. Now (report-header.mjs headerVerdict) a range under a
+// recognised label (Date Range:, Provider Site Admission Dates:, From:, Begin/Start Date: .. End Date:) is an ordered pair that must
+// equal the request; a Print/Run/Printed date can no longer stand in for it. Random over every report, basis and sample range.
 const extraDate = { spec: reportById('census'), v: req(reportById('census'), '2026-11-01', '2026-12-03'), header: 'Provider Site Admission Dates: 11/01/2026 - 11/30/2026 Run Date: 12/03/2026' };
-test('INV-REPORT-21 | COUNTEREXAMPLE | a header whose stated range differs from the request never verifies', { todo: 'DEFECT-REPORT-02' }, () => {
+test('INV-REPORT-21 | TESTED, fixed Dec 3 2026 | a header whose stated range differs from the request never verifies', () => {
   fc.assert(fc.property(fc.constantFrom(...reports), fc.constantFrom(...SAMPLE_RANGES), fc.integer({ min: 1, max: 40 }), (spec, [s, e], k) => {
     const b = basesOf(spec)[0], v = req(spec, s, e, b), wrongEnd = addDays(e, -k) < s ? addDays(e, k) : addDays(e, -k);
     const h = goodHeader(spec, v).replace(`to ${dateText(e)}`, `to ${dateText(wrongEnd)}`) + ` Printed ${dateText(e)}`;
     return !verifies(spec, h, v);
   }));
 });
-test('DEFECT-REPORT-02 pin | an extra date elsewhere in the header, or a reversed range, confirms the request (single-element and combined paths)', () => {
-  assert.equal(headerMatches(extraDate.header, extraDate.v), true);
-  assert.equal(headerMatches('Date Range: 12/03/2026 - 11/01/2026', req(reportById('census'), '2026-11-01', '2026-12-03')), true);
+test('DEFECT-REPORT-02 pin (fixed Dec 3 2026) | an extra date elsewhere in the header, or a reversed range, no longer confirms the request (single-element and combined paths)', () => {
+  assert.equal(headerMatches(extraDate.header, extraDate.v), false);
+  assert.equal(headerMatches('Date Range: 12/03/2026 - 11/01/2026', req(reportById('census'), '2026-11-01', '2026-12-03')), false);
   const plr = reportById('problem-list-reminder'), v = req(plr, '2026-12-01', '2027-02-28', 'next-review');
-  assert.equal(headerChecks('Begin Date: 12/01/2026\nEnd Date: 01/31/2027\nReport Type: Review\nPrinted 02/28/2027', v, plr).ok, true);
+  assert.equal(headerChecks('Begin Date: 12/01/2026\nEnd Date: 01/31/2027\nReport Type: Review\nPrinted 02/28/2027', v, plr).ok, false);
+  // The same headers stating the requested range still verify, with the extra date before or after it.
+  assert.equal(headerMatches('Provider Site Admission Dates: 11/01/2026 - 12/03/2026 Run Date: 12/03/2026', extraDate.v), true);
+  assert.equal(headerMatches('Run Date: 11/30/2026 Provider Site Admission Dates: 11/01/2026 to 12/03/2026', extraDate.v), true);
+  assert.equal(headerChecks('Begin Date: 12/01/2026\nEnd Date: 02/28/2027\nReport Type: Review\nPrinted 01/31/2027', v, plr).ok, true);
+  // Unlabelled or unrecognised layouts keep today's rule (dates present), e.g. "Changes for .. through ..".
+  assert.equal(headerMatches('Changes for 11/01/2026 through 11/30/2026 Run Date: 12/03/2026 10:42:00 AM', req(reportById('financial-eligibility-change'), '2026-11-01', '2026-11-30')), true);
 });
 
 // INV-REPORT-22 COUNTEREXAMPLE (DEFECT-REPORT-03): report.mjs:71's pattern \d{1,2}\/\d{1,2}\/\d{4} has no boundaries, so a date glued to
@@ -100,6 +108,116 @@ test('INV-REPORT-24 | COUNTEREXAMPLE | a header whose report title, site, provid
 test('DEFECT-REPORT-05 pin | the header check ignores title, site, provider and patient text', () => {
   const spec = reportById('discharge-reason'), v = { ...req(spec, '2026-11-01', '2026-11-30'), programs: [programs[0]] };
   for (const extra of foreign) assert.equal(headerMatches(`${extra} Parameters Selected: 11/01/2026 - 11/30/2026`, v), true);
+});
+
+// GUARD for DEFECT-REPORT-02..05 (Dec 3 2026): the fix must not refuse any ordinary header that verified before it. The oracle is a
+// frozen copy of headerMatches (report.mjs) and headerChecks (report-header.mjs) as they were at a114eba. Generated: every catalog
+// report and basis; every header shape measured in the 995 saved exports' parameter text (census "Provider Site Admission Dates:",
+// authorization-status "Parameters Selected: Patient: All Patients Date Selector: .. Date Range:", county-aid-code "PATID: N/A,
+// Provider: .. From:", medication-history "Date Range:", progress-note-status "Parameters Selected: / Patient:" with no value, the
+// unlabelled shapes of the rest) plus the viewer shapes the existing tests use; the requested dates padded or not, "to" or a dash
+// with any spacing or line breaks, single-day ranges, month and year ends, leap days; a Print/Run/Printed date (any date) before or
+// after; ordinary clinical free text as extra lines; doubled spaces; and for the combined reports the header split over 1..MAX_MATCHES
+// heading elements read by readCatalogHeader. Asserted: the new verdict equals the old one on every case.
+import { headerVerdict, HEADER_RULES, HEADER_RULES_ALL, readCatalogHeader, MAX_MATCHES } from './report-header.mjs';
+import { RUNS } from './prop.mjs';
+function oldHeaderMatches(header, v) {
+  const dates = (header.match(/\d{1,2}\/\d{1,2}\/\d{4}/g) || []).map(d => { const [m, day, y] = d.split('/'); return `${y}-${m.padStart(2, '0')}-${day.padStart(2, '0')}`; });
+  const basis = ({'diagnosis-date':'Diagnosis Date','diagnosis-entry':'Submission Date'})[v.date_basis] || reportById(v.report)?.date_bases?.[v.date_basis];
+  return dates.includes(v.start_date) && (dates.includes(v.end_date) || reportById(v.report)?.end === null) && (!basis || header.replace(/\s+/g, ' ').includes(basis));
+}
+const OLD_MDY = /(?<![\d/])(\d{1,2})\/(\d{1,2})\/(\d{4})(?![\d/])/g;
+function oldHeaderChecks(text, v, spec) {
+  const t = String(text ?? '');
+  const dates = [...t.matchAll(OLD_MDY)].map(m => `${m[3]}-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}`);
+  const start_date = dates.includes(v.start_date), end_date = spec.end === null ? null : dates.includes(v.end_date);
+  let basis = null;
+  if (spec.date_bases && v.date_basis) {
+    const want = spec.basis_header?.[v.date_basis];
+    if (want) basis = new RegExp(want, 'i').test(t) && !Object.entries(spec.basis_header).some(([k, rx]) => k !== v.date_basis && new RegExp(rx, 'i').test(t));
+    else basis = t.replace(/\s+/g, ' ').includes(spec.date_bases[v.date_basis]);
+  }
+  const ok = start_date && end_date !== false && basis !== false && oldHeaderMatches(t, v);
+  return { ok, start_date, end_date, basis };
+}
+const fakeViewer = headings => {
+  const el = t => ({ innerText: async () => t, locator: () => ({ innerText: async () => t }) });
+  return { getByText: q => typeof q === 'string' ? { count: async () => 0 } : { first: () => ({ waitFor: async () => {} }), count: async () => headings.length, nth: i => el(headings[i]) } };
+};
+const loose = d => `${+d.slice(5, 7)}/${+d.slice(8, 10)}/${d.slice(0, 4)}`;
+const SEPS = [' to ', ' - ', '-', ' – ', ' — ', '  to  ', '\nto\n', ' to\n', '\t-\t', ' -\n'];
+const CLINICAL = ['SMITH, JOHN LCSW (12345)', 'DOE, JANE, AMFT #0042', 'Counselor: SMITH, JOHN (12345)', '(310) 555-0199', '405 West Manchester Blvd, Ste A+4, Los Angeles, CA 90044',
+  'Group: Relapse Prevention (Room 2)', 'Sertraline 50 mg 1 tab PO daily x 30 days', 'Note: seen 3x/week (M/W/F)', 'ASAM 2.1 - IOP', 'Episode 2', 'Diagnosis: F10.20 Alcohol use disorder, moderate',
+  'Page 1 of 3', 'Total Records 12', 'Run Time 10:42 AM', provider, 'Divine Healthcare Services, Inc.', 'Select Program(s) All', ...programs, 'Patient: All Patients', 'PATID: N/A', 'Patient:', 'Patient: N/A', 'Parameters Selected:'];
+const printed = (form, d) => [`Print Date: ${d}`, `Print Date:${d}`, `Run Date: ${d} 10:42:00 AM`, `Printed ${d}`][form];
+// The header shapes for one report: [text lines] given formatted dates a, b, the separator and the request's basis.
+function shapes(spec, b, a, z, sep) {
+  const N = basisText(spec, b), sel = b ? `Date Selector: ${N} ` : '';
+  const out = [[`Date Range: ${a}${sep}${z} ${N}`], [`Date Range:\n${a}\nto\n${z} ${N}`], [`Parameters Selected: ${a}${sep}${z} ${N}`], [`Parameters Selected: Begin Date: ${a} End Date: ${z} ${N}`],
+    [`Start Date: ${a} End Date: ${z} ${N}`], [`Enter Start Date: ${a} Enter End Date: ${z} ${N}`], [`${N ? N + ', ' : ''}${a} to ${z}`], [`Changes for ${a} through ${z} ${N}`],
+    [`Provider Site Admission Dates: ${a}${sep}${z} ${N}`], ['Parameters Selected:', `Patient: All Patients ${sel}Date Range: ${a}${sep}${z} ${N}`],
+    [`Parameters Selected: PATID: N/A, Provider: ${provider} From: ${a}${sep}${z} ${N}`], [`Date Range: ${a}${sep}${z} ${N}`, 'Parameters Selected:', 'Patient:'], [spec.form, `Date Range: ${a}${sep}${z} ${N}`]];
+  if (spec.basis_header) out.push([`Begin Date: ${a}`, `End Date: ${z}`, `Report Type: ${spec.date_bases[b]}`], [`Report Type: ${spec.date_bases[b]}`, `Date Range: ${a}${sep}${z}`], [`Begin Date: ${a} End Date: ${z} Report Type: ${spec.date_bases[b]}`]);
+  if (spec.id === 'documents-in-draft') out.push([`Start Date: ${a}`, `End Date: ${z}`], [`Enter Start Date: ${a}`, `Enter End Date: ${z}`, 'Document Status: Draft']);
+  return out;
+}
+const dayArb = fc.oneof(fc.date({ min: new Date(Date.UTC(1999, 0, 1)), max: new Date(Date.UTC(2030, 11, 31)), noInvalidDate: true }).map(d => d.toISOString().slice(0, 10)),
+  fc.tuple(fc.integer({ min: 1999, max: 2030 }), fc.integer({ min: 1, max: 12 }), fc.boolean()).map(([y, m, first]) => first ? `${y}-${String(m).padStart(2, '0')}-01` : addDays(`${m === 12 ? y + 1 : y}-${String(m === 12 ? 1 : m + 1).padStart(2, '0')}-01`, -1)));
+const caseArb = fc.record({ spec: fc.constantFrom(...reports), bi: fc.nat(5), s: dayArb, len: fc.oneof(fc.constant(0), fc.integer({ min: 1, max: 40 }), fc.integer({ min: 28, max: 400 })),
+  pa: fc.boolean(), pz: fc.boolean(), sep: fc.constantFrom(...SEPS), shape: fc.nat(20), print: fc.option(fc.record({ form: fc.nat(3), d: dayArb, after: fc.boolean() })),
+  noise: fc.array(fc.record({ line: fc.constantFrom(...CLINICAL), after: fc.boolean() }), { maxLength: 4 }), wide: fc.boolean(), headings: fc.integer({ min: 1, max: MAX_MATCHES }) });
+function build(c) {
+  const bases = basesOf(c.spec), b = bases[c.bi % bases.length], e = addDays(c.s, c.len), v = req(c.spec, c.s, e, b);
+  const a = (c.pa ? dateText : loose)(c.s), z = (c.pz ? dateText : loose)(e), all = shapes(c.spec, b, a, z, c.sep), lines = [...all[c.shape % all.length]];
+  if (c.print) { const p = printed(c.print.form, (c.pa ? dateText : loose)(c.print.d)); c.print.after ? lines.push(p) : lines.unshift(p); }
+  for (const n of c.noise) n.after ? lines.push(n.line) : lines.unshift(n.line);
+  const out = c.wide ? lines.map(l => l.replace(/ /g, '  ')) : lines;
+  return { v, lines: out, text: out.join('\n') };
+}
+test('DEFECT-REPORT-02..05 GUARD | every real and viewer header shape, generated widely, verifies exactly as before the fix (frozen oracle; single-element, combined and multi-heading paths)', async () => {
+  let n = 0, verified = 0;
+  await fc.assert(fc.asyncProperty(caseArb, async c => {
+    const { v, lines, text } = build(c), spec = c.spec;
+    const before = spec.header_combine ? oldHeaderChecks(text, v, spec).ok : oldHeaderMatches(text, v);
+    const now = spec.header_combine ? headerChecks(text, v, spec).ok : headerMatches(text, v);
+    assert.equal(now, before, JSON.stringify({ text, v }));
+    assert.equal(headerMatches(text, v), oldHeaderMatches(text, v), JSON.stringify({ text, v }));
+    if (spec.header_combine) {
+      const k = Math.min(c.headings, lines.length), per = Math.ceil(lines.length / k), heads = Array.from({ length: k }, (_, i) => lines.slice(i * per, (i + 1) * per).join('\n')).filter(Boolean);
+      const h = await readCatalogHeader(fakeViewer(heads), spec, v);
+      assert.equal(h.ok, oldHeaderChecks(h.text, v, spec).ok, JSON.stringify({ heads, v }));
+    }
+    n++; if (before) verified++;
+  }), { numRuns: RUNS * 25 });
+  assert.ok(verified > n / 2, `only ${verified} of ${n} generated headers verify; the guard domain is not ordinary headers`);
+});
+// The exact masked shapes measured over the saved exports, with the requested dates put back, for every report they were seen on.
+test('DEFECT-REPORT-02..05 GUARD | the real parameter shapes verify as before (fixed list)', () => {
+  const real = {
+    census: ['Provider Site Admission Dates: 11/01/2026 to 11/30/2026'],
+    'authorization-status': ['Print Date: 12/03/2026', 'Parameters Selected: Patient: All Patients Date Selector: End Date of Auth Date Range: 11/01/2026 to 11/30/2026'],
+    'county-aid-code': ['Print Date: 12/03/2026', `Parameters Selected: PATID: N/A, Provider: ${provider} From: 11/01/2026 to 11/30/2026`],
+    'medication-history': ['Print Date: 12/03/2026', 'Date Range: 11/01/2026 to 11/30/2026'],
+    'progress-note-status': ['Print Date:12/03/2026', 'Parameters Selected:', 'Patient:', 'Date Range: 11/01/2026 - 11/30/2026'],
+    'financial-eligibility-change': ['Run Date: 12/03/2026 10:42:00 AM', 'Changes for 11/01/2026 through 11/30/2026']
+  };
+  for (const [id, lines] of Object.entries(real)) for (const order of [lines, [...lines].reverse()]) {
+    const spec = reportById(id), v = req(spec, '2026-11-01', '2026-11-30', id === 'authorization-status' ? 'authorization-end' : undefined), text = order.join('\n');
+    assert.equal(oldHeaderMatches(text, v), true, id); assert.equal(headerMatches(text, v), true, id);
+    assert.deepEqual(headerVerdict(text, v).contradictions, [], id);
+  }
+});
+// The replay contract: with no rules, headerVerdict is the old check exactly (any text); HEADER_RULES lists only known rule names.
+test('DEFECT-REPORT-02..05 | headerVerdict with rules [] equals the old headerMatches on any text; every listed rule is a known one', () => {
+  const tok = fc.oneof(fc.constantFrom('Date Range:', 'From:', 'Begin Date:', 'End Date:', 'Date Selector:', 'Patient:', 'PATID:', 'to', '-', '\n', '(000999)', 'Printed', 'End Date of Auth', 'Diagnosis Date', ...SAMPLE_RANGES.flat().map(dateText), ...reports.map(r => r.form)), fc.string({ maxLength: 6 }));
+  fc.assert(fc.property(fc.constantFrom(...reports), fc.constantFrom(...SAMPLE_RANGES), fc.nat(), fc.array(tok, { maxLength: 16 }), (spec, [s, e], i, toks) => {
+    const v = req(spec, s, e, basesOf(spec)[i % basesOf(spec).length]), t = toks.join(' ');
+    assert.equal(headerVerdict(t, v, spec, { rules: [] }).ok, oldHeaderMatches(t, v));
+    const now = headerVerdict(t, v, spec);
+    assert.equal(now.ok, headerMatches(t, v)); assert.ok(!now.ok || now.legacy);
+  }), { numRuns: RUNS * 10 });
+  assert.deepEqual([...HEADER_RULES], [...HEADER_RULES_ALL]);
+  for (const r of HEADER_RULES) assert.match(r, /^(date_boundaries|range_[a-z_]+|selector_[a-z_]+|title_other_report|patient_label|patid_label)$/);
 });
 
 // INV-REPORT-25. Domain (problem-list-reminder, the only report with basis_header): request basis in {next-review, next-update} x
