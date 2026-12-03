@@ -14,6 +14,15 @@ const uuid=v=>typeof v==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9
 const digest=v=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v);
 const reference=(parent,id)=>uuid(parent)&&typeof id==='string'&&id.startsWith(parent+':')&&/^\d{1,8}$/.test(id.slice(37));
 const invalid=()=>{throw new ReportError('SOURCE_CHANGED','Saved document structure is invalid.',409);};
+// DEFECT-DOCS-06 (Dec 3 2026): a name-only request (filters.query) is rechecked against the saved identity the way
+// filters.expected_name is: a nonblank string with the same name key as the saved name. It refuses only a saved name that
+// differs; a saved identity with no name has nothing to contradict and is decided by the other checks, as before.
+// Pure; used by all three readers.
+export function queryNameMatches(query,identity){
+ if(typeof query!=='string'||!query.trim())return false;
+ if(!obj(identity)||identity.name===undefined)return true;
+ return typeof identity.name==='string'&&nameKey(query)===nameKey(identity.name);
+}
 function sameIdentity(a,b){
  if(a==null)return;
  if(!obj(a)||!obj(b)||typeof a.patid!=='string'||!/^\d{1,12}$/.test(a.patid)||typeof b.patid!=='string'||!/^\d{1,12}$/.test(b.patid)||canon(a.patid)!==canon(b.patid)||a.name!==undefined&&(typeof a.name!=='string'||!a.name.trim()||typeof b.name!=='string'||nameKey(a.name)!==nameKey(b.name)))throw new ReportError('IDENTITY_MISMATCH','Saved source identity differs from its recorded patient identity.',409);
@@ -68,6 +77,7 @@ export async function readDocuments(store,dir,v){
  sameIdentity(j.result.identity,d.identity);
  if(!needsSelection&&j.filters.patid)sameIdentity({patid:j.filters.patid,...(j.filters.expected_name?{name:j.filters.expected_name}:{})},d.identity);
  if(!needsSelection&&j.filters.expected_name)sameIdentity({patid:d.identity?.patid,name:j.filters.expected_name},d.identity);
+ if(!needsSelection&&j.filters.query!==undefined&&d.identity!=null&&!queryNameMatches(j.filters.query,d.identity))throw new ReportError('IDENTITY_MISMATCH','Saved source identity differs from its recorded patient identity.',409);
  for(const part of ['profile','document','chart_summary'])sameIdentity(d[part]?.identity,d.identity);
  if(action==='document'){
   if(!reference(j.filters.index_snapshot_id,j.filters.document_id)||d.index_snapshot_id!==j.filters.index_snapshot_id||d.document_id!==j.filters.document_id||!digest(d.parent_sha256))invalid();

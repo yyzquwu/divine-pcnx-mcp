@@ -6,7 +6,7 @@ import {guard,canon,nameKey} from './documents.mjs';
 import {capturePagedPreview} from './document-viewer.mjs';
 import {captureImages,imageSignature} from './document-images.mjs';
 import {captureEmbeddedPdf} from './document-pdf.mjs';
-import {documentFile} from './document-store.mjs';
+import {documentFile,queryNameMatches} from './document-store.mjs';
 
 const hash = s => createHash('sha256').update(s).digest('hex');
 const fail = (code,message,status=409) => {throw new ReportError(code,message,status);};
@@ -36,6 +36,7 @@ export async function resolveDocument(store,dir,indexSnapshotId,documentId) {
   if(!obj(d)||d.action!=='index'||j.result.action!==undefined&&j.result.action!=='index'||d.identity_verified!==true||!obj(d.identity)||d.identity.verified_in_chart_header!==true||typeof d.identity.name!=='string'||!d.identity.name.trim()||!patid(d.identity.patid)||d.identity.episode_scope!=='All Episodes'||!Array.isArray(d.entries)) fail('SNAPSHOT_TYPE_MISMATCH','A verified All Episodes document index is required.',422);
   if(j.filters.patid!==undefined&&(!patid(j.filters.patid)||canon(j.filters.patid)!==canon(d.identity.patid)))fail('IDENTITY_MISMATCH','The parent index identity differs from its requested patient.');
   if(j.filters.expected_name!==undefined&&(typeof j.filters.expected_name!=='string'||!j.filters.expected_name.trim()||nameKey(j.filters.expected_name)!==nameKey(d.identity.name)))fail('IDENTITY_MISMATCH','The parent index identity differs from its requested name.');
+  if(j.filters.query!==undefined&&!queryNameMatches(j.filters.query,d.identity))fail('IDENTITY_MISMATCH','The parent index identity differs from its requested name.');
   if(j.result.identity!=null&&(!obj(j.result.identity)||!patid(j.result.identity.patid)||typeof j.result.identity.name!=='string'||!j.result.identity.name.trim()||canon(j.result.identity.patid)!==canon(d.identity.patid)||nameKey(j.result.identity.name)!==nameKey(d.identity.name)))fail('IDENTITY_MISMATCH','The parent index identity differs from its saved completion metadata.');
   const ids=new Set(),groups=new Map();let entry;
   for(const e of d.entries){
