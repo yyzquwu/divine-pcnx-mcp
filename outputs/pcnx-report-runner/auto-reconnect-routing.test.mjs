@@ -631,8 +631,6 @@ test('static inventory of every routing caller: each is classified, and propagat
   assert.deepEqual(found, {
     // The exported router is gated inside its own body; autoSignIn self-scopes when called unscoped.
     'auth.mjs': { boot: 1, sign: 1, signIn: 0 },
-    // Billing's dead isolated path (not imported by any live module).
-    'billing-session.mjs': { boot: 0, sign: 1, signIn: 0 },
     'browser-workers.mjs': { boot: 1, sign: 0, signIn: 0 },
     // report.mjs: findReport, acquireTaskPage, background (propagate); restoreSessionOnly x2 (reserved); autoSignIn only in signIn.
     'report.mjs': { boot: 5, sign: 1, signIn: 2 },

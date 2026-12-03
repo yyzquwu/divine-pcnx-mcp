@@ -190,13 +190,14 @@ test('finding 4: the retired routingOnly path refuses before reserving, so it ca
   await assert.rejects(autoSignIn(r, { routingOnly: true, timeout: 400 }), refused(CODES.STOPPED));
   assert.equal(g.stopped, false); assert.equal(g.snapshot().attempts_today, 0); assert.equal(g.state.last_outcome, null);
 });
-test('finding 4: production does not reach the retired router: nothing outside tests imports billing-session.mjs', async () => {
-  for (const f of (await readdir(root)).filter(f => /\.(mjs|cjs|js|ps1)$/.test(f) && !/\.test\.mjs$/.test(f) && f !== 'billing-session.mjs')) {
+test('finding 4: production does not reach the retired router: billing-session.mjs is deleted and nothing outside tests names it', async () => {
+  assert.equal((await readdir(root)).includes('billing-session.mjs'), false);
+  for (const f of (await readdir(root)).filter(f => /\.(mjs|cjs|js|ps1)$/.test(f) && !/\.test\.mjs$/.test(f))) {
     assert.equal(/billing-session\.mjs|acquireBillingPage/.test(await readFile(path.join(root, f), 'utf8')), false, f);
   }
   const callers = [];
   for (const f of (await readdir(root)).filter(f => f.endsWith('.mjs') && !/\.test\.mjs$/.test(f))) if (/routingOnly:\s*true/.test(await readFile(path.join(root, f), 'utf8'))) callers.push(f);
-  assert.deepEqual(callers, ['billing-session.mjs']);
+  assert.deepEqual(callers, [], 'no module asks autoSignIn for the retired routingOnly mode');
 });
 test('finding 6: attended actions stop when the generation changes, and the authority cannot open a second scope', async () => {
   const g = await guardIn(await tempDir()), r = { autoReconnect: g }, a = g.beginAttended(); let actions = 0;
