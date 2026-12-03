@@ -78,6 +78,29 @@ test('LIVE-01 | a parallel job records worker_acquire_ms and worker_release_ms a
     }), {numRuns: 25});
 });
 
+test('LIVE-09 | a change another writer makes to the stored job while the worker release is awaited is kept: the timing write adds one number to the stored record and overwrites nothing', async () => {
+  // The hold watch can stop a waiting job (HOLD_WAIT_EXPIRED) while execute() is still awaiting the release.
+  await fc.assert(fc.asyncProperty(fc.constantFrom('ok', 'fail'), fc.constantFrom('failed', 'waiting_sign_in'), fc.string({minLength: 1, maxLength: 12}),
+    async (outcome, otherState, note) => {
+      const store = new Store(':memory:');
+      let id;
+      const worker = {status: async () => ({state: 'ready'}), close: async () => {}, run: async () => {
+        if (outcome === 'fail') throw new ReportError('PCNX_ERROR_FINAL', 'synthetic failure', 502);
+        return {name: 'synthetic.xlsx'};
+      }};
+      const pool = {limit: 1, held: new Map(), invalidateAuth() {}, acquire: async () => worker,
+        release: async () => { store.save({...store.job(id), state: otherState, code: 'OTHER_WRITER', message: note}); await sleep(2); return true; }};
+      const q = new Queue(store, worker, 'unused', async () => {}, {workers: pool});
+      try {
+        id = q.submit({report: 'census', start_date: '2001-01-01', end_date: '2026-11-20', programs: ['ALL'], format: 'xlsx'}).id;
+        for (let i = 0; i < 200 && !Number.isSafeInteger(store.job(id).performance?.worker_release_ms); i++) await sleep(5);
+        const j = store.job(id);
+        assert.deepEqual([j.state, j.code, j.message], [otherState, 'OTHER_WRITER', note], 'the other writer\'s record survives the timing write');
+        assert.ok(Number.isSafeInteger(j.performance.worker_release_ms) && j.performance.worker_release_ms >= 0);
+      } finally { q.closing = true; await settle(4); store.close(); }
+    }), {numRuns: 20});
+});
+
 test('LIVE-02 | the timing allow-list keeps the five new fields only as non-negative safe integers and never keeps text', () => {
   fc.assert(fc.property(fc.record(Object.fromEntries(NEW_TIMING.map(k => [k, fc.oneof(fc.integer({min: -1000, max: 10 ** 7}), fc.double(), fc.string(), fc.constant(null), fc.constant(Number.MAX_SAFE_INTEGER + 2))])), {requiredKeys: []}), v => {
     const t = jobTiming(v);

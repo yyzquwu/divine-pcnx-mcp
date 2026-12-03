@@ -262,9 +262,12 @@ export class Queue {
         if(worker){
           const releaseAt=performance.now();
           const released=await this.workers.release(j.id,{interrupted:!!interrupted(),preserve:deferHold||!!j.result?.review_required||!!j.result?.cleanup_warning||lastError?.code==='REPORT_DATE_REVIEW_REQUIRED'});
-          // Timing only: recorded on the job before anyone waiting on it is notified. A failed write (a store closed
-          // by shutdown) never changes what follows.
-          j.performance={...j.performance,worker_release_ms:Math.round(performance.now()-releaseAt)};try{this.store.save(j);}catch{}
+          // Timing only: recorded on the job before anyone waiting on it is notified. Another writer may have changed
+          // the stored record while the release was awaited (a wait expiring under the hold watch, for instance), so
+          // the number is added to the record as it is stored now, never by writing this attempt's copy over it.
+          // A failed write (a store closed by shutdown) never changes what follows.
+          const releaseMs=Math.round(performance.now()-releaseAt);j.performance={...j.performance,worker_release_ms:releaseMs};
+          try{const stored=this.store.job(j.id);if(stored){stored.performance={...stored.performance,worker_release_ms:releaseMs};this.store.save(stored);}}catch{}
           if(!released&&!interrupted())key=this.workers.heldKey?.(j.id)??j.id;
         }else if(deferHold&&!interrupted())key=this.workers.heldKey(j.id);
         if(key!==null){
