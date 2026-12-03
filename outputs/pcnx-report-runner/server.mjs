@@ -28,11 +28,11 @@ import {BrowserWorkers,workerCount} from './browser-workers.mjs';
 import {startKeepAlive,keepAliveMinutes} from './keep-alive.mjs';
 import {holdPolicy,startHoldWatch} from './hold-policy.mjs';
 import {startLockRepair,lockRepairEnabled,exclusiveConnectSlot} from './lock-repair.mjs';
-import {withCaller,takeBodyCaller,CALLER_HEADER} from './caller.mjs';
-import {configureFreshness,freshnessGlance,freshnessConfig} from './freshness.mjs';
+import {withCaller,takeBodyCaller,CALLER_HEADER,currentCaller} from './caller.mjs';
+import {configureFreshness,freshnessGlance,freshnessConfig,configureLiveReuse,liveSnapshot} from './freshness.mjs';
 import {configureCheckGroups} from './billing-check-groups.mjs';
 import {configureTitleOverrides} from './report-title-overrides.mjs'; // workstream J
-import {ensureUsage,withCallers,usageReport,statusExtras} from './usage.mjs';
+import {ensureUsage,withCallers,usageReport,statusExtras,noteReuse} from './usage.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 // package.json is the single version source; the MCP worker reads the same file.
@@ -72,7 +72,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   // main runner. Its stop alert uses the existing alerts.jsonl writer (and webhook).
   let reconnectConfig={};try{reconnectConfig=await readConfig();}catch{/* defaults */}
   const reconnect=autoReconnect??await AutoReconnect.open({dir:privateDir,config:reconnectConfig,alert:payload=>alertHold(alerts,payload)});
-  configureFreshness(reconnectConfig);ensureUsage(store); // 0.18.45: config.json freshness_policy; usage_events table
+  configureFreshness(reconnectConfig);configureLiveReuse(reconnectConfig);ensureUsage(store); // 0.18.45: config.json freshness_policy; usage_events table
   configureCheckGroups(reconnectConfig); // workstream I: config.json check_eft_max_checks / check_eft_group_size (billing-check-groups.mjs)
   configureTitleOverrides(reconnectConfig); // workstream J: config.json report_title_overrides (report-title-overrides.mjs)
   uninstallReconnect=installAutoReconnect(reconnect);
@@ -642,7 +642,9 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
         if(!res.destroyed)sendData(fetched(store,j.id,f.options,!!f.saved||j.reused,f.reuse??j.reuse));return;
       }
       if(req.method==='POST'&&u.pathname==='/api/data/live'){
-        const {filters,options}=liveRequest(await readBody(req)),job=queue.submit(filters,0,{coalesce:false});
+        const {filters,options}=liveRequest(await readBody(req)),hit=liveSnapshot(store,filters); // null unless config.json live_reuse is "policy"
+        if(hit){noteReuse(store,filters,hit.reuse,currentCaller());acceptedId=hit.job.id;if(!res.destroyed)sendData(fetched(store,hit.job.id,options,true,hit.reuse));return;}
+        const job=queue.submit(filters,0,{coalesce:'unstarted'}); // joins only a never-started identical job
         acceptedId=job.id;
         await waitJob(job.id,options.wait_ms);
         if(!res.destroyed)sendData(jobData(store,job.id,options,true));return;

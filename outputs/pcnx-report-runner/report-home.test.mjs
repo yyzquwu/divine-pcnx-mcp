@@ -68,7 +68,7 @@ test('two complete CSV exports reuse one signed-in page and finish at Home witho
  const f=await fixture(t),unrelated=await f.ctx.newPage();await unrelated.goto('https://unrelated.example/');
  for(let n=0;n<2;n++){
   const timing={},result=await f.r.run(filters,`synthetic-${n}`,(message,metrics)=>Object.assign(timing,metrics));assert.equal(result.records,1);assert.equal(result.cleanup_warning,undefined);
-  assert.deepEqual(Object.keys(timing).sort(),['report_cleanup_ms','report_connect_ms','report_download_ms','report_export_options_ms','report_filters_ms','report_render_ms','report_validate_ms']);assert.ok(Object.values(timing).every(v=>Number.isSafeInteger(v)&&v>=0));
+  assert.deepEqual(Object.keys(timing).sort(),['report_cleanup_ms','report_connect_ms','report_download_ms','report_entry_ms','report_export_options_ms','report_filters_ms','report_form_ms','report_render_ms','report_search_ms','report_validate_ms']);assert.equal(timing.report_search_ms+timing.report_form_ms+timing.report_entry_ms,timing.report_filters_ms); // change live: report_filters_ms is split into three partsassert.ok(Object.values(timing).every(v=>Number.isSafeInteger(v)&&v>=0));
   assert.equal(await readFile(path.join(f.r.dir,result.name),'utf8'),csv);assert.equal(f.r.page,f.p);assert.equal(f.p.isClosed(),false);
   assert.equal((await f.r.status()).session_surface.at_home,true);assert.equal((await f.r.status()).state,'ready');assert.deepEqual(f.ctx.pages(),[f.p,unrelated]);
  }

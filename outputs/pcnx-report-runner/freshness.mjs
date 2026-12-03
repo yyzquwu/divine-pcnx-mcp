@@ -85,10 +85,11 @@ const describe=p=>`${p.minutes} min${p.same_day?', same Pacific day':''}`;
 // maxAge is the caller's max_age_minutes. 0 (or less) means the caller explicitly asked for fresh data.
 // store.cached keeps every existing guard: exact canonical key, validated import, history quality, and no
 // reuse after a later failed or sign-in-waiting attempt for the same key.
-export function savedSnapshot(store,filters,maxAge,{now=Date.now()}={}) {
-  if(!(maxAge>0)||!filters||typeof filters!=='object')return null;
+// policyOnly (live_reuse "policy", below): only the report-policy rule applies; maxAge is then 0 (a live request asks for none).
+export function savedSnapshot(store,filters,maxAge,{now=Date.now(),policyOnly=false}={}) {
+  if(!(maxAge>0)&&!policyOnly||!filters||typeof filters!=='object')return null;
   const policy=filters.format==='csv'?policyFor(filters.report):null;
-  let job=store.cached(filters,maxAge),allowed_by=job?'requested_max_age':null;
+  let job=policyOnly?null:store.cached(filters,maxAge),allowed_by=job?'requested_max_age':null;
   if(!job&&policy&&policy.minutes>maxAge){
     const j=store.cached(filters,policy.minutes),b=j&&store.batch?.(j.id);
     if(b&&policyAllows(policy,Date.parse(b.generated_at),now)){job=j;allowed_by='report_policy';}
@@ -98,7 +99,19 @@ export function savedSnapshot(store,filters,maxAge,{now=Date.now()}={}) {
   const why=allowed_by==='report_policy'?`allowed by the ${filters.report} freshness policy (${describe(policy)})`:`within the requested max_age_minutes (${maxAge})`;
   return {job,reuse:{reused:true,allowed_by,snapshot_id:job.id,captured_at,age_minutes:age,requested_max_age_minutes:maxAge,
     policy:policy?{minutes:policy.minutes,same_day:policy.same_day,source:policy.source}:null,
-    message:`Reused the saved export captured ${captured_at} (${age} minutes old) instead of exporting again: ${why}. For fresh data use mode live, or max_age_minutes 0.`}};
+    message:`Reused the saved export captured ${captured_at} (${age} minutes old) instead of exporting again: ${why}.${policyOnly?' This live request was answered from saved data because config.json live_reuse is "policy". For fresh data use max_age_minutes 0 (mode auto or refresh).':' For fresh data use mode live, or max_age_minutes 0.'}`}};
+}
+
+// config.json live_reuse: "off" (default; absent or any other value) or "policy". With "policy" a live request
+// (POST /api/data/live, MCP pcnx_report mode live) is answered like auto within the report's own freshness policy:
+// the existing savedSnapshot rule and store.cached guards, nothing else. Explicit max_age_minutes 0 elsewhere is untouched.
+let liveReuse='off';
+export function configureLiveReuse(cfg={}){liveReuse=cfg?.live_reuse==='policy'?'policy':'off';return liveReuse;}
+export const liveReuseMode=()=>liveReuse;
+// The saved snapshot a live request may reuse, or null (export). As auto does (cached-fetch.mjs), never while an identical job is pending.
+export function liveSnapshot(store,filters,{now=Date.now(),mode=liveReuse}={}) {
+  if(mode!=='policy'||!filters||typeof filters!=='object'||store.pending(filters))return null;
+  return savedSnapshot(store,filters,0,{now,policyOnly:true});
 }
 
 // Latest completed ALL-programs capture per catalog report (indexed batches lookup; no rows are read).
