@@ -1,4 +1,7 @@
 // Crystal may initiate a download from the viewer or from a new export page.
+// Dec 3 2026 (DEFECT-REPORT-10): report.mjs Runner.run binds the viewer to its own Process click. The switch is here (default on);
+// setting it to false restores the earlier first-popup behaviour.
+export const REPORT_VIEWER_BINDING = true;   // the viewer popup must fire after this job's Process click was dispatched
 export function watchDownload(ctx, timeout = 120000, source) {
   const pages = new Set(), network = [];
   let resolve, reject, timer;

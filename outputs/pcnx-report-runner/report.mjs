@@ -8,7 +8,7 @@ import { reportById, reports } from './catalog.mjs';
 import { todayPacific } from './catalog-plans-drafts.mjs';
 import { pinFormId, scopeField } from './report-plans-drafts.mjs';
 import { inspectCsv, dateScope } from './csv.mjs';
-import { watchDownload } from './download.mjs';
+import { watchDownload, REPORT_VIEWER_BINDING } from './download.mjs';
 import {captureSession,installSessionStorage,sessionState,sessionStorage} from './session.mjs';
 import {reportCode,reportFailure,reportSurface} from './report-diagnostics.mjs';
 import {reportDateConfirmation,waitReportPopup} from './report-date-confirmation.mjs';
@@ -816,10 +816,13 @@ export class Runner {
       const formDefaults = spec.default_controls ? await readControlDefaults(p, spec) : null; // workstream J: left untouched, recorded
       mark('report_filters_ms','Running PCNX report',now=>{split('report_entry_ms',now);return phase;});
       const popupDeadline=Date.now()+180000;
-      const popup = p.waitForEvent('popup', { timeout: 180000 });
+      // Dec 3 2026 (DEFECT-REPORT-10): only a popup that fires after this job's Process click is dispatched is its viewer; an earlier
+      // one (another pending PCNX operation) is ignored by the predicate and the wait goes on to the same deadline.
+      let processClicked=false;
+      const popup = p.waitForEvent('popup', { timeout: 180000, ...(REPORT_VIEWER_BINDING ? { predicate: () => processClicked } : {}) });
       popup.catch(() => {});
       stage='process_click';
-      await confirmation.perform(()=>process.click());
+      await confirmation.perform(()=>{processClicked=true;return process.click();});
       stage='wait_report_popup';viewerFrom=Date.now();
       viewer = await waitReportPopup(popup,confirmation,{deadline:popupDeadline,validation:active=>checkRejectedReportDates(p,spec,active,reviewDate)});
       stage='wait_report_viewer';viewerFrom=Date.now();
