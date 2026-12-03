@@ -61,9 +61,10 @@ test('B-HIST-051 B-DOC-125 | guard: every ordinary spelling of the same name (le
   }));
 });
 // Guard for the DEFECT-DOCS-01 fix: a frozen copy of the name key as it was before Dec 3 2026 (documents.mjs:10-13 at
-// 7d0cf98) and of the two checks built on it. For every ASCII name whose base (the name without a JR/SR suffix) has a
-// letter, the new key must be byte-for-byte the old one, and resolvePatient and chartIdentityMatches must decide as before.
-// A name whose base has no letter at all (empty, digits or punctuation only) is the one deliberate change: it now matches nothing.
+// 7d0cf98) and of the two checks built on it. For every ASCII name the new key must be byte-for-byte the old one, and
+// for names with a letter resolvePatient and chartIdentityMatches must decide as before. The one deliberate change is for a
+// name with no letter at all (empty, digits or punctuation only): a name-only request or an expected name like that matches
+// nobody (asserted in the fixed property below); a request by chart number alone is decided as before.
 const OLD_SUFFIX=s=>s.toUpperCase().match(/\b(JR|SR)\.?\s*$/)?.[1]||'';
 const OLD_BASE=s=>s.replace(/\b(JR|SR)\.?\s*$/i,'').split(',').reverse().join(' ').toUpperCase().replace(/[^A-Z0-9]/g,'');
 const OLD_KEY=s=>OLD_BASE(s)+OLD_SUFFIX(s);
@@ -86,9 +87,9 @@ const ASCII_ANY=fc.stringMatching(/^[A-Za-z0-9 ,\-'.]{0,30}$/);
 const ASCII_NAME=fc.oneof(ASCII_PERSON.map(render),ASCII_ANY);
 test('B-HIST-051 DEFECT-DOCS-01 | guard: for every ASCII name (particles, hyphens, apostrophes, JR/SR/II/III, middle initials, any case, extra spaces, both name orders, arbitrary letters, digits and punctuation) the name key is byte-for-byte the pre-fix key, and name-only lookups and chart-header checks decide exactly as before',()=>{
   fc.assert(fc.property(ASCII_NAME,ASCII_NAME,fc.boolean(),(a,b,sameNumber)=>{
-    if(hasLetter(a))assert.equal(nameKey(a),OLD_KEY(a),a);
-    if(!hasLetter(a)||!hasLetter(b))return;
+    assert.equal(nameKey(a),OLD_KEY(a),a);assert.equal(nameKey(b),OLD_KEY(b),b);
     assert.equal(nameKey(a)===nameKey(b),OLD_KEY(a)===OLD_KEY(b),`${a} | ${b}`);
+    if(!hasLetter(a)||!hasLetter(b))return;
     const hit={patid:'999',source_patid:'000999',name:a},other={patid:'555',source_patid:'000555',name:b};
     for(const v of [{query:b},{query:a},{query:b,expected_name:a},{patid:'000999'},{patid:'999',expected_name:b},{patid:'999',expected_name:a}]){
       for(const cands of [[hit],[hit,other],[other,hit]])assert.deepEqual(resolvePatient(cands,v),OLD_RESOLVE(cands,v),JSON.stringify([cands,v]));
@@ -98,7 +99,7 @@ test('B-HIST-051 DEFECT-DOCS-01 | guard: for every ASCII name (particles, hyphen
   // Same person, two spellings: the decision is the old one for every pair of renderings.
   fc.assert(fc.property(ASCII_PERSON,fc.nat(4),fc.nat(),fc.nat(3),(p,order,mask,gaps)=>{
     const a=render(p),b=render({...p,order,mask,gaps});
-    for(const x of [a,b])if(hasLetter(x))assert.equal(nameKey(x),OLD_KEY(x),x);
+    for(const x of [a,b])assert.equal(nameKey(x),OLD_KEY(x),x);
     if(!hasLetter(a)||!hasLetter(b))return;
     const hit={patid:'999',source_patid:'000999',name:a};
     for(const v of [{query:b},{patid:'999',expected_name:b},{patid:'999'}]){
@@ -132,7 +133,7 @@ const REF_FOLD={'Ü':'U','ü':'u','Ö':'O','ö':'o','É':'E','é':'e','È':'E','
 const refKey=(s,g)=>[...(g+s)].map(c=>REF_FOLD[c]??c).join('').toUpperCase();
 const UNITS=['A','D','E','I','L','N','O','S','T','U','o','e',...Object.keys(REF_FOLD),'д','и','й','е','ё','α','ά','李','王','娜','ب','س','ש','ל','김','민','क','कि','का'];
 const UWORD=fc.array(fc.constantFrom(...UNITS),{minLength:1,maxLength:6}).map(a=>a.join(''));
-test('B-HIST-051 DEFECT-DOCS-01 | PROVED-BOUNDED, fixed Dec 3 2026 | two names share a key exactly when they are equal after folding (accents off, ø ł đ ð ß æ œ þ ı folded, other scripts kept, case ignored); a name and its accent-free spelling are accepted for each other; a name with no letter matches nothing',()=>{
+test('B-HIST-051 DEFECT-DOCS-01 | PROVED-BOUNDED, fixed Dec 3 2026 | two names share a key exactly when they are equal after folding (accents off, ø ł đ ð ß æ œ þ ı folded, other scripts kept, case ignored); a name and its accent-free spelling are accepted for each other; a name-only request or an expected name with no letter matches nobody',()=>{
   fc.assert(fc.property(UWORD,UWORD,UWORD,UWORD,(s,g,s2,g2)=>{
     const a=`${s}, ${g}`,b=`${s2}, ${g2}`,plain=`${refKey(s,'')}, ${refKey('',g)}`;
     assert.equal(nameKey(a)===nameKey(b),refKey(s,g)===refKey(s2,g2),`${a} | ${b}`);
@@ -147,14 +148,20 @@ test('B-HIST-051 DEFECT-DOCS-01 | PROVED-BOUNDED, fixed Dec 3 2026 | two names s
       assert.equal(chartIdentityMatches(`${a} (000999)`,row,{patid:'999',expected_name:b}),false);
     }
   }),{examples:[['MÜLLER','ANA','MÖLLER','ANA'],['ĐANG','ANA','ANG','ANA'],['李','娜','王','娜'],['ли','на','лй','на'],['ØRSTED','ANA','ORSTED','ANA']]});
-  // No letter: empty, punctuation, digits or a bare suffix. Never equal to anything, itself included.
+  // No letter: empty, punctuation, digits or a bare suffix. The key is the pre-fix key and is stable, but a name-only
+  // request or an expected name with no letter matches nobody. A request by chart number alone is decided as before.
   fc.assert(fc.property(fc.stringMatching(/^[0-9 ,\-'.()]{0,12}$/),fc.constantFrom('',' JR',' SR.'),(junk,suf)=>{
     const n=junk+suf;
-    assert.notEqual(nameKey(n),nameKey(n),JSON.stringify(n));
+    assert.equal(nameKey(n),OLD_KEY(n),JSON.stringify(n));
+    assert.equal(nameKey(n),nameKey(n),JSON.stringify(n));
     const row={patid:'999',source_patid:'000999',name:n};
     assert.equal(resolvePatient([row],{query:n}),null);
-    if(n)assert.equal(resolvePatient([row],{patid:'999',expected_name:n}),null); // '' is "no expected name", as before
-    assert.equal(chartIdentityMatches(`${n} (000999)`,row,{patid:'999'}),false);
+    if(n){ // '' is "no expected name", as before
+      assert.equal(resolvePatient([row],{patid:'999',expected_name:n}),null);
+      assert.equal(chartIdentityMatches(`${n} (000999)`,row,{patid:'999',expected_name:n}),false);
+    }
+    assert.deepEqual(resolvePatient([row],{patid:'999'}),OLD_RESOLVE([row],{patid:'999'}));
+    assert.equal(chartIdentityMatches(`${n} (000999)`,row,{patid:'999'}),OLD_CHART(`${n} (000999)`,row,{patid:'999'}),JSON.stringify(n));
   }));
 });
 

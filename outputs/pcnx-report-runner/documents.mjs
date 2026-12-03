@@ -10,20 +10,22 @@ export const canon=s=>s.replace(/^0+(?=\d)/,'');
 const suffix=s=>s.toUpperCase().match(/\b(JR|SR)\.?\s*$/)?.[1]||'';
 // Name keys fold letters, never delete them (DEFECT-DOCS-01, Dec 3 2026): accents come off Latin letters (NFKD), Latin
 // letters with no decomposition fold by FOLD (Ø→O, ß→SS, Æ→AE …), letters of other scripts are kept with their marks.
-// ASCII names keep exactly the key they had. A name whose base has no letter gets a key equal to nothing, not even itself.
+// Every ASCII name keeps exactly the key it had, and the key is a pure function of the name.
 const FOLD={Ø:'O',Ł:'L',Đ:'D',Ð:'D',Æ:'AE',Œ:'OE',Þ:'TH',ẞ:'SS'};
 const fold=s=>s.toUpperCase().normalize('NFKD').toUpperCase().replace(/[ØŁĐÐÆŒÞẞ]/g,c=>FOLD[c]).replace(/(^|[^\p{L}\p{M}]|[A-Z])\p{M}+/gu,'$1').replace(/[^\p{L}\p{M}0-9]/gu,'');
-let unmatched=0;
-const baseName=s=>{const k=fold(s.replace(/\b(JR|SR)\.?\s*$/i,'').split(',').reverse().join(' '));return /\p{L}/u.test(k)?k:`\0${++unmatched}`;};
+const baseName=s=>fold(s.replace(/\b(JR|SR)\.?\s*$/i,'').split(',').reverse().join(' '));
 export const nameKey=s=>baseName(s)+suffix(s);
+// A name that identity rests on must contain a letter: a name-only request or an expected name with no letter matches
+// nobody. A request by chart number with no expected name is anchored by the number and is decided as before.
+const lettered=s=>/\p{L}/u.test(baseName(s));
 const searchNameMatches=(a,b)=>nameKey(a)===nameKey(b)||(!suffix(a)&&!!suffix(b)&&baseName(a)===baseName(b));
 export function chartIdentityMatches(header,hit,v){
  const name=header.replace(/\s*\(\d+\).*$/,'');
- return canon(header.match(/\((\d+)\)/)?.[1]||'')===hit.patid&&nameKey(name)===nameKey(v.expected_name||hit.name)&&searchNameMatches(hit.name,name);
+ return canon(header.match(/\((\d+)\)/)?.[1]||'')===hit.patid&&(!v.expected_name||lettered(v.expected_name))&&nameKey(name)===nameKey(v.expected_name||hit.name)&&searchNameMatches(hit.name,name);
 }
 export function resolvePatient(candidates,v){
- const hits=candidates.filter(c=>v.patid?c.patid===canon(v.patid):nameKey(c.name)===nameKey(v.query));
- return hits.length===1&&(!v.expected_name||(v.patid?searchNameMatches(hits[0].name,v.expected_name):nameKey(hits[0].name)===nameKey(v.expected_name)))?hits[0]:null;
+ const hits=candidates.filter(c=>v.patid?c.patid===canon(v.patid):lettered(v.query)&&nameKey(c.name)===nameKey(v.query));
+ return hits.length===1&&(!v.expected_name||(lettered(v.expected_name)&&(v.patid?searchNameMatches(hits[0].name,v.expected_name):nameKey(hits[0].name)===nameKey(v.expected_name))))?hits[0]:null;
 }
 export function validateDocuments(v){
  if(v?.action==='sage_lookup')return {report:'patient-documents',...(validateSage(v)),programs:['ALL'],format:'json'};

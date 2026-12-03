@@ -66,13 +66,25 @@ test('INV-DOCS-02 | PROVED-EXHAUSTIVE | same name with two chart numbers, or the
 });
 
 // INV-DOCS-03: nameKey must tell different names apart. Until Dec 3 2026 everything outside A-Z/0-9 was deleted, so names
-// differing only in accented or non-Latin letters collided (DEFECT-DOCS-01). Letters are now folded, not deleted, and a
-// name with no letter matches nothing. Word boundaries still collapse on purpose (B-HIST-051 in prop-docs-identity).
-test('INV-DOCS-03 DEFECT-DOCS-01 | TESTED, fixed Dec 3 2026 | two names that differ in a letter after accent folding never share a name key, and a name with no letter matches nothing',()=>{
+// differing only in accented or non-Latin letters collided (DEFECT-DOCS-01). Letters are now folded, not deleted. The key
+// stays a pure function of the name; a name-only request or an expected name with no letter matches nobody, while a
+// request by chart number alone is decided as before. Word boundaries still collapse on purpose (B-HIST-051 in
+// prop-docs-identity).
+test('INV-DOCS-03 DEFECT-DOCS-01 | TESTED, fixed Dec 3 2026 | two names that differ in a letter after accent folding never share a name key, and a name-only request or an expected name with no letter matches nobody',()=>{
   assert.notEqual(nameKey('MÜLLER, ANA'),nameKey('MÖLLER, ANA'));
   assert.notEqual(nameKey('李娜'),nameKey('王伟'));
   assert.equal(nameKey('MÜLLER, ANA'),nameKey('MULLER, ANA'));
-  for(const s of ['','  ',',','---','.',"'",'123','(000999)','JR','SR.'])assert.notEqual(nameKey(s),nameKey(s),JSON.stringify(s));
+  for(const s of ['','  ',',','---','.',"'",'123','(000999)','JR','SR.']){
+    assert.equal(nameKey(s),nameKey(s),JSON.stringify(s));
+    const row={patid:'999',source_patid:'000999',name:s};
+    assert.equal(resolvePatient([row],{query:s}),null,JSON.stringify(s));
+    if(s){
+      assert.equal(resolvePatient([row],{patid:'999',expected_name:s}),null,JSON.stringify(s));
+      assert.equal(chartIdentityMatches(`${s} (000999)`,row,{patid:'999',expected_name:s}),false,JSON.stringify(s));
+    }
+    // Anchored by the chart number alone: unchanged.
+    assert.deepEqual(resolvePatient([row],{patid:'999'}),row,JSON.stringify(s));
+  }
 });
 test('INV-DOCS-03 pin | DEFECT-DOCS-01 fixed Dec 3 2026: accented and non-Latin names no longer collide, so expected_name and name-only lookups refuse the other patient',()=>{
   assert.notEqual(nameKey('MÜLLER, ANA'),nameKey('MÖLLER, ANA'));
