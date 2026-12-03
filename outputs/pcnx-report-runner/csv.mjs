@@ -53,6 +53,9 @@ export const PRINTED_SCOPE_LABELS = Object.freeze([
   'patid',           // PATID: <value>   a value with a digit names one patient; N/A, All or nothing is all patients
   'patient',         // Patient: <value> a value with a digit names one patient; All Patients or nothing is all patients
 ]);
+// DEFECT-DATAIN-12 (fixed Dec 3 2026): store.ingest applies its history site check to a census requested for named sites (a
+// row whose Program names another site is refused). Measured: 2 readable one-site census exports, every row the requested site.
+export const CENSUS_SITE_CHECK = true;
 const SCOPE_LABELS = {
   admission_dates: ['range', 'Provider Site Admission Dates:'], date_range: ['range', 'Date Range:'], from_range: ['range', 'From:'],
   patid: ['patient', 'PATID:'], patient: ['patient', 'Patient:']

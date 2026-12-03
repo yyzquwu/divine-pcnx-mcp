@@ -78,7 +78,7 @@ Installing, updating, rolling back and pruning releases are covered in the packa
 
 ### Scope rules
 
-- `programs` defaults to `["ALL"]`, the sites available at run time. Named sites must match exactly; an unavailable site fails instead of broadening.
+- `programs` defaults to `["ALL"]`, the sites available at run time. Named sites must match exactly; an unavailable site fails instead of broadening. A census (like the history reports) requested for named sites is refused `IMPORT_INVALID` when a row's Program names another site.
 - `programs: ["BLANK"]` (authorization-status only) selects the provider and leaves Program empty; the Sage guide says provider authorizations (PAuths) appear only then. A BLANK capture never reuses or replaces an ALL capture; saved-data defaults keep reading ALL. `POST /api/data/authorization-scope` compares the newest BLANK and ALL captures of the same window and basis, counts only.
 - Agency-wide reports (`county-aid-code`, `financial-eligibility-change`, `diagnosis-history`) take `ALL`. Medication history ALL leaves Program blank, as the SAPC guide specifies.
 - Requested dates are parameters, not proof of coverage. Census can return earlier admissions; all records are kept and `date_scope`/`warnings` flag out-of-range dates (header `X-PCNX-Date-Scope-Review: required`).

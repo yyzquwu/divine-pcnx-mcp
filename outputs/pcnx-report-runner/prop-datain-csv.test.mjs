@@ -261,15 +261,30 @@ test('DEFECT-DATAIN-11 pin (fixed Dec 3 2026) | "Parameters Selected: PATID: 001
 // ---- B-HIST-043 (open): census rows for sites outside a site-scoped request ---------------------------------------------------
 const CEN_HEAD = ['Patient ID', 'Patient Name', 'Program', 'Patient Status', 'Site Admission Date', 'Date of Discharge'];
 const census = sites => csvBytes([['Census Report'], ['Provider Site Admission Dates: 01/01/2026 - 01/31/2026'], CEN_HEAD, ...sites.map((s, i) => [String(999 - i).padStart(6, '0'), 'Sample', s, 'Active', '01/05/2026', ''])]);
-test('B-HIST-043 | OPEN DEFECT | for every census request naming a set S of sites, a returned file with a record whose Program is outside S is refused', {todo: 'DEFECT-DATAIN-12'}, async () => {
+test('B-HIST-043 | TESTED, fixed Dec 3 2026 | for every census request naming a set S of sites, a returned file with a record whose Program is another site outside S is refused (IMPORT_INVALID) and nothing is saved', async () => {
   await fc.assert(fc.asyncProperty(fc.uniqueArray(fc.constantFrom(...programs), {minLength: 1, maxLength: 3}), fc.array(fc.constantFrom(...programs), {minLength: 1, maxLength: 4}), async (S, rows) => {
     fc.pre(rows.some(s => !S.includes(s)));
-    assert.equal(await accepted(P.ingest('census', census(rows), {programs: S})), false);
+    const before = batchCount();
+    await assert.rejects(full('census', census(rows), {programs: S}), e => e.code === 'IMPORT_INVALID' && e.message === 'Census site identity differs from the request.');
+    assert.equal(batchCount(), before);
   }), {numRuns: 30});
 });
-test('DEFECT-DATAIN-12 pin | a census request for one site accepts and saves a row of another site', async () => {
-  const b = await P.ingest('census', census([programs[2], programs[3]]), {programs: [programs[2]]});
-  assert.equal(b.records, 2);
+test('DEFECT-DATAIN-12 pin (fixed Dec 3 2026) | a census request for one site refuses a file with a row of another site', async () => {
+  await assert.rejects(P.ingest('census', census([programs[2], programs[3]]), {programs: [programs[2]]}), e => e.code === 'IMPORT_INVALID' && e.status === 502);
+});
+// GUARD for DEFECT-DATAIN-12. Oracle: before the fix a census was saved whatever its Program cells, so every census below must
+// still be saved with every row, its IDs and its sites. Domain: ALL requests with rows of any sites (and blank or unknown
+// Program cells); named-site requests (1 to 3 sites) whose rows are all inside the request, written with extra spaces inside
+// and around the site name, or blank; any number of rows (0 with the empty marker). History reports keep their own check.
+test('DEFECT-DATAIN-12 guard | TESTED | every census whose rows all belong to the requested sites (or an ALL census of any rows) is saved exactly as before', async () => {
+  await fc.assert(fc.asyncProperty(fc.uniqueArray(fc.constantFrom(...programs), {minLength: 1, maxLength: 3}), fc.boolean(), fc.array(fc.tuple(fc.nat(), fc.constantFrom('site', 'site', 'spaced', 'blank', 'other', 'unknown')), {maxLength: 5}), async (S, all, picks) => {
+    const cells = picks.map(([i, kind]) => kind === 'site' ? S[i % S.length] : kind === 'spaced' ? (all ? programs[i % programs.length] : S[i % S.length]).replace(' ', '  ') + ' ' : kind === 'blank' ? '' : all ? (kind === 'other' ? programs[i % programs.length] : 'DIVI 9 Unknown St') : S[i % S.length]);
+    const bytes = cells.length ? census(cells) : csvBytes([['Census Report'], ['Provider Site Admission Dates: 01/01/2026 - 01/31/2026'], CEN_HEAD, ['No Data Found']]);
+    const b = await full('census', bytes, {programs: all ? ['ALL'] : S});
+    assert.equal(b.records, cells.length);
+    assert.deepEqual(P.savedRows(b.id).map(r => r.Program), cells);
+    assert.deepEqual(P.patids(b.id), cells.map((_, i) => String(999 - i).padStart(6, '0')));
+  }), {numRuns: 120, examples: [[[programs[8]], false, [[0, 'spaced'], [0, 'blank']]]]});
 });
 
 // ==== DEFECT-DATAIN-09 / DEFECT-DATAIN-11: the printed scope check ========================================================

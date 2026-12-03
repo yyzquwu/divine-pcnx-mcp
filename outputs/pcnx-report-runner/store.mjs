@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
-import { inspectCsv } from './csv.mjs';
+import { inspectCsv, CENSUS_SITE_CHECK } from './csv.mjs';
 import { reportById } from './catalog.mjs';
 import { rowColumns, requiredColumns, endDateReports } from './catalog-plans-drafts.mjs';
 import { ReportError, provider, headerMatches } from './report.mjs';
@@ -157,7 +157,10 @@ export class Store {
     if (csv.empty && csv.records) err('IMPORT_INVALID', 'Report has contradictory empty-result and client rows.', 502);
     if (!csv.records && !csv.empty_marker && !/no data found|no records found/i.test(csv.rows.flat().join(' '))) err('IMPORT_INVALID','Zero rows without an explicit PCNX empty-result marker. Previous data retained.',502);
     const data = csv.dataRows.map(r => Object.fromEntries(h.map((k,i) => [k, r[i]])));
-    if (spec.history && data.some(r=>spec.agency_wide ? norm(r.Provider)!==provider : j.filters.programs[0]!=='ALL'&&!j.filters.programs.includes(norm(r.Program)))) err('IMPORT_INVALID','History provider or site identity differs from the request.',502);
+    // DEFECT-DATAIN-12 (fixed Dec 3 2026): the same site check refuses a census requested for named sites when a row's Program
+    // names another site (a blank Program is not another site). An ALL census is untouched. Switch: csv.mjs CENSUS_SITE_CHECK.
+    const census = CENSUS_SITE_CHECK && spec.id === 'census';
+    if ((spec.history || census) && data.some(r=>spec.agency_wide ? norm(r.Provider)!==provider : j.filters.programs[0]!=='ALL'&&!j.filters.programs.includes(norm(r.Program))&&!(census&&!norm(r.Program)))) err('IMPORT_INVALID',census?'Census site identity differs from the request.':'History provider or site identity differs from the request.',502);
     const b = { id: j.id, report: j.filters.report, filters: j.filters, generated_at: meta.generated_at, imported_at: now(), coverage_start: meta.start_date, coverage_end: meta.end_date, date_basis: meta.date_basis, programs: meta.programs, records: data.length, unique_clients: new Set(csv.dataRows.map(pid)).size, columns: h, sha256: createHash('sha256').update(bytes).digest('hex'), source_file: f, warnings: meta.warnings || [], empty: csv.empty, interpretation: j.filters.report === 'census' ? 'PCNX admission records; Active is not confirmed housing occupancy.' : 'Source report records; preserve service, site and episode distinctions.' };
     if (spec.history) Object.assign(b,{date_scope:meta.date_scope,quality:quality(spec.id,data),source_layout:csv.source_layout,omitted_fields:csv.omitted_fields,available_programs:meta.available_programs,program_selection:meta.program_selection,interpretation:spec.purpose});
     this.db.exec('BEGIN IMMEDIATE');
