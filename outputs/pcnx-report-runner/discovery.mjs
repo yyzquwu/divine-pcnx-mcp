@@ -1,6 +1,7 @@
 import { ReportError, origin, provider, DIALOG_SELECTOR } from './report.mjs';
 import {reportById} from './catalog.mjs';
 import {BUTTONS, expectedFor, allowedOptions, normalize} from './discovery-expected.mjs';
+import {validReportTitle} from './report-title-overrides.mjs';
 
 export const historyForms = { 'medication-history': 'Patient Medication History Export', 'diagnosis-history': 'Diagnosis History Report' };
 // Billing and payment report forms. Discovery only: no export spec exists for these yet, so their form ids are read from the opened form.
@@ -24,8 +25,8 @@ export const billingForms = {
 export const titleForms = { 'problem-list-reminder': 'Problem List Reminder Report', 'documents-in-draft': 'Documents in Draft and for Co Signature' };
 export const titleAliases = { 'Documents Requiring Co_Signature': 'documents-in-draft', 'Documents in Draft and for Co_signature': 'documents-in-draft', 'Documents in Draft and for Co Signature Report': 'documents-in-draft' };
 export const discoveryTargetIds = [...Object.keys(historyForms), ...Object.keys(billingForms)];
-// Constrained exact-title mode, for a report whose menu name is not catalogued yet.
-export const validReportTitle = t => typeof t === 'string' && /^[A-Za-z0-9 _\/&().+-]{3,80}$/.test(t) && t === t.trim() && !/ {2,}/.test(t) && /[A-Za-z]/.test(t);
+// Constrained exact-title mode, for a report whose menu name is not catalogued yet (one rule, shared with title overrides).
+export { validReportTitle };
 export const MAX_FIELDS = 150, MAX_LABELS = 80, MAX_SCAN = 200;
 export const INPUT_TYPES = ['text', 'number', 'date', 'checkbox', 'radio', 'hidden', 'search', 'select-one', 'select-multiple', 'textarea', 'submit', 'button', 'password', 'email', 'tel'];
 // Export formats named anywhere on the form (a Format/Export control or option). The viewer's own Export list only exists after Process, which discovery never runs.
