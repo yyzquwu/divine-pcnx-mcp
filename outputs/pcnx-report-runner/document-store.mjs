@@ -7,7 +7,7 @@ import {canon,nameKey} from './documents.mjs';
 import {snapshotBulk} from './snapshot-bulk.mjs';
 import {checkSnapshotAge} from './document-preflight.mjs';
 import {checkSnapshotCompact,compactSnapshots} from './snapshot-compact.mjs';
-import {validateSageRequest,sageIdentityMatch,sageDob,sageCriteria} from './sage-client-search.mjs';
+import {validateSageRequest,sageIdentityMatch,sageMatchAgrees,sageDob,sageCriteria} from './sage-client-search.mjs';
 const evidence=async file=>{try{return await readFile(file);}catch{throw new ReportError('SOURCE_UNAVAILABLE','Saved source evidence could not be read.',404);}};
 const obj=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
 const uuid=v=>typeof v==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(v);
@@ -58,7 +58,9 @@ export async function readDocuments(store,dir,v){
  if(action==='sage_lookup'){
   const request=validateSageRequest(d.request),expected=validateSageRequest(Object.fromEntries(['action','last_name','first_name','dob'].filter(k=>j.filters[k]!==undefined).map(k=>[k,j.filters[k]])));
   if(d.criteria!==undefined&&JSON.stringify(d.criteria)!==JSON.stringify(sageCriteria(request)))invalid();
-  if(JSON.stringify(request)!==JSON.stringify(expected)||d.method!=='Admission (Outpatient) > Client Search'||d.read_only_surface_verified!==true||d.changed_clinical_records!==false||d.identity!=null||d.identity_verified!==false||!Array.isArray(d.candidates)||d.candidates.some(c=>typeof c.name!=='string'||!c.name.trim()||typeof c.source_patid!=='string'||!/^\d{1,12}$/.test(c.source_patid)||!/[1-9]/.test(c.source_patid)||c.patid!==canon(c.source_patid)||c.dob!==sageDob(c.source_dob))||JSON.stringify(d.identity_match)!==JSON.stringify(sageIdentityMatch(request,d.candidates,d.coverage?.visible_results_exhausted===true)))invalid();
+  if(JSON.stringify(request)!==JSON.stringify(expected)||d.method!=='Admission (Outpatient) > Client Search'||d.read_only_surface_verified!==true||d.changed_clinical_records!==false||d.identity!=null||d.identity_verified!==false||!Array.isArray(d.candidates)||d.candidates.some(c=>typeof c.name!=='string'||!c.name.trim()||typeof c.source_patid!=='string'||!/^\d{1,12}$/.test(c.source_patid)||!/[1-9]/.test(c.source_patid)||c.patid!==canon(c.source_patid)||c.dob!==sageDob(c.source_dob))||!sageMatchAgrees(d.identity_match,sageIdentityMatch(request,d.candidates,d.coverage?.visible_results_exhausted===true)))invalid();
+  // A lookup saved before Dec 3 2026 is served with the fields added since (recomputed from its verified rows).
+  d.identity_match=sageIdentityMatch(request,d.candidates,d.coverage?.visible_results_exhausted===true);
  }
  if(!['lookup','sage_lookup','discover'].includes(action)&&!obj(d.identity))throw new ReportError('IDENTITY_MISMATCH','Saved patient identity is missing or invalid.',409);
  if(!['lookup','sage_lookup','discover'].includes(action)&&d.identity_verified!==undefined&&d.identity_verified!==true)throw new ReportError('IDENTITY_MISMATCH','Saved patient identity was not verified.',409);

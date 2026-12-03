@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {fc, product, RUNS} from './prop.mjs';
 import {identityMatch, sourceNameKey, inputNameKey, idReports, nameDobReports} from './identity-match.mjs';
-import {sageDob, validateSageRequest, sageCriteria, parseSageGrid, sageIdentityMatch} from './sage-client-search.mjs';
+import {sageDob, validateSageRequest, sageCriteria, parseSageGrid, sageIdentityMatch, sageMatchAgrees} from './sage-client-search.mjs';
 import {canon as documentsCanon, nameKey} from './documents.mjs';
 import {ReportError} from './report.mjs';
 import {seedSnapshot, memoryStore, permutations, validYmd, ymd} from './proof-datain-support.mjs';
@@ -266,16 +266,97 @@ test('INV-DATAIN-32 | PROVED-EXHAUSTIVE | the Sage match status and candidate id
   assert.equal(n, 18 ** 2 * 2 + 18 ** 3 * 6);
 });
 
-// DEFECT-DATAIN-04: two result rows whose Patient IDs differ only by leading zeros (000999 and 999) are merged by canon() into
-// one id, and the returned source_patid is whichever row came first. pcnx_match (identity-match.mjs:95) states that exact
-// source ids are never merged; the Sage path merges them and the reported chart number depends on grid order.
-test('INV-DATAIN-33 | COUNTEREXAMPLE | the Patient ID a unique Sage match reports does not depend on the order of the result rows', {todo: 'DEFECT-DATAIN-04'}, () => {
-  const a = CANDS.find(c => c.source_patid === '000999' && c.name === 'EXAMPLE,ALPHA' && c.dob === REQ.dob), b = CANDS.find(c => c.source_patid === '999' && c.name === 'EXAMPLE,ALPHA' && c.dob === REQ.dob);
-  assert.equal(sageIdentityMatch(REQ, [a, b], true).source_patid, sageIdentityMatch(REQ, [b, a], true).source_patid);
+// DEFECT-DATAIN-04, -05 and the additive part of -06 (fixed Dec 3 2026). The oracle is a frozen copy of sageIdentityMatch as
+// it was before the fix (sage-client-search.mjs:33-39 at a114eba; nameKey is unchanged). `strip` removes the additive fields
+// (exact_source_patids, near_candidates); everything else must be today's result except in the fixed cases.
+const OLD_SAGE = (request, candidates, exhausted) => {
+  const ids = new Set(), exact = candidates.filter(c => request.first_name && request.dob && nameKey(c.name) === nameKey(`${request.first_name} ${request.last_name}`) && c.dob === request.dob);
+  for (const c of exact) ids.add(c.patid);
+  const conflicting = exact.some(c => candidates.some(x => x.patid === c.patid && (x.dob !== c.dob || nameKey(x.name) !== nameKey(c.name))));
+  const status = !exhausted ? 'incomplete_search' : !request.first_name || !request.dob ? 'missing_identifiers' : conflicting ? 'identity_conflict' : ids.size > 1 ? 'ambiguous_ids' : ids.size === 1 ? 'unique_name_dob_match' : 'no_exact_match';
+  return {status, exact_candidate_ids: [...ids], ...(status === 'unique_name_dob_match' ? {source_patid: exact[0].source_patid, name: exact[0].name, dob: exact[0].dob} : {}), clinical_identity_verified: false};
+};
+const strip = ({exact_source_patids, near_candidates, ...rest}) => rest;
+const oldExact = (q, c) => q.first_name && q.dob && nameKey(c.name) === nameKey(`${q.first_name} ${q.last_name}`) && c.dob === q.dob;
+// Fixed case 04: the exact rows print more than one Patient ID for one chart number.
+const fixedCase = (q, l) => { const ex = l.filter(c => oldExact(q, c)); return new Set(ex.map(c => c.source_patid)).size > new Set(ex.map(c => c.patid)).size; };
+
+// Generated people, rendered the way real Sage rows are printed (FIRST [MIDDLE] LAST in capitals, no comma) and as LAST,FIRST.
+const SUR = ['Garcia', 'Lopez', 'Lee', 'De', 'La', 'Cruz', "O'Brien", 'St.', 'John', 'Van', 'Exa', 'Smith', 'Jones', 'Del', 'Rio', 'Ng'];
+const GIV = ['Ana', 'Mary', 'Ann', 'Jo', 'Marie', 'Belle', 'Alpha', 'Ben', 'John', 'Luz'];
+const people = fc.record({last: fc.array(fc.constantFrom(...SUR), {minLength: 1, maxLength: 3}), first: fc.array(fc.constantFrom(...GIV), {minLength: 1, maxLength: 2}),
+  suf: fc.constantFrom('', '', '', ' Jr', ' SR', ' Jr.'), join: fc.constantFrom(' ', ' ', '-', '  '), mask: fc.nat(), pad: fc.constantFrom('', ' ', '  ')});
+const flip = (s, mask) => [...s].map((c, i) => (mask >> (i % 30)) & 1 ? c.toLowerCase() : c.toUpperCase()).join('');
+const requestOf = (p, dob) => ({action: 'sage_lookup', last_name: (p.pad + flip(p.last.join(p.join) + p.suf, p.mask)).trim() || 'X', first_name: flip(p.first.join(' '), p.mask >> 3), dob});
+const VARIANTS = ['same', 'same', 'mi', 'mn', 'shift', 'part', 'other', 'extra'];
+const rowOf = (p, variant, form, id, dob, k) => {
+  let first = [...p.first], last = [...p.last], mid = [];
+  if (variant === 'mi') mid = ['ABQ'[k % 3]];
+  if (variant === 'mn') mid = [['MAE', 'LUZ', 'ROSA'][k % 3], ...(k & 4 ? ['B'] : [])];
+  if (variant === 'shift') { if (last.length > 1 && k & 1) first = [...first, last.shift()]; else if (first.length > 1) last = [first.pop(), ...last]; }
+  if (variant === 'part' && last.length > 1) last = [last[k % last.length]];
+  if (variant === 'other') first = [GIV[(GIV.indexOf(first[0]) + 1 + (k % 3)) % GIV.length]];
+  if (variant === 'extra') last = [...last, SUR[k % SUR.length]];
+  const sur = last.join(k & 8 ? '-' : ' ') + (k & 16 ? '' : p.suf), giv = [...first, ...mid].join(' ');
+  const name = (form === 'real' ? `${giv} ${sur}` : `${sur}${k & 32 ? ', ' : ','}${giv}`).toUpperCase();
+  return {name, source_patid: id, patid: documentsCanon(id), dob, source_dob: dob ?? '13/45/2000'};
+};
+const gridArb = fc.tuple(people, fc.array(fc.record({variant: fc.constantFrom(...VARIANTS), form: fc.constantFrom('real', 'real', 'comma'), id: fc.constantFrom('000999', '999', '1001', '0077', '77', '3001'),
+  sameDob: fc.boolean(), k: fc.nat(63)}), {maxLength: 4}), fc.constantFrom('full', 'full', 'full', 'nofirst', 'nodob'), fc.boolean())
+  .map(([p, rows, kind, ex]) => {
+    const dob = '1990-01-02', q = requestOf(p, dob);
+    if (kind === 'nofirst') delete q.first_name; if (kind === 'nodob') delete q.dob;
+    return {q, l: rows.map(r => rowOf(p, r.variant, r.form, r.id, r.sameDob ? dob : '1985-03-04', r.k)), ex};
+  });
+
+test('DEFECT-DATAIN-04 | guard: for every request and grid (rows printed FIRST [MIDDLE] LAST with no comma as real Sage rows are, and LAST,FIRST) the result without the additive field is exactly today\'s, except when the exact rows print two Patient IDs for one chart number', () => {
+  let checked = 0, fixed = 0;
+  fc.assert(fc.property(gridArb, ({q, l, ex}) => {
+    const now = sageIdentityMatch(q, l, ex), old = OLD_SAGE(q, l, ex);
+    if (fixedCase(q, l)) { fixed++; return; }
+    checked++;
+    assert.deepEqual(strip(now), old, JSON.stringify([q, l, ex]));
+  }), {numRuns: Math.max(RUNS, 2000)});
+  assert.ok(checked > fixed);
 });
-test('DEFECT-DATAIN-04 pin | Sage rows 000999 and 999 with the same name and DOB give unique_name_dob_match with the first row\'s id', () => {
+
+// DEFECT-DATAIN-04: two result rows whose Patient IDs differ only by leading zeros (000999 and 999) were merged by canon() into
+// one id and reported as unique with whichever row came first. pcnx_match (identity-match.mjs:95) never merges exact source
+// ids; since Dec 3 2026 the Sage match does not either: more than one printed Patient ID among the exact rows is ambiguous_ids.
+test('INV-DATAIN-33 DEFECT-DATAIN-04 | PROVED-BOUNDED, fixed Dec 3 2026 | two different printed Patient IDs are never merged into one confident match, and the result does not depend on the order of the result rows', () => {
   const a = CANDS.find(c => c.source_patid === '000999' && c.name === 'EXAMPLE,ALPHA' && c.dob === REQ.dob), b = CANDS.find(c => c.source_patid === '999' && c.name === 'EXAMPLE,ALPHA' && c.dob === REQ.dob);
-  assert.deepEqual([sageIdentityMatch(REQ, [a, b], true).status, sageIdentityMatch(REQ, [a, b], true).source_patid, sageIdentityMatch(REQ, [b, a], true).source_patid], ['unique_name_dob_match', '000999', '999']);
+  for (const l of [[a, b], [b, a]]) {
+    const r = sageIdentityMatch(REQ, l, true);
+    assert.equal(r.status, 'ambiguous_ids'); assert.equal(r.source_patid, undefined);
+    assert.deepEqual(r.exact_candidate_ids, ['999']); assert.deepEqual(r.exact_source_patids, ['000999', '999']);
+  }
+  // Every permutation of up to 4 rows gives the same result up to the order of exact_candidate_ids; `name` is the first
+  // exact row's spelling (as before), so it is compared by name key, and exactly when the exact rows print one spelling.
+  const pool = [...CANDS.filter(c => ['999', '000999', '1001'].includes(c.source_patid) && c.dob !== null), {name: 'ALPHA EXAMPLE', source_patid: '0999', patid: '999', dob: REQ.dob, source_dob: '01/02/2000'}, {name: 'ALPHA B EXAMPLE', source_patid: '1002', patid: '1002', dob: REQ.dob, source_dob: '01/02/2000'}];
+  const norm = r => ({...r, exact_candidate_ids: [...r.exact_candidate_ids].sort(), name: r.name === undefined ? undefined : nameKey(r.name)});
+  fc.assert(fc.property(fc.array(fc.constantFrom(...pool), {maxLength: 4}), fc.boolean(), (l, ex) => {
+    const want = sageIdentityMatch(REQ, l, ex), exact = l.filter(c => oldExact(REQ, c));
+    assert.deepEqual(want.exact_source_patids, [...new Set(exact.map(c => c.source_patid))].sort());
+    if (new Set(exact.map(c => c.source_patid)).size > 1) assert.notEqual(want.status, 'unique_name_dob_match');
+    for (const p of permutations(l)) {
+      const r = sageIdentityMatch(REQ, p, ex);
+      assert.deepEqual(norm(r), norm(want));
+      if (new Set(exact.map(c => c.name)).size <= 1) assert.equal(r.name, want.name);
+    }
+  }), {numRuns: Math.max(RUNS, 500)});
+});
+test('DEFECT-DATAIN-04 pin | fixed Dec 3 2026: Sage rows 000999 and 999 with the same name and DOB give ambiguous_ids in both orders; one row repeated stays unique', () => {
+  const a = CANDS.find(c => c.source_patid === '000999' && c.name === 'EXAMPLE,ALPHA' && c.dob === REQ.dob), b = CANDS.find(c => c.source_patid === '999' && c.name === 'EXAMPLE,ALPHA' && c.dob === REQ.dob);
+  assert.deepEqual([sageIdentityMatch(REQ, [a, b], true).status, sageIdentityMatch(REQ, [a, b], true).source_patid, sageIdentityMatch(REQ, [b, a], true).source_patid], ['ambiguous_ids', undefined, undefined]);
+  assert.deepEqual(strip(sageIdentityMatch(REQ, [a, a], true)), OLD_SAGE(REQ, [a, a], true));
+  assert.equal(sageIdentityMatch(REQ, [a, a], true).source_patid, '000999');
+  // A lookup saved before Dec 3 2026 has no added fields; the reader accepts it when everything else is what the code gives
+  // now, and serves it with the added fields. A saved match that differs in anything else is refused, as before.
+  const now = sageIdentityMatch(REQ, [a], true);
+  assert.equal(sageMatchAgrees(now, now), true); assert.equal(sageMatchAgrees(strip(now), now), true); assert.equal(sageMatchAgrees(OLD_SAGE(REQ, [a], true), now), true);
+  assert.equal(sageMatchAgrees({...strip(now), status: 'ambiguous_ids'}, now), false); assert.equal(sageMatchAgrees({...strip(now), exact_source_patids: []}, now), false);
+  assert.equal(sageMatchAgrees(OLD_SAGE(REQ, [a, b], true), sageIdentityMatch(REQ, [a, b], true)), false);
+  for (const bad of [null, undefined, [], 'x', {}]) assert.equal(sageMatchAgrees(bad, now), false);
 });
 
 // DEFECT-DATAIN-05: the Sage name key (documents.mjs:10-12) is all letters and digits of "First Last" run together, so the

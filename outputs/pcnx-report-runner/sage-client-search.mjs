@@ -30,12 +30,25 @@ export function parseSageGrid(headers,rows){
   return [{name,source_patid,patid:canon(source_patid),dob:sageDob(source_dob),source_dob}];
  });
 }
+// Pure: the same request, rows and exhaustion give the same result. exact_source_patids lists the exact rows' Patient IDs as
+// printed, sorted. Two printed Patient IDs are never merged into one match, even when they differ only by leading zeros
+// (DEFECT-DATAIN-04, Dec 3 2026; pcnx_match follows the same rule).
 export function sageIdentityMatch(request,candidates,exhausted){
  const ids=new Set(),exact=candidates.filter(c=>request.first_name&&request.dob&&nameKey(c.name)===nameKey(`${request.first_name} ${request.last_name}`)&&c.dob===request.dob);
  for(const c of exact)ids.add(c.patid);
+ const sources=[...new Set(exact.map(c=>c.source_patid))].sort();
  const conflicting=exact.some(c=>candidates.some(x=>x.patid===c.patid&&(x.dob!==c.dob||nameKey(x.name)!==nameKey(c.name))));
- const status=!exhausted?'incomplete_search':!request.first_name||!request.dob?'missing_identifiers':conflicting?'identity_conflict':ids.size>1?'ambiguous_ids':ids.size===1?'unique_name_dob_match':'no_exact_match';
- return {status,exact_candidate_ids:[...ids],...(status==='unique_name_dob_match'?{source_patid:exact[0].source_patid,name:exact[0].name,dob:exact[0].dob}:{}),clinical_identity_verified:false};
+ const status=!exhausted?'incomplete_search':!request.first_name||!request.dob?'missing_identifiers':conflicting?'identity_conflict':ids.size>1||sources.length>1?'ambiguous_ids':ids.size===1?'unique_name_dob_match':'no_exact_match';
+ return {status,exact_candidate_ids:[...ids],...(status==='unique_name_dob_match'?{source_patid:exact[0].source_patid,name:exact[0].name,dob:exact[0].dob}:{}),clinical_identity_verified:false,exact_source_patids:sources};
+}
+// Fields added to identity_match on Dec 3 2026. A lookup saved before then has none of them.
+const ADDED_MATCH_FIELDS=['exact_source_patids'];
+// A saved lookup agrees with this code when its identity_match is what sageIdentityMatch gives now, or, for a lookup saved
+// before the added fields existed, what it gives now without them (same status, ids and fields).
+export function sageMatchAgrees(saved,now){
+ if(JSON.stringify(saved)===JSON.stringify(now))return true;
+ if(!saved||typeof saved!=='object'||Array.isArray(saved)||ADDED_MATCH_FIELDS.some(k=>Object.hasOwn(saved,k)))return false;
+ return JSON.stringify(saved)===JSON.stringify(Object.fromEntries(Object.entries(now).filter(([k])=>!ADDED_MATCH_FIELDS.includes(k))));
 }
 async function surface(p){
  guard(p);
