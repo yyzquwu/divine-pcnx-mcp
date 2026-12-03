@@ -1,6 +1,7 @@
 import {protocolDiagnostic} from './billing-protocol-diagnostic.mjs';
-import { CREDENTIAL_REASONS } from './billing-credential-guard.mjs';
 import {egressCounts,egressDetails,deniedNetsmartHost} from './billing-egress.mjs';
+// Credential outcomes (moved unchanged from the retired billing-credential-guard.mjs).
+const CREDENTIAL_REASONS = ['credential_submission','credential_post','credential_request'];
 // DOM telemetry is enums/booleans/counts only; the opt-in proxy diagnostic is a bounded hostname.
 export const ENTERPRISE = 'Login with Enterprise Credentials';
 export const DIVINE = /^DIVINE HEALTHCARE SERVICES, INC\. \(DIVI\)\s*:/;
