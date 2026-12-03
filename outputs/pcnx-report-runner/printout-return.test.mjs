@@ -1,9 +1,9 @@
 import './test-routing-exemption.mjs';
-import test from 'node:test';import assert from 'node:assert/strict';import {chromium} from 'playwright';
+import test from 'node:test';import assert from 'node:assert/strict';import {freshContext} from './browser-fixture.mjs';
 import {Runner,origin,DIALOG_SELECTOR} from './report.mjs';import {returnOwnedPrintout} from './printout-return.mjs';
 const form='Progress Note Printout',submitId='nxSubmitButton_123',home='<div>AVPM | DIVI | Synthetic</div><button>Logout</button>',prompt=(f=form)=>`<div role="alertdialog" aria-label="Form Return"><p>${f} has completed. Do you wish to return to form?</p><button onclick="window.countYes();document.querySelector('#return-root').remove()">Yes</button><button onclick="window.countNo()">No</button></div>`,wrap=body=>`<div role="dialog" aria-labelledby="return-title"><h2 id="return-title">Form Return</h2>${body}</div>`;
 async function fixture(t,body,{extra='',id=submitId}={}){
-  const browser=await chromium.launch({channel:'chrome',headless:true}),ctx=await browser.newContext();t.after(()=>browser.close());let yes=0,no=0;await ctx.exposeFunction('countYes',()=>{yes++;});await ctx.exposeFunction('countNo',()=>{no++;});
+  const ctx=await freshContext({channel:'chrome',headless:true}),browser=ctx.browser();t.after(()=>ctx.close());let yes=0,no=0;await ctx.exposeFunction('countYes',()=>{yes++;});await ctx.exposeFunction('countNo',()=>{no++;});
   await ctx.route('**/*',r=>r.fulfill({contentType:'text/html',body:home}));const anchor=await ctx.newPage();await anchor.goto(origin+'/#/home');
   const r=new Runner('unused',null,{bootstrapTaskSession:async()=>({ready:true,popups:[],diagnostics:{reason:'authenticated'}})});Object.assign(r,{browser,ctx,page:anchor,headless:true,preserveTaskReview:true,auth:{saved:false,cfg:{reuse_session:false}}});
   const task=await r.acquireTaskPage(),page=task.page;await page.goto(origin+'/#/form/printout');await page.setContent(`${home}<button>Discard</button><button id="${id}">Process</button><div id="return-root">${body}</div>${extra}`);
@@ -14,7 +14,7 @@ test('standalone, titled parent and mask-parent exact owned confirmations comple
 });
 test('medications uses only its own exact completion prompt',async t=>{const f=await fixture(t,wrap(prompt('Patient Medications Printout')));await f.task.release({ownedForm:'Patient Medications Printout',ownedSubmitId:submitId});assert.deepEqual(f.counts(),{yes:1,no:0});assert.equal(f.page.isClosed(),true);});
 test('a failed foreign SSO/MFA bootstrap retains sign-in semantics before task acquisition',async t=>{
-  const browser=await chromium.launch({channel:'chrome',headless:true}),ctx=await browser.newContext();t.after(()=>browser.close());await ctx.route('**/*',r=>r.fulfill({contentType:'text/html',body:home}));const anchor=await ctx.newPage();await anchor.goto(origin+'/#/home');let foreign;
+  const ctx=await freshContext({channel:'chrome',headless:true}),browser=ctx.browser();t.after(()=>ctx.close());await ctx.route('**/*',r=>r.fulfill({contentType:'text/html',body:home}));const anchor=await ctx.newPage();await anchor.goto(origin+'/#/home');let foreign;
   const r=new Runner('unused',null,{bootstrapTaskSession:async page=>{foreign=page;await page.goto('https://login.microsoftonline.com/fixture');await page.setContent('<p>Approve sign-in request</p>');return{ready:false,popups:[],diagnostics:{reason:'mfa_required'}};}});Object.assign(r,{browser,ctx,page:anchor,headless:true,preserveTaskReview:true,auth:{saved:false,cfg:{reuse_session:false}}});
   await assert.rejects(r.acquireTaskPage(),e=>e.code==='SIGN_IN_REQUIRED'&&e.auth_diagnostics.reason==='mfa_required'&&!e.worker_review_required);assert.equal(foreign.isClosed(),true);assert.equal(r.page,anchor);assert.equal(anchor.isClosed(),false);
 });
