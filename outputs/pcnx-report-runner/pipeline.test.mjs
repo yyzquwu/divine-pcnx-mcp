@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createServer } from './server.mjs';
+import {createTestServer as createServer} from './test-vault.mjs';
 import { BillingKernel } from './billing-kernel.mjs';
 import { provider, ReportError } from './report.mjs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';

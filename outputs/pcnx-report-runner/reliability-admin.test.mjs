@@ -5,7 +5,7 @@ import {mkdtemp,mkdir,readFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {createServer} from './server.mjs';
+import {createTestServer as createServer} from './test-vault.mjs';
 
 const filters={report:'census',start_date:'2026-10-01',end_date:'2026-10-20',programs:['ALL'],format:'xlsx'};
 const packageVersion=JSON.parse(await readFile(fileURLToPath(new URL('./package.json',import.meta.url)),'utf8')).version;

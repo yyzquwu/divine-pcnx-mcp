@@ -37,7 +37,7 @@ import {ensureUsage,withCallers,usageReport,statusExtras} from './usage.mjs';
 const root = path.dirname(fileURLToPath(import.meta.url));
 // package.json is the single version source; the MCP worker reads the same file.
 const version = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')).version;
-export async function createServer({ port = 4127, stateDir = path.resolve(root, '../../work/pcnx-runner'), downloads = path.join(root, 'downloads'), runner, inquiry, workflowBridge, token = randomBytes(32).toString('hex'), alertWebhook = process.env.PCNX_ALERT_WEBHOOK, workflowAnswerMs = WORKFLOW_RESUME_ANSWER_MS, onStop, autoRecoverDelays = [60000, 300000, 900000], autoRecoverPollMs = 15000, autoRecoverHourly = 6, ownershipKernel = new BillingKernel(), browserWorkers = process.env.PCNX_BROWSER_WORKERS || 4, shutdownGraceMs = 30000, shutdownAbortMs = 15000, statusProbeMs = 4000, autoReconnect } = {}) {
+export async function createServer({ port = 4127, stateDir = path.resolve(root, '../../work/pcnx-runner'), downloads = path.join(root, 'downloads'), runner, inquiry, workflowBridge, token = randomBytes(32).toString('hex'), alertWebhook = process.env.PCNX_ALERT_WEBHOOK, workflowAnswerMs = WORKFLOW_RESUME_ANSWER_MS, onStop, autoRecoverDelays = [60000, 300000, 900000], autoRecoverPollMs = 15000, autoRecoverHourly = 6, ownershipKernel = new BillingKernel(), browserWorkers = process.env.PCNX_BROWSER_WORKERS || 4, shutdownGraceMs = 30000, shutdownAbortMs = 15000, statusProbeMs = 4000, autoReconnect, vault } = {}) {
   const capacity=workerCount(browserWorkers);
   for(const ms of [shutdownGraceMs,shutdownAbortMs])if(!Number.isSafeInteger(ms)||ms<0||ms>300000)throw new ReportError('INVALID_CONFIG','Shutdown time limits must be integers from 0 to 300000 milliseconds.');
   // Bind FIRST: duplicate launches cannot touch state, reconstruct jobs or recover browsers.
@@ -50,7 +50,8 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   runner ||= new Runner(downloads);
   runner.billingOwnership = {kernel:ownershipKernel,owner:lease.owner,valid:lease.valid};
   const privateDir = path.join(stateDir, 'private');
-  await new Vault(privateDir).secure();
+  // Programmatic test seam only: the production entry point below never passes it, so production runs new Vault(...).secure().
+  await (vault ?? new Vault(privateDir)).secure();
   const store = new Store(path.join(privateDir, 'reports.sqlite'));
   const archive = await openArchive(store,privateDir);
   const workflows = workflowBridge ?? await openWorkflows(privateDir);

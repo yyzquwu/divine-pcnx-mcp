@@ -10,7 +10,7 @@ import { createContext, runInContext } from 'node:vm';
 import { randomUUID, createHash } from 'node:crypto';
 import { Runner, origin } from './report.mjs';
 import { lockedHome } from './idle-session.mjs';
-import { createServer } from './server.mjs';
+import {createTestServer as createServer} from './test-vault.mjs';
 import { AutoReconnect } from './auto-reconnect.mjs';
 
 const dirs = [];

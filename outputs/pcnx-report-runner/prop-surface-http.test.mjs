@@ -1,6 +1,6 @@
 // Bug-history property tests, area SURFACE: the local HTTP service (server.mjs). In-process servers on port 0 with a fake
 // runner and temporary state folders; never the real service, its port, its state folder or its configuration. Starting a
-// server starts the vault and lease PowerShell helpers, so run this file through the limiter (CONTEXT.md rule 4).
+// server starts the lease PowerShell helper (the vault is the in-memory test-vault.mjs), so run this file through the limiter (CONTEXT.md rule 4).
 // Token, Host and Origin checks are INV-SURFACE-35..37 (proof-surface-http); not repeated here.
 import test, {after} from 'node:test';
 import assert from 'node:assert/strict';
@@ -11,7 +11,7 @@ import {readFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {fc} from './prop.mjs';
-import {createServer} from './server.mjs';
+import {createTestServer as createServer} from './test-vault.mjs';
 import {closeVaultWorkers} from './vault.mjs';
 import {BillingKernel} from './billing-kernel.mjs';
 import {currentAutoReconnect} from './auto-reconnect.mjs';

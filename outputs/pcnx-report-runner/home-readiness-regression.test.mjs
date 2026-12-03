@@ -5,7 +5,7 @@ import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {Runner,ReportError,origin} from './report.mjs';
-import {createServer} from './server.mjs';
+import {createTestServer as createServer} from './test-vault.mjs';
 import {BrowserWorkers} from './browser-workers.mjs';
 
 const delay=ms=>new Promise(r=>setTimeout(r,ms));

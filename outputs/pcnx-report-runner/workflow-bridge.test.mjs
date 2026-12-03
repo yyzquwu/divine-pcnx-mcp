@@ -6,7 +6,7 @@ import {mkdtemp,mkdir,rm,writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {tmpdir} from 'node:os';
 import {WorkflowBridge,workflowRequest,openWorkflows,WORKFLOW_RESUME_ANSWER_MS} from './workflow-bridge.mjs';
-import {createServer} from './server.mjs';
+import {createTestServer as createServer} from './test-vault.mjs';
 import {createClient,WORKFLOW_CLIENT_TIMEOUT_MS} from './client.mjs';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';

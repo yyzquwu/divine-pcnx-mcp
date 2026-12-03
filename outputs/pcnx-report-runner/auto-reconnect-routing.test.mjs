@@ -14,7 +14,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { buildServer } from './mcp-server.mjs';
 import { Runner, origin } from './report.mjs';
 import { lockedHome } from './idle-session.mjs';
-import { createServer } from './server.mjs';
+import {createTestServer as createServer} from './test-vault.mjs';
 import { autoSignIn, bootstrapTaskSession } from './auth.mjs';
 import { routeBillingSignIn } from './billing-auth.mjs';
 import { AutoReconnect, CODES, installAutoReconnect, currentAutoReconnect, gateRoute, FAILING_STATUS_MESSAGE, PERSON_STATUS_MESSAGES } from './auto-reconnect.mjs';

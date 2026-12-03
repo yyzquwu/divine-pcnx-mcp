@@ -1,5 +1,5 @@
 import {releaseService,closeReleaseServices} from './release-fixture.mjs';
-import test from 'node:test';
+import test,{describe} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,writeFile,readFile,mkdir,rm,rmdir,symlink,lstat,access,readdir,realpath,copyFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
@@ -17,6 +17,10 @@ const cleanup=async(dir,links=[])=>{await closeReleaseServices(dir);for(const l 
 const makeRelease=async(releases,name,version)=>{const d=path.join(releases,name),app=path.join(d,'outputs','pcnx-report-runner');await mkdir(app,{recursive:true});await writeFile(path.join(app,'package.json'),JSON.stringify({version}));await writeFile(path.join(app,'mcp.mjs'),'// synthetic\n');await releaseService(app);return d;};
 const exists=p=>access(p).then(()=>true,()=>false);
 
+// Every test below builds its own fixture: a fresh mkdtemp folder under the temp directory holding its releases, Claude Code and
+// Codex config files, state, downloads, runtime and fake gh; scripts get explicit config paths and per-call env, and fake services
+// listen on port 0. No test writes outside its own folder, so up to 4 run at once.
+describe('pcnx-release-paths',{concurrency:4},()=>{
 test('prune keeps the registered release and never deletes through a junction alias to it',{skip:process.platform!=='win32'},async t=>{
  const dir=await fixture(),releases=path.join(dir,'pcnx-releases'),state=path.join(dir,'state'),alias=path.join(releases,'0.14.5-ccccccc'),cfg=path.join(dir,'claude.json');
  t.after(()=>cleanup(dir,[alias]));
@@ -809,4 +813,5 @@ test('prune refuses, removing nothing, when the Claude Code registration names i
  assert.ok(applied,'-Apply must refuse');
  assert.equal(await exists(old),true);
  assert.equal(await exists(current),true);
+});
 });

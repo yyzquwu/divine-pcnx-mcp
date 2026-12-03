@@ -8,7 +8,7 @@ import {medCols,dxCols,entries} from './history.mjs';
 import {inspectCsv} from './csv.mjs';
 import {reportById} from './catalog.mjs';
 import {provider,validate,headerMatches} from './report.mjs';
-import {createServer} from './server.mjs';
+import {createTestServer as createServer} from './test-vault.mjs';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
 const root=path.dirname(fileURLToPath(import.meta.url));
