@@ -739,7 +739,7 @@ export class Runner {
     return {...surface,home_verified,...(this.homeCheck?{home_check:{...this.homeCheck}}:{})};
   }
   async run(input, id, update) {
-    let clock=Date.now();const mark=(key,message)=>{const now=Date.now();update(message,{[key]:Math.max(0,now-clock)});clock=now;};
+    let clock=Date.now();const mark=(key,message,extra)=>{const now=Date.now();update(message,{...extra?.(now),[key]:Math.max(0,now-clock)});clock=now;};
     const v0 = validate(input), blankProgram = isBlankProgramRequest(v0.report, v0.programs), v = blankProgram ? { ...v0, programs: ['ALL'] } : v0;
     let spec = withTitleOverride(reportById(v.report)); // workstream J: config.json report_title_overrides (search title only)
     if (blankProgram) spec = { ...spec, all_blank: true }; // L: run exactly like an all_blank report; the job keeps programs ['BLANK'] as its identity.
@@ -767,15 +767,18 @@ export class Runner {
     try {
       stage='report_search';
       mark('report_connect_ms','Opening report filters');
+      // Timing only: report_filters_ms split into catalog search, form open and filter entry (they add up to it).
+      let lap=clock;const phase={},split=(k,now=Date.now())=>{phase[k]=Math.max(0,now-lap);lap=now;};
       let process = p.locator(`[id="nxSubmitButton_${spec.form_id}"]`);
       if (!(await process.isVisible())) {
         const discard = p.getByRole('button', { name: 'Discard', exact: true });
         if (await discard.isVisible()) { await this.guardReportForm(); await discard.click(); await p.waitForURL(`${origin}/#/home`); }
         if (!p.url().endsWith('/home')) fail('FORM_OPEN', 'Return the dedicated PCNX window to its home screen before exporting.', 409);
-        await findReport(this,p,spec);
+        await findReport(this,p,spec);split('report_search_ms');
         if (!spec.form_id) { spec = { ...spec, form_id: await pinFormId(p) }; process = p.locator(`[id="nxSubmitButton_${spec.form_id}"]`); }
       }
       await process.waitFor({ state: 'visible', timeout: 60000 });
+      phase.report_search_ms??=0;split('report_form_ms');
       stage='report_filters';
       update('Selecting Divine Healthcare');
       await p.getByRole('button', { name: `${spec.provider} Clear`, exact: true }).click();
@@ -811,7 +814,7 @@ export class Runner {
         fail('FILTER_MISMATCH', 'The selected provider/programs could not be verified. Nothing was exported.', 502);
       if (criteria) await verifyChoice(...criteria);
       const formDefaults = spec.default_controls ? await readControlDefaults(p, spec) : null; // workstream J: left untouched, recorded
-      mark('report_filters_ms','Running PCNX report');
+      mark('report_filters_ms','Running PCNX report',now=>{split('report_entry_ms',now);return phase;});
       const popupDeadline=Date.now()+180000;
       const popup = p.waitForEvent('popup', { timeout: 180000 });
       popup.catch(() => {});

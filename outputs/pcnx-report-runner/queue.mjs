@@ -155,7 +155,8 @@ export class Queue {
           if(parallel&&!worker){
             await this.preflight?.(j.filters);
             checkInterrupt();
-            if(!this.paused&&!this.closing)worker=await this.workers.acquire(j.id);
+            // Timing only (job-timing.mjs): the worker's new context, Home load, session bootstrap and Home proof.
+            if(!this.paused&&!this.closing){const at=performance.now();try{worker=await this.workers.acquire(j.id);}finally{j.performance={...j.performance,worker_acquire_ms:Math.round(performance.now()-at)};}}
             checkInterrupt();
             if(this.paused||this.closing){Object.assign(j,{state:'queued',message:'Waiting for the current browser hold to clear.'});this.store.save(j);break;}
           }
@@ -255,7 +256,11 @@ export class Queue {
       try{
         let key=null;
         if(worker){
+          const releaseAt=performance.now();
           const released=await this.workers.release(j.id,{interrupted:!!interrupted(),preserve:deferHold||!!j.result?.review_required||!!j.result?.cleanup_warning||lastError?.code==='REPORT_DATE_REVIEW_REQUIRED'});
+          // Timing only: recorded on the job before anyone waiting on it is notified. A failed write (a store closed
+          // by shutdown) never changes what follows.
+          j.performance={...j.performance,worker_release_ms:Math.round(performance.now()-releaseAt)};try{this.store.save(j);}catch{}
           if(!released&&!interrupted())key=this.workers.heldKey?.(j.id)??j.id;
         }else if(deferHold&&!interrupted())key=this.workers.heldKey(j.id);
         if(key!==null){
