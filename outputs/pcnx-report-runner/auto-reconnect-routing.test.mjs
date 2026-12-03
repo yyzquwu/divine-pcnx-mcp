@@ -617,7 +617,8 @@ test('the server attaches and installs its guard, and removes it on close', asyn
 
 // ---- static inventory: a new routing caller must be classified here --------------------------------------------------
 test('static inventory of every routing caller: each is classified, and propagation is limited to the listed sites', async () => {
-  const files = (await readdir(root)).filter(f => f.endsWith('.mjs') && !f.endsWith('.test.mjs') && !/fixture|snapshot\.mjs$|\.bench\.mjs$/.test(f));
+  // Test support files (prop-*-support.mjs, proof-*-support.mjs) are test code, like fixtures: not product routing callers.
+  const files = (await readdir(root)).filter(f => f.endsWith('.mjs') && !f.endsWith('.test.mjs') && !/fixture|snapshot\.mjs$|\.bench\.mjs$|^(?:prop|proof)-/.test(f));
   const count = (text, re) => (text.match(re) || []).length;
   const found = {}, propagate = {}, assign = {}, reservations = {};
   for (const f of files) {
