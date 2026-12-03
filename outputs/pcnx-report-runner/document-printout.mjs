@@ -13,14 +13,63 @@ import {setInquiryDates} from './inquiry.mjs';
 
 const viewerOrigin='https://lasapcnx.netsmartcloud.com';
 const iso=s=>{const [m,d,y]=s.split('/');return `${y}-${m.padStart(2,'0')}-${d.padStart(2,'0')}`;};
-export function verifyPrintout(pages,v,identity){
+// Patient headings on printout pages (DEFECT-DOCS-03): every "Patient Name (PATID):" label must yield the requested
+// chart number, and a name printed beside it must have the requested name's nameKey; otherwise the printout goes to
+// review. Each form can be switched off by removing its name here.
+export const PRINTOUT_DESIGNATION_FORMS=Object.freeze([
+ 'patid_label_number',        // every "Patient Name (PATID):" label must yield a chart number (else review)
+ 'patid_label_name',          // Patient Name (PATID): [DOB: [date]] NAME (digits) -> that name is compared too
+ 'patid_label_spaced',        // Patient Name (PATID): NAME ( digits )
+ 'patid_label_number_first',  // Patient Name (PATID): digits [NAME]   /   (digits) NAME
+ 'patid_label_bare_number',   // Patient Name (PATID): NAME digits
+]);
+const NAME_ANY=String.raw`[A-Za-z](?:[A-Za-z .,'-]*[A-Za-z.])?`;
+const DASH='[-–—]';
+const rxs=(...a)=>a.map(s=>new RegExp(s));
+const PATID_FORMS={
+ patid_label_name:rxs(String.raw`^(?:DOB:[ \t]*(?:\d{1,2}/\d{1,2}/\d{4}[ \t]*)?)?(${NAME_ANY})[ \t]*\((\d+)\)`),
+ patid_label_spaced:rxs(String.raw`^(?:(${NAME_ANY})[ \t]*)?\((?:[ \t]+(\d+)[ \t]*|(\d+)[ \t]+)\)`),
+ patid_label_number_first:rxs(String.raw`^\(?[ \t]*(\d+)[ \t]*\)?(?:[ \t]*(?:[/#]|${DASH})?[ \t]*(${NAME_ANY}))?$`),
+ patid_label_bare_number:rxs(String.raw`^(${NAME_ANY})[ \t]*(?:#|${DASH})?[ \t]*(\d{3,})$`)};
+const PATID_LABEL=/Patient Name \(PATID\):/g;
+// The chart number of each "Patient Name (PATID):" label, or null: the first "(digits)" within 100 characters
+// before the next label (as the heading check reads it), else a number in a tier 1 form on the label's own line.
+function patidLabelNumbers(text,on){
+ const at=[...text.matchAll(PATID_LABEL)].map(m=>m.index);
+ return at.map((i,k)=>{const win=text.slice(i,at[k+1]??text.length),p=win.match(/^Patient Name \(PATID\):[\s\S]{0,100}?\((\d+)\)/);
+  if(p)return p[1];const rest=win.split('\n')[0].slice('Patient Name (PATID):'.length).trim();
+  return rest&&Object.entries(PATID_FORMS).filter(([f])=>on.has(f)).map(([,[rx]])=>rest.match(rx)?.slice(1).find(x=>/^\d+$/.test(x??''))).find(Boolean)||null;});
+}
+// Pure: the patient designations recognised in printout text, as [{form, tier, patid, name}] (name null when absent).
+export function printoutDesignations(text,enabled=PRINTOUT_DESIGNATION_FORMS){
+ const on=new Set(enabled),out=[],lines=String(text??'').split('\n').map(s=>s.trim());
+ for(const line of lines){
+  if(!line)continue;
+  let hit=null;
+  const label=line.match(/^Patient Name \(PATID\):[ \t]*(.*)$/);
+  if(label){const rest=label[1].trim();
+   for(const [form,[rx]] of Object.entries(PATID_FORMS)){if(!on.has(form)||!rest)continue;const m=rest.match(rx);if(!m)continue;
+    const g=m.slice(1).filter(x=>x!==undefined),num=g.find(x=>/^\d+$/.test(x)),name=g.find(x=>!/^\d+$/.test(x))?.trim()??null;
+    if(num){hit={form,tier:1,patid:num,name};break;}}
+  }
+  if(hit)out.push(hit);
+ }
+ return out;
+}
+export function verifyPrintout(pages,v,identity,{forms=PRINTOUT_DESIGNATION_FORMS}={}){
  const text=pages.map(p=>p.text).join('\n'),rx=/Parameters Selected:\s*Patient:\s*([^\n]*?)\s*\((\d+)\),\s*Date Range:\s*(\d{1,2}\/\d{1,2}\/\d{4})\s*-\s*(\d{1,2}\/\d{1,2}\/\d{4})/g,params=[...text.matchAll(rx)];
  const ids=[...text.matchAll(/Patient Name \(PATID\):[\s\S]{0,100}?\((\d+)\)/g)].map(m=>canon(m[1]));
  const providers=[...text.matchAll(/Provider:\s*([^\n]+)/g)].map(m=>m[1].trim());
- const identity_ok=params.length>0&&params.every(m=>canon(m[2])===identity.patid&&nameKey(m[1])===nameKey(identity.name))&&ids.length>0&&ids.every(p=>p===identity.patid)&&providers.length>0&&providers.every(s=>s===provider)&&text.includes(v.form.toUpperCase());
+ const on=new Set(forms),found=printoutDesignations(text,forms),labelIds=on.has('patid_label_number')?patidLabelNumbers(text,on):[];
+ const other=d=>canon(d.patid)!==identity.patid||d.name!==null&&nameKey(d.name)!==nameKey(identity.name);
+ const before=params.length>0&&params.every(m=>canon(m[2])===identity.patid&&nameKey(m[1])===nameKey(identity.name))&&ids.length>0&&ids.every(p=>p===identity.patid)&&providers.length>0&&providers.every(s=>s===provider)&&text.includes(v.form.toUpperCase());
+ // Every heading label must yield the requested number, and a name beside it the requested name (DEFECT-DOCS-03).
+ // This only adds refusals to the checks above.
+ const unnumbered=labelIds.filter(x=>x===null).length,mismatched=before?found.filter(other).length+labelIds.filter(x=>x!==null&&canon(x)!==identity.patid).length:null;
+ const identity_ok=before&&unnumbered===0&&mismatched===0;
  const ranges_ok=params.length>0&&params.every(m=>iso(m[3])===v.start_date&&iso(m[4])===v.end_date);
  const field=v.form==='Progress Note Printout'?'Date of Service':'Medication Review Date',dates=[...text.matchAll(new RegExp(`${field}:\\s*(\\d{1,2}/\\d{1,2}/\\d{4})`,'g'))].map(m=>iso(m[1]));
- return {identity_ok,dates_ok:ranges_ok&&dates.length>0&&dates.every(d=>d>=v.start_date&&d<=v.end_date),date_field:field,document_dates:[...new Set(dates)],parameters_verified:ranges_ok,empty_marker:/No Data Found for Selected Parameters/i.test(text)};
+ return {identity_ok,dates_ok:ranges_ok&&dates.length>0&&dates.every(d=>d>=v.start_date&&d<=v.end_date),date_field:field,document_dates:[...new Set(dates)],parameters_verified:ranges_ok,empty_marker:/No Data Found for Selected Parameters/i.test(text),designation_counts:{labelled:found.filter(d=>d.tier===1).length,unlabelled:found.filter(d=>d.tier===2).length,labels_without_number:unnumbered,other_patient:mismatched}};
 }
 export function describePrintout(pages,form,sha){
  const field=form==='Progress Note Printout'?'Date of Service':'Medication Review Date',starts=pages.map((p,i)=>new RegExp(`${field}:\\s*\\d{1,2}/\\d{1,2}/\\d{4}`).test(p.text)?i:-1).filter(i=>i>=0);

@@ -163,25 +163,32 @@ test('INV-DOCS-08 | TESTED | a printout whose pages carry another patient in a s
     const i=at%pages.length,extra=kind==='heading'?`Patient Name (PATID): ${fname} (${fid})`:kind==='params'?params(fid,fname):`${params(fid,fname)}\nPatient Name (PATID): ${fname} (${fid})`;
     pages[i]={text:pages[i].text+'\n'+extra};
     const sameNumber=canon(fid)==='999',sameName=nameKey(fname)===nameKey('DOE, JOHN');
-    // A foreign heading is caught by its number; a foreign parameter line by number or name.
-    if(kind==='heading'&&sameNumber)return;
+    // A foreign heading or parameter line is caught by its number or its name (heading names are compared since
+    // Dec 3 2026, DEFECT-DOCS-03; before that a heading with the requested number and another name passed).
     assert.equal(verifyPrintout(pages,V,ME).identity_ok,false,extra);
     if(kind!=='heading'&&sameNumber&&sameName)assert.fail('domain excludes the requested patient');
   }));
 });
 
-// INV-DOCS-09: every "Patient Name (PATID):" heading in the printout is checked. It is not: a heading whose chart
-// number is not in parentheses within 100 characters of the label yields no id and is skipped
-// (document-printout.mjs:18), so a foreign continuation page in a number-first or spaced form passes.
-test('INV-DOCS-09 | COUNTEREXAMPLE | a printout with any patient heading that does not name the requested patient is never identity-verified',{todo:'DEFECT-DOCS-03'},()=>{
-  for(const heading of ['Patient Name (PATID): 000555 ROE, JANE','Patient Name (PATID): ROE, JANE ( 000555 )','Patient Name (PATID): ROE, JANE 000555'])
+// INV-DOCS-09: every "Patient Name (PATID):" heading in the printout is checked. Before Dec 3 2026 it was not: a
+// heading whose chart number was not in parentheses within 100 characters of the label yielded no id and was
+// skipped, and heading names were never compared (DEFECT-DOCS-03). Now every label must yield a number (the first
+// "(digits)" before the next label, or a number-first, spaced or bare number on its own line), each must be the
+// requested one, and a name printed beside it must have the requested name's nameKey.
+test('INV-DOCS-09 | TESTED, fixed Dec 3 2026 | a printout with any patient heading that does not name the requested patient is never identity-verified',()=>{
+  for(const heading of ['Patient Name (PATID): 000555 ROE, JANE','Patient Name (PATID): ROE, JANE ( 000555 )','Patient Name (PATID): ROE, JANE 000555',
+    'Patient Name (PATID): ROE, JANE (000999)','Patient Name (PATID): DOB: ROE,JANE (000999) 1/2/1980','Patient Name (PATID): 000999 ROE, JANE',
+    'Patient Name (PATID):','Patient Name (PATID): DOE, JOHN','Patient Name (PATID):\nDOB:\nDOE, JOHN'])
     assert.equal(verifyPrintout([{text:notePage('000999','DOE, JOHN')},{text:heading+'\nDate of Service: 10/06/2026'}],V,ME).identity_ok,false,heading);
 });
-test('INV-DOCS-09 pin | current behaviour: unparenthesised foreign headings are ignored and the printout is identity-verified',()=>{
-  for(const heading of ['Patient Name (PATID): 000555 ROE, JANE','Patient Name (PATID): ROE, JANE ( 000555 )','Patient Name (PATID): ROE, JANE 000555']){
+test('INV-DOCS-09 pin | behaviour since Dec 3 2026: unparenthesised, misnamed and number-less headings are refused; the requested patient in every heading layout is accepted',()=>{
+  for(const heading of ['Patient Name (PATID): 000555 ROE, JANE','Patient Name (PATID): ROE, JANE ( 000555 )','Patient Name (PATID): ROE, JANE 000555','Patient Name (PATID):']){
     const r=verifyPrintout([{text:notePage('000999','DOE, JOHN')},{text:heading+'\nDate of Service: 10/06/2026'}],V,ME);
-    assert.equal(r.identity_ok,true,heading);assert.equal(r.dates_ok,true);
+    assert.equal(r.identity_ok,false,heading);assert.equal(r.dates_ok,true);
   }
+  for(const heading of ['Patient Name (PATID): 000999 DOE, JOHN','Patient Name (PATID): DOE, JOHN ( 000999 )','Patient Name (PATID): DOE, JOHN 999',
+    'Patient Name (PATID): DOB: DOE,JOHN (000999) 1/2/1980','Patient Name (PATID):\nDOB:\nDOE,JOHN (000999)','Patient Name (PATID): JOHN DOE (0999)'])
+    assert.equal(verifyPrintout([{text:notePage('000999','DOE, JOHN')},{text:heading+'\nDate of Service: 10/06/2026'}],V,ME).identity_ok,true,heading);
 });
 
 test('INV-DOCS-10 | TESTED | dates_ok means the parameter range equals the request and every recognised service date lies inside it',()=>{
