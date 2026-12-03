@@ -29,9 +29,33 @@ export function snapshotChanges(store,v,window=null) {
   // The synchronous Store calculation runs to completion before another request
   // can enter it; queued same-process callers naturally reuse the one result.
   // Scope acknowledgement and operational freshness above remain per-request.
-  const calculated=store.calculation(cacheKey,()=>{
-  const outside={};
-  function* scan(s,side) {
+  // Dec 3 2026: the comparison first runs on rows read in stored order (a forward table walk; reading ORDER BY patid
+  // through the index fetched table rows in random order), grouped by patient in a Map. Each distinct stored row text
+  // is parsed and canonicalised once (consecutive captures share most rows), and the canonical string itself is the
+  // content key instead of its SHA-256. Patient IDs are validated ASCII digits before use, so sorting them in JS
+  // gives SQLite's BINARY order, and per-patient results do not depend on row order (counts, and the three smallest
+  // source row numbers). Any failure on that path re-runs the original streaming comparison below, so refusals,
+  // their codes and messages are exactly the original ones.
+  const calculated=store.calculation(cacheKey,()=>{try{return compare(true);}catch{return compare(false);}});
+  function compare(fast) {
+  const outside={},memo=new Map();
+  function* collect(s,side) {
+    let n=0;const byId=new Map();outside[side]=0;
+    for(const r of store.db.prepare('SELECT patid,seq,d FROM rows WHERE batch=? ORDER BY seq').iterate(s.id)) {
+      n++;
+      if(!/^\d{1,64}$/.test(r.patid))fail('Saved source contains an invalid patient identifier.','SOURCE_READ_FAILED');
+      let m=memo.get(r.d);
+      if(m===undefined){const row=JSON.parse(r.d);if(!obj(row))fail('Saved source contains an invalid report row.','SOURCE_READ_FAILED');m={row,key:null,date:undefined};memo.set(r.d,m);}
+      if(ids&&!ids.has(r.patid))continue;
+      if(window){if(m.date===undefined)m.date=savedDate(m.row[window.field]);const d=m.date;if(d&&(window.from&&d<window.from||window.to&&d>window.to)){outside[side]++;continue;}}
+      let p=byId.get(r.patid);if(!p){p={patid:r.patid,rows:0,content:new Map()};byId.set(r.patid,p);}
+      const row=m.row,h=m.key??=JSON.stringify((selected??Object.keys(row).sort()).map(k=>[k,Object.hasOwn(row,k),row[k]]));p.rows++;
+      let c=p.content.get(h);if(!c)p.content.set(h,c={n:0,refs:[]});c.n++;c.refs.push(r.seq+1);c.refs.sort((a,b)=>a-b);c.refs.length=Math.min(3,c.refs.length);
+    }
+    if(n!==s.records)fail('Saved row counts do not match snapshot metadata.','SOURCE_READ_FAILED');
+    for(const id of [...byId.keys()].sort())yield byId.get(id);
+  }
+  function* scanSorted(s,side) {
     let p,n=0;const sql='SELECT patid,seq,d FROM rows WHERE batch=? ORDER BY patid';outside[side]=0;
     // Two sources stream concurrently; each needs its own prepared statement.
     for(const r of store.db.prepare(sql).iterate(s.id)) {
@@ -48,7 +72,7 @@ export function snapshotChanges(store,v,window=null) {
     if(p)yield p;
   }
   const result=[],totals={before_rows:0,after_rows:0,before_patients:0,after_patients:0,unchanged_patients:0,changed_patients:0,only_before:0,only_after:0,changed_in_both:0,added_content_rows:0,removed_content_rows:0};
-  const ia=scan(a,'before'),ib=scan(b,'after');
+  const scan=fast?collect:scanSorted,ia=scan(a,'before'),ib=scan(b,'after');
   try {
     let x=ia.next().value,y=ib.next().value;
     while(x||y){const id=!y||x&&x.patid<y.patid?x.patid:y.patid,left=x?.patid===id?x:null,right=y?.patid===id?y:null;let added=0,removed=0,before=[],after=[];
@@ -60,7 +84,7 @@ export function snapshotChanges(store,v,window=null) {
     if(!patids&&(totals.before_rows+(outside.before??0)!==a.records||totals.after_rows+(outside.after??0)!==b.records))fail('Saved row counts do not match snapshot metadata.','SOURCE_READ_FAILED');
   } catch(e){if(e instanceof ReportError)throw e;fail('Saved comparison could not be completed. No partial change list or absence conclusion was accepted.','SOURCE_READ_FAILED');}finally{ia.return();ib.return();}
   return {totals,patients:result,...(window?{outside:{...outside}}:{})};
-  });
+  }
   // A caller may modify its response; never expose retained mutable objects.
   const sources={before:source(a),after:source(b)},totals={...calculated.totals},result=structuredClone(calculated.patients.slice(offset,offset+limit));
   if(!['medications','diagnoses'].includes(v.domain))for(const p of result)p.example_queries=Object.fromEntries([['before',a,p.before_content_examples],['after',b,p.after_content_examples]].filter(([,s,refs])=>refs.length).map(([side,s,refs])=>[side,{tool:'pcnx_patient_data',arguments:{domain:v.domain,patid:p.patid,snapshot_id:s.id,source_row_numbers:refs}}]));

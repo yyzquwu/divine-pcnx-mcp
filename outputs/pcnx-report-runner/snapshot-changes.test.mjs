@@ -9,6 +9,8 @@ function seed(s,id,rows=[],extra={}) {
  const filters={report:'census',start_date:'2026-01-01',end_date:'2026-10-15',programs:['ALL'],format:'csv',...extra.filters},b={id,report:filters.report,filters,generated_at:new Date().toISOString(),records:rows.length,columns:['patid','Program','Status'],sha256:'a'.repeat(64),empty:!rows.length,...extra,filters};
  s.db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)').run(id,b.report,key(filters),b.generated_at,JSON.stringify(b));s.save({id,filters,state:'complete'});rows.forEach((r,i)=>s.db.prepare('INSERT INTO rows VALUES (?,?,?,?,?,?,?,?)').run(id,i,r.patid,'','','',null,JSON.stringify(r)));return b;
 }
+// The comparison's row scan (stored order since Dec 3 2026; the original ORDER BY patid scan is the fallback path).
+const scanSql=sql=>/^SELECT patid,seq,d FROM rows WHERE batch=\? ORDER BY (patid|seq)$/.test(sql);
 const read=(s,v={})=>snapshotChanges(s,{domain:'admissions',before_snapshot_id:'a',after_snapshot_id:'b',...v});
 
 test('snapshot comparison ignores row and property order while preserving duplicates, exact IDs and changes',t=>{
@@ -52,7 +54,7 @@ test('comparison evidence queries retrieve exact cited rows without crossing pat
 
 test('pages reuse a complete comparison while request acknowledgement, age and refresh failure stay current',t=>{
  const s=make(t),at=Date.now();t.mock.method(Date,'now',()=>at);seed(s,'a',[row('001'),row('1')],{generated_at:new Date(at-86400000+1000).toISOString()});seed(s,'b',[row('001','Changed'),row('1','Changed')],{filters:{end_date:'2026-10-14'}});
- let scans=0;const prepare=s.db.prepare.bind(s.db);t.mock.method(s.db,'prepare',sql=>{if(sql==='SELECT patid,seq,d FROM rows WHERE batch=? ORDER BY patid')scans++;return prepare(sql);});
+ let scans=0;const prepare=s.db.prepare.bind(s.db);t.mock.method(s.db,'prepare',sql=>{if(scanSql(sql))scans++;return prepare(sql);});
  const first=read(s,{allow_scope_difference:true,limit:1});assert.equal(scans,2);first.totals.changed_patients=999;first.patients[0].after_content_examples.push(999);
  s.save({id:'failed-refresh',filters:s.batch('b').filters,state:'failed',message:'Synthetic failed refresh'});
  const next=snapshotChanges(s,first.next_query.arguments);assert.equal(scans,2);assert.equal(next.totals.changed_patients,2);assert.equal(next.patients[0].patid,'1');assert.equal(next.sources.after.last_refresh.state,'failed');assert.ok(next.review_flags.includes('stale_after_source'));
@@ -63,7 +65,7 @@ test('pages reuse a complete comparison while request acknowledgement, age and r
 
 test('cache binds source direction, field selection and exact patient restrictions and notices raw revisions',t=>{
  const s=make(t);seed(s,'a',[row('001','Before'),row('1','Before')]);seed(s,'b',[row('001','After'),row('1','After')]);
- let scans=0;const prepare=s.db.prepare.bind(s.db);t.mock.method(s.db,'prepare',sql=>{if(sql==='SELECT patid,seq,d FROM rows WHERE batch=? ORDER BY patid')scans++;return prepare(sql);});
+ let scans=0;const prepare=s.db.prepare.bind(s.db);t.mock.method(s.db,'prepare',sql=>{if(scanSql(sql))scans++;return prepare(sql);});
  assert.equal(read(s,{fields:['Status','patid'],patids:['1','001']}).totals.changed_patients,2);assert.equal(scans,2);
  assert.equal(read(s,{fields:['patid','Status'],patids:['001','1']}).totals.changed_patients,2);assert.equal(scans,2);
  assert.equal(read(s,{patids:['001']}).patients[0].patid,'001');assert.equal(scans,4);
@@ -91,7 +93,7 @@ test('a source mutation detected during a complete scan fails closed and never p
  const s=make(t);seed(s,'a',[row('1'),row('2')]);seed(s,'b',[row('1','Changed'),row('2')]);
  let changed=false;const prepare=s.db.prepare.bind(s.db);
  t.mock.method(s.db,'prepare',sql=>{
-  const stmt=prepare(sql);if(sql!=='SELECT patid,seq,d FROM rows WHERE batch=? ORDER BY patid')return stmt;
+  const stmt=prepare(sql);if(!scanSql(sql))return stmt;
   return {iterate:function*(...args){for(const r of stmt.iterate(...args)){yield r;if(!changed){changed=true;prepare('UPDATE rows SET d=? WHERE batch=? AND patid=?').run(JSON.stringify(row('2','Late revision')),'b','2');}}}};
  });
  assert.throws(()=>read(s,{limit:1}),e=>e.code==='SOURCE_READ_FAILED');assert.equal(s.calculations.size,0);
