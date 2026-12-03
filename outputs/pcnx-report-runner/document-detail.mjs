@@ -212,7 +212,7 @@ export async function captureDetail(p,identity,entry,update=()=>{},options={}) {
   const check=async()=>{
     guard(p);
     const h=await p.getByRole('link',{name:'Client Name',exact:true}).innerText();
-    if(canon(h.match(/\((\d+)\)/)?.[1]||'')!==identity.patid||nameKey(h.replace(/\s*\(\d+\).*$/,''))!==nameKey(identity.name)) fail('IDENTITY_MISMATCH','The selected chart no longer matches the verified patient.');
+    if([...h.matchAll(/\((\d+)\)/g)].length!==1||canon(h.match(/\((\d+)\)/)?.[1]||'')!==identity.patid||nameKey(h.replace(/\s*\(\d+\).*$/,''))!==nameKey(identity.name)) fail('IDENTITY_MISMATCH','The selected chart no longer matches the verified patient.');
     const scope=(await p.getByRole('combobox',{name:'Header Episode',exact:true}).locator('option:checked').innerText()).trim();
     if(scope!==identity.episode_scope||scope!=='All Episodes') fail('SCOPE_MISMATCH','The document episode scope changed.');
   };
