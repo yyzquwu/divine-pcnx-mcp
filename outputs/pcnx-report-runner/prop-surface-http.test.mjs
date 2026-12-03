@@ -1,0 +1,319 @@
+// Bug-history property tests, area SURFACE: the local HTTP service (server.mjs). In-process servers on port 0 with a fake
+// runner and temporary state folders; never the real service, its port, its state folder or its configuration. Starting a
+// server starts the vault and lease PowerShell helpers, so run this file through the limiter (CONTEXT.md rule 4).
+// Token, Host and Origin checks are INV-SURFACE-35..37 (proof-surface-http); not repeated here.
+import test, {after} from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import {createHash, randomUUID} from 'node:crypto';
+import {mkdtemp, mkdir, writeFile, rm, readFile} from 'node:fs/promises';
+import {readFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import path from 'node:path';
+import {fc} from './prop.mjs';
+import {createServer} from './server.mjs';
+import {closeVaultWorkers} from './vault.mjs';
+import {BillingKernel} from './billing-kernel.mjs';
+import {currentAutoReconnect} from './auto-reconnect.mjs';
+import {provider, programs} from './report.mjs';
+
+const version = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
+const roots = [];
+const fresh = async () => { const d = await mkdtemp(path.join(tmpdir(), 'pcnx-prop-surface-http-')); roots.push(d); const dl = path.join(d, 'downloads'); await mkdir(dl); return {stateDir: d, downloads: dl}; };
+const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return {promise, resolve, reject}; };
+const PROBE_MS = 300;
+const ctl = {runs: 0, connects: 0, statusCalls: 0, status: null};
+// createServer attaches its lease, guard and state folder to the runner, so every server gets its own runner object.
+const makeRunner = () => ({
+  status: async () => { ctl.statusCalls++; return ctl.status ? ctl.status() : {state: 'ready'}; },
+  reportReviewStatus: async () => ({state: 'review_surface_ok'}),
+  close: async () => {},
+  reportReviewResolved: async () => true,
+  shutdownSurface: async () => ({safe: false, reason: 'prop_surface_unsafe'}),
+  connect: async () => { ctl.connects++; return {state: 'ready'}; },
+  run: async (fl, id) => { ctl.runs++; throw Object.assign(new Error('no exports in property tests'), {code: 'EXPORT_FAILED'}); },
+});
+// The real lease kernel, wrapped so the test can see when the lease is released.
+const events = [];
+const kernel = () => { const k = new BillingKernel(), lease = k.lease.bind(k); k.lease = async dir => { const l = await lease(dir); const release = l.release; return {...l, release: async (...a) => { const r = await release(...a); events.push({event: 'lease_released', dir}); return r; }}; }; return k; };
+const options = extra => ({port: 0, runner: makeRunner(), alertWebhook: '', autoRecoverPollMs: 600000, autoRecoverDelays: [600000], shutdownGraceMs: 2000, shutdownAbortMs: 2000, statusProbeMs: PROBE_MS, ownershipKernel: kernel(), ...extra});
+const main = await fresh();
+const app = await createServer(options(main));
+let mainClosed = false;
+after(async () => { if (!mainClosed) await app.close().catch(() => {}); closeVaultWorkers(); await Promise.all(roots.map(d => rm(d, {recursive: true, force: true, maxRetries: 10, retryDelay: 200}))); });
+const port = app.server.address().port, host = `127.0.0.1:${port}`;
+
+function raw({method = 'GET', url, headers = {}, body}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({host: '127.0.0.1', port, method, path: url, headers: {host, 'x-pcnx-token': app.token, ...headers, ...(body !== undefined ? {'content-type': 'application/json', 'content-length': Buffer.byteLength(body)} : {})}}, res => {
+      const chunks = []; res.on('data', c => chunks.push(c)); res.on('end', () => resolve({status: res.statusCode, headers: res.headers, bytes: Buffer.concat(chunks), text: Buffer.concat(chunks).toString('utf8')}));
+    });
+    req.on('error', reject); if (body !== undefined) req.write(body); req.end();
+  });
+}
+const api = (method, url, body) => raw({method, url, body: body === undefined ? undefined : JSON.stringify(body)});
+const json = r => { try { return JSON.parse(r.text); } catch { return null; } };
+const jobCount = () => app.store.stmt('SELECT COUNT(*) n FROM jobs').get().n;
+// Sends a request whose body arrives in pieces (separate TCP writes with pauses); between(i) runs before piece i (i >= 1).
+function chunked(url, pieces, between = async () => {}) {
+  return new Promise((resolve, reject) => {
+    const total = pieces.reduce((n, p) => n + p.length, 0);
+    const req = http.request({host: '127.0.0.1', port, method: 'POST', path: url, headers: {host, 'x-pcnx-token': app.token, 'content-type': 'application/json', 'content-length': total}}, res => {
+      const chunks = []; res.on('data', c => chunks.push(c)); res.on('end', () => resolve({status: res.statusCode, text: Buffer.concat(chunks).toString('utf8')}));
+    });
+    req.on('error', reject);
+    req.on('socket', sock => sock.setNoDelay(true));
+    req.flushHeaders();
+    (async () => { for (let i = 0; i < pieces.length; i++) { await new Promise(r => setTimeout(r, 15)); if (i) await between(i); req.write(pieces[i]); } req.end(); })().catch(reject);
+  });
+}
+const RUNS = (n, cap = n) => Math.min(cap, Number(process.env.PCNX_PROP_RUNS ?? n));
+
+// ---------------------------------------------------------------------------------------------------------------------------
+// B-DOC-236. An unrelated browser review hold was described to staff as a report date warning. For every review-hold code
+// and report: /api/status mentions a report date iff the hold is REPORT_DATE_REVIEW_REQUIRED, and the hold's next step never
+// does for any other code.
+const holdCodes = fc.oneof(fc.constantFrom('REPORT_DATE_REVIEW_REQUIRED', 'INTERRUPTED', 'BILLING_SESSION_CLOSE_FAILED', 'SESSION_REUSE_CLEANUP_UNVERIFIED', 'WORKER_REVIEW_REQUIRED', 'DIALOG_OPEN', 'SIGN_IN_REQUIRED', 'REPORT_REVIEW_REQUIRED'), fc.stringMatching(/^[A-Z][A-Z_]{2,20}$/));
+const clearHold = () => { app.store.queueReview(false); app.queue.paused = false; app.queue.pauseReason = null; };
+test('B-DOC-236 | status describes a report date warning only for a report-date hold; every other review hold is described as browser review', async () => {
+  await fc.assert(fc.asyncProperty(holdCodes, fc.constantFrom('census', 'authorization-status', 'patient-documents', null), async (code, report) => {
+    app.queue.startHold('report_review', {code, job: {id: null, filters: {report}}});
+    try {
+      const s = json(await api('GET', '/api/status'));
+      assert.equal(s.state, 'report_review_required');
+      assert.equal(s.hold.code, code);
+      assert.equal(/report date/i.test(s.message), code === 'REPORT_DATE_REVIEW_REQUIRED', `${code}: ${s.message}`);
+      if (code !== 'REPORT_DATE_REVIEW_REQUIRED') assert.ok(!/report date/i.test(s.hold.next_step), s.hold.next_step);
+    } finally { clearHold(); }
+  }), {numRuns: RUNS(40), examples: [['INTERRUPTED', 'census'], ['REPORT_DATE_REVIEW_REQUIRED', 'census']]});
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------
+// B-DOC-237. A UTF-8 character split across request chunks was decoded as replacement characters. For every query value
+// (any Unicode, multibyte and astral characters included) and every partition of the JSON body's bytes into 1-5 pieces
+// (cuts inside code points included), the service reads exactly the value sent.
+test('B-DOC-237 | a request body split anywhere, including inside a multibyte character, is decoded to exactly the value sent', async () => {
+  const value = fc.oneof(fc.string({unit: 'binary', minLength: 1, maxLength: 24}), fc.constantFrom('é', '名前', '🙂', 'Ünïcødé 名前 🙂', 'a\u00e9\u4e2d\ud83d\ude00z')).filter(s => s.trim().length > 0);
+  await fc.assert(fc.asyncProperty(value, fc.uniqueArray(fc.nat(), {maxLength: 4}), async (site, cuts) => {
+    const body = Buffer.from(JSON.stringify({patid: '000999', domain: 'admissions', site}));
+    const at = [...new Set(cuts.map(c => 1 + (c % Math.max(1, body.length - 1))))].sort((a, b) => a - b);
+    const pieces = [0, ...at].map((a, i, xs) => body.subarray(a, xs[i + 1] ?? body.length)).filter(p => p.length);
+    const r = await chunked('/api/patient/data', pieces);
+    assert.equal(r.status, 200, r.text);
+    assert.equal(JSON.parse(r.text).filters.site, site);
+  }), {numRuns: RUNS(30), examples: [['é', [9 + 37]], ['🙂', [40, 41, 42]]]});
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------
+// B-DOC-241. A body that finished arriving after shutdown began could reach the browser or the store. For every POST route
+// that reads a body and every cut point: when shutdown is accepted while the body is still arriving, the request is refused
+// with 503 STOPPING once the body completes, and no job is created and no browser action starts.
+const bodyRoutes = [['/api/data/refresh', {report: 'census', start_date: '2026-10-01', end_date: '2026-10-31', programs: ['ALL']}], ['/api/data/fetch', {report: 'census', start_date: '2026-10-01', end_date: '2026-10-31', programs: ['ALL'], wait_ms: 0}],
+  ['/api/patient/documents', {action: 'lookup', query: '000999'}], ['/api/eligibility/inquire', {patid: '000999', month: '2026-10'}], ['/api/patient/data', {patid: '000999', domain: 'admissions'}], ['/api/data/worklist', {list: 'drafts-aging', as_of: '2026-11-20'}]];
+test('B-DOC-241 | a request body that finishes arriving after shutdown began is refused before it can create a job or reach the browser', async () => {
+  await fc.assert(fc.asyncProperty(fc.constantFrom(...bodyRoutes), fc.integer({min: 1, max: 1000}), async ([url, body], cut) => {
+    const bytes = Buffer.from(JSON.stringify(body)), at = 1 + (cut % (bytes.length - 1));
+    const before = {jobs: jobCount(), runs: ctl.runs, connects: ctl.connects};
+    let r;
+    try { r = await chunked(url, [bytes.subarray(0, at), bytes.subarray(at)], async () => { app.queue.closing = true; }); }
+    finally { app.queue.closing = false; }
+    assert.equal(r.status, 503, `${url}: ${r.text}`);
+    assert.equal(JSON.parse(r.text).code, 'STOPPING');
+    assert.deepEqual({jobs: jobCount(), runs: ctl.runs, connects: ctl.connects}, before);
+  }), {numRuns: RUNS(24)});
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------
+// B-DOC-244 B-HIST-031. Status blocked behind a stalled browser probe. For every probe behaviour (immediate, slow, slower
+// than the bound, never settling, rejecting) and 1-6 concurrent callers: every /api/status reply arrives within the probe
+// bound plus slack and carries the queue and hold fields and the version; concurrent callers share one probe while it is in
+// flight.
+test('B-DOC-244 B-HIST-031 | status answers within its probe bound with queue and hold data whatever the browser probe does, and concurrent callers share one probe', async () => {
+  await fc.assert(fc.asyncProperty(fc.constantFrom(0, 100, 250, 450, 1200, 'never', 'reject'), fc.integer({min: 1, max: 6}), async (latency, n) => {
+    const gate = deferred();
+    ctl.status = () => latency === 'never' ? gate.promise : latency === 'reject' ? Promise.reject(new Error('probe failed at C:\\private')) : new Promise(r => setTimeout(() => r({state: 'ready'}), latency));
+    const calls0 = ctl.statusCalls, t0 = Date.now();
+    try {
+      // A reply that never comes fails the property after 5 s instead of hanging the file.
+      const bounded = () => Promise.race([api('GET', '/api/status'), new Promise((_, no) => setTimeout(() => no(new Error(`no status reply within 5 s (${latency})`)), 5000).unref())]);
+      const replies = await Promise.all(Array.from({length: n}, () => bounded().then(r => ({...r, ms: Date.now() - t0}))));
+      for (const r of replies) {
+        assert.equal(r.status, 200);
+        assert.ok(r.ms < PROBE_MS + 1500, `reply after ${r.ms} ms (${latency})`);
+        const s = json(r);
+        for (const k of ['queued', 'hold', 'paused_for_sign_in', 'paused_for_report_review', 'current_jobs']) assert.ok(Object.hasOwn(s, k), k);
+        assert.equal(s.version, version);
+        if (latency === 'never' || latency === 1200) assert.equal(s.browser_status, 'timed_out');
+        if (latency === 'reject') assert.equal(s.browser_status, 'unavailable');
+      }
+      const probes = ctl.statusCalls - calls0;
+      assert.ok(probes >= 1 && probes <= n);
+      if (latency === 'never' || latency === 1200 || latency === 450) assert.equal(probes, 1, `${probes} probes for ${n} concurrent callers`);
+    } finally { gate.resolve({state: 'ready'}); ctl.status = null; await new Promise(r => setTimeout(r, typeof latency === 'number' ? latency + 60 : 30)); }
+  }), {numRuns: RUNS(14), examples: [['never', 4]]});
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------
+// B-DOC-246 (HTTP half). Every status surface reports the package.json version. Domain: the checkout's one package.json.
+test('B-DOC-246 | /api/health and /api/status report the package.json version', async () => {
+  assert.equal(json(await api('GET', '/api/health')).version, version);
+  assert.equal(json(await api('GET', '/api/status')).version, version);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------
+// B-DOC-160 (HTTP half). The saved-data routes answer from the store without queueing. For every request body (valid or not)
+// to /api/data/changes-since, /api/data/worklist and /api/patient/match: no job is created and no browser action starts.
+test('B-DOC-160 | the saved-data routes never queue a job or reach the browser, whatever the request', async () => {
+  const bodies = fc.oneof(
+    fc.record({list: fc.constantFrom('authorizations-ending', 'no-recent-service', 'plans-due', 'drafts-aging', 'nope'), as_of: fc.constantFrom('2026-11-20', '2026-02-30'), days: fc.integer({min: -1, max: 400})}, {requiredKeys: ['list']}).map(b => ['/api/data/worklist', b]),
+    fc.record({domains: fc.constant(['admissions']), since: fc.constantFrom('2026-11-01', 'x'), limit: fc.integer({min: 0, max: 600})}, {requiredKeys: []}).map(b => ['/api/data/changes-since', b]),
+    fc.array(fc.record({patid: fc.constantFrom('000999', '0999', 'x'), name: fc.constantFrom('Invented Person', ''), dob: fc.constantFrom('1990-01-01', '')}, {requiredKeys: []}), {maxLength: 3}).map(rows => ['/api/patient/match', {rows}]));
+  await fc.assert(fc.asyncProperty(bodies, async ([url, body]) => {
+    const before = {jobs: jobCount(), runs: ctl.runs, connects: ctl.connects};
+    const r = await api('POST', url, body);
+    assert.ok(r.status < 500, `${url} ${r.status} ${r.text}`);
+    assert.deepEqual({jobs: jobCount(), runs: ctl.runs, connects: ctl.connects}, before);
+  }), {numRuns: RUNS(40)});
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------
+// B-DOC-243 (validation part only). session/open validates its mode before anything else: for every body with an unknown
+// field, a non-boolean interactive or attended, or a billing_recovery outside its two values, the answer is 400
+// INVALID_REQUEST and no connect starts. (The pause-preservation part of the record is not covered here.)
+test('B-DOC-243 | session/open refuses every malformed request body with INVALID_REQUEST before any connect starts', async () => {
+  const bad = fc.oneof(
+    fc.record({interactive: fc.oneof(fc.constant('true'), fc.integer(), fc.constant(null))}),
+    fc.record({attended: fc.oneof(fc.constant('true'), fc.constant(1), fc.constant(null), fc.constant([]))}),
+    fc.record({billing_recovery: fc.oneof(fc.constant('ENABLE'), fc.constant(''), fc.constant(true), fc.string({maxLength: 5}))}),
+    fc.tuple(fc.stringMatching(/^[a-z_]{1,12}$/).filter(k => !['interactive', 'billing_recovery', 'attended'].includes(k)), fc.jsonValue({maxDepth: 1})).map(([k, v]) => ({[k]: v})),
+    fc.constantFrom([], 'x', 3, null));
+  await fc.assert(fc.asyncProperty(bad, async body => {
+    const before = ctl.connects;
+    const r = await api('POST', '/api/session/open', body);
+    assert.equal(r.status, 400, r.text);
+    assert.equal(json(r).code, 'INVALID_REQUEST');
+    assert.equal(ctl.connects, before);
+  }), {numRuns: RUNS(40), examples: [[{attended: 'true'}], [{interactive: false, mode: 'force'}]]});
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------
+// B-HIST-032. A failed patient-documents job returned its full filters, including patient name and ID selectors. For every
+// patient-documents job in a terminal non-success state (the states jobs-read.mjs treats as terminal: failed, cancelled) and
+// every set of selector keys: the job endpoint returns none of the selector keys or values.
+const SELECTORS = {patid: '000999', query: 'Invented Person', expected_name: 'Invented Person', name: 'Invented Person', last_name: 'Person', first_name: 'Invented', dob: '1990-01-01', document_ids: ['DOC-000999'], document_id: 'DOC-000999', index_snapshot_id: '00000000-0000-4000-8000-000000000998'};
+const ALLOWED = ['report', 'action', 'form', 'format', 'start_date', 'end_date'];
+async function patientDocJob(state, keys) {
+  const id = randomUUID();
+  app.store.save({id, filters: {report: 'patient-documents', action: 'printout', format: 'json', form: 'Progress Note Printout', start_date: '2026-10-01', end_date: '2026-10-31', ...Object.fromEntries(keys.map(k => [k, SELECTORS[k]]))}, state, code: 'IDENTITY_MISMATCH', message: 'The patient could not be verified.', created_at: new Date().toISOString()});
+  return json(await api('GET', `/api/jobs/${id}`));
+}
+const leaks = body => { const t = JSON.stringify(body); return Object.keys(body.filters ?? {}).filter(k => !ALLOWED.includes(k)).concat(['000999', 'Invented', 'DOC-'].filter(v => t.includes(v))); };
+test('B-HIST-032 | OPEN DEFECT | a patient-documents job in a terminal non-success state never returns its patient selectors', {todo: 'DEFECT-SURFACE-07'}, async () => {
+  await fc.assert(fc.asyncProperty(fc.constantFrom('failed', 'cancelled'), fc.subarray(Object.keys(SELECTORS), {minLength: 1}), async (state, keys) => {
+    assert.deepEqual(leaks(await patientDocJob(state, keys)), [], state);
+  }), {numRuns: RUNS(30)});
+});
+test('B-HIST-032 | a failed patient-documents job never returns its patient selectors (the fixed case)', async () => {
+  await fc.assert(fc.asyncProperty(fc.subarray(Object.keys(SELECTORS), {minLength: 1}), async keys => {
+    const body = await patientDocJob('failed', keys);
+    assert.deepEqual(leaks(body), []);
+    assert.deepEqual(Object.keys(body.filters).sort(), [...ALLOWED].sort());
+  }), {numRuns: RUNS(30)});
+});
+test('DEFECT-SURFACE-07 pinned: a cancelled patient-documents job returns its patid and name selectors', async () => {
+  const body = await patientDocJob('cancelled', ['patid', 'expected_name']);
+  assert.equal(body.filters.patid, '000999');
+  assert.equal(body.filters.expected_name, 'Invented Person');
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------
+// B-HIST-034. A completed job could serve a file whose bytes no longer matched its verified capture. For every completed CSV
+// job whose file was replaced by different bytes of the same length: the download is refused (409/502) rather than served.
+// The fix exists only on the dev branch (d9c4546); the base serves whatever is on disk.
+async function completedJob(content) {
+  const id = randomUUID(), name = `${id}.csv`;
+  await writeFile(path.join(main.downloads, name), content);
+  app.store.save({id, filters: {report: 'census', format: 'csv', start_date: '2026-10-01', end_date: '2026-10-31', programs: ['ALL']}, state: 'complete', result: {name, format: 'csv', records: 1, bytes: content.length, sha256: createHash('sha256').update(content).digest('hex'), warnings: []}, created_at: new Date().toISOString()});
+  return {id, name};
+}
+const csvArb = fc.tuple(fc.string({unit: fc.constantFrom('a', 'b', '0', '9', ',', ' '), minLength: 1, maxLength: 30}), fc.nat()).map(([s, k]) => {
+  const a = Buffer.from(`"Census Report"\r\n"Patient ID","Program"\r\n"000999","${programs[0]}${s}"\r\n`), b = Buffer.from(a), i = k % a.length; b[i] = b[i] === 0x41 ? 0x42 : 0x41; return [a, b]; });
+test('B-HIST-034 | OPEN DEFECT | a completed job never serves bytes that differ from its verified digest', {todo: 'DEFECT-SURFACE-08'}, async () => {
+  await fc.assert(fc.asyncProperty(csvArb, async ([original, changed]) => {
+    const {id, name} = await completedJob(original);
+    await writeFile(path.join(main.downloads, name), changed);
+    const r = await raw({url: `/api/jobs/${id}/download`});
+    assert.ok(r.status === 409 || r.status === 502, `served ${r.status}`);
+  }), {numRuns: RUNS(10)});
+});
+test('DEFECT-SURFACE-08 pinned: a same-length replacement of a completed job\'s file is served with 200 and the new bytes', async () => {
+  const [original, changed] = fc.sample(csvArb, {numRuns: 1, seed: 7})[0];
+  const {id, name} = await completedJob(original);
+  await writeFile(path.join(main.downloads, name), changed);
+  const r = await raw({url: `/api/jobs/${id}/download`});
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.bytes, changed);
+  assert.notEqual(createHash('sha256').update(r.bytes).digest('hex'), createHash('sha256').update(original).digest('hex'));
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------
+// B-DOC-248. A guard left installed after app.close would gate an unrelated later server. Domain: every sequence of up to
+// three operations over {start, close the oldest open server, close the newest open server, close after its HTTP listener
+// already ended}, at most two extra servers open at once (the main server stays open throughout). After every step: a
+// server that just started has its own guard installed, a closed server's guard is never installed, and the installed guard
+// is always that of an open server or none. (With two servers open, closing the newer leaves none installed rather than the
+// older one; only one server runs per process in production, and each runner keeps its own attached guard.)
+test('B-DOC-248 | after any sequence of server starts and closes, a closed server\'s guard is never installed and a newly started server\'s guard always is', async () => {
+  const ops = ['start', 'close-oldest', 'close-newest', 'close-after-http'];
+  const seqs = [[]];
+  for (let d = 0; d < 3; d++) for (const s of [...seqs]) if (s.length === d) for (const o of ops) seqs.push([...s, o]);
+  // Keep only sequences in which every operation does something (a start with two open, or a close with none open, is a no-op).
+  const effective = s => { let n = 0; for (const o of s) { if (o === 'start') { if (n >= 2) return false; n++; } else { if (!n) return false; n--; } } return true; };
+  let steps = 0;
+  for (const seq of seqs.filter(s => s.length && effective(s))) {
+    const open = [], closed = [];
+    try {
+      for (const op of seq) {
+        if (op === 'start') {
+          if (open.length >= 2) continue;
+          const dirs = await fresh(), s = await createServer(options(dirs)); s.dirName = path.basename(dirs.stateDir).toLowerCase();
+          open.push(s);
+          assert.equal(currentAutoReconnect(), s.autoReconnect, `${seq}: a started server's guard is installed`);
+        } else {
+          if (!open.length) continue;
+          const s = op === 'close-oldest' ? open.shift() : open.pop();
+          if (op === 'close-after-http') await new Promise(r => s.server.close(r));
+          await s.close(); closed.push(s);
+          assert.ok(events.some(e => e.event === 'lease_released' && path.basename(e.dir).toLowerCase() === s.dirName), );
+        }
+        steps++;
+        const g = currentAutoReconnect();
+        assert.ok(!closed.some(s => s.autoReconnect === g), `${seq}: a closed server's guard is installed`);
+        assert.ok(g === null || g === app.autoReconnect || open.some(s => s.autoReconnect === g), `${seq}: guard of no open server`);
+      }
+    } finally { for (const s of open) await s.close().catch(() => {}); }
+  }
+  assert.ok(steps >= 20, String(steps));
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------
+// B-DOC-242. HTTP close fired before the store and lease finished closing. For the main server and 1-6 concurrent close
+// callers plus a late one: every caller gets the same promise, and when it resolves the HTTP listener is closed, the store is
+// closed, the lease has been released and the guard is removed. Runs last: it closes the file's server.
+test('B-DOC-242 | every close caller awaits the same promise, which resolves only after HTTP, store and lease have all closed', async () => {
+  const k = 1 + (Number(process.env.PCNX_PROP_SEED) || 3) % 6;
+  const released = () => events.some(e => e.event === 'lease_released' && path.resolve(e.dir).toLowerCase().endsWith(path.basename(main.stateDir).toLowerCase()));
+  assert.equal(released(), false);
+  const ps = Array.from({length: k}, () => app.close());
+  mainClosed = true;
+  for (const p of ps) assert.equal(p, ps[0]);
+  let resolvedEarly = false;
+  ps[0].then(() => { resolvedEarly = !released(); });
+  await ps[0];
+  assert.equal(app.close(), ps[0]);
+  assert.equal(resolvedEarly, false);
+  assert.equal(released(), true);
+  assert.equal(app.server.listening, false);
+  assert.throws(() => app.store.stmt('SELECT 1').get());
+  assert.notEqual(currentAutoReconnect(), app.autoReconnect);
+});
