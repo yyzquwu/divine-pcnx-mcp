@@ -14,8 +14,9 @@ import {webnowUrl} from './document-webnow.mjs';
 const HIT={patid:'999',source_patid:'000999',name:'DOE, JOHN'};
 
 // ---------------------------------------------------------------------------------------------------------------
-// B-HIST-050 (DEFECT-DOCS-02): chartIdentityMatches (documents.mjs:14-17) takes the name before the first "(digits)"
-// and that first number only; everything after the first number is ignored.
+// B-HIST-050 (DEFECT-DOCS-02): chartIdentityMatches (documents.mjs) takes the name before the first "(digits)" and that
+// first number. Until Dec 3 2026 everything after the first number was ignored; the header must now show exactly one chart
+// number, as every other header check requires (guard and fixed test: INV-DOCS-04 in proof-docs-identity).
 const RIGHT_NAMES=['DOE, JOHN','DOE,JOHN','JOHN DOE','Doe, John','DOE , JOHN'],RIGHT_IDS=['000999','999','0999'];
 const TRAILS=['',' ','  ',' DOB: 01/02/1980',' Age 45',' Female',' Episode: All'];
 test('B-HIST-050 B-DOC-125 | guard: a chart header naming only the requested patient (any number padding, name order, case or comma spacing, with or without trailing text that holds no other chart number) is always accepted for the unique search hit',()=>{
@@ -27,11 +28,11 @@ test('B-HIST-050 B-DOC-125 | guard: a chart header naming only the requested pat
       assert.equal(chartIdentityMatches(header,hit,v),true,header);
     }));
 });
-test('B-HIST-050 pin | DEFECT-DOCS-02 current behaviour: which chart headers are accepted for request 000999 and which neighbours are refused',()=>{
+test('B-HIST-050 pin | DEFECT-DOCS-02 fixed Dec 3 2026: which chart headers are accepted for request 000999 and which neighbours are refused',()=>{
   const ok=h=>chartIdentityMatches(h,HIT,{patid:'999'});
-  // Wrongly accepted: the requested patient first, then a second chart number (with or without a second name).
+  // Refused since Dec 3 2026 (accepted before): the requested patient first, then a second chart number (with or without a second name).
   for(const h of ['DOE, JOHN (000999) ROE, JANE (000555)','DOE, JOHN (000999) (000555)','DOE, JOHN (000999)(000555)','DOE, JOHN (000999) / ROE, JANE (000555)','DOE, JOHN (000999) ROE, JANE (000999)'])
-    assert.deepEqual([h,ok(h)],[h,true]);
+    assert.deepEqual([h,ok(h)],[h,false]);
   // Accepted, ambiguous (a trailing name with no number; also accepted are ordinary trailing words such as "Female").
   assert.equal(ok('DOE, JOHN (000999) ROE, JANE'),true);
   // Correctly refused: another patient first, another number, another name, a name before the requested one,

@@ -3,6 +3,7 @@ import {createHash} from 'node:crypto';
 import path from 'node:path';
 import {ReportError} from './report.mjs';
 import {canon,nameKey} from './documents.mjs';
+import {queryNameMatches} from './document-store.mjs';
 
 const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const cats=['Patient Information','Admission/Intake','CalOMS','Financial Eligibility','Clinical Documentation','Discharge','ROI','Historical Forms'];
@@ -48,6 +49,7 @@ export async function documentCoverage(store,dir,v){
   if(v.expected_patid!==undefined&&canon(v.expected_patid)!==canon(d.identity.patid))fail('IDENTITY_MISMATCH','The verified parent index does not match the expected chart ID.');
   if(j.filters.patid!==undefined&&(typeof j.filters.patid!=='string'||canon(j.filters.patid)!==canon(d.identity.patid)))fail('IDENTITY_MISMATCH','The parent index identity differs from its requested patient.');
   if(j.filters.expected_name!==undefined&&(typeof j.filters.expected_name!=='string'||!j.filters.expected_name.trim()||nameKey(j.filters.expected_name)!==nameKey(d.identity.name)))fail('IDENTITY_MISMATCH','The parent index identity differs from its requested name.');
+  if(j.filters.query!==undefined&&!queryNameMatches(j.filters.query,d.identity))fail('IDENTITY_MISMATCH','The parent index identity differs from its requested name.');
   if(j.result.identity!=null&&(!obj(j.result.identity)||typeof j.result.identity.patid!=='string'||typeof j.result.identity.name!=='string'||canon(j.result.identity.patid)!==canon(d.identity.patid)||nameKey(j.result.identity.name)!==nameKey(d.identity.name)))fail('IDENTITY_MISMATCH','The parent index identity differs from its saved completion metadata.');
   if(d.sections!==undefined&&(!Array.isArray(d.sections)||d.sections.some(s=>!obj(s))))fail('SOURCE_CHANGED','Parent category metadata is invalid.');
  const ids=new Set(),groups=new Map();

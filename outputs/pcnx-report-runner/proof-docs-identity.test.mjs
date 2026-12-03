@@ -2,7 +2,7 @@
 // Real exported functions only; invented names and synthetic chart numbers (000999, 000555).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {fc,product} from './prop.mjs';
+import {fc,product,RUNS} from './prop.mjs';
 import {canon,nameKey,chartIdentityMatches,resolvePatient,validateDocuments} from './documents.mjs';
 import {verifyPrintout,describePrintout,pagePrintoutMetadata} from './document-printout.mjs';
 import {verifyRows,validateEpisodeChoice,asamColumns} from './chart-summary.mjs';
@@ -51,8 +51,8 @@ test('INV-DOCS-01 | PROVED-EXHAUSTIVE | a chart is accepted for a request only w
     }
   }
   assert.equal(cases,115395);assert.ok(accepted>0);
-  // Recorded for INV-DOCS-04: some accepted headers carry a second chart number.
-  assert.ok(twoNumberAccepted>0);
+  // INV-DOCS-04 (DEFECT-DOCS-02 fixed Dec 3 2026): no accepted header carries a second chart number.
+  assert.equal(twoNumberAccepted,0);
 });
 
 test('INV-DOCS-02 | PROVED-EXHAUSTIVE | same name with two chart numbers, or the same number twice, never resolves to a patient',()=>{
@@ -97,24 +97,57 @@ test('INV-DOCS-03 pin | DEFECT-DOCS-01 fixed Dec 3 2026: accented and non-Latin 
   assert.equal(code(()=>validateDocuments({action:'index',query:'李娜'})),'ok');
 });
 
-// INV-DOCS-04: every chart-header check requires exactly one chart number in the header. chartIdentityMatches
-// (documents.mjs:14-17) and captureDetail's check (document-detail.mjs:212-218, line 215) read only the first number;
-// parseProfile, captureIndex, checkContext and captureChartSummary require exactly one.
-test('INV-DOCS-04 | COUNTEREXAMPLE | a chart header that shows a second chart number is never accepted',{todo:'DEFECT-DOCS-02'},()=>{
+// INV-DOCS-04: every chart-header check requires exactly one chart number in the header, by the rule parseProfile, captureIndex,
+// batch cleanup and the ASAM capture already used ([...h.matchAll(/\((\d+)\)/g)].length===1). Until Dec 3 2026
+// chartIdentityMatches and captureDetail's per-poll check read only the first number (DEFECT-DOCS-02); both now apply the rule.
+const count=h=>[...h.matchAll(/\((\d+)\)/g)].length;
+test('INV-DOCS-04 DEFECT-DOCS-02 | TESTED, fixed Dec 3 2026 | a chart header that shows a second chart number is never accepted, and every header check agrees with parseProfile on the number count',()=>{
   const h='DOE, JOHN (000999) ROE, JANE (000555)';
   assert.equal(chartIdentityMatches(h,{patid:'999',name:'DOE, JOHN'},{patid:'999'}),false);
+  const id={patid:'999',name:'DOE, JOHN'},profileOk=h=>parseProfile({header:h,episode_options:[{label:'All Episodes',selected:true}]},id).identity_verified;
+  for(const cands of LISTS)for(const v of REQUESTS){const hit=resolvePatient(cands,v);if(hit)for(const h of HEADERS)if(chartIdentityMatches(h,hit,v))assert.equal(count(h),1,h);}
+  for(const h of ['DOE, JOHN (000999) (000555)','DOE, JOHN (000999)(000555)','DOE, JOHN (000999) / ROE, JANE (000555)','DOE, JOHN (000999) ROE, JANE (000999)','DOE, JOHN (000999) (000999)'])
+    assert.deepEqual([h,chartIdentityMatches(h,{patid:'999',name:'DOE, JOHN'},{patid:'999'}),profileOk(h)],[h,false,false]);
+  assert.deepEqual([chartIdentityMatches('DOE, JOHN (000999)',{patid:'999',name:'DOE, JOHN'},{patid:'999'}),profileOk('DOE, JOHN (000999)')],[true,true]);
 });
-test('INV-DOCS-04 pin | current behaviour: chartIdentityMatches accepts a two-number header that parseProfile rejects',()=>{
+test('INV-DOCS-04 pin | DEFECT-DOCS-02 fixed Dec 3 2026: chartIdentityMatches refuses the two-number header that parseProfile rejects',()=>{
   const h='DOE, JOHN (000999) ROE, JANE (000555)',id={patid:'999',name:'DOE, JOHN'};
-  assert.equal(chartIdentityMatches(h,{patid:'999',name:'DOE, JOHN'},{patid:'999'}),true);
+  assert.equal(chartIdentityMatches(h,{patid:'999',name:'DOE, JOHN'},{patid:'999'}),false);
   assert.equal(parseProfile({header:h,episode_options:[{label:'All Episodes',selected:true}]},id).identity_verified,false);
 });
-test('INV-DOCS-04 pin b | current behaviour: captureDetail passes its chart-header check with a two-number header (it stops later, at the missing viewer)',async()=>{
+const detailRun=async header=>{try{await captureDetail(fakePage((chain,method)=>{const r=roles(chain)[0];if(method==='url')return ORIGIN+'/#/home';if(r==='link:Client Name'&&method==='innerText')return header;if(r==='combobox:Header Episode'&&method==='innerText')return 'All Episodes';if(r==='button:Console Widget Viewer Undock Widget'&&method==='count')return 0;throw new Error('unexpected '+r+'.'+method);}),{...ALPHA},entry('0f0e0d0c-0b0a-4909-8807-060504030201',1,'Clinical Documentation',cellsFor('Fictional Assessment')));return 'ok';}catch(e){return e.code||e.message;}};
+test('INV-DOCS-04 pin b | DEFECT-DOCS-02 fixed Dec 3 2026: captureDetail stops at its chart-header check on a two-number header (a one-number header still passes it and stops later, at the missing viewer)',async()=>{
   // The fake page answers only the header, scope and viewer-anchor calls; the error code shows how far it got.
-  const run=async header=>{try{await captureDetail(fakePage((chain,method)=>{const r=roles(chain)[0];if(method==='url')return ORIGIN+'/#/home';if(r==='link:Client Name'&&method==='innerText')return header;if(r==='combobox:Header Episode'&&method==='innerText')return 'All Episodes';if(r==='button:Console Widget Viewer Undock Widget'&&method==='count')return 0;throw new Error('unexpected '+r+'.'+method);}),{...ALPHA},entry('0f0e0d0c-0b0a-4909-8807-060504030201',1,'Clinical Documentation',cellsFor('Fictional Assessment')));return 'ok';}catch(e){return e.code||e.message;}};
-  assert.equal(await run('DOE, JOHN (000999) ROE, JANE (000555)'),'DOCUMENT_PREVIEW_UNSUPPORTED');
-  assert.equal(await run('DOE, JOHN (000999)'),'DOCUMENT_PREVIEW_UNSUPPORTED');
-  assert.equal(await run('ROE, JANE (000555) DOE, JOHN (000999)'),'IDENTITY_MISMATCH');
+  assert.equal(await detailRun('DOE, JOHN (000999) ROE, JANE (000555)'),'IDENTITY_MISMATCH');
+  assert.equal(await detailRun('DOE, JOHN (000999)'),'DOCUMENT_PREVIEW_UNSUPPORTED');
+  assert.equal(await detailRun('ROE, JANE (000555) DOE, JOHN (000999)'),'IDENTITY_MISMATCH');
+});
+// Guard for the DEFECT-DOCS-02 fix: a frozen copy of chartIdentityMatches and of captureDetail's header check as they were
+// before the fix (documents.mjs and document-detail.mjs at a114eba, including the private name helpers). For every header
+// with exactly one chart number the decision is the old one: the INV-DOCS-01 domain, and generated headers with clinical
+// free text after the number (dates, phone numbers, parentheses without digits, staff names with credentials).
+const OLD_FOLD={Ø:'O',Ł:'L',Đ:'D',Ð:'D',Æ:'AE',Œ:'OE',Þ:'TH',ẞ:'SS'};
+const oldFold=s=>s.toUpperCase().normalize('NFKD').toUpperCase().replace(/[ØŁĐÐÆŒÞẞ]/g,c=>OLD_FOLD[c]).replace(/(^|[^\p{L}\p{M}]|[A-Z])\p{M}+/gu,'$1').replace(/[^\p{L}\p{M}0-9]/gu,'');
+const oldSuffix=s=>s.toUpperCase().match(/\b(JR|SR)\.?\s*$/)?.[1]||'';
+const oldBase=s=>oldFold(s.replace(/\b(JR|SR)\.?\s*$/i,'').split(',').reverse().join(' '));
+const oldKey=s=>oldBase(s)+oldSuffix(s),oldLettered=s=>/\p{L}/u.test(oldBase(s));
+const oldSearch=(a,b)=>oldKey(a)===oldKey(b)||(!oldSuffix(a)&&!!oldSuffix(b)&&oldBase(a)===oldBase(b));
+const OLD_CHART=(header,hit,v)=>{const name=header.replace(/\s*\(\d+\).*$/,'');return canon(header.match(/\((\d+)\)/)?.[1]||'')===hit.patid&&(!v.expected_name||oldLettered(v.expected_name))&&oldKey(name)===oldKey(v.expected_name||hit.name)&&oldSearch(hit.name,name);};
+const OLD_DETAIL_OK=(h,identity)=>!(canon(h.match(/\((\d+)\)/)?.[1]||'')!==identity.patid||oldKey(h.replace(/\s*\(\d+\).*$/,''))!==oldKey(identity.name));
+const TRAIL=fc.constantFrom('',' ',' DOB: 01/02/1980',' Age 45',' (Female)',' Phone: 213-555-0100',' Episode: All',' Provider: SMITH, ANN LCSW #4521',' 123 Main St. Apt 4',' Dose 10 mg (2x daily)',' (DOB 1/2/1980)',' - Group B',' (No Insurance)');
+const HNAME=fc.constantFrom('DOE, JOHN','JOHN DOE','Doe, John','DOE,JOHN','DOE, JOHN JR','DOE, JANE','ROE, JOHN','MÜLLER, ANA','ST. JOHN, MARY ANN','O\'BRIEN, JO','',' DOE , JOHN ');
+const HEADER=fc.tuple(fc.constantFrom('',' '),HNAME,fc.constantFrom('000999','999','0999','000555','555','0'),TRAIL,fc.constantFrom('',' ','(',')','( )')).map(([lead,n,id,trail,junk])=>`${lead}${n} (${id})${trail}${junk}`);
+test('INV-DOCS-04 DEFECT-DOCS-02 | guard: for every chart header with exactly one chart number, chartIdentityMatches and captureDetail\'s header check decide exactly as before the fix',async()=>{
+  let one=0;
+  for(const cands of LISTS)for(const v of REQUESTS){const hit=resolvePatient(cands,v);if(hit)for(const h of HEADERS){if(count(h)!==1)continue;one++;assert.equal(chartIdentityMatches(h,hit,v),OLD_CHART(h,hit,v),JSON.stringify([h,v]));}}
+  assert.ok(one>10000);
+  fc.assert(fc.property(HEADER,fc.constantFrom(...POOL),fc.constantFrom(...REQUESTS),(h,hit,v)=>{
+    assert.equal(count(h),1);assert.equal(chartIdentityMatches(h,hit,v),OLD_CHART(h,hit,v),JSON.stringify([h,hit,v]));
+  }),{numRuns:Math.max(RUNS,2000)});
+  await fc.assert(fc.asyncProperty(HEADER,async h=>{
+    const want=OLD_DETAIL_OK(h,ALPHA)?'DOCUMENT_PREVIEW_UNSUPPORTED':'IDENTITY_MISMATCH';
+    assert.equal(await detailRun(h),want,h);
+  }),{numRuns:Math.min(RUNS,200)});
 });
 
 // INV-DOCS-05. Domain: every digit string of length 1..5 (111,110 strings). canon(a)===canon(b) iff a and b denote

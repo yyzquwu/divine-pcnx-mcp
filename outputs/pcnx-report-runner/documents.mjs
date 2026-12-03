@@ -19,9 +19,11 @@ export const nameKey=s=>baseName(s)+suffix(s);
 // nobody. A request by chart number with no expected name is anchored by the number and is decided as before.
 const lettered=s=>/\p{L}/u.test(baseName(s));
 const searchNameMatches=(a,b)=>nameKey(a)===nameKey(b)||(!suffix(a)&&!!suffix(b)&&baseName(a)===baseName(b));
+// A chart header must show exactly one chart number, the rule parseProfile, captureIndex, batch cleanup and the ASAM capture
+// already apply (DEFECT-DOCS-02, Dec 3 2026).
 export function chartIdentityMatches(header,hit,v){
  const name=header.replace(/\s*\(\d+\).*$/,'');
- return canon(header.match(/\((\d+)\)/)?.[1]||'')===hit.patid&&(!v.expected_name||lettered(v.expected_name))&&nameKey(name)===nameKey(v.expected_name||hit.name)&&searchNameMatches(hit.name,name);
+ return [...header.matchAll(/\((\d+)\)/g)].length===1&&canon(header.match(/\((\d+)\)/)?.[1]||'')===hit.patid&&(!v.expected_name||lettered(v.expected_name))&&nameKey(name)===nameKey(v.expected_name||hit.name)&&searchNameMatches(hit.name,name);
 }
 export function resolvePatient(candidates,v){
  const hits=candidates.filter(c=>v.patid?c.patid===canon(v.patid):lettered(v.query)&&nameKey(c.name)===nameKey(v.query));

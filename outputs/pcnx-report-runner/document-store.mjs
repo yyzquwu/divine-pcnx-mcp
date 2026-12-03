@@ -7,13 +7,22 @@ import {canon,nameKey} from './documents.mjs';
 import {snapshotBulk} from './snapshot-bulk.mjs';
 import {checkSnapshotAge} from './document-preflight.mjs';
 import {checkSnapshotCompact,compactSnapshots} from './snapshot-compact.mjs';
-import {validateSageRequest,sageIdentityMatch,sageDob,sageCriteria} from './sage-client-search.mjs';
+import {validateSageRequest,sageIdentityMatch,sageMatchAgrees,sageDob,sageCriteria} from './sage-client-search.mjs';
 const evidence=async file=>{try{return await readFile(file);}catch{throw new ReportError('SOURCE_UNAVAILABLE','Saved source evidence could not be read.',404);}};
 const obj=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
 const uuid=v=>typeof v==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(v);
 const digest=v=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v);
 const reference=(parent,id)=>uuid(parent)&&typeof id==='string'&&id.startsWith(parent+':')&&/^\d{1,8}$/.test(id.slice(37));
 const invalid=()=>{throw new ReportError('SOURCE_CHANGED','Saved document structure is invalid.',409);};
+// DEFECT-DOCS-06 (Dec 3 2026): a name-only request (filters.query) is rechecked against the saved identity the way
+// filters.expected_name is: a nonblank string with the same name key as the saved name. It refuses only a saved name that
+// differs; a saved identity with no name has nothing to contradict and is decided by the other checks, as before.
+// Pure; used by all three readers.
+export function queryNameMatches(query,identity){
+ if(typeof query!=='string'||!query.trim())return false;
+ if(!obj(identity)||identity.name===undefined)return true;
+ return typeof identity.name==='string'&&nameKey(query)===nameKey(identity.name);
+}
 function sameIdentity(a,b){
  if(a==null)return;
  if(!obj(a)||!obj(b)||typeof a.patid!=='string'||!/^\d{1,12}$/.test(a.patid)||typeof b.patid!=='string'||!/^\d{1,12}$/.test(b.patid)||canon(a.patid)!==canon(b.patid)||a.name!==undefined&&(typeof a.name!=='string'||!a.name.trim()||typeof b.name!=='string'||nameKey(a.name)!==nameKey(b.name)))throw new ReportError('IDENTITY_MISMATCH','Saved source identity differs from its recorded patient identity.',409);
@@ -58,7 +67,9 @@ export async function readDocuments(store,dir,v){
  if(action==='sage_lookup'){
   const request=validateSageRequest(d.request),expected=validateSageRequest(Object.fromEntries(['action','last_name','first_name','dob'].filter(k=>j.filters[k]!==undefined).map(k=>[k,j.filters[k]])));
   if(d.criteria!==undefined&&JSON.stringify(d.criteria)!==JSON.stringify(sageCriteria(request)))invalid();
-  if(JSON.stringify(request)!==JSON.stringify(expected)||d.method!=='Admission (Outpatient) > Client Search'||d.read_only_surface_verified!==true||d.changed_clinical_records!==false||d.identity!=null||d.identity_verified!==false||!Array.isArray(d.candidates)||d.candidates.some(c=>typeof c.name!=='string'||!c.name.trim()||typeof c.source_patid!=='string'||!/^\d{1,12}$/.test(c.source_patid)||!/[1-9]/.test(c.source_patid)||c.patid!==canon(c.source_patid)||c.dob!==sageDob(c.source_dob))||JSON.stringify(d.identity_match)!==JSON.stringify(sageIdentityMatch(request,d.candidates,d.coverage?.visible_results_exhausted===true)))invalid();
+  if(JSON.stringify(request)!==JSON.stringify(expected)||d.method!=='Admission (Outpatient) > Client Search'||d.read_only_surface_verified!==true||d.changed_clinical_records!==false||d.identity!=null||d.identity_verified!==false||!Array.isArray(d.candidates)||d.candidates.some(c=>typeof c.name!=='string'||!c.name.trim()||typeof c.source_patid!=='string'||!/^\d{1,12}$/.test(c.source_patid)||!/[1-9]/.test(c.source_patid)||c.patid!==canon(c.source_patid)||c.dob!==sageDob(c.source_dob))||!sageMatchAgrees(d.identity_match,sageIdentityMatch(request,d.candidates,d.coverage?.visible_results_exhausted===true)))invalid();
+  // A lookup saved before Dec 3 2026 is served with the fields added since (recomputed from its verified rows).
+  d.identity_match=sageIdentityMatch(request,d.candidates,d.coverage?.visible_results_exhausted===true);
  }
  if(!['lookup','sage_lookup','discover'].includes(action)&&!obj(d.identity))throw new ReportError('IDENTITY_MISMATCH','Saved patient identity is missing or invalid.',409);
  if(!['lookup','sage_lookup','discover'].includes(action)&&d.identity_verified!==undefined&&d.identity_verified!==true)throw new ReportError('IDENTITY_MISMATCH','Saved patient identity was not verified.',409);
@@ -66,6 +77,7 @@ export async function readDocuments(store,dir,v){
  sameIdentity(j.result.identity,d.identity);
  if(!needsSelection&&j.filters.patid)sameIdentity({patid:j.filters.patid,...(j.filters.expected_name?{name:j.filters.expected_name}:{})},d.identity);
  if(!needsSelection&&j.filters.expected_name)sameIdentity({patid:d.identity?.patid,name:j.filters.expected_name},d.identity);
+ if(!needsSelection&&j.filters.query!==undefined&&d.identity!=null&&!queryNameMatches(j.filters.query,d.identity))throw new ReportError('IDENTITY_MISMATCH','Saved source identity differs from its recorded patient identity.',409);
  for(const part of ['profile','document','chart_summary'])sameIdentity(d[part]?.identity,d.identity);
  if(action==='document'){
   if(!reference(j.filters.index_snapshot_id,j.filters.document_id)||d.index_snapshot_id!==j.filters.index_snapshot_id||d.document_id!==j.filters.document_id||!digest(d.parent_sha256))invalid();
