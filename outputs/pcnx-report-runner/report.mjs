@@ -75,12 +75,17 @@ export function headerMatches(header, v) {
 export function selectedMatches(actual, expected) {
   return actual.length === expected.length && expected.every(p => actual.includes(p));
 }
-export async function readExport(file, format = 'xlsx', spec) {
+// request (optional, DEFECT-DATAIN-09): a CSV whose printed date range contradicts it is refused as REPORT_MISMATCH (csv.mjs
+// printedScopeVerdict).
+export async function readExport(file, format = 'xlsx', spec, request) {
   const size = (await stat(file)).size;
   if (size < 100) fail('INVALID_DOWNLOAD', 'PCNX returned an empty or incomplete file.', 502);
   const data = await readFile(file);
   if (format === 'csv') {
-    try { return {bytes:size,csv:inspectCsv(data,spec)}; } catch (e) { fail('INVALID_DOWNLOAD', spec?.history ? e.message : 'PCNX did not return a recognizable CSV report.', 502); }
+    try { return {bytes:size,csv:inspectCsv(data,spec,request)}; } catch (e) {
+      if (e.printed_scope) { const d = e.printed_scope.contradictions.find(c => c.field !== 'patient'); throw Object.assign(new ReportError('REPORT_MISMATCH', 'Source CSV parameters name a different date range than the request. Nothing was imported.', 502), d ? { mismatch: { field: d.field, expected: dateText(d.expected), observed: dateText(d.printed) } } : {}); }
+      fail('INVALID_DOWNLOAD', spec?.history ? e.message : 'PCNX did not return a recognizable CSV report.', 502);
+    }
   }
   if (data[0] !== 0x50 || data[1] !== 0x4b || !data.includes(Buffer.from('[Content_Types].xml')) || !data.includes(Buffer.from('xl/workbook.xml')))
     fail('INVALID_DOWNLOAD', 'The download is not an Excel workbook. It may be an error or login page.', 502);
@@ -883,7 +888,7 @@ export class Runner {
       await dl.saveAs(`${file}.partial`);
       mark('report_download_ms','Validating downloaded report');
       stage='validate_report';
-      const {bytes,csv} = await readExport(`${file}.partial`, v.format, spec);
+      const {bytes,csv} = await readExport(`${file}.partial`, v.format, spec, v);
       await rename(`${file}.partial`, file);
       if (spec.history && csv && !headerMatches(csv.rows.slice(0,csv.header < 0 ? undefined : csv.header).flat().join(' '),v)) fail('REPORT_MISMATCH','Source CSV parameters did not confirm the requested dates and basis.',502);
       const field = spec.date_field ? scopeField(spec, v) : spec.id === 'medication-history' ? 'Medication Review Date' : spec.id === 'diagnosis-history' ? (v.date_basis === 'diagnosis-date' ? 'Diagnosis Date' : 'Dx Form Submission Date') : spec.id === 'financial-eligibility-change' ? 'Date of Change' : spec.id === 'county-aid-code' ? '271 Posted Date' : spec.id === 'census' ? 'Site Admission Date' : spec.id === 'discharge-reason' ? 'Date of Discharge' : spec.id === 'authorization-status' ? ({ 'authorization-end': 'End Date', 'authorization-start': 'Begin Date' })[v.date_basis] : 'Date of Service';

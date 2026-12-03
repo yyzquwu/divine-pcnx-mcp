@@ -4,10 +4,13 @@
 import test, {after, before} from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
+import {writeFile} from 'node:fs/promises';
+import path from 'node:path';
 import {fc} from './prop.mjs';
-import {inspectCsv, dateScope} from './csv.mjs';
+import {inspectCsv, dateScope, parseCsv, decodeCsv, printedScopeVerdict, preambleCells, PRINTED_SCOPE_LABELS} from './csv.mjs';
+import {inspectHistory, medCols, dxCols} from './history.mjs';
 import {reportById} from './catalog.mjs';
-import {provider, programs} from './report.mjs';
+import {provider, programs, readExport, ReportError} from './report.mjs';
 import {requiredColumns} from './catalog-plans-drafts.mjs';
 import {validYmd, ymd} from './proof-datain-support.mjs';
 import {csvBytes, writerOptions, hardCell, idText, pipeline, accepted} from './prop-datain-support.mjs';
@@ -157,17 +160,43 @@ function scopeFile({field, site}) {
   return {prog, bytes: csvBytes([['Progress Note Status Report'], [`Date Range: ${range}`], [`Provider: ${field === 'provider' ? 'OTHER AGENCY, INC.' : provider}`], [`Program: ${field === 'program' ? other : prog}`],
     PNS_HEAD, ['000999', 'Sample', '01/15/2026', 'Final']])};
 }
-test('B-HIST-040 | OPEN DEFECT | for every export whose printed parameter block names a provider, program or period other than the request (only one field differing), the acceptance pipeline (inspectCsv and ingest) refuses the file', {todo: 'DEFECT-DATAIN-09'}, async () => {
-  await fc.assert(fc.asyncProperty(scopeCase, async c => {
-    const {prog, bytes} = scopeFile(c);
-    assert.equal(await accepted(P.ingest('progress-note-status', bytes, {programs: [prog]})), false, JSON.stringify(c));
+// The whole acceptance pipeline as a job runs it: report.mjs readExport with the request (csv.mjs inspectCsv and the printed
+// scope check), then store.mjs ingest. A file readExport refuses never reaches ingest.
+let fileNo = 0;
+async function full(report, bytes, {start_date = '2026-01-01', end_date = '2026-01-31', programs: progs = ['ALL'], date_basis} = {}) {
+  const file = path.join(P.dir, `full-${++fileNo}.csv.partial`);
+  await writeFile(file, bytes);
+  await readExport(file, 'csv', reportById(report), {report, start_date, end_date, programs: progs, format: 'csv', ...(date_basis ? {date_basis} : {})});
+  return P.ingest(report, bytes, {start_date, end_date, programs: progs, date_basis});
+}
+const batchCount = () => P.store.db.prepare('SELECT COUNT(*) n FROM batches').get().n;
+test('B-HIST-040 | TESTED, fixed Dec 3 2026 (period part) | for every export whose printed period differs from the request (another year or another month), the acceptance pipeline (readExport with the request, then ingest) refuses the file as REPORT_MISMATCH and saves nothing', async () => {
+  await fc.assert(fc.asyncProperty(scopeCase.filter(c => c.field === 'year' || c.field === 'month'), async c => {
+    const {prog, bytes} = scopeFile(c), before = batchCount();
+    await assert.rejects(full('progress-note-status', bytes, {programs: [prog]}), e => e instanceof ReportError && e.code === 'REPORT_MISMATCH' && e.status === 502, JSON.stringify(c));
+    assert.equal(batchCount(), before);
   }), {numRuns: 20});
 });
-test('DEFECT-DATAIN-09 pin | a Progress Note Status file printing "Date Range: 01/01/2025 - 01/31/2025" for a January 2026 request is accepted and saved with its row', async () => {
-  const {bytes} = scopeFile({field: 'year', site: 0});
-  const b = await P.ingest('progress-note-status', bytes, {programs: [programs[0]]});
-  assert.equal(b.records, 1);
+// Provider and program: no real export prints a program label, and only County and Aid Code prints a provider value (masked
+// in the measurements, so its exact text is unknown). Recognising either would be a guess, so this half stays open.
+test('B-HIST-040 | OPEN DEFECT (provider and program part, still open) | for every export whose printed provider or program differs from the request, the acceptance pipeline refuses the file', {todo: 'DEFECT-DATAIN-09'}, async () => {
+  await fc.assert(fc.asyncProperty(scopeCase.filter(c => c.field === 'provider' || c.field === 'program'), async c => {
+    const {prog, bytes} = scopeFile(c);
+    assert.equal(await accepted(full('progress-note-status', bytes, {programs: [prog]})), false, JSON.stringify(c));
+  }), {numRuns: 20});
+});
+test('DEFECT-DATAIN-09 pin (fixed Dec 3 2026) | a Progress Note Status file printing "Date Range: 01/01/2025 - 01/31/2025" for a January 2026 request is refused as REPORT_MISMATCH naming the start date, and nothing is saved', async () => {
+  const {bytes} = scopeFile({field: 'year', site: 0}), before = batchCount();
+  await assert.rejects(full('progress-note-status', bytes, {programs: [programs[0]]}), e => {
+    assert.equal(e.code, 'REPORT_MISMATCH'); assert.equal(e.status, 502);
+    assert.deepEqual(e.mismatch, {field: 'start_date', expected: '01/01/2026', observed: '01/01/2025'});
+    return true;
+  });
+  assert.equal(batchCount(), before);
+  // The rows themselves are dated inside the request, so the row-date check alone could not have caught it.
   assert.equal(dateScope(inspectCsv(bytes, PNS), 'Date of Service', {start_date: '2026-01-01', end_date: '2026-01-31'}).in_range, 1);
+  // Without the request (store.ingest re-reading a saved file) the printed scope is not checked, as before.
+  assert.equal(inspectCsv(bytes, PNS).records, 1);
 });
 
 // ---- B-HIST-041 (open): rows silently dropped, and a second table imported as records ---------------------------------------
@@ -228,4 +257,184 @@ test('B-HIST-043 | OPEN DEFECT | for every census request naming a set S of site
 test('DEFECT-DATAIN-12 pin | a census request for one site accepts and saves a row of another site', async () => {
   const b = await P.ingest('census', census([programs[2], programs[3]]), {programs: [programs[2]]});
   assert.equal(b.records, 2);
+});
+
+// ==== DEFECT-DATAIN-09 / DEFECT-DATAIN-11: the printed scope check ========================================================
+// GUARD. Oracle: inspectCsv exactly as it was before the fix (csv.mjs at a114eba), frozen here; parseCsv, decodeCsv and
+// inspectHistory are unchanged by the fix. Domain: every catalog report except billing, every request range from 2000 to
+// 2030 (up to 400 days), the printed parameter shapes measured on real exports with the request's own dates (padded or not,
+// any of eight separators, any letter case), or none at all; noise cells above the header (print and run dates, page lines,
+// unlabelled or two-digit-year or single-date ranges, admission and discharge dates, staff names with credentials and staff
+// numbers, phone numbers, addresses, group names, dosage lines, provider and program lines, free text with quotes, commas and
+// line breaks); data rows whose free text holds labelled ranges and patient numbers of other periods and patients; empty
+// exports with and without a header; any quoting, line ending, BOM and UTF-8/UTF-16LE. The new inspectCsv given the request
+// must return exactly what the old one returned without it (the same result, or the same error message).
+function inspectCsvThen(data, spec) {
+  const text = decodeCsv(data);
+  if (/<!doctype\s+html|<html\b|<body\b/i.test(text)) throw new Error('HTML is not a CSV report.');
+  const rows = parseCsv(text);
+  if (spec?.history) return {...inspectHistory(rows,spec),charset:data[0]===0xff&&data[1]===0xfe?'utf-16le':'utf-8'};
+  const norm = s => s.replace(/\s+/g, ' ').trim().toLowerCase();
+  const flat = rows.flat().join(' ').replace(/\s{2,}|[^\S ]/g, ' ').trim().toLowerCase();
+  const title = spec?.id === 'census' ? 'Census Report' : spec?.form;
+  if (title && spec?.id !== 'county-aid-code' && !(spec?.csv_titles ?? [title]).some(x => flat.includes(norm(x)))) throw new Error('Wrong report.');
+  const batchStatus = flat.match(/batch status:\s*(open|closed|submitted)\b/)?.[1];
+  if (spec?.status && !(spec.status === 'Closed' ? batchStatus === 'closed' : ['open','submitted'].includes(batchStatus))) throw new Error('Source batch status does not match the selected filter.');
+  const totals = spec?.id?.startsWith('provider-services-') ? rows.filter(r => norm(r[0] || '') === 'totals:') : [];
+  const zeroServices = totals.length === 1 && totals[0].some(c => /^services:\s*0$/.test(norm(c)));
+  const empty = /no data found|no records found/i.test(flat) || zeroServices;
+  const fe = spec?.id === 'financial-eligibility-change';
+  const idCol = c => spec?.id_column ? norm(c) === norm(spec.id_column) : fe ? norm(c) === 'client' : /^(patid|patient id|member id|client id|patid-ep)$/i.test(norm(c));
+  const header = rows.findIndex(r => r.some(idCol));
+  if (!empty && header < 0) throw new Error('Report identifier header missing.');
+  if (!rows.length || (!empty && rows[header].length < 3)) throw new Error('Incomplete report.');
+  const id = header < 0 ? -1 : rows[header].findIndex(idCol);
+  if (zeroServices && (header < 0 || !['client id','date of service','date billed','cpt code','voided?'].every(c => rows[header].some(x => norm(x) === c)))) throw new Error('Zero-service report columns missing.');
+  if (zeroServices && rows.slice(header + 1).some(r => r.length === rows[header].length && norm(r[id]))) throw new Error('Zero-service total contradicts client records.');
+  const dataRows = header < 0 ? [] : rows.slice(header + 1).filter(r => r.length === rows[header].length && (fe || spec?.id_in_parens ? /\(\d+\)$/ : spec?.id === 'county-aid-code' ? /^\d+-\d+$/ : /^\d+$/).test((r[id] || '').trim()));
+  if (fe && !empty && !['client','audit value','date of change','episode number','guarantor','guarantor plan','plan level start date','plan level end date','coverage effective date','coverage expiration date'].every(c => rows[header].some(x => norm(x) === c))) throw new Error('Financial eligibility audit columns missing.');
+  if (fe && !empty) {
+    const action = rows[header].findIndex(x => norm(x) === 'audit value');
+    if (rows.slice(header + 1).some(r => /^(add|edit|delete|review)$/i.test(norm(r[action])) && (r.length !== rows[header].length || !/\(\d+\)$/.test(norm(r[id]))))) throw new Error('Financial eligibility audit row has an invalid client identifier or width.');
+  }
+  if (spec?.id === 'county-aid-code' && !empty && (!flat.includes('parameters selected') || !['patid-ep','eligibility period','271 posted date'].every(c => rows[header].some(x => norm(x) === c)) || !rows[header].some(x => /^eligibil[i]?ty info$/.test(norm(x))))) throw new Error('Eligibility report columns or parameter header missing.');
+  return { rows, header, dataRows, empty: empty || dataRows.length === 0, empty_marker: zeroServices ? 'Services: 0' : null, source_batch_status: batchStatus || null, records: dataRows.length, charset: data[0] === 0xff && data[1] === 0xfe ? 'utf-16le' : 'utf-8' };
+}
+const dayOf = n => new Date(Date.UTC(2000, 0, 1) + n * 86400000).toISOString().slice(0, 10);
+const mdy = (iso, pad = true) => { const [y, m, d] = iso.split('-'); return pad ? `${m}/${d}/${y}` : `${+m}/${+d}/${y}`; };
+const requestArb = fc.tuple(fc.integer({min: 0, max: 11000}), fc.integer({min: 0, max: 400})).map(([s, n]) => ({start_date: dayOf(s), end_date: dayOf(s + n)}));
+const anyDay = fc.integer({min: 0, max: 12000}).map(dayOf);
+const SEPS = [' to ', ' TO ', ' to  ', ' - ', '-', ' through ', ' thru ', ' – '];
+const caseOf = (c, s) => c === 'upper' ? s.toUpperCase() : c === 'lower' ? s.toLowerCase() : s;
+// The printed parameter shapes measured on real exports (CSV preamble shapes, Dec 3 2026), with the request's own dates.
+const SHAPES = ['census', 'auth', 'county', 'med', 'pns', 'discharge', 'two', 'none'];
+const shapeArb = fc.record({shape: fc.constantFrom(...SHAPES), pad: fc.boolean(), sep: fc.constantFrom(...SEPS), basis: fc.constantFrom('End Date', 'Begin Date', 'Entry Date'), letters: fc.constantFrom('as-is', 'as-is', 'upper', 'lower')});
+function shapeRows({shape, pad, sep, basis, letters}, req) {
+  const r = `${mdy(req.start_date, pad)}${sep}${mdy(req.end_date, pad)}`;
+  const rows = {
+    census: [['Provider Site Admission Dates: ' + r]],
+    auth: [['Parameters Selected: Patient: All Patients Date Selector: ' + basis + ' Date Range: ' + r]],
+    county: [['Parameters Selected: PATID: N/A, Provider: ' + provider + ' From: ' + r]],
+    med: [['Date Range: ' + r]],
+    pns: [['Parameters Selected:\nPatient:']],
+    discharge: [['Parameters Selected:\nAll Programs']],
+    two: [['Date Range: ' + r, 'Date: ' + basis + ', From: ' + r]],
+    none: []
+  }[shape];
+  return rows.map(row => row.map(c => caseOf(letters, c)));
+}
+// Noise above the header: nothing here is a recognised label followed by two four-digit-year dates.
+const twoDigit = d => mdy(d).slice(0, 6) + d.slice(2, 4);
+const noiseCell = fc.oneof(
+  anyDay.map(d => `Print Date: ${mdy(d)}`), anyDay.map(d => `Print Date:${mdy(d, false)}`),
+  fc.tuple(anyDay, fc.integer({min: 1, max: 12}), fc.integer({min: 0, max: 59})).map(([d, h, m]) => `Run Date: ${mdy(d)} ${h}:${String(m).padStart(2, '0')} PM`),
+  fc.integer({min: 1, max: 40}).map(n => `Page 1 of ${n}`),
+  fc.tuple(anyDay, anyDay).map(([a, b]) => `Dates of Service ${mdy(a)} to ${mdy(b)}`),
+  fc.tuple(anyDay, anyDay).map(([a, b]) => `From ${mdy(a, false)} to ${mdy(b, false)}`),
+  fc.tuple(anyDay, anyDay).map(([a, b]) => `Date Range ${mdy(a)} - ${mdy(b)}`),
+  fc.tuple(anyDay, anyDay).map(([a, b]) => `Date Range: ${twoDigit(a)} to ${twoDigit(b)}`),
+  anyDay.map(d => `Date Range: ${mdy(d)}`),
+  anyDay.map(d => `Admission Date: ${mdy(d)}`), anyDay.map(d => `Discharge Date: ${mdy(d, false)}`),
+  fc.integer({min: 1000, max: 9999}).map(n => `Printed by SAMPLE, STAFF LCSW #${n}`),
+  fc.integer({min: 0, max: 9999}).map(n => `Phone: (555) 010-${String(n).padStart(4, '0')}`),
+  fc.constantFrom('Address: 405 W Manchester Blvd, Ste A+4', 'Group: Relapse Prevention (12 wk) 4:00-5:30 PM', 'Dosage: 8 mg/2 mg SL daily x 30 days',
+    'Confidential', provider, 'Provider: ' + provider, 'Program: All Programs', 'Date: Diagnosis Date', 'Report Criteria: All Active Clients During Selected Date Range', ...programs),
+  hardCell(12));
+const noiseRows = fc.array(fc.array(noiseCell, {minLength: 1, maxLength: 3}), {maxLength: 4});
+// Data-row free text that would be a contradiction if it were above the header.
+const trapCell = fc.oneof(hardCell(10), fc.constantFrom('Date Range: 01/01/1999 to 01/02/1999', 'From: 2/2/2002 to 3/3/2003', 'PATID: 000999', 'Patient: SAMPLE, ANA (000999)',
+  'Provider Site Admission Dates: 5/5/2005 to 6/6/2006', 'Seen 01/02/2026 - 01/03/2026; next 2/1/2026', 'Client ID: 000123'));
+const DR_TITLES = reportById('documents-in-draft').csv_titles;
+// One valid export layout per report: title rows (and any rows the report itself requires), header, and a data row.
+const TEMPLATES = {
+  census: {title: [['Census Report ']], head: ['Patient ID', 'Patient Name', 'Program', 'Patient Status', 'Site Admission Date', 'Date of Discharge'], row: (id, t) => [id, t, programs[0], 'Active', '01/05/2026', '']},
+  'progress-note-status': {title: [['Print Date:12/01/2026', 'Progress Note Status ', 'Report ']], head: PNS_HEAD, row: (id, t) => [id, t, '01/15/2026', 'Final']},
+  'authorization-status': {title: [['Authorization Request\nStatus Report ', 'Print Date: 12/01/2026']], head: ['Member ID', 'Program', 'Request Status', 'Begin Date', 'End Date', 'Notes'], row: (id, t) => [id, programs[1], 'Approved', '01/01/2026', '03/31/2026', t]},
+  'discharge-reason': {title: [['Discharge Reason Report ', 'Report ', 'Print Date: 12/01/2026']], head: ['Patient ID', 'Patient Name', 'Program', 'Date of Discharge', 'Reason'], row: (id, t) => [id, 'Sample', programs[2], '01/10/2026', t]},
+  'county-aid-code': {title: [['County and Aid Code Report ', 'Print Date: 12/01/2026'], ['Parameters Selected: PATID: N/A']], head: CA_HEAD, row: (id, t) => [`${id}-1`, t, '01/01/2026 - 01/31/2026', '01/05/2026', 'Eligible']},
+  'provider-services-closed': {title: [['Provider Services Detail Report'], ['Batch Status: Closed']], head: ['Client ID', 'Client Name', 'Date of Service', 'Date Billed', 'CPT Code', 'Voided?'], row: (id, t) => [id, t, '01/03/2026', '01/09/2026', 'H0004', 'No']},
+  'provider-services-submitted': {title: [['Provider Services Detail Report'], ['Batch Status: Submitted']], head: ['Client ID', 'Client Name', 'Date of Service', 'Date Billed', 'CPT Code', 'Voided?'], row: (id, t) => [id, t, '01/03/2026', '01/09/2026', 'H0004', 'No']},
+  'financial-eligibility-change': {title: [['SAPC Financial Eligibility Change Report']], head: ['Client', 'Audit Value', 'Date of Change', 'Episode Number', 'Guarantor', 'Guarantor Plan', 'Plan Level Start Date', 'Plan Level End Date', 'Coverage Effective Date', 'Coverage Expiration Date', 'Comment'], row: (id, t) => [`Sample, A (${id})`, 'Add', '01/04/2026', '1', 'Medi-Cal', 'DMC', '01/01/2026', '', '01/01/2026', '', t]},
+  'problem-list-reminder': {title: [['Problem List Reminder Report']], head: ['PATID', 'Patient Name', 'Program', 'Date Created', 'Problem List Type', 'Next Review Date', 'Next Update Date'], row: (id, t) => [id, t, programs[0], '01/02/2026', 'Initial', '03/02/2026', '04/01/2026']},
+  'documents-in-draft': {title: [[DR_TITLES[3]]], head: ['Patient Name (ID)', 'Form', 'Program', 'Form Status', 'Note Date'], row: (id, t) => [`Sample, A (${id})`, t, programs[2], 'Draft', '01/05/2026']},
+  'medication-history': {title: [['Patient Medication History Export ', 'Report ', 'Print Date: 12/01/2026']], head: medCols, row: (id, t) => medCols.map(k => ({'Patient ID': id, Program: programs[0], 'Medication Review Date': '7/1/2026', 'Medication Name 1': 'Sample Drug', 'Medication 1 Dosage': '8 mg', 'Symptoms being treated': t, 'Form Status': 'Final'})[k] ?? '')},
+  'diagnosis-history': {title: [['Diagnosis History Report ', 'Report ', 'Print Date: 12/01/2026']], head: dxCols, row: (id, t) => dxCols.map(k => ({'Provider': provider, 'Client Name (PATID)': `Sample, A (${id})`, 'Record ID': '987', 'Diagnosis Date': '6/1/2026', 'ICD-10 Code': 'F11.20', 'Diagnosis Description': t, 'Status': 'Active'})[k] ?? '')}
+};
+const exportArb = fc.record({
+  report: fc.constantFrom(...Object.keys(TEMPLATES)), req: requestArb, shape: shapeArb, noise: noiseRows, noiseFirst: fc.boolean(),
+  rows: fc.array(fc.tuple(idText, trapCell), {maxLength: 3}), empty: fc.constantFrom('no', 'no', 'no', 'marker', 'marker-no-header'), opt: writerOptions
+});
+function exportBytes({report, req, shape, noise, noiseFirst, rows, empty, opt}) {
+  const t = TEMPLATES[report], scope = shapeRows(shape, req);
+  const pre = [...t.title, ...(noiseFirst ? [...noise, ...scope] : [...scope, ...noise])];
+  const body = empty === 'marker-no-header' ? [['No Data Found for Selected Parameters']] : empty === 'marker' ? [t.head, ['No Data Found']] : [t.head, ...rows.map(([id, text]) => t.row(id, text))];
+  return csvBytes([...pre, ...body], opt);
+}
+const outcomeOf = f => { try { return {ok: f()}; } catch (e) { return {err: e.message}; } };
+const asRequest = (report, req) => ({report, ...req, programs: ['ALL'], format: 'csv'});
+test('DEFECT-DATAIN-09 DEFECT-DATAIN-11 guard | TESTED | every ordinary export whose printed scope is the request\'s own (or absent) gets exactly the inspectCsv outcome it got before the fix', () => {
+  let accepted = 0, n = 0;
+  fc.assert(fc.property(exportArb, x => {
+    const bytes = exportBytes(x), spec = reportById(x.report);
+    const then = outcomeOf(() => inspectCsvThen(bytes, spec)), now = outcomeOf(() => inspectCsv(bytes, spec, asRequest(x.report, x.req)));
+    assert.deepEqual(now, then);
+    n++; if (then.ok) accepted++;
+  }), {numRuns: 400});
+  assert.ok(accepted >= n * 0.6, `only ${accepted} of ${n} generated exports were valid`);
+});
+test('DEFECT-DATAIN-09 DEFECT-DATAIN-11 guard (readExport) | TESTED | readExport with the request gives the same result or the same error code and message as without it for every ordinary export', async () => {
+  await fc.assert(fc.asyncProperty(exportArb, async x => {
+    const bytes = exportBytes(x), spec = reportById(x.report), file = path.join(P.dir, `guard-${++fileNo}.csv.partial`);
+    await writeFile(file, bytes);
+    const run = r => readExport(file, 'csv', spec, r).then(ok => ({ok}), e => ({code: e.code, status: e.status, message: e.message}));
+    assert.deepEqual(await run(asRequest(x.report, x.req)), await run(undefined));
+  }), {numRuns: 80});
+});
+// The exact preamble shapes measured on the real exports (labels kept, values invented), with the request's own dates: each is
+// accepted, and the labels the verdict recognises are the ones the measurements found.
+test('DEFECT-DATAIN-09 DEFECT-DATAIN-11 | TESTED | the measured real preamble shapes are accepted and recognised as measured', () => {
+  const req = {start_date: '2026-11-01', end_date: '2026-11-30'};
+  const cases = [
+    ['census', [['Census Report '], ['Provider Site Admission Dates: 11/1/2026 to 11/30/2026'], ['']], ['admission_dates']],
+    ['authorization-status', [['Authorization Request\nStatus Report ', 'Print Date: 12/1/2026'], ['Parameters Selected: Patient: All Patients Date Selector: End Date Date Range: 11/1/2026 to 11/30/2026']], ['date_range']],
+    ['county-aid-code', [['County and Aid Code Report ', 'Print Date: 12/1/2026', `Parameters Selected: PATID: N/A, Provider: ${provider} From: 11/1/2026 to 11/30/2026`]], ['from_range']],
+    ['progress-note-status', [['Print Date:12/1/2026', 'Progress Note Status ', 'Report '], ['Parameters Selected:\nPatient:']], []],
+    ['discharge-reason', [['Discharge Reason Report ', 'Report ', 'Print Date: 12/1/2026'], ['Parameters Selected:\nAll Programs']], []],
+    ['provider-services-closed', [['Provider Services Detail Report'], ['1 Batch Status: Closed']], []],
+    ['medication-history', [['Patient Medication History Export ', 'Report ', 'Print Date: 12/1/2026', 'Date Range: 11/1/2026 to 11/30/2026']], ['date_range']]
+  ];
+  for (const [report, pre, labels] of cases) {
+    const t = TEMPLATES[report], bytes = csvBytes([...pre, t.head, t.row('000999', 'Sample')]), spec = reportById(report);
+    assert.deepEqual(inspectCsv(bytes, spec, asRequest(report, req)), inspectCsvThen(bytes, spec), report);
+    const v = printedScopeVerdict(preambleCells(parseCsv(decodeCsv(bytes)), inspectCsv(bytes, spec).header), req, spec);
+    assert.deepEqual(v.recognised.filter(r => r.kind === 'range').map(r => r.label), labels, report);
+    assert.equal(v.contradicts, false, report);
+  }
+});
+// FIXED PROPERTY. Every recognised range label (one switch each), padded or not, any separator and letter case, the start, the
+// end or both moved by 1 to 800 days, on the report that prints that label: readExport refuses as REPORT_MISMATCH, the
+// diagnostic names the first differing field with its two dates, and nothing is saved. With the label switched off, the same
+// file is accepted exactly as before.
+const LABEL_SHAPE = {admission_dates: ['census', 'census'], date_range: ['authorization-status', 'auth'], from_range: ['county-aid-code', 'county']};
+test('B-HIST-040 | TESTED, fixed Dec 3 2026 | for every recognised printed range label whose start or end differs from the request, readExport refuses the file (REPORT_MISMATCH) and nothing is saved; switched off, it is accepted as before', async () => {
+  await fc.assert(fc.asyncProperty(fc.constantFrom(...Object.keys(LABEL_SHAPE)), requestArb, fc.constantFrom('start', 'end', 'both'), fc.integer({min: 1, max: 800}), fc.boolean(), shapeArb, async (label, req, which, k, back, shape) => {
+    const [report, shapeName] = LABEL_SHAPE[label], move = d => dayOf((Date.parse(d) - Date.UTC(2000, 0, 1)) / 86400000 + (back ? -k : k));
+    const printed = {start_date: which === 'end' ? req.start_date : move(req.start_date), end_date: which === 'start' ? req.end_date : move(req.end_date)};
+    const t = TEMPLATES[report], bytes = csvBytes([...t.title, ...shapeRows({...shape, shape: shapeName}, printed), t.head, t.row('000999', 'Sample')]);
+    const before = batchCount(), field = which === 'end' ? 'end_date' : 'start_date';
+    await assert.rejects(full(report, bytes, req), e => {
+      assert.equal(e.code, 'REPORT_MISMATCH'); assert.equal(e.status, 502);
+      assert.deepEqual(e.mismatch, {field, expected: mdy(req[field]), observed: mdy(printed[field])});
+      return true;
+    });
+    assert.equal(batchCount(), before);
+    const off = printedScopeVerdict(preambleCells(parseCsv(decodeCsv(bytes)), inspectCsv(bytes, reportById(report)).header), req, reportById(report), PRINTED_SCOPE_LABELS.filter(l => l !== label));
+    assert.equal(off.contradicts, false);
+  }), {numRuns: 60});
+});
+test('DEFECT-DATAIN-09 | TESTED | "Print Date:" and "Run Date:" are never a range: any dates after them never contradict the request', () => {
+  fc.assert(fc.property(requestArb, anyDay, anyDay, fc.constantFrom(' to ', ' - '), (req, a, b, sep) => {
+    for (const label of ['Print Date:', 'Run Date:', 'Print Date', 'Printed:'])
+      assert.equal(printedScopeVerdict([`${label} ${mdy(a)}${sep}${mdy(b)}`], req, PNS).contradicts, false);
+  }));
 });

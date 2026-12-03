@@ -97,6 +97,7 @@ Installing, updating, rolling back and pruning releases are covered in the packa
 ### Files and validation
 
 - Source CSVs are kept byte-for-byte. Structure, required columns, counts and ID widths are checked before the snapshot and rows commit in one transaction with the file's SHA-256.
+- A CSV whose parameter lines above the column headings print a date range (`Provider Site Admission Dates:`, `Date Range:` or `From:`, M/D/YYYY to M/D/YYYY) other than the requested one is refused as `REPORT_MISMATCH` (`report_failure.mismatch` names the date) and nothing is imported. A report that prints no such range is accepted as before; printed provider and program lines are not compared.
 - Each download has a `.json` sidecar: filters, actual programs, basis, generation time, `header_row`, `records` (report records, not clients), encoding, empty status, `date_scope`.
 - Use a real CSV parser (metadata above the header, quoted line breaks) and keep IDs as text. XLSX is an original export only, never imported.
 - Progress Note Status and Discharge Reason store `status` from "Form Status"; Provider Services stores `status` from "Status" and `site` from "Contracting Provider Program".
