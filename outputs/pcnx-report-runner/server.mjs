@@ -641,7 +641,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
         if(!res.destroyed)sendData(fetched(store,j.id,f.options,!!f.saved||j.reused,f.reuse??j.reuse));return;
       }
       if(req.method==='POST'&&u.pathname==='/api/data/live'){
-        const {filters,options}=liveRequest(await readBody(req)),job=queue.submit(filters,0,{coalesce:false});
+        const {filters,options}=liveRequest(await readBody(req)),job=queue.submit(filters,0,{coalesce:'unstarted'}); // joins only a never-started identical job
         acceptedId=job.id;
         await waitJob(job.id,options.wait_ms);
         if(!res.destroyed)sendData(jobData(store,job.id,options,true));return;

@@ -43,7 +43,11 @@ test('refresh defaults to reuse; explicit zero requests new source data',async()
 
 test('concurrent live calls each export fresh data and page their own validated snapshot',async()=>{
   const f=await fixture();f.ctl.delay=60;try{
-    const [a,b]=await Promise.all([f.call('/api/data/live',{...filters,wait_ms:8000,limit:1}),f.call('/api/data/live',{...filters,wait_ms:8000,limit:1})]);
+    // change live (Dec 3 2026): a live call that arrives while an identical job has not started yet shares that job, so the
+    // second call is sent once the first export has started; the two calls still overlap and must not share.
+    const first=f.call('/api/data/live',{...filters,wait_ms:8000,limit:1});
+    for(let i=0;i<400&&f.ctl.calls<1;i++)await sleep(5);
+    const [a,b]=await Promise.all([first,f.call('/api/data/live',{...filters,wait_ms:8000,limit:1})]);
     assert.equal(a.status,200);assert.equal(b.status,200);assert.notEqual(a.data.id,b.data.id);assert.equal(f.ctl.calls,2);
     for(const {data:d} of [a,b]){assert.equal(d.records,3);assert.equal(d.unique_clients,2);assert.equal(d.rows.length,1);assert.equal(d.rows[0]['Patient ID'],'00123');assert.equal(d.next_offset,1);assert.equal(d.snapshot.id,d.id);assert.equal(d.snapshot.sha256.length,64);assert.equal(d.live_refresh_performed,true);assert.deepEqual(d.source_row_numbers,[1]);}
     assert.notEqual(a.data.snapshot.sha256,b.data.snapshot.sha256);

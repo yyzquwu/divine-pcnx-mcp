@@ -39,6 +39,7 @@ Installing, updating, rolling back and pruning releases are covered in the packa
 ### Saved versus live
 
 - `pcnx_report` mode `auto` (`POST /api/data/fetch`) reuses an exact saved export up to `max_age_minutes` old (default 60), else exports. `refresh` (`POST /api/data/refresh`) only queues. `live` (`POST /api/data/live`) always exports. `max_age_minutes: 0` forces a fresh export.
+- A live request shares a job only with an identical job (from any request) that is still queued and has never started; the second caller gets the first job's id and the join is counted in usage. A job that has started, waits for sign-in or review after a start, or has finished is never joined by a live request, so live data is always exported after the request.
 - Reuse needs the same report, window, programs and date basis and a validated capture. A capture is also reused within the report's own policy (changeable with `freshness_policy`):
 
 | Report | Policy |

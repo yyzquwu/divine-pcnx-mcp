@@ -12,6 +12,7 @@ import {holdPolicy,settleWorkerHold,MAX_SURFACE_REQUEUES} from './hold-policy.mj
 import {savedSnapshot} from './freshness.mjs';
 import {callerSlug,currentCaller} from './caller.mjs';
 import {noteReuse,noteJoin,withCallers} from './usage.mjs';
+import {key} from './store.mjs';
 
 const BILLING_REPORTS = new Set([...billingReportIds,'billing-auth-probe']);
 export const signInWaitMessage = 'This request is waiting for PCNX Home. Check pcnx_status for the automatic retry time or any sign-in step that needs you. The same request resumes once Home is verified.';
@@ -105,7 +106,9 @@ export class Queue {
     if(!['interactive','operational','backfill'].includes(priority))throw new ReportError('INVALID_REQUEST','Choose interactive, operational or backfill priority.');
     // 0.18.45: the caller label is stored, never keyed; saved reuse follows the per-report freshness policy (freshness.mjs).
     const by=callerSlug(requested_by)??currentCaller();
-    const pending=coalesce&&this.store.pending(filters),saved=!pending&&savedSnapshot(this.store,filters,maxAge),existing=pending||saved?.job;
+    // coalesce 'unstarted' (live requests): join an identical job only while it is queued and no attempt of it has started.
+    // A job re-queued after a start (restart, sign-in or review hold, browser hold) keeps started_at and is never joined.
+    const pending=coalesce==='unstarted'?this.unstarted(filters):coalesce&&this.store.pending(filters),saved=!pending&&savedSnapshot(this.store,filters,maxAge),existing=pending||saved?.job;
     if (existing) {
       const rank={interactive:0,operational:1,backfill:2};
       if(existing.state==='queued'&&rank[priority]<rank[existing.priority??'interactive']){existing.priority=priority;this.store.save(existing);}
@@ -118,6 +121,7 @@ export class Queue {
     setImmediate(() => this.pump());
     return j;
   }
+  unstarted(filters){const k=key(filters);return this.store.jobs(['queued']).find(j=>key(j.filters)===k&&!j.started_at&&!(j.attempts>0));}
   async pump() {
     if (this._exclusive || this.paused || this.closing) return;
     if(this.runner.billingLifetime?.unresolved()){this.startHold('report_review',{code:'BILLING_SESSION_CLOSE_FAILED',job:{filters:{report:'eob-summary'}}});return;}
