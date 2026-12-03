@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { randomBytes, randomUUID, timingSafeEqual, createHash } from 'node:crypto';
+import { randomBytes, timingSafeEqual, createHash } from 'node:crypto';
 import { readFile, writeFile, stat } from 'node:fs/promises';
 import { createReadStream, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -13,7 +13,7 @@ import { Queue, alertHold, signInWaitMessage } from './queue.mjs';
 import { AutoReconnect, installAutoReconnect, CODES as RECONNECT, explicitRequest, isRefusal } from './auto-reconnect.mjs';
 import {restartOwnSignIn} from './auth.mjs';
 import { inquire, dates } from './inquiry.mjs';
-import {documents,validateDocuments} from './documents.mjs';
+import {documents} from './documents.mjs';
 import {readDocuments} from './document-store.mjs';
 import {dataOptions,liveRequest,jobData} from './live-data.mjs';
 import {openArchive} from './archive-bridge.mjs';

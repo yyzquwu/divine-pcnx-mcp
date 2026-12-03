@@ -5,7 +5,7 @@ import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
 import path from 'node:path';
 import {guard,canon,nameKey} from './documents.mjs';
-import {ReportError,provider,dateText,openExportDialog,DIALOG_SELECTOR} from './report.mjs';
+import {ReportError,provider,openExportDialog,DIALOG_SELECTOR} from './report.mjs';
 export {openExportDialog} from './report.mjs';
 import {watchDownload} from './download.mjs';
 import {pdfPython} from './document-pdf.mjs';
