@@ -8,7 +8,7 @@ import { reportById, reports } from './catalog.mjs';
 import { todayPacific } from './catalog-plans-drafts.mjs';
 import { pinFormId, scopeField } from './report-plans-drafts.mjs';
 import { inspectCsv, dateScope } from './csv.mjs';
-import { watchDownload, REPORT_VIEWER_BINDING } from './download.mjs';
+import { watchDownload, REPORT_VIEWER_BINDING, REPORT_DOWNLOAD_BINDING } from './download.mjs';
 import {captureSession,installSessionStorage,sessionState,sessionStorage} from './session.mjs';
 import {reportCode,reportFailure,reportSurface} from './report-diagnostics.mjs';
 import {reportDateConfirmation,waitReportPopup} from './report-date-confirmation.mjs';
@@ -873,9 +873,11 @@ export class Runner {
         for (const name of ['Export object formatting', 'Maintain relative object position', 'Maintain column alignment'])
           await frame.getByRole('checkbox', { name, exact: true }).check();
       }
-      download = watchDownload(this.ctx, spec.id === 'census' || spec.history ? 600000 : 120000, viewer);
+      // Dec 3 2026 (DEFECT-REPORT-11): only a download that fires after this job's OK click is dispatched is its file (arm() below).
+      download = watchDownload(this.ctx, spec.id === 'census' || spec.history ? 600000 : 120000, viewer, { bound: REPORT_DOWNLOAD_BINDING });
       mark('report_export_options_ms','Waiting for the report download');
-      await frame.getByRole('button', { name: 'Ok', exact: true }).click();
+      const okButton = frame.getByRole('button', { name: 'Ok', exact: true });
+      download.arm(); await okButton.click();
       stage='wait_report_download';
       const dl = await download.promise;
       update('Receiving report file');

@@ -248,6 +248,18 @@ test('DEFECT-REPORT-10 pin (fixed Dec 3 2026) | a popup delivered before the Pro
   const g = harness({ request: pns, stalePopup: 'then-current', popupTimeout: 2000 }), next = await outcome(g);
   assert.ok(next.result, JSON.stringify(next.error?.report_failure)); assert.ok((await saved(next)).endsWith('CURRENT'));
 });
+test('B-HIST-044 | TESTED, fixed Dec 3 2026 | a download is accepted only as the response to the OK click this job issued', async () => {
+  const h = harness({ request: pns, staleDownload: true }), out = await outcome(h);
+  assert.ok(!out.result || !(await saved(out)).endsWith('PREVIOUS'), 'a download that fired before OK was saved');
+  assert.ok(out.result); assert.ok((await saved(out)).endsWith('CURRENT'));
+});
+test('DEFECT-REPORT-11 pin (fixed Dec 3 2026) | a viewer download that fires before the OK click is ignored and the one after OK is saved, by either download route', async () => {
+  for (const downloadVia of ['viewer', 'export-page']) {
+    const h = harness({ request: pns, staleDownload: true, downloadVia }), out = await outcome(h);
+    assert.ok(out.result, downloadVia); assert.ok((await saved(out)).endsWith('CURRENT'), downloadVia); assert.equal(h.log.filter(x => x === 'frame:Ok').length, 1);
+  }
+});
+
 // What the binding cannot do (limitation, pinned): an earlier operation's viewer or download that arrives AFTER this job's click was
 // dispatched is indistinguishable by timing from this job's own and is still taken if it comes first. Only the click order is bound.
 test('DEFECT-REPORT-10/11 limitation pin | a stale viewer or download arriving after this job\'s own click is still taken when it comes first', async () => {
@@ -279,13 +291,23 @@ test('DEFECT-REPORT-10/11 GUARD | a viewer and a download caused by this job\'s 
   assert.equal(n, REQS.length * TIMES.length * TIMES.length * 2);
 });
 
-test('B-HIST-044 | OPEN DEFECT | a download is accepted only as the response to the OK click this job issued', { todo: 'DEFECT-REPORT-11' }, async () => {
-  const h = harness({ request: pns, staleDownload: true }), out = await outcome(h);
-  const { readFile } = await import('node:fs/promises');
-  assert.ok(!out.result || !(await readFile(path.join(dir, out.result.name))).toString().endsWith('PREVIOUS'), 'a download that fired before OK was saved');
-});
-test('DEFECT-REPORT-11 pin | a viewer download that fires before the OK click is saved as the result', async () => {
-  const h = harness({ request: pns, staleDownload: true }), out = await outcome(h);
-  const { readFile } = await import('node:fs/promises');
-  assert.ok(out.result); assert.ok((await readFile(path.join(dir, out.result.name))).toString().endsWith('PREVIOUS'));
+// watchDownload itself: unbound (every other caller) it takes the first download as before; bound, it ignores every download until
+// arm() and then takes the first, from the source page or a popup of it; timeout and dispose behave as before.
+import { watchDownload, REPORT_VIEWER_BINDING, REPORT_DOWNLOAD_BINDING } from './download.mjs';
+import { EventEmitter } from 'node:events';
+test('DEFECT-REPORT-11 | watchDownload: unbound takes the first download; bound ignores every download before arm() and takes the first after it; switches default on', async () => {
+  assert.equal(REPORT_VIEWER_BINDING, true); assert.equal(REPORT_DOWNLOAD_BINDING, true);
+  const ctx = () => Object.assign(new EventEmitter(), { pages: () => [] });
+  for (const bound of [false, true]) for (const route of ['source', 'popup']) {
+    const c = ctx(), src = new EventEmitter(), w = watchDownload(c, 1000, src, { bound }), target = route === 'source' ? src : new EventEmitter();
+    if (route === 'popup') src.emit('popup', target);
+    target.emit('download', { n: 'early' });
+    w.arm(); target.emit('download', { n: 'own' }); target.emit('download', { n: 'later' });
+    assert.equal((await w.promise).n, bound ? 'own' : 'early', `${bound} ${route}`);
+    assert.equal(src.listenerCount('download') + target.listenerCount('download') + c.listenerCount('response'), 0);
+  }
+  const c = ctx(), src = new EventEmitter(), w = watchDownload(c, 20, src, { bound: true });
+  src.emit('download', { n: 'early' });
+  await assert.rejects(w.promise, e => e.name === 'TimeoutError'); assert.equal(src.listenerCount('download'), 0);
+  const d = watchDownload(ctx(), 1000, src, { bound: true }); d.dispose(); assert.equal(src.listenerCount('download'), 0);
 });
