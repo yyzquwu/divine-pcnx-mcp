@@ -13,8 +13,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {fc} from './prop.mjs';
-import {verifyPrintout,describePrintout,pagePrintoutMetadata} from './document-printout.mjs';
+import {verifyPrintout,describePrintout,pagePrintoutMetadata,printoutDesignations,PRINTOUT_DESIGNATION_FORMS,PRINTOUT_DESIGNATION_FORMS_ALL} from './document-printout.mjs';
 import {provider} from './report.mjs';
+import {canon,nameKey} from './documents.mjs';
 
 const PN='Progress Note Printout',MED='Patient Medications Printout';
 const FIELD={[PN]:'Date of Service',[MED]:'Medication Review Date'};
@@ -60,44 +61,134 @@ test('B-HIST-056 B-HIST-046 B-DOC-119 | a right-patient printout whose pages car
   }),{examples:[[{form:PN,texts:[startPage({body:['Heart Rate: 72','City, ST 90805','Client reports sobriety since\n2019.']}),'Attended Relapse Prevention Group (2)']}]]});
 });
 
+// B-HIST-046 / DEFECT-DOCS-08 guard: the fix may only add refusals for another patient. Oracle = frozen copy of
+// verifyPrintout as it was before the fix (base 7d0cf98, document-printout.mjs:16-24); over a wide domain of
+// right-patient printouts the fixed function must give the same identity_ok and dates_ok.
+function verifyPrintoutBefore(pages,v,identity){
+  const text=pages.map(p=>p.text).join('\n'),rx=/Parameters Selected:\s*Patient:\s*([^\n]*?)\s*\((\d+)\),\s*Date Range:\s*(\d{1,2}\/\d{1,2}\/\d{4})\s*-\s*(\d{1,2}\/\d{1,2}\/\d{4})/g,params=[...text.matchAll(rx)];
+  const ids=[...text.matchAll(/Patient Name \(PATID\):[\s\S]{0,100}?\((\d+)\)/g)].map(m=>canon(m[1]));
+  const providers=[...text.matchAll(/Provider:\s*([^\n]+)/g)].map(m=>m[1].trim());
+  const identity_ok=params.length>0&&params.every(m=>canon(m[2])===identity.patid&&nameKey(m[1])===nameKey(identity.name))&&ids.length>0&&ids.every(p=>p===identity.patid)&&providers.length>0&&providers.every(s=>s===provider)&&text.includes(v.form.toUpperCase());
+  const isoB=s=>{const [m,d,y]=s.split('/');return `${y}-${m.padStart(2,'0')}-${d.padStart(2,'0')}`;};
+  const ranges_ok=params.length>0&&params.every(m=>isoB(m[3])===v.start_date&&isoB(m[4])===v.end_date);
+  const field=v.form==='Progress Note Printout'?'Date of Service':'Medication Review Date',dates=[...text.matchAll(new RegExp(`${field}:\\s*(\\d{1,2}/\\d{1,2}/\\d{4})`,'g'))].map(m=>isoB(m[1]));
+  return {identity_ok,dates_ok:ranges_ok&&dates.length>0&&dates.every(d=>d>=v.start_date&&d<=v.end_date)};
+}
+// The requested patient written in every form the fix recognises (and some it does not), any spelling and padding.
+const SELF_FORMS=[(n,i)=>`${n} (${i})`,(n,i)=>`${n} (${i}) Episode 2`,(n,i)=>`${n} (${i}) - Group Note`,(n,i)=>`${n} (${i}) continued`,
+  (n,i)=>`${i} / ${n}`,(n,i)=>`${n} - ${i}`,(n,i)=>`${n} — ${i}`,(n,i)=>`Patient: ${n} (${i})`,(n,i)=>`Client: ${n} (${i})`,(n,i)=>`MRN: ${i} ${n}`,
+  (n,i)=>`MRN: ${n} (${i})`,(n,i)=>`${n} ID#: ${i}`,(n,i)=>`ID#: ${i} ${n}`,(n,i)=>`${n} MRN: ${i}`,(n,i)=>`Patient Name (PATID): ${n} (${i})`,
+  (n,i)=>`Patient Name (PATID): ${i} ${n}`,(n,i)=>`Patient Name (PATID): ${n} ( ${i} )`,(n,i)=>`Patient Name (PATID): ${n} ${i}`,
+  (n,i)=>`Patient Name (PATID): (${i}) ${n}`,(n,i)=>`Patient Name (PATID): ${i}`,(n,i)=>`${n} (${i}) DOB: 01/02/1980`];
+// Staff written as PCNX (Netsmart) might print them: name and staff number, with or without credentials, on a
+// labelled line, or alone on the line after a staff label (also across a blank line, a page break or a list).
+const STAFF=['Provider Name: SMITH, ALEX (12345)','Provider Name: SMITH,ALEX (012345)','Provider Name:\nSMITH, ALEX (12345)',
+  'Signed: SMITH, ALEX, LMFT (12345)','Signed\nSMITH, ALEX (12345)','Electronically Signed By: SMITH, ALEX (12345)','Electronically Signed:\nSMITH, ALEX (012345)',
+  'Final - Electronically Signed: 10/05/2026; 09:00 AM Date/Time: SMITH, ALEX (12345)','Draft - Electronically Signed: 10/05/2026; 09:00 AM Date/Time: SMITH,ALEX (012345)',
+  'Date/Time:\nSMITH, ALEX (12345)','Staff: SMITH, ALEX (12345)','Staff:\n12345 / SMITH, ALEX','Practitioner: SMITH, ALEX (12345)','Practitioner:\n\nSMITH, ALEX - 12345',
+  'Counselor: SMITH, ALEX, ACSW (12345)','Counselor:\nSMITH, ALEX (12345)','Clinician:\nSMITH,ALEX (012345)\nJONES, PAT (023456)\nLEE, KIM - 034567',
+  'Supervisor: JONES, PAT, LCSW (23456)','Supervisor:\nJONES, PAT, LCSW (23456)','Supervisor:\nJONES, PAT (23456)','Co-Signer: JONES, PAT (23456)','Co-Signer:\nJONES, PAT (23456)',
+  'Entered By: SMITH, ALEX (12345)','Entered By:\nSMITH, ALEX (12345)','By: SMITH, ALEX (12345)','By:\nSMITH, ALEX (12345)','SMITH, ALEX, LMFT (12345)','SMITH, ALEX, LMFT - 12345',
+  'Signature: SMITH, ALEX (12345) 10/05/2026'];
+const GUARD_LINES=[...ORDINARY,...DATED_ORDINARY,...STAFF,
+  'Weight: 182 lbs','O2 Sat: 98%','Pulse (bpm): 72','BP (sitting): 120/80',
+  'Buprenorphine 8 mg (2) tablets daily','METHADONE HCL (100) MG DAILY','Naltrexone (380) mg IM monthly','Sertraline 50 mg, take (1) tablet',
+  '(555) 010-0199','Call (555) 010-0123 ext (123)','Emergency Contact: ROE, JANE (555) 010-0177',
+  'SPRINGFIELD, ST 90805','LOS ANGELES, CA 90044-1234','123 Main St, Apt 4','405 W Example Blvd, Ste A, Springfield, ST 90805',
+  'Since 2019 (7 years)','(2024)','Employment history 2019 - 2024',
+  'RELAPSE PREVENTION GROUP (12)','Group: ANGER MANAGEMENT (8 of 12)','Group Members Present: (9)','Relapse Prevention, Session (3)',
+  'Goal 1 (2026): reduce use','Objective 2 (2026-10): attend groups','GOAL 2 (2026): MAINTAIN HOUSING',
+  'Medi-Cal ID: 91234567A','County ID: 000123456','CIN: 98765432B','Insurance: EXAMPLE HEALTH PLAN (12345)','Policy #: 00012345',
+  '2026-10-05','Oct 5, 2026','October 5, 2026','10/5/26','5-Oct-2026','10-05-2026','Page 2 of 3',
+  // Shapes seen on real accepted printouts (orchestrator's counts-only replay, Dec 3): staff with a number on a
+  // labelled line, with or without a comma, and free text shaped "words, words - number" and "Word (number)".
+  'Reviewed By: SMITH,ALEX (012345)','Last Signed By: ALEX SMITH (12345)','Entered By: SMITH ALEX (12345)','Practitioner: SMITH,ALEX (012345)',
+  'Practitioner: ALEX SMITH (12345)','Client discussed coping skills, triggers - 45','COPING SKILLS, TRIGGERS - 45','ANXIETY, DEPRESSION - 4512',
+  'Session (12)','GROUP (12)','MEETINGS ATTENDED (1234)'];
+const SELF_LINES=SELF_FORMS.flatMap(f=>RIGHT_NAMES.flatMap(n=>RIGHT_IDS.map(i=>f(n,i))));
+// Real headings come in two layouts: "Patient Name (PATID):" / "DOB:" / "LAST,FIRST (digits)" on three lines, or
+// "Patient Name (PATID): DOB: LAST,FIRST (digits) M/D/YYYY" on one line after the Provider line. Body entries (one
+// printed field each; a staff label and its value stay together) follow the heading and fill continuation pages;
+// half of them are the patient's own designation in some form.
+const oneLine=t=>t.replace(/Patient Name \(PATID\):\nDOB:\n([^\n]*\(\d+\))/g,'Patient Name (PATID): DOB: $1 1/2/1980');
+const guardPrintoutArb=fc.tuple(rightPrintoutArb([...GUARD_LINES,...GUARD_LINES.slice(0,SELF_LINES.length-GUARD_LINES.length),...SELF_LINES]),fc.array(fc.boolean(),{minLength:20,maxLength:20}))
+  .map(([{form,texts},layout])=>({form,texts:texts.map((t,k)=>layout[k%20]?oneLine(t):t)}));
+test('B-HIST-046 B-HIST-056 B-DOC-119 | guard: on right-patient printouts carrying vitals, doses, phone numbers, addresses, years, group counts, goals, staff names with staff numbers and credentials, insurance and county numbers, dates in any format and the patient\'s own designation in every form, identity_ok and dates_ok equal the pre-fix verifyPrintout',t=>{
+  let accepted=0,total=0;
+  fc.assert(fc.property(guardPrintoutArb,({form,texts})=>{
+    const pages=asPages(texts),r=verifyPrintout(pages,REQ(form),ME),o=verifyPrintoutBefore(pages,REQ(form),ME);
+    total++;if(o.identity_ok)accepted++;
+    assert.deepEqual([r.identity_ok,r.dates_ok],[o.identity_ok,o.dates_ok],texts.join('\n---\n'));
+  }),{examples:[[{form:PN,texts:[startPage({body:['Clinician:','SMITH,ALEX (012345)','JONES, PAT (023456)','Patient: DOE, JOHN (000999)','999 / DOE,JOHN']}),'Supervisor:\nJONES, PAT, LCSW (23456)']}]]});
+  // The domain must mostly consist of accepted printouts, or the equality says little.
+  assert.ok(accepted>=total*0.5,`${accepted} of ${total} accepted by the oracle`);
+  t.diagnostic(`${accepted} of ${total} generated printouts accepted by the oracle`);
+});
+
 // ---------------------------------------------------------------------------------------------------------------
-// B-HIST-046 / DEFECT-DOCS-08: verifyPrintout reads a patient only from "Parameters Selected" lines and from the
-// first "(digits)" within 100 characters after each "Patient Name (PATID):" label (document-printout.mjs:17-18).
-// Any other designation of a patient, on any page, is never read.
+// B-HIST-046 / DEFECT-DOCS-08: before Dec 3 2026 verifyPrintout read a patient only from "Parameters Selected" lines
+// and from the first "(digits)" within 100 characters after each "Patient Name (PATID):" label, so any other
+// designation of a patient was never read. Now printoutDesignations recognises labelled designations (tier 1) and
+// whole lines that are only a designation (tier 2, never under a staff label), each form switchable through
+// PRINTOUT_DESIGNATION_FORMS; "LAST, FIRST - number" is built but off by default (real free text has that shape).
 const FOREIGN=[['ROE, JANE','000555'],['DOE, JANE','000555'],['ROE, JANE','000999'],['DOE, JOHN','000555'],['SMITH, ALEX','000777']];
-const DESIGNATIONS=[(n,i)=>`${n} (${i})`,(n,i)=>`${n} (${i}) Episode 2`,(n,i)=>`${n} (${i}) - Group Note`,(n,i)=>`${n} (${i}) continued`,
-  (n,i)=>`${i} / ${n}`,(n,i)=>`${n} ID#: ${i}`,(n,i)=>`${n} - ${i}`,(n,i)=>`${n} — ${i}`,(n,i)=>`Patient: ${n} (${i})`,
-  (n,i)=>`Client: ${n} (${i})`,(n,i)=>`MRN: ${i} ${n}`,(n,i)=>`${n} (${i}) DOB: 02/03/1985`];
-const foreignArb=fc.record({who:fc.constantFrom(...FOREIGN),form:fc.nat({max:DESIGNATIONS.length-1}),where:fc.constantFrom('new-page','append','prepend','middle'),page:fc.nat(),line:fc.nat()});
+// [form, forms that must be enabled for it to be refused: 'default', 'all' (needs line_name_dash_number), or null = not recognised]
+const DESIGNATIONS=[[(n,i)=>`${n} (${i})`,'default'],[(n,i)=>`${n} (${i}) Episode 2`,'default'],[(n,i)=>`${n} (${i}) - Group Note`,'default'],
+  [(n,i)=>`${n} (${i}) continued`,'default'],[(n,i)=>`${i} / ${n}`,'default'],[(n,i)=>`${n} ID#: ${i}`,'default'],[(n,i)=>`${n} - ${i}`,'all'],
+  [(n,i)=>`${n} — ${i}`,'all'],[(n,i)=>`Patient: ${n} (${i})`,'default'],[(n,i)=>`Client: ${n} (${i})`,'default'],[(n,i)=>`MRN: ${i} ${n}`,'default'],
+  [(n,i)=>`${n} (${i}) DOB: 02/03/1985`,null]];
+const foreignArb=(where,forms)=>fc.record({who:fc.constantFrom(...FOREIGN),form:fc.constantFrom(...DESIGNATIONS.map((d,k)=>forms.includes(d[1])?k:-1).filter(k=>k>=0)),where:fc.constantFrom(...where),page:fc.nat(),line:fc.nat()});
 function insertForeign(texts,{who:[n,i],form,where,page,line}){
-  const d=DESIGNATIONS[form](n,i),out=[...texts];
+  const d=DESIGNATIONS[form][0](n,i),out=[...texts];
   if(where==='new-page'){out.splice(1+page%out.length,0,`${d}\nNote Type: Group`);return out;}
   const k=page%out.length,ls=out[k].split('\n');
   if(where==='append')ls.push(d);else if(where==='prepend')ls.unshift(d);else ls.splice(1+line%ls.length,0,d);
   out[k]=ls.join('\n');return out;
 }
-test('B-HIST-046 B-DOC-119 | OPEN DEFECT | a printout any page of which designates another patient (other number or other name, in any common heading form, anywhere on the page) is never identity-verified',{todo:'DEFECT-DOCS-08'},()=>{
-  fc.assert(fc.property(rightPrintoutArb(),foreignArb,({form,texts},f)=>{
+const NOT_STAFF=ORDINARY.filter(l=>!/^Provider Name:/.test(l));
+test('B-HIST-046 B-DOC-119 | TESTED, fixed Dec 3 2026 | a printout with another patient (other number, or the same number with another name) designated in a recognised form, on a page of its own or appended to any page, is never identity-verified (with "LAST, FIRST - number" when that form is enabled)',()=>{
+  fc.assert(fc.property(rightPrintoutArb(NOT_STAFF),foreignArb(['new-page','append'],['default','all']),({form,texts},f)=>{
+    const opts=DESIGNATIONS[f.form][1]==='all'?{forms:PRINTOUT_DESIGNATION_FORMS_ALL}:undefined;
+    assert.equal(verifyPrintout(asPages(insertForeign(texts,f)),REQ(form),ME,opts).identity_ok,false);
+  }),{examples:[[{form:PN,texts:[startPage()]},{who:FOREIGN[0],form:0,where:'new-page',page:0,line:0}]]});
+});
+test('B-HIST-046 B-DOC-119 | OPEN DEFECT (rest of DEFECT-DOCS-08) | a foreign designation is also refused right after a staff-label line (Provider:, Provider Name:, Supervisor:), in "LAST, FIRST - number" form with default settings, and as "NAME (number) DOB: date"; these stay unread on purpose (staff lines and real free text have the same shapes)',{todo:'DEFECT-DOCS-08'},()=>{
+  fc.assert(fc.property(rightPrintoutArb(),foreignArb(['new-page','append','prepend','middle'],['default','all',null]),({form,texts},f)=>{
     assert.equal(verifyPrintout(asPages(insertForeign(texts,f)),REQ(form),ME).identity_ok,false);
   }),{examples:[[{form:PN,texts:[startPage()]},{who:FOREIGN[0],form:0,where:'new-page',page:0,line:0}]]});
 });
-test('B-HIST-046 pin | DEFECT-DOCS-08 current behaviour: which foreign-patient pages are accepted and which neighbours are refused',()=>{
-  const page1=startPage(),run=extra=>verifyPrintout(asPages([page1,extra+'\nDate of Service: 10/06/2026']),REQ(PN),ME);
-  // Wrongly accepted: an unlabelled designation of another patient on a later page, in every common form.
-  for(const extra of ['ROE, JANE (000555)','ROE, JANE (000555) Episode 2','ROE, JANE (000555) - Group Note','000555 / ROE, JANE','ROE, JANE ID#: 000555',
-    'ROE, JANE - 000555','Patient: ROE, JANE (000555)','Client: ROE, JANE (000555)','MRN: 000555 ROE, JANE','DOE, JOHN (000555)','ROE, JANE (000999)'])
-    assert.deepEqual([extra,run(extra).identity_ok,run(extra).dates_ok],[extra,true,true]);
-  // Wrongly accepted: a foreign designation on the right patient's own page after its labelled number.
-  assert.equal(verifyPrintout(asPages([page1+'\nROE, JANE (000555)']),REQ(PN),ME).identity_ok,true);
-  // Correctly refused neighbours: a labelled heading whose first parenthesised number (within 100 characters,
-  // across lines) is foreign, and any Parameters Selected line naming another number or name.
+test('B-HIST-046 pin | DEFECT-DOCS-08 behaviour since Dec 3 2026: which foreign-patient designations are refused, which are left unread, and which neighbours are refused',()=>{
+  const page1=startPage(),run=(extra,opts)=>verifyPrintout(asPages([page1,extra+'\nDate of Service: 10/06/2026']),REQ(PN),ME,opts);
+  const recorded=['ROE, JANE (000555)','ROE, JANE (000555) Episode 2','ROE, JANE (000555) - Group Note','000555 / ROE, JANE','ROE, JANE ID#: 000555',
+    'ROE, JANE - 000555','Patient: ROE, JANE (000555)','Client: ROE, JANE (000555)','MRN: 000555 ROE, JANE','DOE, JOHN (000555)','ROE, JANE (000999)'];
+  // Every form in the DOCS-08 record is refused, on a later page and appended to page 1, with every form enabled.
+  for(const extra of recorded){
+    assert.deepEqual([extra,run(extra,{forms:PRINTOUT_DESIGNATION_FORMS_ALL}).identity_ok,run(extra).dates_ok],[extra,false,true]);
+    assert.deepEqual([extra,verifyPrintout(asPages([page1+'\n'+extra]),REQ(PN),ME,{forms:PRINTOUT_DESIGNATION_FORMS_ALL}).identity_ok],[extra,false]);
+  }
+  // With the default forms, all but "LAST, FIRST - number" (off by default) are refused.
+  for(const extra of recorded)assert.deepEqual([extra,run(extra).identity_ok],[extra,extra==='ROE, JANE - 000555']);
+  assert.equal(verifyPrintout(asPages([page1+'\nROE, JANE (000555)']),REQ(PN),ME).identity_ok,false);
+  // Each form can be switched off on its own: without line_name_parens the bare "NAME (number)" line is unread again.
+  assert.equal(run('ROE, JANE (000555)',{forms:PRINTOUT_DESIGNATION_FORMS.filter(f=>f!=='line_name_parens')}).identity_ok,true);
+  assert.equal(run('Patient: ROE, JANE (000555)',{forms:PRINTOUT_DESIGNATION_FORMS.filter(f=>f!=='line_name_parens')}).identity_ok,false);
+  // Left unread on purpose: a name and number under a staff label (also after a blank line or a list of names), on
+  // a line with other text, a lowercase name, or fewer than 4 digits on an unlabelled line.
+  for(const extra of ['Supervisor:\nROE, JANE (000555)','Provider Name:\n\nROE, JANE (000555)','Clinician:\nSMITH, ALEX (012345)\nROE, JANE (000555)',
+    'Signed By: ROE, JANE (000555)','ROE, JANE (000555) DOB: 02/03/1985','Roe, Jane (000555)','ROE, JANE (555)','Seen with ROE, JANE (000555)'])
+    assert.deepEqual([extra,run(extra).identity_ok],[extra,true]);
+  // The record's correctly refused neighbours stay refused.
   for(const extra of ['Patient Name (PATID): ROE, JANE (000555)','Patient Name (PATID):\nDOB:\nROE, JANE (000555)','Patient Name (PATID): DOE, JOHN (000555)',
     params('ROE, JANE','000555'),params('DOE, JOHN','000555'),params('ROE, JANE','000999')])
     assert.deepEqual([extra,run(extra).identity_ok],[extra,false]);
-  // Observed false holds on the base (right patient refused; safe direction, listed so a fix need not keep them):
+  // Observed false holds on the base (right patient refused; safe direction), unchanged by the fix:
   // a "(digits)" between the heading label and the patient number, and any other "...Provider:" line.
   assert.equal(verifyPrintout(asPages([page1.replace('DOB:','Phone: (555) 010-0199')]),REQ(PN),ME).identity_ok,false);
   assert.equal(verifyPrintout(asPages([page1+'\nReferring Provider: Fictional Clinic']),REQ(PN),ME).identity_ok,false);
+  // printoutDesignations reports forms, tiers, numbers and names; verifyPrintout adds counts only.
+  assert.deepEqual(printoutDesignations('Patient Name (PATID): DOB: DOE,JOHN (000999) 1/2/1980\nMRN: 000555 ROE, JANE\nROE, JANE (000555) Episode 2\nSupervisor:\nSMITH, ALEX (12345)'),
+    [{form:'patid_label_name',tier:1,patid:'000999',name:'DOE,JOHN'},{form:'mrn_label',tier:1,patid:'000555',name:'ROE, JANE'},{form:'line_name_parens',tier:2,patid:'000555',name:'ROE, JANE'}]);
+  assert.deepEqual(run('ROE, JANE (000555)').designation_counts,{labelled:0,unlabelled:2,labels_without_number:0,other_patient:1});
 });
 
 // ---------------------------------------------------------------------------------------------------------------
