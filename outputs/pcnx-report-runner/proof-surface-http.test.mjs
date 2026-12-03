@@ -1,6 +1,6 @@
 // Invariant proofs, area SURFACE: the local HTTP service (server.mjs). One in-process server on port 0 with a fake runner and a
-// temporary state folder; never the real service, its port, its state folder or its configuration. Starting the server starts
-// the lease PowerShell helper (the vault is the in-memory test-vault.mjs), so run this file through the limiter (CONTEXT.md rule 4).
+// temporary state folder; never the real service, its port, its state folder or its configuration. The vault and the lease are
+// the in-memory ones from test-vault.mjs, so this file starts no PowerShell.
 import test, {after} from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
