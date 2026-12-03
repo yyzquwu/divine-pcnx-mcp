@@ -13,7 +13,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {fc} from './prop.mjs';
-import {verifyPrintout,describePrintout,pagePrintoutMetadata,printoutDesignations,PRINTOUT_DESIGNATION_FORMS,PRINTOUT_DESIGNATION_FORMS_ALL} from './document-printout.mjs';
+import {verifyPrintout,describePrintout,pagePrintoutMetadata,printoutDesignations,PRINTOUT_DESIGNATION_FORMS,PRINTOUT_DESIGNATION_FORMS_ALL,
+  printoutServiceDates,PRINTOUT_DATE_FORMS,PRINTOUT_DATE_FORMS_ALL} from './document-printout.mjs';
 import {provider} from './report.mjs';
 import {canon,nameKey} from './documents.mjs';
 
@@ -192,16 +193,25 @@ test('B-HIST-046 pin | DEFECT-DOCS-08 behaviour since Dec 3 2026: which foreign-
 });
 
 // ---------------------------------------------------------------------------------------------------------------
-// B-HIST-047 / DEFECT-DOCS-09: only the exact-case label "Date of Service:" (or "Medication Review Date:") followed
-// by M/D/YYYY is read (document-printout.mjs:22). The same label in another case or spacing is ignored.
+// B-HIST-047 / DEFECT-DOCS-09: before Dec 3 2026 only the exact-case label "Date of Service:" (or "Medication Review
+// Date:") followed by M/D/YYYY was read, so the same label in another case or spacing, or with an ISO or dashed date,
+// was ignored. printoutServiceDates now also reads those forms (each switchable through PRINTOUT_DATE_FORMS) where a
+// label is printed: at the start of a line or after another field on the line. "Service Date:" and an all-lowercase
+// label are built but off by default (free text and wrapped sentences can start a line the same way).
 const labelVariants=field=>[field.toUpperCase(),field.toLowerCase(),field.replace(/\b[a-z]/g,c=>c.toUpperCase()),field+' ',field.replace(/ /g,'  ')];
 const outOfRange=fc.constantFrom([9,30,2026],[11,1,2026],[3,1,2025],[10,1,2027],[1,15,2026]);
-test('B-HIST-047 B-DOC-119 | OPEN DEFECT | a service date printed under the service-date label in any letter case or spacing and outside the requested range makes dates_ok false',{todo:'DEFECT-DOCS-09'},()=>{
+test('B-HIST-047 B-DOC-119 | TESTED, fixed Dec 3 2026 | a service date printed under the service-date label in any letter case or spacing and outside the requested range makes dates_ok false (an all-lowercase label when that form is enabled)',()=>{
   fc.assert(fc.property(rightPrintoutArb(),fc.nat(),outOfRange,fc.boolean(),({form,texts},k,[m,d,y],newPage)=>{
-    const vs=labelVariants(FIELD[form]),line=`${vs[k%vs.length]}: ${mdy(m,d,y)}`,out=[...texts];
+    const vs=labelVariants(FIELD[form]),label=vs[k%vs.length],line=`${label}: ${mdy(m,d,y)}`,out=[...texts];
     if(newPage)out.push(line);else out[k%out.length]+='\n'+line;
-    assert.equal(verifyPrintout(asPages(out),REQ(form),ME).dates_ok,false);
+    const opts=/^[a-z]/.test(label)?{dateForms:PRINTOUT_DATE_FORMS_ALL}:undefined;
+    assert.equal(verifyPrintout(asPages(out),REQ(form),ME,opts).dates_ok,false);
   }),{examples:[[{form:PN,texts:[startPage()]},0,[3,1,2025],true]]});
+});
+test('B-HIST-047 B-DOC-119 | OPEN DEFECT (rest of DEFECT-DOCS-09) | with default settings, an out-of-range date under "Service Date:" or under an all-lowercase label at the start of a line is also refused; both forms stay off on purpose (a plan line or a wrapped sentence can start a line the same way)',{todo:'DEFECT-DOCS-09'},()=>{
+  fc.assert(fc.property(rightPrintoutArb().filter(p=>p.form===PN),fc.constantFrom('Service Date','SERVICE DATE','date of service'),outOfRange,({texts},label,[m,d,y])=>{
+    assert.equal(verifyPrintout(asPages([...texts,`${label}: ${mdy(m,d,y)}`]),REQ(PN),ME).dates_ok,false);
+  }),{examples:[[{form:PN,texts:[startPage()]},'Service Date',[9,30,2026]]]});
 });
 test('B-HIST-047 B-DOC-119 | guard: ordinary dated lines (birth date, admission, next appointment, signature dates, a narrative last date of service) and in-range service dates under any label case never make a right-range printout fail its date check',()=>{
   fc.assert(fc.property(rightPrintoutArb([...ORDINARY,...DATED_ORDINARY]),fc.array(fc.tuple(fc.nat(),fc.integer({min:1,max:31}),fc.nat()),{maxLength:3}),({form,texts},extra)=>{
@@ -211,19 +221,182 @@ test('B-HIST-047 B-DOC-119 | guard: ordinary dated lines (birth date, admission,
     assert.equal(r.dates_ok,true);assert.equal(r.identity_ok,true);
   }));
 });
-test('B-HIST-047 pin | DEFECT-DOCS-09 current behaviour: which out-of-range service-date lines are ignored and which are caught',()=>{
-  const run=(form,line)=>verifyPrintout(asPages([startPage({form}),line]),REQ(form),ME).dates_ok;
-  // Wrongly accepted (dates_ok stays true although the date is outside 2026-10-01..2026-10-31). Needs at least one
-  // recognised in-range date elsewhere: a printout whose only dates are unrecognised has dates_ok false.
+// B-HIST-047 / DEFECT-DOCS-09 guard: the fix may only add refusals for a service date outside the range. Oracle =
+// verifyPrintout as it was at a114eba (after the DOCS-03/08 patient check), frozen here verbatim apart from dropping
+// "export"; canon, nameKey and provider are the imported ones. identity_ok, dates_ok and document_dates must equal it.
+const verifyPrintoutA114=(()=>{
+const iso=s=>{const [m,d,y]=s.split('/');return `${y}-${m.padStart(2,'0')}-${d.padStart(2,'0')}`;};
+const PRINTOUT_DESIGNATION_FORMS=Object.freeze([
+ 'patid_label_number',        // every "Patient Name (PATID):" label must yield a chart number (else review)
+ 'patid_label_name',          // Patient Name (PATID): [DOB: [date]] NAME (digits) -> that name is compared too
+ 'patid_label_spaced',        // Patient Name (PATID): NAME ( digits )
+ 'patid_label_number_first',  // Patient Name (PATID): digits [NAME]   /   (digits) NAME
+ 'patid_label_bare_number',   // Patient Name (PATID): NAME digits
+ 'patient_label','client_label','mrn_label','id_label', // Patient: / Client: / MRN: / ID#: with LAST, FIRST and a number
+ 'line_name_parens',          // LAST, FIRST (digits) [Episode N | - Group Note | continued]
+ 'line_number_slash_name',    // digits / LAST, FIRST
+ // 'line_name_dash_number',  // LAST, FIRST - digits: OFF; real accepted printouts carry free text of this shape
+]);
+const NAME_ANY=String.raw`[A-Za-z](?:[A-Za-z .,'-]*[A-Za-z.])?`;
+const NAME_UC=String.raw`[A-Z][A-Z.'-]*(?:[ \t][A-Z][A-Z.'-]*){0,2}[ \t]*,[ \t]*[A-Z][A-Z.'-]*(?:[ \t][A-Z][A-Z.'-]*){0,2}`;
+const SUFFIX=String.raw`(?:[ \t]+(?:Episode[ \t]+\d{1,3}|[-–—][ \t]*Group[ \t]+Note|\(?continued\)?))?`;
+const DASH='[-–—]';
+const rxs=(...a)=>a.map(s=>new RegExp(s));
+const PATID_FORMS={
+ patid_label_name:rxs(String.raw`^(?:DOB:[ \t]*(?:\d{1,2}/\d{1,2}/\d{4}[ \t]*)?)?(${NAME_ANY})[ \t]*\((\d+)\)`),
+ patid_label_spaced:rxs(String.raw`^(?:(${NAME_ANY})[ \t]*)?\((?:[ \t]+(\d+)[ \t]*|(\d+)[ \t]+)\)`),
+ patid_label_number_first:rxs(String.raw`^\(?[ \t]*(\d+)[ \t]*\)?(?:[ \t]*(?:[/#]|${DASH})?[ \t]*(${NAME_ANY}))?$`),
+ patid_label_bare_number:rxs(String.raw`^(${NAME_ANY})[ \t]*(?:#|${DASH})?[ \t]*(\d{3,})$`)};
+const PATID_LABEL=/Patient Name \(PATID\):/g;
+function patidLabelNumbers(text,on){
+ const at=[...text.matchAll(PATID_LABEL)].map(m=>m.index);
+ return at.map((i,k)=>{const win=text.slice(i,at[k+1]??text.length),p=win.match(/^Patient Name \(PATID\):[\s\S]{0,100}?\((\d+)\)/);
+  if(p)return p[1];const rest=win.split('\n')[0].slice('Patient Name (PATID):'.length).trim();
+  return rest&&Object.entries(PATID_FORMS).filter(([f])=>on.has(f)).map(([,[rx]])=>rest.match(rx)?.slice(1).find(x=>/^\d+$/.test(x??''))).find(Boolean)||null;});
+}
+const labelForms=label=>[[new RegExp(String.raw`^${label}[ \t]*(${NAME_UC})[ \t]*\([ \t]*(\d{3,})[ \t]*\)${SUFFIX}$`),1,2],
+ [new RegExp(String.raw`^${label}[ \t]*(\d{3,})[ \t]*(?:/|${DASH})?[ \t]*(${NAME_UC})$`),2,1],
+ [new RegExp(String.raw`^${label}[ \t]*(${NAME_UC})[ \t]*(?:${DASH})?[ \t]*(\d{3,})$`),1,2],
+ [new RegExp(String.raw`^(${NAME_UC})[ \t]+${label}[ \t]*(\d{3,})$`),1,2]];
+const LABEL_FORMS={patient_label:labelForms('Patient:'),client_label:labelForms('Client:'),mrn_label:labelForms('MRN:'),id_label:labelForms('ID#:')};
+const LINE_FORMS={line_name_parens:[new RegExp(String.raw`^(${NAME_UC})[ \t]*\([ \t]*(\d{4,})[ \t]*\)${SUFFIX}$`),1,2],
+ line_number_slash_name:[new RegExp(String.raw`^(\d{4,})[ \t]*/[ \t]*(${NAME_UC})$`),2,1],
+ line_name_dash_number:[new RegExp(String.raw`^(${NAME_UC})[ \t]*${DASH}[ \t]*(\d{4,})$`),1,2]};
+const STAFF_LABEL=/provider|signed|signature|staff|practitioner|counsel(?:or|er)|clinician|supervisor|co-?sign|entered|reviewed|approved|completed by|author|therapist|facilitator|physician|prescriber|nurse|case manager|witness|\bby\s*:|date\/time\s*:/i;
+function printoutDesignations(text,enabled=PRINTOUT_DESIGNATION_FORMS){
+ const on=new Set(enabled),out=[],lines=String(text??'').split('\n').map(s=>s.trim());
+ let staff=false;
+ for(const line of lines){
+  if(!line)continue;
+  let hit=null;
+  const label=line.match(/^Patient Name \(PATID\):[ \t]*(.*)$/);
+  if(label){const rest=label[1].trim();
+   for(const [form,[rx]] of Object.entries(PATID_FORMS)){if(!on.has(form)||!rest)continue;const m=rest.match(rx);if(!m)continue;
+    const g=m.slice(1).filter(x=>x!==undefined),num=g.find(x=>/^\d+$/.test(x)),name=g.find(x=>!/^\d+$/.test(x))?.trim()??null;
+    if(num){hit={form,tier:1,patid:num,name};break;}}
+  }else{
+   for(const [form,list] of Object.entries(LABEL_FORMS))if(!hit&&on.has(form))for(const [rx,ni,di] of list){const m=line.match(rx);if(m){hit={form,tier:1,patid:m[di],name:m[ni].trim()};break;}}
+   if(!hit&&!staff)for(const [form,[rx,ni,di]] of Object.entries(LINE_FORMS)){if(!on.has(form))continue;const m=line.match(rx);
+    if(m){hit={form,tier:2,patid:m[di],name:m[ni].trim()};break;}}
+  }
+  if(hit)out.push(hit);
+  staff=STAFF_LABEL.test(line)||staff&&!line.includes(':');
+ }
+ return out;
+}
+function verifyPrintout(pages,v,identity,{forms=PRINTOUT_DESIGNATION_FORMS}={}){
+ const text=pages.map(p=>p.text).join('\n'),rx=/Parameters Selected:\s*Patient:\s*([^\n]*?)\s*\((\d+)\),\s*Date Range:\s*(\d{1,2}\/\d{1,2}\/\d{4})\s*-\s*(\d{1,2}\/\d{1,2}\/\d{4})/g,params=[...text.matchAll(rx)];
+ const ids=[...text.matchAll(/Patient Name \(PATID\):[\s\S]{0,100}?\((\d+)\)/g)].map(m=>canon(m[1]));
+ const providers=[...text.matchAll(/Provider:\s*([^\n]+)/g)].map(m=>m[1].trim());
+ const on=new Set(forms),found=printoutDesignations(text,forms),labelIds=on.has('patid_label_number')?patidLabelNumbers(text,on):[];
+ const other=d=>canon(d.patid)!==identity.patid||d.name!==null&&nameKey(d.name)!==nameKey(identity.name);
+ const before=params.length>0&&params.every(m=>canon(m[2])===identity.patid&&nameKey(m[1])===nameKey(identity.name))&&ids.length>0&&ids.every(p=>p===identity.patid)&&providers.length>0&&providers.every(s=>s===provider)&&text.includes(v.form.toUpperCase());
+ const unnumbered=labelIds.filter(x=>x===null).length,mismatched=before?found.filter(other).length+labelIds.filter(x=>x!==null&&canon(x)!==identity.patid).length:null;
+ const identity_ok=before&&unnumbered===0&&mismatched===0;
+ const ranges_ok=params.length>0&&params.every(m=>iso(m[3])===v.start_date&&iso(m[4])===v.end_date);
+ const field=v.form==='Progress Note Printout'?'Date of Service':'Medication Review Date',dates=[...text.matchAll(new RegExp(`${field}:\\s*(\\d{1,2}/\\d{1,2}/\\d{4})`,'g'))].map(m=>iso(m[1]));
+ return {identity_ok,dates_ok:ranges_ok&&dates.length>0&&dates.every(d=>d>=v.start_date&&d<=v.end_date),date_field:field,document_dates:[...new Set(dates)],parameters_verified:ranges_ok,empty_marker:/No Data Found for Selected Parameters/i.test(text),designation_counts:{labelled:found.filter(d=>d.tier===1).length,unlabelled:found.filter(d=>d.tier===2).length,labels_without_number:unnumbered,other_patient:mismatched}};
+}
+return verifyPrintout;
+})();
+// Every way the fix may read a service-date label (any case, spacing inside the label and before the colon, tabs,
+// "Service Date" on progress notes), every date format it may read, and every place a label is printed: at the
+// start of a line, after another field on the same line (two spaces, a tab or "|"; capitalised labels only), or
+// with the date alone on the next line.
+const LABEL_WAYS=form=>[FIELD[form],...labelVariants(FIELD[form]),FIELD[form].replace(/ /g,'\t'),FIELD[form].toUpperCase().replace(/ /g,'  ')+' ',
+  ...(form===PN?['Service Date','SERVICE DATE','service date','Service  Date ']:[])];
+const DATE_WAYS=[(m,d,y)=>mdy(m,d,y),(m,d,y)=>`${m}/${d}/${y}`,(m,d,y)=>iso(m,d,y),(m,d,y)=>`${two(m)}-${two(d)}-${y}`,(m,d,y)=>`${m}-${d}-${y}`];
+const PLACES=[(l,d)=>`${l}: ${d}`,(l,d)=>`Program: Alpha Outpatient  ${l}: ${d}`,(l,d)=>`Note Type: Individual\t${l}: ${d}`,(l,d)=>`Service Type: Counseling | ${l}: ${d}`,
+  (l,d)=>`Status: Final|${l}:${d}`,(l,d)=>`${l}:\n${d}`,(l,d)=>`  ${l}:\t${d}  Service Start Time: 10:00 AM`];
+const MID_LINE=new Set([1,2,3,4]);
+// The in-range service date written in every one of those ways, for both printout forms.
+const IN_RANGE_WAYS=[PN,MED].flatMap(form=>LABEL_WAYS(form).flatMap((l,a)=>DATE_WAYS.flatMap((f,b)=>PLACES.map((p,c)=>p(l,f(10,1+(a*7+b*5+c*3)%31))))));
+// Dates in free text and other fields, in every format the fix reads, many outside the range: future appointments,
+// narrative last service dates, signature and birth dates, medication starts, fills and reviews, authorization ranges.
+const FREE_DATED=['Next Appointment: 11/15/2026','Next Appointment: 2026-11-15','Next appointment 11-15-2026','Next Appointment:\t12/01/2026',
+  'Next Service Date: 12/20/2026','Next service date: 2026-12-20','Last service date: 09/15/2026','LAST SERVICE DATE: 09-15-2026','Last Service Date: 2026-09-15',
+  "Client's last date of service was 09/15/2026.","Client's last date of service: 09/15/2026.",'Prior DATE OF SERVICE: 2026-09-15','previous date of service: 9-15-2026',
+  'Plan: next date of service: 11/15/2026','Comments: Service Date: 12/20/2026 was rescheduled','Follow-up: next service date 2026-12-20',
+  "Note: client's last  date of service: 09/15/2026",'Plan: missed group; DATE OF SERVICE: 2026-09-15 rescheduled','Plan: missed group; Date of service: 09-15-2026',
+  'Client missed group  DATE OF SERVICE: 2026-09-15 was rescheduled','Client called back  Service Date: 12/20/2026 confirmed',
+  'Client will return on 11/15/2026 for the next date of service.','DATE OF SERVICE NOTE: see 09/15/2026','Next medication review date: 2026-12-01',
+  'Last seen 09/15/2026','Last seen 2026-09-15','Last seen 9-15-2026','Signed 2026-09-30','Signed 09-30-2026','Date of Birth: 01/02/1980',
+  'DOB: 1980-01-02','DOB: 01-02-1980','Admission Date: 2025-01-02','Discharge Date: 12-31-2026','Intake Date: 2025-01-02','Court date 2026-12-15','Probation ends 03-01-2027',
+  'Sertraline 50 mg daily, Start Date: 09/01/2026','Start Date: 2026-09-01','Medication Start Date: 09-01-2026','Buprenorphine 8 mg started 2026-08-15',
+  'Rx Date: 08/15/2026','Last Fill Date: 2026-09-28','Review Date: 09/30/2026','Prescribed 08-15-2026 by SMITH, ALEX',
+  'Authorization: 09/01/2026 - 11/30/2026','Auth Period: 2026-09-01 to 2026-11-30','Authorized 09-01-2026 through 11-30-2026','Authorization Dates: 9/1/2026-11/30/2026',
+  'Program: Alpha Outpatient  Next Appointment: 11/15/2026','Program: Alpha Outpatient  Admission Date: 2025-01-02','Phone: (555) 010-0199  Next Appointment: 2026-11-15'];
+// A label the fix may recognise but whose date it cannot parse: ignored, as before.
+const UNPARSED=['DATE OF SERVICE: pending','date of service: N/A','Service Date: see attached','DATE OF SERVICE: 13/45/2026','Date Of Service: 2026-13-01',
+  'Date of Service: 2026-13-01','DATE OF SERVICE: 10/05/20261','DATE OF SERVICE: 0/12/2026','MEDICATION REVIEW DATE: not done','Medication Review Date: 2026-00-10'];
+// Free text that the two forms left off by default would misread: a plan line starting "Service Date:" and a
+// sentence wrapped before "date of service:". Compared with the default forms only.
+const OFF_FORM_HAZARDS=["Client's last\ndate of service: 09/15/2026.",'The next\nservice date: 2026-12-20 was set.','Service Date: 12/20/2026 (next group)','service date: 12/20/2026'];
+const DATE_GUARD_LINES=[...ORDINARY,...DATED_ORDINARY,...STAFF,...FREE_DATED,...UNPARSED,...FREE_DATED,...DATED_ORDINARY];
+test('B-HIST-047 B-DOC-119 | guard: on right-patient, right-range printouts carrying dates in free text and other fields in every format (birth, admission, signature, next appointment, a narrative last or next date of service, medication starts, authorization ranges), unparseable service-date labels and the in-range date under every label variant, identity_ok, dates_ok and document_dates equal the a114eba verifyPrintout, with the default forms and (without the off-form hazards) with every date form',t=>{
+  const lines=[...DATE_GUARD_LINES,...DATE_GUARD_LINES,...IN_RANGE_WAYS,...OFF_FORM_HAZARDS];
+  let accepted=0,total=0,allChecked=0;
+  fc.assert(fc.property(rightPrintoutArb(lines),({form,texts})=>{
+    const pages=asPages(texts),o=verifyPrintoutA114(pages,REQ(form),ME),hazard=texts.some(x=>OFF_FORM_HAZARDS.some(h=>x.includes(h)));
+    total++;if(o.identity_ok&&o.dates_ok)accepted++;if(!hazard)allChecked++;
+    for(const opts of hazard?[undefined]:[undefined,{dateForms:PRINTOUT_DATE_FORMS_ALL}]){
+      const r=verifyPrintout(pages,REQ(form),ME,opts);
+      assert.deepEqual([r.identity_ok,r.dates_ok,r.document_dates,r.date_field],[o.identity_ok,o.dates_ok,o.document_dates,o.date_field],texts.join('\n---\n'));
+    }
+  }),{examples:[[{form:PN,texts:[startPage({body:['DATE OF SERVICE: 2026-10-05','Next Service Date: 12/20/2026',"Client's last date of service: 09/15/2026."]}),'Last seen 9-15-2026\nDATE OF SERVICE: pending']}]]});
+  assert.ok(accepted>=total*0.5,`${accepted} of ${total} accepted by the oracle`);
+  t.diagnostic(`${accepted} of ${total} generated printouts accepted by the oracle; ${allChecked} also compared with every date form`);
+});
+test('B-HIST-047 B-DOC-119 | TESTED, fixed Dec 3 2026 | an out-of-range service date written in any recognised form (the label in any case or spacing, "Service Date:" and an all-lowercase label when enabled; M/D/YYYY, ISO or dashed) and printed where a label is printed (start of a line, after another field on the line, the date alone on the next line), on its own page or appended to any page, makes dates_ok false',()=>{
+  fc.assert(fc.property(rightPrintoutArb(DATE_GUARD_LINES),fc.nat(),fc.nat(),fc.nat(),outOfRange,fc.boolean(),({form,texts},a,b,c,[m,d,y],newPage)=>{
+    const ls=LABEL_WAYS(form),label=ls[a%ls.length],lower=/^[a-z]/.test(label),place=lower&&MID_LINE.has(c%PLACES.length)?0:c%PLACES.length;
+    const line=PLACES[place](label,DATE_WAYS[b%DATE_WAYS.length](m,d,y)),out=[...texts];
+    if(newPage)out.push(line);else out[a%out.length]+='\n'+line;
+    assert.equal(verifyPrintout(asPages(out),REQ(form),ME,{dateForms:PRINTOUT_DATE_FORMS_ALL}).dates_ok,false,line);
+    if(!lower&&!/^service/i.test(label))assert.equal(verifyPrintout(asPages(out),REQ(form),ME).dates_ok,false,line);
+  }),{examples:[[{form:PN,texts:[startPage()]},0,2,1,[9,30,2026],false]]});
+});
+test('B-HIST-047 pin | DEFECT-DOCS-09 behaviour since Dec 3 2026: which out-of-range service-date lines are refused, which are left unread, and what printoutServiceDates reports',()=>{
+  const run=(form,line,opts)=>verifyPrintout(asPages([startPage({form}),line]),REQ(form),ME,opts).dates_ok,ALL={dateForms:PRINTOUT_DATE_FORMS_ALL};
+  // The record's wrongly accepted lines are now refused (dates_ok false), except "Service Date:" and the all-lowercase
+  // label, which are built but off by default; with every date form enabled they are refused too.
   for(const line of ['DATE OF SERVICE: 09/30/2026','date of service: 09/30/2026','Date Of Service: 09/30/2026','Date of Service : 09/30/2026',
     'Date of  Service: 09/30/2026','Service Date: 09/30/2026','Date of Service: 2026-09-30','Date of Service: 09-30-2026'])
-    assert.deepEqual([line,run(PN,line)],[line,true]);
-  assert.equal(run(MED,'MEDICATION REVIEW DATE: 09/30/2026'),true);
-  // Correctly refused neighbours: the exact label with M/D/YYYY, also across a line break and with one-digit parts.
+    assert.deepEqual([line,run(PN,line),run(PN,line,ALL)],[line,['Service Date: 09/30/2026','date of service: 09/30/2026'].includes(line),false]);
+  assert.equal(run(MED,'MEDICATION REVIEW DATE: 09/30/2026'),false);
+  // Correctly refused neighbours stay refused: the exact label with M/D/YYYY, also across a line break and with
+  // one-digit parts.
   for(const line of ['Date of Service: 09/30/2026','Date of Service:\n09/30/2026','Date of Service: 9/30/2026','Date of Service: 11/01/2026'])
     assert.deepEqual([line,run(PN,line)],[line,false]);
   assert.equal(run(MED,'Medication Review Date: 09/30/2026'),false);
+  // Unchanged: a printout needs a date read by the original rule; an in-range date in an added form does not count.
   assert.equal(verifyPrintout(asPages(['PROGRESS NOTE PRINTOUT\n'+params()+`\nProvider: ${provider}\nPatient Name (PATID): DOE, JOHN (000999)\nDATE OF SERVICE: 10/05/2026`]),REQ(PN),ME).dates_ok,false);
+  // Left unread on purpose, even with every form enabled: a label inside a sentence or after a word, a label after a
+  // field with a single space or "; ", a lowercase label after a field, a next-line date followed by other text, an
+  // unreadable date.
+  for(const line of ['Next Service Date: 12/20/2026','Last service date: 09/15/2026',"Client's last date of service: 09/15/2026.",'Plan: next date of service: 11/15/2026',
+    'Program: Alpha Outpatient DATE OF SERVICE: 2026-09-30','Comments: Service Date: 12/20/2026','Plan: missed group; DATE OF SERVICE: 2026-09-15',
+    "Note: client's last  date of service: 09/15/2026",'Program: Alpha Outpatient  date of service: 2026-09-30','Client missed group  DATE OF SERVICE: 2026-09-15','DATE OF SERVICE:\n09/30/2026 per client',
+    'DATE OF SERVICE: 13/45/2026','DATE OF SERVICE: pending','Date of Service: 2026-13-01'])
+    assert.deepEqual([line,run(PN,line,ALL)],[line,true]);
+  // Why "Service Date:" and the all-lowercase label are off by default: a plan line, or a sentence wrapped before the
+  // label, starts a line exactly as the note's own label would.
+  for(const line of ['Service Date: 12/20/2026',"Client's last\ndate of service: 09/15/2026."])
+    assert.deepEqual([line,run(PN,line),run(PN,line,ALL)],[line,true,false]);
+  // Each form can be switched off on its own.
+  for(const [line,f] of [['DATE OF SERVICE: 09/30/2026','label_any_case'],['Date of  Service: 09/30/2026','label_spacing'],['Date of Service: 2026-09-30','iso_date'],
+    ['Date of Service: 09-30-2026','dashed_date'],['date of service: 09/30/2026','label_lowercase'],['Service Date: 09/30/2026','service_date_label']])
+    assert.deepEqual([line,run(PN,line,{dateForms:PRINTOUT_DATE_FORMS_ALL.filter(x=>x!==f)})],[line,true]);
+  // printoutServiceDates reports each recognised label in text order; verifyPrintout keeps document_dates to the
+  // original rule's dates and adds counts only.
+  assert.deepEqual(printoutServiceDates('Date of Service: 10/05/2026\nDATE OF SERVICE:\n2026-09-30\nService Date: 9-30-2026\ndate of service: pending\nProgram: X  Date of  Service: 10/06/2026',PN,PRINTOUT_DATE_FORMS_ALL),
+    [{form:'exact',iso:'2026-10-05'},{form:'label_any_case+iso_date',iso:'2026-09-30'},{form:'service_date_label+dashed_date',iso:'2026-09-30'},{form:'label_any_case+label_lowercase',iso:null},{form:'label_spacing',iso:'2026-10-06'}]);
+  const r=verifyPrintout(asPages([startPage(),'DATE OF SERVICE: 2026-10-07\nDate of Service: 2026-09-30\nDATE OF SERVICE: n/a']),REQ(PN),ME);
+  assert.deepEqual([r.dates_ok,r.document_dates,r.service_date_counts],[false,['2026-10-05'],{added_forms:2,added_out_of_range:1,unread:1}]);
+  // A long run of spaces or separators costs linear time (an earlier draft took about 96 s on the first line).
+  const t0=performance.now();
+  for(const text of ['Note:'+' '.repeat(200000),'a:  b  '.repeat(30000),'Field: '+'x | '.repeat(50000),'Note:'+'\t'.repeat(200000)+'x'])printoutServiceDates(text,PN,PRINTOUT_DATE_FORMS_ALL);
+  assert.ok(performance.now()-t0<3000,`${Math.round(performance.now()-t0)} ms`);
 });
 
 // ---------------------------------------------------------------------------------------------------------------

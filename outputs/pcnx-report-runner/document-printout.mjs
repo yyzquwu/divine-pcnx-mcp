@@ -84,7 +84,57 @@ export function printoutDesignations(text,enabled=PRINTOUT_DESIGNATION_FORMS){
  }
  return out;
 }
-export function verifyPrintout(pages,v,identity,{forms=PRINTOUT_DESIGNATION_FORMS}={}){
+// Service dates (DEFECT-DOCS-09). The original rule stays as it was: the exact label "Date of Service:" (or
+// "Medication Review Date:") anywhere, then M/D/YYYY ("exact"). Each form below adds one more way the label or its
+// date may be written; switch one off by removing its line. A date read in an added form that lies outside the
+// requested range refuses the printout; an added-form label whose date cannot be read is ignored. Added forms are
+// read only where a label is printed: at the start of a line, or (label starting with a capital) after another field
+// on the same line (a colon earlier on the line, then a tab, two or more spaces or "|"); the date follows the colon
+// on the same line or stands alone on the next line.
+export const PRINTOUT_DATE_FORMS=Object.freeze([
+ 'label_any_case',        // DATE OF SERVICE: / Date Of Service: / Date of service: (first letter a capital)
+ 'label_spacing',         // Date of  Service: / Date of Service : (spaces or tabs inside the label or before the colon)
+ 'iso_date',              // <label> 2026-09-30
+ 'dashed_date',           // <label> 9-30-2026
+ // 'label_lowercase',    // date of service: (first letter lowercase; needs label_any_case too): OFF; a wrapped
+ //                       //   sentence can start a line with it ("Client's last\ndate of service: 09/15/2026.")
+ // 'service_date_label', // Service Date: (Progress Note): OFF; a plan or free-text line can start the same way
+]);
+export const PRINTOUT_DATE_FORMS_ALL=Object.freeze([...PRINTOUT_DATE_FORMS,'label_lowercase','service_date_label']);
+const dateValue=g=>String.raw`(?<${g}>\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2}|\d{1,2}-\d{1,2}-\d{4})(?!\d)`;
+// A whitespace run is taken whole (it starts only where a run starts, and the lookahead capture cannot backtrack),
+// so a long run of spaces costs linear time. Whether the run is a field separator is decided in printoutServiceDates.
+const dateLabelRx=label=>new RegExp(String.raw`(?<![ \t])(?=(?<run>[ \t]*))\k<run>(?:\|(?=(?<run2>[ \t]*))\k<run2>)?(?<label>${label.split(' ').join(String.raw`[ \t]+`)})(?<pad>[ \t]*):(?:[ \t]*${dateValue('same')}|[ \t]*\r?\n[ \t]*${dateValue('next')}[ \t\r]*$)?`,'gimd');
+// The label is where a label is printed: only whitespace before it on its line, or, for a label starting with a
+// capital letter, a colon earlier on the line and then a separator (a tab, two or more spaces, or "|").
+function printedLabelAt(s,start,labelAt){
+ const lineStart=s.lastIndexOf('\n',start-1)+1,sep=s.slice(start,labelAt);
+ if(!s.slice(lineStart,labelAt).trim())return true;
+ return /[A-Z]/.test(s[labelAt])&&(/[|\t]/.test(sep)||sep.length>=2)&&s.slice(lineStart,start).includes(':');
+}
+// Pure: every service date recognised in printout text for the printout form ('Progress Note Printout' reads Date
+// of Service, any other form Medication Review Date), in text order, as [{form, iso}]. form is 'exact' for the
+// original rule (and for an exactly written label with nothing readable after it), else the added forms it needed
+// joined by '+'; iso is null when the date cannot be read.
+export function printoutServiceDates(text,form,enabled=PRINTOUT_DATE_FORMS){
+ const on=new Set(enabled),s=String(text??''),field=form==='Progress Note Printout'?'Date of Service':'Medication Review Date',out=[],exactAt=new Set();
+ for(const m of s.matchAll(new RegExp(`${field}:\\s*(\\d{1,2}/\\d{1,2}/\\d{4})`,'g'))){exactAt.add(m.index);out.push({at:m.index,form:'exact',iso:iso(m[1])});}
+ const labels=form==='Progress Note Printout'?[[field,null],['Service Date','service_date_label']]:[[field,null]];
+ for(const [label,labelForm] of labels)for(const m of s.matchAll(dateLabelRx(label))){
+  const g=m.groups,at=m.indices.groups.label[0];
+  if(exactAt.has(at)||!printedLabelAt(s,m.index,at))continue; // the original rule already read this label, or not a printed label
+  const words=g.label.replace(/[ \t]+/g,' '),need=[labelForm,words!==label&&'label_any_case',/^[a-z]/.test(words)&&'label_lowercase',(words!==g.label||g.pad!=='')&&'label_spacing'].filter(Boolean);
+  if(!need.every(f=>on.has(f)))continue;
+  const raw=g.same??g.next,dateForm=!raw||raw.includes('/')?null:/^\d{4}-/.test(raw)?'iso_date':'dashed_date';
+  if(!need.length&&raw&&!dateForm)continue; // only the original rule reads an exact label with M/D/YYYY
+  let value=null;
+  if(raw&&(!dateForm||on.has(dateForm))){const p=raw.split(/[/-]/),[y,mo,d]=dateForm==='iso_date'?p:[p[2],p[0],p[1]];
+   if(+mo>=1&&+mo<=12&&+d>=1&&+d<=31)value=`${y}-${mo.padStart(2,'0')}-${d.padStart(2,'0')}`;}
+  out.push({at,form:(value&&dateForm?[...need,dateForm]:need).join('+')||'exact',iso:value});
+ }
+ return out.sort((a,b)=>a.at-b.at).map(({form,iso})=>({form,iso}));
+}
+export function verifyPrintout(pages,v,identity,{forms=PRINTOUT_DESIGNATION_FORMS,dateForms=PRINTOUT_DATE_FORMS}={}){
  const text=pages.map(p=>p.text).join('\n'),rx=/Parameters Selected:\s*Patient:\s*([^\n]*?)\s*\((\d+)\),\s*Date Range:\s*(\d{1,2}\/\d{1,2}\/\d{4})\s*-\s*(\d{1,2}\/\d{1,2}\/\d{4})/g,params=[...text.matchAll(rx)];
  const ids=[...text.matchAll(/Patient Name \(PATID\):[\s\S]{0,100}?\((\d+)\)/g)].map(m=>canon(m[1]));
  const providers=[...text.matchAll(/Provider:\s*([^\n]+)/g)].map(m=>m[1].trim());
@@ -96,8 +146,11 @@ export function verifyPrintout(pages,v,identity,{forms=PRINTOUT_DESIGNATION_FORM
  const unnumbered=labelIds.filter(x=>x===null).length,mismatched=before?found.filter(other).length+labelIds.filter(x=>x!==null&&canon(x)!==identity.patid).length:null;
  const identity_ok=before&&unnumbered===0&&mismatched===0;
  const ranges_ok=params.length>0&&params.every(m=>iso(m[3])===v.start_date&&iso(m[4])===v.end_date);
- const field=v.form==='Progress Note Printout'?'Date of Service':'Medication Review Date',dates=[...text.matchAll(new RegExp(`${field}:\\s*(\\d{1,2}/\\d{1,2}/\\d{4})`,'g'))].map(m=>iso(m[1]));
- return {identity_ok,dates_ok:ranges_ok&&dates.length>0&&dates.every(d=>d>=v.start_date&&d<=v.end_date),date_field:field,document_dates:[...new Set(dates)],parameters_verified:ranges_ok,empty_marker:/No Data Found for Selected Parameters/i.test(text),designation_counts:{labelled:found.filter(d=>d.tier===1).length,unlabelled:found.filter(d=>d.tier===2).length,labels_without_number:unnumbered,other_patient:mismatched}};
+ // Dates read by the original rule decide dates_ok and document_dates as before; a date read in an added form
+ // (DEFECT-DOCS-09) can only refuse, when it lies outside the requested range.
+ const field=v.form==='Progress Note Printout'?'Date of Service':'Medication Review Date',served=printoutServiceDates(text,v.form,dateForms),inRange=d=>d>=v.start_date&&d<=v.end_date;
+ const dates=served.filter(d=>d.form==='exact'&&d.iso!==null).map(d=>d.iso),added=served.filter(d=>d.form!=='exact'&&d.iso!==null).map(d=>d.iso);
+ return {identity_ok,dates_ok:ranges_ok&&dates.length>0&&dates.every(inRange)&&added.every(inRange),date_field:field,document_dates:[...new Set(dates)],parameters_verified:ranges_ok,empty_marker:/No Data Found for Selected Parameters/i.test(text),designation_counts:{labelled:found.filter(d=>d.tier===1).length,unlabelled:found.filter(d=>d.tier===2).length,labels_without_number:unnumbered,other_patient:mismatched},service_date_counts:{added_forms:added.length,added_out_of_range:added.filter(d=>!inRange(d)).length,unread:served.filter(d=>d.iso===null).length}};
 }
 export function describePrintout(pages,form,sha){
  const field=form==='Progress Note Printout'?'Date of Service':'Medication Review Date',starts=pages.map((p,i)=>new RegExp(`${field}:\\s*\\d{1,2}/\\d{1,2}/\\d{4}`).test(p.text)?i:-1).filter(i=>i>=0);
