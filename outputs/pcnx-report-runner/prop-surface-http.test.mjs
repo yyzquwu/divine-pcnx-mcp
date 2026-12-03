@@ -227,9 +227,11 @@ test('DEFECT-SURFACE-07 pinned: a cancelled patient-documents job returns its pa
 });
 
 // ---------------------------------------------------------------------------------------------------------------------------
-// B-HIST-034. A completed job could serve a file whose bytes no longer matched its verified capture. For every completed CSV
-// job whose file was replaced by different bytes of the same length: the download is refused (409/502) rather than served.
-// The fix exists only on the dev branch (d9c4546); the base serves whatever is on disk.
+// B-HIST-034. A completed job could serve a file whose bytes no longer matched its verified capture. Fixed Dec 3 2026
+// (DEFECT-SURFACE-08): sendFile reads a file whose job recorded a SHA-256 once, hashes it and sends that same buffer, or refuses
+// with 409 SOURCE_CHANGED (status and code as on the dev branch, d9c4546). Domain: every completed CSV job whose file was
+// replaced by different bytes of the same length, and every downloadable kind (CSV, XLSX, XLS, PDF, unknown format, files[]
+// with and without ?name=, digest recorded in lower or upper case) replaced by any different bytes, same length or not.
 async function completedJob(content) {
   const id = randomUUID(), name = `${id}.csv`;
   await writeFile(path.join(main.downloads, name), content);
@@ -238,22 +240,88 @@ async function completedJob(content) {
 }
 const csvArb = fc.tuple(fc.string({unit: fc.constantFrom('a', 'b', '0', '9', ',', ' '), minLength: 1, maxLength: 30}), fc.nat()).map(([s, k]) => {
   const a = Buffer.from(`"Census Report"\r\n"Patient ID","Program"\r\n"000999","${programs[0]}${s}"\r\n`), b = Buffer.from(a), i = k % a.length; b[i] = b[i] === 0x41 ? 0x42 : 0x41; return [a, b]; });
-test('B-HIST-034 | OPEN DEFECT | a completed job never serves bytes that differ from its verified digest', {todo: 'DEFECT-SURFACE-08'}, async () => {
+test('B-HIST-034 | TESTED, fixed Dec 3 2026 | a completed job never serves bytes that differ from its verified digest', async () => {
+  const refused = r => { assert.equal(r.status, 409, `served ${r.status}`); assert.deepEqual(json(r), {code: 'SOURCE_CHANGED', message: 'The saved file no longer matches this job.'}); };
   await fc.assert(fc.asyncProperty(csvArb, async ([original, changed]) => {
     const {id, name} = await completedJob(original);
     await writeFile(path.join(main.downloads, name), changed);
     const r = await raw({url: `/api/jobs/${id}/download`});
-    assert.ok(r.status === 409 || r.status === 502, `served ${r.status}`);
+    refused(r);
+    assert.ok(!r.bytes.includes(changed), 'changed bytes were sent');
   }), {numRuns: RUNS(10)});
+  await fc.assert(fc.asyncProperty(kinds, fc.constantFrom('match', 'match-upper'), fileBytes, fileBytes, async (kind, mode, original, changed) => {
+    fc.pre(!original.equals(changed));
+    const {name, url} = await downloadJob(kind, mode, original, []);
+    await writeFile(path.join(main.downloads, name), changed);
+    const r = await raw({url});
+    refused(r);
+    assert.ok(!r.headers['content-disposition'] && !r.headers['x-pcnx-job'], 'file headers were sent');
+    if (changed.length >= 8) assert.ok(!r.bytes.includes(changed), 'changed bytes were sent');
+  }), {numRuns: RUNS(60)});
 });
-test('DEFECT-SURFACE-08 pinned: a same-length replacement of a completed job\'s file is served with 200 and the new bytes', async () => {
+// Guard for DEFECT-SURFACE-08. Oracle: the response headers sendFile wrote before the fix (server.mjs at 7d0cf98), frozen here.
+// Domain: every kind of file the download route serves (CSV with or without a charset, XLSX, XLS, PDF, an unknown format, a
+// single-entry files[] job without ?name=, a several-file job with ?name=), random bytes including empty files, jobs with a
+// matching digest, with no digest, and with a malformed digest; for jobs without a well-formed digest the file may also have
+// been replaced. Every such download must answer 200 with exactly the bytes on disk and exactly the oracle's headers.
+const fileTypesThen = {csv: 'text/csv', xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', xls: 'application/vnd.ms-excel', pdf: 'application/pdf'};
+function headersThen(job, entry, size) {
+  return {
+    'content-type': entry.format === 'csv' ? `text/csv; charset=${entry.charset || 'utf-8'}` : fileTypesThen[entry.format] ?? fileTypesThen.xlsx,
+    'content-length': String(size), 'content-disposition': `attachment; filename="${entry.name}"`, 'x-pcnx-job': job.id,
+    'x-pcnx-date-scope-review': job.result.warnings?.length && !Array.isArray(job.result.files) ? 'required' : undefined,
+    'cache-control': 'no-store', 'x-content-type-options': 'nosniff',
+  };
+}
+const sha = b => createHash('sha256').update(b).digest('hex');
+const kinds = fc.constantFrom('csv', 'csv-latin1', 'xlsx', 'xls', 'pdf', 'other', 'files-one', 'files-named');
+const digestModes = fc.constantFrom('match', 'match-upper', 'none', 'malformed', 'empty-string', 'number');
+const recordDigest = (mode, bytes) => ({match: sha(bytes), 'match-upper': sha(bytes).toUpperCase(), none: undefined, malformed: 'abc123', 'empty-string': '', number: 12345})[mode];
+async function downloadJob(kind, mode, bytes, warnings) {
+  const id = randomUUID(), ext = {csv: 'csv', 'csv-latin1': 'csv', xlsx: 'xlsx', xls: 'xls', pdf: 'pdf', other: 'bin', 'files-one': 'xlsx', 'files-named': 'pdf'}[kind];
+  const format = {csv: 'csv', 'csv-latin1': 'csv', other: 'docx', 'files-one': 'xlsx', 'files-named': 'pdf'}[kind] ?? kind;
+  const name = `${id}.${ext}`, digest = recordDigest(mode, bytes);
+  await writeFile(path.join(main.downloads, name), bytes);
+  const withDigest = o => digest === undefined ? o : {...o, sha256: digest};
+  let result, entry, query = '';
+  if (kind === 'files-one' || kind === 'files-named') {
+    const others = kind === 'files-named' ? [{name: `${id}_check02.xlsx`, format: 'xlsx', sha256: 'f'.repeat(64)}] : [];
+    entry = withDigest({name, format});
+    result = {files: [entry, ...others], warnings};
+    if (kind === 'files-named') query = `?name=${encodeURIComponent(name)}`;
+  } else {
+    entry = {name, format, ...(kind === 'csv-latin1' ? {charset: 'windows-1252'} : {})};
+    result = withDigest({...entry, records: 1, bytes: bytes.length, warnings});
+  }
+  const job = {id, filters: {report: format === 'csv' ? 'census' : 'check-eft', format: format === 'docx' ? 'xlsx' : format, start_date: '2026-10-01', end_date: '2026-10-31', programs: ['ALL']}, state: 'complete', result, created_at: new Date().toISOString()};
+  app.store.save(job);
+  return {job, entry, name, url: `/api/jobs/${id}/download${query}`};
+}
+const fileBytes = fc.oneof({weight: 1, arbitrary: fc.constant(new Uint8Array(0))}, {weight: 6, arbitrary: fc.uint8Array({minLength: 1, maxLength: 3000})}).map(a => Buffer.from(a));
+test('DEFECT-SURFACE-08 guard | TESTED | an unchanged file of every kind, and any file whose job has no well-formed digest, is served with 200, the exact bytes and the same headers as before', async () => {
+  let n = 0;
+  await fc.assert(fc.asyncProperty(kinds, digestModes, fileBytes, fileBytes, fc.boolean(), fc.boolean(), async (kind, mode, original, replacement, replace, warn) => {
+    const wellFormed = mode === 'match' || mode === 'match-upper';
+    const {job, entry, name, url} = await downloadJob(kind, mode, original, warn ? ['Review the date scope.'] : []);
+    const served = !wellFormed && replace ? replacement : original;
+    if (served !== original) await writeFile(path.join(main.downloads, name), served);
+    const r = await raw({url});
+    assert.equal(r.status, 200, `${kind} ${mode}: ${r.text.slice(0, 200)}`);
+    assert.deepEqual(r.bytes, served);
+    for (const [h, v] of Object.entries(headersThen(job, entry, served.length))) assert.equal(r.headers[h], v, `${kind} ${mode} ${h}`);
+    n++;
+  }), {numRuns: RUNS(120)});
+  assert.ok(n >= 100);
+});
+test('DEFECT-SURFACE-08 pinned (fixed Dec 3 2026): a same-length replacement of a completed job\'s file is refused with 409 SOURCE_CHANGED and none of its bytes', async () => {
   const [original, changed] = fc.sample(csvArb, {numRuns: 1, seed: 7})[0];
   const {id, name} = await completedJob(original);
   await writeFile(path.join(main.downloads, name), changed);
   const r = await raw({url: `/api/jobs/${id}/download`});
-  assert.equal(r.status, 200);
-  assert.deepEqual(r.bytes, changed);
-  assert.notEqual(createHash('sha256').update(r.bytes).digest('hex'), createHash('sha256').update(original).digest('hex'));
+  assert.equal(r.status, 409);
+  assert.deepEqual(json(r), {code: 'SOURCE_CHANGED', message: 'The saved file no longer matches this job.'});
+  assert.equal(r.headers['content-type'], 'application/json');
+  assert.ok(!r.bytes.includes(changed.subarray(0, 16)), 'changed bytes were sent');
 });
 
 // ---------------------------------------------------------------------------------------------------------------------------

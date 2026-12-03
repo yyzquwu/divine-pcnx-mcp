@@ -203,7 +203,7 @@ Automatic reconnect is always on and gates all unattended routing (state `privat
 | `pcnx_billing_export`, `pcnx_billing_auth_probe` | Billing (compact only) |
 | `pcnx_status`, `pcnx_reports`, `pcnx_connect`, `pcnx_discover_report`, `pcnx_inquire_month`, `pcnx_workflow_status`, `pcnx_workflow` | Status, reference, live actions |
 
-- Compact results are one JSON copy; rows default to 25 (max 500); `fields` keeps named keys (`fields_not_found`). A parameter that does not fit the `mode`, `domain` or `parts` is `INVALID_REQUEST`. Legacy names in server messages are rewritten.
+- Compact results are one JSON copy; rows default to 25 (max 500); `fields` keeps named keys (`fields_not_found`). A parameter that does not fit the `mode`, `domain` or `parts` is `INVALID_REQUEST`. Legacy names in server messages are rewritten. On both toolsets an argument a tool does not define, at any level, is refused before any request is sent; the error names it (never its value) and lists the accepted arguments, and the tool lists publish `additionalProperties: false`. Record arguments keep open keys: the service checks `pins` and `pcnx_match` `snapshot_ids`; workflow window `filters` go to the Divine database unchecked.
 - `pcnx_connect` (optional `billing_recovery`) is unattended, like `Connect-PCNX.ps1`; only the local page's Connect button is attended.
 - `pcnx_worklist` `rules: true` applies SAPC Provider Manual windows: authorization submission by level of care (non-residential 30 days ahead, latest on time 21 days before the end; residential and RBH 7 days), plan intervals by census level of care (OP/IOP/RS review 30, update 90; residential 15, 30). drafts-aging applies the progress-note rule by default (3 business days after service, Crisis 1 day) unless `days` or `rules: false` is given. Other defaults: `days` 30/30/14/7. Rule-placed items carry `listed_by`; every authorization item has `sapc_submission_window`.
 
@@ -229,7 +229,7 @@ The service listens on `http://127.0.0.1:4127` (loopback only) and checks Host, 
 | POST/GET | `/api/jobs/read`; `/api/jobs/{id}`, `/data`, `/download`, `/export` | Jobs |
 | POST | `/api/usage`, `/api/service/stop`, `/admin/shutdown` | Usage; graceful stop |
 
-Data reads answer 200 complete, 202 pending, 409 sign-in or conflict, 502 failed. A disconnected caller does not cancel a job. The MCP client retries a dropped connection once, and only for read-only routes; submissions are never replayed.
+Data reads answer 200 complete, 202 pending, 409 sign-in or conflict, 502 failed. A disconnected caller does not cancel a job. A download whose job recorded a SHA-256 for the file is hashed before sending; if the file changed it answers 409 `SOURCE_CHANGED` and sends none of it. Files without a recorded SHA-256 are served as they are. The MCP client retries a dropped connection once, and only for read-only routes; submissions are never replayed.
 
 `/api/service/stop` and `/admin/shutdown` refuse 409 `BUSY` (with `reason`) while a job or connect runs, a hold is active, or the window is not verified at Home. After a person has looked at the window, `{"force_after_review": true}` stops past a hold or unverified surface (never during a running export or connect).
 

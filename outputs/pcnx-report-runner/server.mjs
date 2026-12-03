@@ -376,9 +376,17 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
         : requested === null || requested === job.result.name ? { name: job.result.name, format: job.result.format, charset: job.result.charset } : undefined;
       if (!entry) throw new ReportError(requested === null && job.result.files?.length ? 'FILE_NAME_REQUIRED' : 'NOT_FOUND', requested === null && job.result.files?.length ? 'This job has several files. Add ?name= with a file name from its result.' : 'No such file in this job.', requested === null && job.result.files?.length ? 400 : 404);
       const file = path.join(downloads, entry.name);
-      const info = await stat(file);
+      // DEFECT-SURFACE-08 (fixed Dec 3 2026): when the job recorded a SHA-256 for this file, the file is read once, hashed and
+      // sent from that same buffer, so a replaced file is refused (409 SOURCE_CHANGED) and none of its bytes are sent. A job
+      // with no well-formed digest for the file (older jobs, entries recorded without one) is streamed exactly as before.
+      const recorded = Array.isArray(job.result.files) ? entry.sha256 : job.result.sha256;
+      const digest = typeof recorded === 'string' && /^[a-f0-9]{64}$/i.test(recorded) ? recorded.toLowerCase() : null;
+      const bytes = digest ? await readFile(file) : null;
+      if (bytes && createHash('sha256').update(bytes).digest('hex') !== digest) throw new ReportError('SOURCE_CHANGED', 'The saved file no longer matches this job.', 409);
+      const size = bytes ? bytes.length : (await stat(file)).size;
       if (job.result.warnings?.length && !Array.isArray(job.result.files)) res.setHeader('X-PCNX-Date-Scope-Review', 'required');
-      res.writeHead(200, { 'Content-Type': entry.format === 'csv' ? `text/csv; charset=${entry.charset || 'utf-8'}` : fileTypes[entry.format] ?? fileTypes.xlsx, 'Content-Length': info.size, 'Content-Disposition': `attachment; filename="${entry.name}"`, 'X-PCNX-Job': job.id });
+      res.writeHead(200, { 'Content-Type': entry.format === 'csv' ? `text/csv; charset=${entry.charset || 'utf-8'}` : fileTypes[entry.format] ?? fileTypes.xlsx, 'Content-Length': size, 'Content-Disposition': `attachment; filename="${entry.name}"`, 'X-PCNX-Job': job.id });
+      if (bytes) { res.end(bytes); return; }
       createReadStream(file).on('error', () => res.destroy()).pipe(res);
     };
     res.setHeader('Cache-Control', 'no-store');
