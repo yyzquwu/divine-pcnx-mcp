@@ -38,8 +38,9 @@ Installing, updating, rolling back and pruning releases are covered in the packa
 
 ### Saved versus live
 
-- `pcnx_report` mode `auto` (`POST /api/data/fetch`) reuses an exact saved export up to `max_age_minutes` old (default 60), else exports. `refresh` (`POST /api/data/refresh`) only queues. `live` (`POST /api/data/live`) always exports. `max_age_minutes: 0` forces a fresh export.
+- `pcnx_report` mode `auto` (`POST /api/data/fetch`) reuses an exact saved export up to `max_age_minutes` old (default 60), else exports. `refresh` (`POST /api/data/refresh`) only queues. `live` (`POST /api/data/live`) always exports (unless the owner turned on `live_reuse`, below). `max_age_minutes: 0` forces a fresh export.
 - A live request shares a job only with an identical job (from any request) that is still queued and has never started; the second caller gets the first job's id and the join is counted in usage. A job that has started, waits for sign-in or review after a start, or has finished is never joined by a live request, so live data is always exported after the request.
+- `live_reuse` in `config.json` (default `"off"`): with `"policy"`, a live request (`POST /api/data/live`, `pcnx_report` mode `live`) is answered like `auto` within the report's own policy window below: from the newest exact, validated saved CSV capture inside that window (same report, window, programs and date basis, no later failed or sign-in-waiting attempt, no identical job pending), else by exporting. The answer then says so exactly as an `auto` reuse does (`reused: true`, `read_mode: "saved_snapshot"`, `live_refresh_performed: false`, `reuse` with capture time, age and `allowed_by: "report_policy"`). Turning it on means a scheduled live pull can return data up to the report's window old: 3 hours for notes and services, 6 hours for census, authorization status and discharge reason (census and authorization status only from the same Pacific day), 12 hours (same day) for other catalog reports, or whatever `freshness_policy` sets. Fresh data then needs `max_age_minutes: 0` on `auto`/`refresh` (`/api/data/fetch`, `/api/data/refresh`). `/api/reports/export` and `/api/reports/download` are not affected. Absent or any other value is `"off"`: live always exports.
 - Reuse needs the same report, window, programs and date basis and a validated capture. A capture is also reused within the report's own policy (changeable with `freshness_policy`):
 
 | Report | Policy |
@@ -265,6 +266,7 @@ CSV is the default; `-Format xlsx` for Excel; `-OutputPath` saves an extra copy.
 | `isolate_worker_holds` | boolean | | `true` | `false`: every retained worker window is a global hold |
 | `auto_close_harmless_windows` | boolean | | `true` | Close a worker's own harmless window |
 | `freshness_policy` | object | minutes 0 to 1440 | table above | `{"enabled", "default": {"minutes","same_day"}, "reports": {"<id>": n or {...}}}`; 0 or `enabled: false` disables policy reuse; errors in status `freshness` |
+| `live_reuse` | string | `"off"` or `"policy"` | `"off"` | `"policy"`: live requests reuse a saved capture inside the report's `freshness_policy` window (see Saved versus live); any other value is `"off"` |
 | `report_title_overrides` | object | 3 to 80 characters | none | Search title for `problem-list-reminder`, `documents-in-draft` |
 | `check_eft_max_checks` | integer | 1 to 150 | 100 | Checks per job (above 100 the job may run 120 minutes) |
 | `check_eft_group_size` | integer | 1 to 25 | 25 | Checks per group |

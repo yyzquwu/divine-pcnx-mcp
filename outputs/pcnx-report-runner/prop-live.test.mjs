@@ -17,8 +17,12 @@ import {ReportError, validate, provider} from './report.mjs';
 import {jobTiming} from './job-timing.mjs';
 import {jobsRead} from './jobs-read.mjs';
 import {settle, deferred, outcomeError} from './prop-queue-support.mjs';
+import {configureFreshness, configureLiveReuse, liveReuseMode, liveSnapshot} from './freshness.mjs';
+import {fetchRequest} from './cached-fetch.mjs';
+import {ensureUsage} from './usage.mjs';
 import {createServer} from './server.mjs';
 
+after(() => { configureLiveReuse({}); configureFreshness({}); });
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const NEW_TIMING = ['worker_acquire_ms', 'worker_release_ms', 'report_search_ms', 'report_form_ms', 'report_entry_ms'];
 const OLD_TIMING = ['preflight_ms', 'task_page_ms', 'report_connect_ms', 'report_filters_ms', 'report_render_ms', 'report_download_ms', 'local_ingest_ms'];
@@ -178,7 +182,7 @@ async function server() {
 }
 
 test('LIVE-05 | HTTP /api/data/live: a second identical live request waiting with the first shares its job and counts as a join; once the job starts a new one is created', async () => {
-  const x = await server();
+  const x = await server(); configureLiveReuse({});
   try {
     const f = {report: 'census', start_date: '2001-01-01', end_date: '2026-11-20', programs: ['ALL']};
     x.app.queue.paused = true; // nothing starts yet
@@ -198,3 +202,146 @@ test('LIVE-05 | HTTP /api/data/live: a second identical live request waiting wit
   } finally { await x.app.close(); }
 });
 
+// ---------------------------------------------------------------- Part C ----------------------------------------------
+
+test('LIVE-06 | live_reuse is "policy" only for exactly that string; absent, "off" and every other value mean off', () => {
+  const values = [undefined, null, 'off', 'policy', 'Policy', 'POLICY', ' policy', 'on', 'true', true, false, 1, 0, {}, [], ['policy'], {mode: 'policy'}];
+  for (const v of values) {
+    const cfg = v === undefined ? {} : {live_reuse: v};
+    assert.equal(configureLiveReuse(cfg), v === 'policy' ? 'policy' : 'off', JSON.stringify(v));
+    assert.equal(liveReuseMode(), v === 'policy' ? 'policy' : 'off');
+  }
+  for (const cfg of [undefined, null, 'policy', 7]) assert.equal(configureLiveReuse(cfg), 'off');
+  configureLiveReuse({});
+});
+
+// An independent model of "inside the report's policy window" for the reports used below (freshness.mjs defaults).
+const POLICY = {census: {minutes: 360, same_day: true}, 'progress-note-status': {minutes: 180, same_day: false}, 'discharge-reason': {minutes: 360, same_day: false}};
+const pday = ms => new Intl.DateTimeFormat('en-CA', {timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit'}).format(new Date(ms));
+const RAW = [
+  {report: 'census', start_date: '2000-01-01', end_date: '2026-11-11', programs: ['ALL']},
+  {report: 'census', start_date: '2001-01-01', end_date: '2026-11-11', programs: ['ALL']},
+  {report: 'progress-note-status', start_date: '2026-10-12', end_date: '2026-11-11', programs: ['ALL']},
+  {report: 'discharge-reason', start_date: '2020-01-01', end_date: '2026-11-11', programs: ['ALL']},
+];
+const FILT = RAW.map(r => validate({...r, format: 'csv'}));
+const iso = ms => new Date(ms).toISOString();
+
+// Chronological store history: captures, failed or sign-in-waiting attempts, and pending jobs, at increasing times.
+const historyArb = fc.array(fc.record({k: fc.nat(3), kind: fc.constantFrom('capture', 'capture', 'capture', 'failed', 'waiting_sign_in', 'queued'), gap: fc.nat(240)}), {maxLength: 8});
+function build(store, ops, now, spanMin) {
+  let t = now - spanMin * 60000, n = 0;
+  for (const op of ops) {
+    t = Math.min(now, t + op.gap * 60000); const id = `000999-${++n}`, filters = FILT[op.k];
+    if (op.kind === 'capture') {
+      const b = {id, report: filters.report, filters, generated_at: iso(t), imported_at: iso(t), coverage_start: filters.start_date, coverage_end: filters.end_date, date_basis: 'x', programs: filters.programs, sha256: 'b'.repeat(64), source_file: `${id}.csv`, records: 1, unique_clients: 1, empty: false};
+      store.stmt('INSERT INTO batches VALUES (?,?,?,?,?)').run(id, filters.report, key(filters), iso(t), JSON.stringify(b));
+      store.save({id, filters, state: 'complete', created_at: iso(t), started_at: iso(t), finished_at: iso(t), result: {snapshot_id: id}});
+    } else store.save({id, filters, state: op.kind, created_at: iso(t), ...(op.kind === 'queued' ? {} : {started_at: iso(t)})});
+  }
+}
+function oracle(store, k, now) {
+  const f = FILT[k], kk = key(f), p = POLICY[f.report];
+  const jobs = store.stmt('SELECT id,state FROM jobs WHERE k=? ORDER BY rowid').all(kk);
+  if (jobs.some(j => ['queued', 'running', 'waiting_sign_in'].includes(j.state))) return null;
+  const b = store.stmt('SELECT id,d FROM batches WHERE k=? AND at>=? ORDER BY rowid DESC LIMIT 1').get(kk, iso(now - p.minutes * 60000));
+  if (!b) return null;
+  const last = jobs.at(-1);
+  if (last && last.id !== b.id && ['failed', 'waiting_sign_in'].includes(last.state)) return null;
+  const gen = Date.parse(JSON.parse(b.d).generated_at), age = (now - gen) / 60000;
+  if (age < -1 || age > p.minutes || (p.same_day && pday(gen) !== pday(now))) return null;
+  return b.id;
+}
+
+test('LIVE-07 | with "policy" a live request is served from a saved capture exactly inside the report policy window (exact key, validated, no later failure), as auto would by that policy; with "off" never', () => {
+  const day0 = Date.parse('2026-11-10T08:00:00Z'); // 00:00 Pacific; the property moves "now" across the whole day and the next
+  let hits = 0, misses = 0;
+  mock.timers.enable({apis: ['Date'], now: day0});
+  try {
+    fc.assert(fc.property(historyArb, fc.nat(2 * 1440), fc.nat(900), fc.nat(3), (ops, nowMin, spanMin, k) => {
+      const now = day0 + nowMin * 60000; mock.timers.setTime(now);
+      const s = new Store(':memory:'); ensureUsage(s);
+      try {
+        build(s, ops, now, spanMin);
+        const want = oracle(s, k, now);
+        assert.equal(liveSnapshot(s, FILT[k], {mode: 'off'}), null, 'off never reuses');
+        const live = liveSnapshot(s, FILT[k], {mode: 'policy'});
+        assert.equal(live?.job.id ?? null, want);
+        if (want) {
+          hits++;
+          assert.equal(live.reuse.allowed_by, 'report_policy'); assert.equal(live.reuse.snapshot_id, want); assert.equal(live.reuse.reused, true);
+          assert.deepEqual(live.reuse.policy, {...POLICY[FILT[k].report], source: 'default'});
+          assert.equal(key(live.job.filters), key(FILT[k]), 'never for a different request');
+          // auto (any max_age_minutes) reuses the same capture, and says the same things about it.
+          for (const m of [1, 60]) {
+            const a = fetchRequest(s, {...RAW[k], max_age_minutes: m});
+            assert.equal(a.saved?.id, want);
+            assert.deepEqual(Object.keys(live.reuse).sort(), Object.keys(a.reuse).sort());
+            for (const f of ['snapshot_id', 'captured_at', 'age_minutes', 'reused']) assert.deepEqual(live.reuse[f], a.reuse[f]);
+          }
+        } else {
+          misses++;
+          // Whenever auto reuses by the report policy, live does too; so auto's policy reuse is absent here.
+          for (const m of [1, 60]) assert.notEqual(fetchRequest(s, {...RAW[k], max_age_minutes: m}).reuse?.allowed_by, 'report_policy');
+        }
+      } finally { s.close(); }
+    }), {numRuns: Math.max(400, Number(process.env.PCNX_PROP_RUNS ?? 0) || 0)});
+  } finally { mock.timers.reset(); }
+  assert.ok(hits > 20 && misses > 20, `both outcomes exercised (${hits} hits, ${misses} misses)`);
+});
+
+// End to end through /api/data/live. Sequences of live requests (two census windows), failures and the passage of time.
+// "off", absent and invalid values must give the same runner calls as each other and as plain live (one export per
+// request); "policy" must call the runner exactly when the model has no reusable capture.
+const MODES = [{name: 'absent', cfg: {}}, {name: 'off', cfg: {live_reuse: 'off'}}, {name: 'invalid', cfg: {live_reuse: 'Policy'}}, {name: 'policy', cfg: {live_reuse: 'policy'}}];
+const stepArb = fc.oneof({weight: 4, arbitrary: fc.record({t: fc.constant('live'), k: fc.nat(1)})}, fc.record({t: fc.constant('age'), m: fc.constantFrom(30, 100, 200, 400)}), fc.record({t: fc.constant('failnext')}));
+
+test('LIVE-08 | HTTP: with live_reuse off, absent or invalid every live request exports (identical runner calls); with "policy" the runner is called exactly when no capture inside the policy window may be reused', async () => {
+  const servers = [];
+  for (const m of MODES) servers.push(await server());
+  let run = 0;
+  try {
+    await fc.assert(fc.asyncProperty(fc.array(stepArb, {minLength: 1, maxLength: 6}), async steps => {
+      run++;
+      const traces = {};
+      for (const [mi, m] of MODES.entries()) {
+        const x = servers[mi], trace = [];
+        const raw = [0, 1].map(k => ({report: 'census', start_date: new Date(Date.UTC(2001, 0, 1) + (run * 2 + k) * 86400000).toISOString().slice(0, 10), end_date: '2026-11-20', programs: ['ALL']}));
+        const keys = raw.map(r => key(validate({...r, format: 'csv'})));
+        const model = [{gen: null, failed: false}, {gen: null, failed: false}];
+        const callsBefore = x.ctl.calls.length;
+        for (const st of steps) {
+          if (st.t === 'failnext') { x.ctl.failNext = true; continue; }
+          if (st.t === 'age') {
+            for (const kk of keys) for (const r of x.app.store.stmt('SELECT id,d FROM batches WHERE k=?').all(kk)) {
+              const b = JSON.parse(r.d), g = iso(Date.parse(b.generated_at) - st.m * 60000);
+              x.app.store.stmt('UPDATE batches SET at=?,d=? WHERE id=?').run(g, JSON.stringify({...b, generated_at: g}), r.id);
+            }
+            for (const md of model) if (md.gen !== null) md.gen -= st.m * 60000;
+            continue;
+          }
+          configureLiveReuse(m.cfg);
+          const n = x.ctl.calls.length, md = model[st.k];
+          const now = Date.now(), age = md.gen === null ? null : (now - md.gen) / 60000;
+          const reusable = m.name === 'policy' && md.gen !== null && !md.failed && age <= 360 && pday(md.gen) === pday(now);
+          const r = (await x.call('/api/data/live', {...raw[st.k], wait_ms: 20000})).data;
+          const exported = x.ctl.calls.length > n;
+          trace.push([st.k, exported, r.reused === true, r.state]);
+          assert.equal(exported, !reusable, `${m.name}: runner called exactly when nothing may be reused`);
+          if (reusable) {
+            assert.equal(r.reused, true); assert.equal(r.read_mode, 'saved_snapshot'); assert.equal(r.live_refresh_performed, false);
+            assert.equal(r.reuse.allowed_by, 'report_policy'); assert.equal(r.state, 'complete'); assert.equal(r.rows.length, 1);
+          } else {
+            assert.equal(x.ctl.calls.at(-1), keys[st.k]); assert.notEqual(r.reused, true);
+            if (r.state === 'complete') { md.gen = Date.parse(x.app.store.batch(r.id).generated_at); md.failed = false; assert.equal(r.read_mode, 'new_export'); }
+            else { assert.equal(r.state, 'failed'); md.failed = true; }
+          }
+        }
+        x.ctl.failNext = false;
+        traces[m.name] = trace;
+        if (m.name !== 'policy') assert.equal(x.ctl.calls.length - callsBefore, trace.length, `${m.name}: one export per live request`);
+      }
+      assert.deepEqual(traces.off, traces.absent); assert.deepEqual(traces.invalid, traces.absent);
+    }), {numRuns: 10});
+  } finally { configureLiveReuse({}); for (const x of servers) await x.app.close(); }
+});
