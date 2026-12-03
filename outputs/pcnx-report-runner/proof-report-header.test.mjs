@@ -1,0 +1,337 @@
+// Invariants of viewer-header verification (report.mjs headerMatches, report-header.mjs), value-free diagnostics
+// (report-diagnostics.mjs, report-header.mjs shapes, report-viewer-wait.mjs) and the "complete only after both validations" rule.
+// Area: report. Ids INV-REPORT-20..37. Real exported functions only; no browser.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fc, product, subsets, explore } from './prop.mjs';
+import { headerMatches, dateText, programs, provider } from './report.mjs';
+import { reports, reportById } from './catalog.mjs';
+import { requiredColumns } from './catalog-plans-drafts.mjs';
+import { headerChecks, headerPart, maskTemplate, validTemplate, dateShapes, headerShape, headerDiagnostic, MAX_PARENT_LINES, HEADER_WORDS } from './report-header.mjs';
+import { reportFailure, reportCode } from './report-diagnostics.mjs';
+import { viewerWaitState, viewerShape, runStarted, reportRunsActive } from './report-viewer-wait.mjs';
+import { strings, numbers, addDays } from './proof-report-support.mjs';
+
+const basesOf = spec => spec.date_bases ? Object.keys(spec.date_bases) : [undefined];
+const req = (spec, start, end, basis) => ({ report: spec.id, start_date: start, end_date: end, programs: ['ALL'], format: 'csv', ...(basis ? { date_basis: basis } : {}) });
+// The basis text headerMatches (report.mjs:72) requires; the combined path uses basis_header instead.
+const basisText = (spec, b) => b ? ({ 'diagnosis-date': 'Diagnosis Date', 'diagnosis-entry': 'Submission Date' })[b] || spec.date_bases[b] : '';
+const goodHeader = (spec, v) => `Date Range: ${dateText(v.start_date)} to ${dateText(v.end_date)} ${spec.basis_header ? `Report Type: ${spec.date_bases[v.date_basis]}` : basisText(spec, v.date_basis)}`;
+const verifies = (spec, text, v) => spec.header_combine ? headerChecks(text, v, spec).ok : headerMatches(text, v);
+const SAMPLE_RANGES = [['2026-11-01', '2026-11-30'], ['2024-02-29', '2024-03-31'], ['2025-12-31', '2026-01-01'], ['2026-03-08', '2026-03-08'], ['1999-12-31', '2000-02-29']];
+
+// INV-REPORT-20. Domain: every catalog report x every basis x 5 sample ranges (month ends, leap days, year end, DST day) x headers
+// {'', whitespace, the basis alone, the title alone, the good header with the start date removed, with the end date removed}.
+test('INV-REPORT-20 | PROVED-EXHAUSTIVE | a missing header, or one without the requested start date (or end date, the form having one), never verifies; the full header does', () => {
+  let n = 0;
+  for (const spec of reports) for (const b of basesOf(spec)) for (const [s, e] of SAMPLE_RANGES) {
+    const v = req(spec, s, e, b), good = goodHeader(spec, v);
+    assert.equal(verifies(spec, good, v), true, `${spec.id} ${b} ${s}`);
+    assert.equal(headerMatches(good, v), true);
+    const bad = ['', '   \n ', basisText(spec, b), spec.title, good.replaceAll(dateText(s), ''), good.replaceAll(dateText(e), '')];
+    for (const h of bad) { assert.equal(verifies(spec, h, v), false, `${spec.id} ${JSON.stringify(h)}`); assert.equal(headerMatches(h, v), false); n++; }
+  }
+  assert.ok(n > 300);
+});
+
+// INV-REPORT-21 COUNTEREXAMPLE (DEFECT-REPORT-02): the date check is set membership. report.mjs:71-73 collects every M/D/YYYY in the
+// text and asks only that the requested start and end are among them; report-header.mjs:80-81 does the same. A header that states a
+// different range verifies when the requested end (or start) appears anywhere else in the header text, and the order is not checked.
+const extraDate = { spec: reportById('census'), v: req(reportById('census'), '2026-11-01', '2026-12-03'), header: 'Provider Site Admission Dates: 11/01/2026 - 11/30/2026 Run Date: 12/03/2026' };
+test('INV-REPORT-21 | COUNTEREXAMPLE | a header whose stated range differs from the request never verifies', { todo: 'DEFECT-REPORT-02' }, () => {
+  fc.assert(fc.property(fc.constantFrom(...reports), fc.constantFrom(...SAMPLE_RANGES), fc.integer({ min: 1, max: 40 }), (spec, [s, e], k) => {
+    const b = basesOf(spec)[0], v = req(spec, s, e, b), wrongEnd = addDays(e, -k) < s ? addDays(e, k) : addDays(e, -k);
+    const h = goodHeader(spec, v).replace(`to ${dateText(e)}`, `to ${dateText(wrongEnd)}`) + ` Printed ${dateText(e)}`;
+    return !verifies(spec, h, v);
+  }));
+});
+test('DEFECT-REPORT-02 pin | an extra date elsewhere in the header, or a reversed range, confirms the request (single-element and combined paths)', () => {
+  assert.equal(headerMatches(extraDate.header, extraDate.v), true);
+  assert.equal(headerMatches('Date Range: 12/03/2026 - 11/01/2026', req(reportById('census'), '2026-11-01', '2026-12-03')), true);
+  const plr = reportById('problem-list-reminder'), v = req(plr, '2026-12-01', '2027-02-28', 'next-review');
+  assert.equal(headerChecks('Begin Date: 12/01/2026\nEnd Date: 01/31/2027\nReport Type: Review\nPrinted 02/28/2027', v, plr).ok, true);
+});
+
+// INV-REPORT-22 COUNTEREXAMPLE (DEFECT-REPORT-03): report.mjs:71's pattern \d{1,2}\/\d{1,2}\/\d{4} has no boundaries, so a date glued to
+// other digits is read as a requested date in the single-element path. The combined path (report-header.mjs:76) has look-arounds.
+test('INV-REPORT-22 | COUNTEREXAMPLE | a date glued to other digits or slashes never confirms a requested date', { todo: 'DEFECT-REPORT-03' }, () => {
+  fc.assert(fc.property(fc.constantFrom(...SAMPLE_RANGES), fc.constantFrom('1', '9', '0', '/'), fc.boolean(), ([s, e], g, before) => {
+    const v = req(reportById('census'), s, e), glue = d => before ? g + dateText(d) : dateText(d) + g;
+    return !headerMatches(`Date Range: ${glue(s)} - ${glue(e)}`, v);
+  }));
+});
+test('DEFECT-REPORT-03 pin | single-element path reads 111/01/2026 and 11/30/20261 as the requested dates; the combined path does not', () => {
+  const v = req(reportById('census'), '2026-11-01', '2026-11-30');
+  assert.equal(headerMatches('Date Range: 111/01/2026 - 11/30/20261', v), true);
+  const d = reportById('documents-in-draft'), w = req(d, '2026-11-01', '2026-11-30');
+  assert.equal(headerChecks('Start Date: 111/01/2026 End Date: 11/30/20261', w, d).ok, false);
+  assert.equal(headerChecks('Start Date: 11/01/2026 End Date: 11/30/2026', w, d).ok, true);
+});
+
+// INV-REPORT-23 COUNTEREXAMPLE (DEFECT-REPORT-04): the single-element basis check (report.mjs:73) is substring presence, so a header
+// that names the other basis as well verifies. The combined path with basis_header is exclusive (INV-REPORT-25).
+const twoBases = [reportById('authorization-status'), reportById('diagnosis-history')];
+test('INV-REPORT-23 | COUNTEREXAMPLE | a header naming a different date basis never verifies the requested basis', { todo: 'DEFECT-REPORT-04' }, () => {
+  for (const spec of twoBases) for (const [b, other] of product(Object.keys(spec.date_bases), Object.keys(spec.date_bases))) {
+    if (b === other) continue;
+    const v = req(spec, '2026-11-01', '2026-11-30', b);
+    assert.equal(headerMatches(`Date Range: 11/01/2026 to 11/30/2026 Date Selector: ${basisText(spec, other)} ${basisText(spec, b)}`, v), false, `${spec.id} ${b}/${other}`);
+  }
+});
+test('DEFECT-REPORT-04 pin | a header showing both bases verifies for either; a header showing only the other basis does not', () => {
+  const spec = reportById('authorization-status');
+  for (const b of Object.keys(spec.date_bases)) {
+    const v = req(spec, '2026-11-01', '2026-11-30', b);
+    assert.equal(headerMatches('Date Range: 11/01/2026 to 11/30/2026 Begin Date of Auth End Date of Auth Data Entry Date', v), true);
+    for (const o of Object.keys(spec.date_bases)) if (o !== b) assert.equal(headerMatches(`Date Range: 11/01/2026 to 11/30/2026 ${spec.date_bases[o]}`, v), false);
+  }
+});
+
+// INV-REPORT-24 COUNTEREXAMPLE (DEFECT-REPORT-05): headerMatches and headerChecks take only the text and the request's dates/basis. A
+// header naming another report, site, provider or a patient verifies as long as the dates and basis are there.
+const foreign = ['Report: Progress Note Status Report', `Program: ${programs[3]}`, 'Provider: OTHER AGENCY INC', 'Client: TESTPATIENT, SYNTHETIC (000999)'];
+test('INV-REPORT-24 | COUNTEREXAMPLE | a header whose report title, site, provider or patient differs from the request never verifies', { todo: 'DEFECT-REPORT-05' }, () => {
+  for (const spec of reports) for (const extra of foreign) {
+    const v = { ...req(spec, '2026-11-01', '2026-11-30', basesOf(spec)[0]), programs: spec.agency_wide ? ['ALL'] : [programs[0]] };
+    assert.equal(verifies(spec, `${extra}\n${goodHeader(spec, v)}`, v), false, `${spec.id} ${extra}`);
+  }
+});
+test('DEFECT-REPORT-05 pin | the header check ignores title, site, provider and patient text', () => {
+  const spec = reportById('discharge-reason'), v = { ...req(spec, '2026-11-01', '2026-11-30'), programs: [programs[0]] };
+  for (const extra of foreign) assert.equal(headerMatches(`${extra} Parameters Selected: 11/01/2026 - 11/30/2026`, v), true);
+});
+
+// INV-REPORT-25. Domain (problem-list-reminder, the only report with basis_header): request basis in {next-review, next-update} x
+// header = good dates + every subset of {'Report Type: Review', 'Report Type: Update', 'REPORT TYPE:review', 'Report Type Update',
+// 'Review', 'Update'} in that order (64) = 128 cases. Expected: verifies iff some included line labels the requested basis and none
+// labels the other (case-insensitive, colon optional, word boundary), exactly basis_header's rule.
+test('INV-REPORT-25 | PROVED-EXHAUSTIVE | combined path: the labelled basis must be the requested one and the other basis must not be labelled', () => {
+  const spec = reportById('problem-list-reminder'), lines = ['Report Type: Review', 'Report Type: Update', 'REPORT TYPE:review', 'Report Type Update', 'Review', 'Update'];
+  const labels = { 'Report Type: Review': 'next-review', 'Report Type: Update': 'next-update', 'REPORT TYPE:review': 'next-review', 'Report Type Update': 'next-update' };
+  let n = 0;
+  for (const b of ['next-review', 'next-update']) for (const set of subsets(lines)) {
+    const v = req(spec, '2026-12-01', '2027-02-28', b), text = ['Begin Date: 12/01/2026', 'End Date: 02/28/2027', ...set].join('\n');
+    const shown = new Set(set.map(l => labels[l]).filter(Boolean));
+    const want = shown.has(b) && shown.size === 1 && text.includes(spec.date_bases[b]);
+    assert.equal(headerChecks(text, v, spec).ok, want, `${b} ${JSON.stringify(set)}`); n++;
+  }
+  assert.equal(n, 128);
+});
+
+// INV-REPORT-26. Argument: headerChecks (report-header.mjs:88) is ok only if headerMatches(t, v) is also true, so the combined path can
+// only be stricter than the single-element rule. Cross-check over random headers built from relevant tokens.
+const token = fc.oneof(fc.constantFrom('Date Range:', 'Start Date:', 'End Date:', 'Report Type:', 'Review', 'Update', 'to', '-', '\n', 'Printed', ...SAMPLE_RANGES.flat().map(dateText)), fc.date({ min: new Date(Date.UTC(1999, 0, 1)), max: new Date(Date.UTC(2027, 11, 31)), noInvalidDate: true }).map(d => dateText(d.toISOString().slice(0, 10))), fc.string({ maxLength: 6 }));
+test('INV-REPORT-26 | PROVED-BY-ARGUMENT | the combined header check is never weaker than the single-element check', () => {
+  fc.assert(fc.property(fc.constantFrom(...reports.filter(r => r.header_combine)), fc.constantFrom(...SAMPLE_RANGES), fc.array(token, { maxLength: 14 }), fc.nat(), (spec, [s, e], toks, i) => {
+    const v = req(spec, s, e, basesOf(spec)[i % basesOf(spec).length]), t = toks.join(' ');
+    return !headerChecks(t, v, spec).ok || headerMatches(t, v);
+  }));
+});
+
+// INV-REPORT-27. Argument: headerPart (report-header.mjs:118-122) splits on newlines, finds the first line equal (after whitespace
+// collapse, case-insensitive) to a column label of the report, and keeps only lines before it, at most MAX_PARENT_LINES. So anything
+// after a column-label line, including every data row, is removed whatever it contains. Cross-check: params P (no label line), a label
+// line C, arbitrary rows R: headerPart(P C R) = headerPart(P), and rows full of the requested dates do not change the verdict.
+// Assumption noted in the report: the viewer renders a column label on a line of its own; a row-wise tab-joined header is not cut.
+test('INV-REPORT-27 | PROVED-BY-ARGUMENT | in the combined path, text after the report\'s column-header line (the data rows) can never confirm a header', () => {
+  for (const spec of reports.filter(r => r.header_combine)) {
+    const labels = [...requiredColumns[spec.id], ...(typeof spec.date_field === 'string' ? [spec.date_field] : Object.values(spec.date_field))];
+    fc.assert(fc.property(fc.array(fc.oneof(token, fc.constant('Report Type: Review')), { maxLength: 30 }), fc.constantFrom(...labels), fc.constantFrom('', ' ', '  ', 'UPPER'), fc.array(fc.string(), { maxLength: 5 }), (ptoks, label, deco, rows) => {
+      const P = ptoks.join(' ').split('\n').filter(l => !labels.some(c => l.replace(/\s+/g, ' ').trim().toLowerCase() === c.toLowerCase())).join('\n');
+      const C = deco === 'UPPER' ? label.toUpperCase() : deco + label + deco;
+      const v = req(spec, '2026-11-01', '2026-11-30', basesOf(spec)[0]);
+      const R = [...rows, dateText(v.start_date), dateText(v.end_date), 'Report Type: Review'].join('\n');
+      const full = headerPart(`${P}\n${C}\n${R}`, spec);
+      assert.equal(full, headerPart(P, spec));
+      assert.ok(full.split('\n').length <= MAX_PARENT_LINES);
+      if (!headerChecks(P, v, spec).ok) assert.equal(headerChecks(full, v, spec).ok, false);
+      return true;
+    }));
+  }
+});
+
+// INV-REPORT-28. Argument (report-header.mjs:34-44): every token of the cut text becomes '{Month}', a HEADER_WORDS canonical word,
+// 'A' x length, '9' x length, one printable ASCII non-alphanumeric character, or '?'; output stops before exceeding max. validTemplate
+// (46-51) accepts exactly printable ASCII strings whose letter runs are A-runs or canonical words and with no digit 0-8 outside
+// {Month}. Concatenation can join a canonical word with an adjacent A-run only if two letter tokens are adjacent, which the
+// tokenizer (\p{L}+ is maximal) never produces; '{Month}' contains 'Month', removed before the letter check. Cross-check below.
+const nastyText = fc.oneof(fc.string({ unit: 'binary', maxLength: 300 }), fc.string({ unit: 'grapheme', maxLength: 200 }), fc.array(fc.constantFrom(...HEADER_WORDS, 'May', 'june', 'SEPT', '{Month}', 'Ž', 'ǅ', '٣', '²', '𝐀', '́', 'Maya', 'Toby', '000999', 'Smith, Jane', '\t', ' ', '\n'), { maxLength: 60 }).map(a => a.join('')));
+test('INV-REPORT-28 | PROVED-BY-ARGUMENT | a masked header template is always valid: at most 120 printable ASCII characters, only A-runs, allowlisted words, 9s and punctuation', () => {
+  fc.assert(fc.property(nastyText, s => { const t = maskTemplate(s); return validTemplate(t) && t.length <= 120 && !/[0-8]/.test(t.replace(/\{Month\}/g, '')); }));
+  assert.equal(maskTemplate('Client: Smith, Jane (000999) DOB 4/5/1980'), 'AAAAAA: AAAAA, AAAA (999999) AAA 9/9/9999');
+  assert.equal(maskTemplate('Date Range: May 1 to June 30'), 'Date Range: {Month} 9 to {Month} 99');
+});
+
+// INV-REPORT-29. Argument (report-header.mjs:53-61): a DATE_LIKE match consists of \p{N}, \p{L} (month names), separators / . - , and
+// \s; the output replaces \s+ by ' ', letters by A, digits by 9, cuts to 24 and keeps at most 8. Hence every shape matches
+// validShape ^[A9 ,./-]{1,24}$. Cross-check below.
+test('INV-REPORT-29 | PROVED-BY-ARGUMENT | date shapes contain only A, 9, space and , . / - (at most 8 of at most 24 characters)', () => {
+  fc.assert(fc.property(nastyText, fc.array(fc.constantFrom('11/30/2026', '2026-11-30', 'Nov 30, 2026', '30-Nov-26', '١١/٣٠/٢٠٢٦', 'Sept. 1, 2026', '1.2.3'), { maxLength: 12 }), (s, ds) => {
+    const out = dateShapes(s + ' ' + ds.join(' '));
+    return out.length <= 8 && out.every(x => /^[A9 ,.\/-]{1,24}$/.test(x));
+  }));
+});
+
+// A pool of every quoted string and property name in the diagnostic sources, so generated inputs reach every branch.
+const src = ['report-diagnostics.mjs', 'report-header.mjs', 'report-viewer-wait.mjs'].map(f => readFileSync(new URL(f, import.meta.url), 'utf8')).join('\n');
+const POOL = [...new Set([...src.matchAll(/'([^'\\\n]{1,60})'/g)].map(m => m[1]).concat([...src.matchAll(/\.([a-z_][a-z0-9_]{1,40})\b/g)].map(m => m[1])))];
+const SECRET = 'Zq7Secret';
+const leaf = fc.oneof(fc.constantFrom(...POOL), fc.constantFrom(SECRET, `${SECRET} 11/30/2026`, `11/30/2026${SECRET}`, 'A'.repeat(5) + SECRET), fc.integer({ min: -5, max: 5 }), fc.constantFrom(0, 63, 64, 65, 999, 1000, 100000, 2000001, 1e9, 2 ** 53, -1, 1.5, -0), fc.boolean(), fc.constant(null),
+  fc.constantFrom('99/99/9999', '11/30/2026', 'AAA 99', 'Date Range: 99/99/9999', '?'));
+const diagValue = fc.letrec(tie => ({
+  v: fc.oneof({ depthSize: 'small', withCrossShrink: true }, leaf, fc.array(tie('v'), { maxLength: 6 }), tie('o')),
+  o: fc.dictionary(fc.oneof(fc.constantFrom(...POOL), fc.constant(SECRET)), tie('v'), { maxKeys: 8 })
+})).v;
+const TOP = ['primary_stage', 'interrupted_stage', 'confirmation_reason', 'primary_code', 'cleanup_code', 'attempt', 'mismatch', 'surface', 'header', 'viewer', 'after_mode_wait_ms', 'picker', 'provider', 'discard_surface', 'export_options', 'check_list'];
+const failureInput = fc.dictionary(fc.constantFrom(...TOP), diagValue, { maxKeys: TOP.length });
+// `attempt` (the job's own attempt counter, report-diagnostics.mjs:38) is kept as any positive safe integer, uncapped; every other
+// number is capped at or below 1e8. Found by a deep run (seed 998572819: {attempt: 1e9}); a code value, not page data.
+const clean = out => { const j = JSON.stringify(out), { attempt, ...rest } = out ?? {}; return !j.includes(SECRET) && !j.includes('Zq') && [...numbers(rest)].every(x => Number.isSafeInteger(x) && x >= 0 && x <= 1e8) && (attempt === undefined || Number.isSafeInteger(attempt) && attempt > 0); };
+
+// INV-REPORT-30. reportFailure is the durable sanitizer (queue.mjs:220 applies it again before a job is stored). Over every input key
+// except `dialog`, no input string can reach the output unless it is a fixed vocabulary value, an MM/DD/YYYY date (mismatch) or a
+// validated mask (header, check_list); numbers are non-negative safe integers, capped. Random testing over a generator built from
+// every literal of the sources; the input space is unbounded, so this is not a proof.
+test('INV-REPORT-30 | TESTED | report failure diagnostics never carry page text: only fixed vocabulary, booleans, capped counts, masked templates and MM/DD/YYYY dates', () => {
+  fc.assert(fc.property(failureInput, x => clean(reportFailure(x))));
+  for (const code of [SECRET, 'pcnx_timeout', '', null, 'TIMEOUT']) assert.equal(reportCode(code), 'OTHER_REPORT_ERROR');
+  assert.equal(reportFailure({ mismatch: { field: 'start_date', expected: '11/30/2026', observed: 'SMITH, JANE' } }).mismatch.observed, null);
+});
+// INV-REPORT-31. reportFailure must be idempotent, because the job queue re-applies it (queue.mjs:220) to an already sanitized value.
+test('INV-REPORT-31 | TESTED | re-sanitizing a sanitized failure changes nothing (reportFailure is idempotent), including with an attempt number added', () => {
+  fc.assert(fc.property(failureInput, fc.integer({ min: 1, max: 9 }), (x, attempt) => {
+    const once = reportFailure(x); assert.deepEqual(reportFailure(once), once);
+    assert.deepEqual(reportFailure({ ...once, attempt }), { ...once, attempt }); return true;
+  }));
+});
+// INV-REPORT-32. dialog.text / dialog.heading are copied (240/80 characters) by design for the billing opt-in diagnose_dialogs
+// (report-diagnostics.mjs:9-11 comment). Argument that the report path never sets it: report.mjs builds every failure object it
+// sanitizes at lines 908-909 (primary_stage, interrupted_stage, confirmation_reason, primary_code, mismatch, header, viewer), 913
+// (surface) and 937 (cleanup_code); none has a `dialog` key. Cross-check: the source of Runner.run has no `dialog:` key.
+test('INV-REPORT-32 | PROVED-BY-ARGUMENT | the catalog report path never hands dialog text to the sanitizer (the only free-text field, reserved for billing\'s opt-in)', () => {
+  const report = readFileSync(new URL('report.mjs', import.meta.url), 'utf8'), run = report.slice(report.indexOf('  async run(input, id, update)'), report.indexOf('  async shutdownSurface()'));
+  assert.ok(run.length > 1000); assert.equal(/\bdialog\s*:/.test(run), false);
+  assert.equal(reportFailure({ dialog: { text: SECRET } }).dialog.text, SECRET); // the documented exception, pinned
+});
+
+// INV-REPORT-33. Argument (report-header.mjs:102-111): every output field goes through n() (safe int, capped), tri() (boolean/null),
+// a strict boolean test, tpl() (validTemplate or '?') or shapes() (validShape filter), and only fixed keys are written.
+test('INV-REPORT-33 | PROVED-BY-ARGUMENT | header diagnostics keep only fixed keys, capped counts, valid templates and date shapes, whatever they are given', () => {
+  fc.assert(fc.property(diagValue, h => {
+    const out = headerShape(h);
+    if (!clean(out)) return false;
+    for (const s of strings(out)) if (!(validTemplate(s) || /^[A9 ,.\/-]{1,24}$/.test(s) || s === '?')) return false;
+    return true;
+  }));
+  // End to end from raw header text: diagnostic -> sanitizer keeps the structure, drops the values.
+  const spec = reportById('problem-list-reminder'), raw = `Client: Smith, Jane (000999)\nBegin Date: 11/30/2026 Report Type: Review ${SECRET}`;
+  const d = headerDiagnostic({ spec, count: 1, matches: [{ own: raw, parent: raw }], empty: false, checks: { start_date: true, end_date: false, basis: true } });
+  const out = headerShape(d); assert.ok(clean(out)); assert.equal(JSON.stringify(out).includes('Smith'), false); assert.equal(JSON.stringify(out).includes('000999'), false);
+});
+
+// INV-REPORT-34. Domain: viewer in {none, closed, isClosed throws, url throws, url '', 'about:blank', the viewer URL, the viewer origin
+// with another path, a lookalike host, http, a PCNX URL, a data: URL} (12) x startedAt in {undefined, NaN, now-5, now, now+5}. The
+// output never contains the URL, blank <=> url_class blank, and the sanitizer keeps it unchanged.
+test('INV-REPORT-34 | PROVED-EXHAUSTIVE | the blank-viewer diagnosis is a fixed class, never the URL, and survives sanitizing unchanged', () => {
+  const V = 'https://lasapcnx.netsmartcloud.com/AvatarNX-ReportViewer/View.aspx?id=000999';
+  const page = (url, closed = false) => ({ isClosed: () => { if (closed === 'throw') throw new Error(SECRET); return closed; }, url: () => { if (url === 'throw') throw new Error(SECRET); return url; } });
+  const viewers = [[null, 'none'], [page(V, true), 'closed'], [page(V, 'throw'), 'unknown'], [page('throw'), 'unknown'], [page(''), 'blank'], [page('about:blank'), 'blank'], [page(V), 'report_viewer'],
+    [page('https://lasapcnx.netsmartcloud.com/Other.aspx?x=000999'), 'other'], [page('https://lasapcnx.netsmartcloud.com.example/AvatarNX-ReportViewer/View.aspx?'), 'other'], [page('http://lasapcnx.netsmartcloud.com/AvatarNX-ReportViewer/View.aspx?'), 'other'], [page('https://lasapcpcnx.netsmartcloud.com/#/home'), 'other'], [page('data:text/html,' + SECRET), 'other']];
+  let n = 0;
+  for (const [[viewer, cls], start] of product(viewers, [undefined, NaN, 995, 1000, 1005])) {
+    const s = viewerWaitState(viewer, start, 1000);
+    assert.equal(s.url_class, cls); assert.equal(s.blank, cls === 'blank');
+    assert.equal(s.wait_ms, Number.isFinite(start) ? Math.max(0, 1000 - start) : null);
+    assert.ok(!JSON.stringify(s).includes('netsmart') && !JSON.stringify(s).includes(SECRET));
+    assert.deepEqual(viewerShape(s), s); n++;
+  }
+  assert.equal(n, 60);
+  fc.assert(fc.property(diagValue, x => { const o = viewerShape(x); return clean(o) && ['none', 'blank', 'report_viewer', 'other', 'closed', 'unknown', undefined].includes(o.url_class); }));
+});
+
+// INV-REPORT-35. explore over the real runStarted / reportRunsActive: state = list of handles (open or ended), actions = start a run
+// (at most 3) or call the end function of handle i (repeatedly allowed). Bound: action paths up to depth 7; the state space is closed
+// (all 3-handle open/ended combinations) so the result holds for every sequence length.
+test('INV-REPORT-35 | PROVED-BOUNDED | the running-report counter equals the number of unfinished runs; ending a run twice has no effect; it is never negative', async () => {
+  const base = reportRunsActive();
+  const replay = path => { const ends = [], open = []; try { for (const a of path) { if (a === 'start') { ends.push(runStarted()); open.push(true); } else { ends[a](); open[a] = false; } } return { active: reportRunsActive() - base, open: open.filter(Boolean).length, others: viewerWaitState(null, 0, 0).other_report_runs }; } finally { for (const e of ends) e(); } };
+  const r = await explore({
+    initial: [{ path: [] }],
+    actions: ({ path }) => { const n = path.filter(a => a === 'start').length; return [...(n < 3 ? ['start'] : []), ...Array.from({ length: n }, (_, i) => i)]; },
+    apply: ({ path }, a) => ({ path: [...path, a] }),
+    key: ({ path }) => JSON.stringify([path.filter(a => a === 'start').length, ...[0, 1, 2].map(i => path.includes(i))]),
+    invariant: ({ path }) => { const { active, open, others } = replay(path); return active === open && active >= 0 && others === Math.max(0, base + open - 1); },
+    maxDepth: 7
+  });
+  assert.equal(r.counterexample, null); assert.equal(r.closed, true); assert.equal(reportRunsActive(), base);
+  console.log(`[INV-REPORT-35] states ${r.states}, transitions ${r.transitions}`);
+});
+
+// INV-REPORT-36. Argument (report.mjs:741-940): Runner.run has exactly one `return result` (906). It is reached only after (a) the
+// viewer header check passed: for header_combine reports h.ok (835-841), otherwise for non-history or XLSX reports headerMatches
+// (843-850); for history CSV reports the CSV parameter rows are checked with headerMatches at 885; and (b) readExport accepted the
+// file (883) and the .partial file was renamed (884). Every check that fails throws before 906. The finally block (925-940) may only
+// add cleanup_warning to an existing result; it never creates one. queue.mjs:197-204 marks a catalog job complete only after run()
+// resolves, and for CSV only through store.ingest (store.mjs:139-176), which re-reads the file and re-checks metadata (146) and, for
+// history reports, the header (149). Cross-check: the structure of the source.
+test('INV-REPORT-36 | PROVED-BY-ARGUMENT | a catalog capture is complete only after header validation and export validation both passed', () => {
+  const report = readFileSync(new URL('report.mjs', import.meta.url), 'utf8'), run = report.slice(report.indexOf('  async run(input, id, update)'), report.indexOf('  async shutdownSurface()'));
+  const returns = [...run.matchAll(/\breturn\b[^;]*;/g)].map(m => m[0]);
+  assert.deepEqual(returns.filter(r => /result/.test(r)), ['return result;']);
+  const at = s => { const i = run.indexOf(s); assert.ok(i > 0, s); return i; }, ret = at('return result;');
+  for (const s of ['readCatalogHeader(content, spec, v)', 'if (!h.ok)', 'if (!headerMatches(header, v))', 'await readExport(`${file}.partial`', 'await rename(`${file}.partial`, file)', "if (spec.history && csv && !headerMatches("]) assert.ok(at(s) < ret, s);
+  assert.equal((run.match(/result\s*=\s*\{/g) || []).length, 1); assert.ok(at('result = { name, bytes') > at('await readExport(`${file}.partial`'));
+  // Every branch of the header check: combined, single-element (non-history or XLSX), and history CSV (checked after the download).
+  assert.match(run, /if \(spec\.header_combine\) \{[\s\S]*?\} else if \(!spec\.history \|\| v\.format === 'xlsx'\) \{/);
+  const queue = readFileSync(new URL('queue.mjs', import.meta.url), 'utf8'), i = queue.indexOf('j.result = await runner.run(');
+  const after = queue.slice(i, queue.indexOf('break;', i));
+  assert.ok(after.indexOf('await this.store.ingest(j,this.dir)') > 0 && /else \{ Object\.assign\(j,\{ state: 'complete'/.test(after));
+  assert.ok(after.indexOf("j.filters.format === 'csv'") < after.indexOf("state: 'complete'"));
+});
+
+// INV-REPORT-37. Domain: url in {PCNX home, PCNX form, PCNX login, report viewer, Microsoft, foreign with a secret in path and hash,
+// 'about:blank', url throws} (8) x every read resolving {true / 3, false / 0, throwing, never settling} (4) x isClosed in {false,
+// true, throws} (3) x ownedPopupCount in {undefined, 2, 99} (3) = 288. The surface is fixed enums, booleans and capped counts, never
+// the URL, and it is returned within its 500 ms bound (20 ms here) even when every read hangs.
+import { reportSurface } from './report-diagnostics.mjs';
+test('INV-REPORT-37 | PROVED-EXHAUSTIVE | the failure surface probe returns only fixed classes and capped counts, never a URL or page text, within its time bound', async () => {
+  const urls = ['https://lasapcpcnx.netsmartcloud.com/#/home', 'https://lasapcpcnx.netsmartcloud.com/#/form/x', 'https://lasapcpcnx.netsmartcloud.com/#/login', 'https://lasapcnx.netsmartcloud.com/AvatarNX-ReportViewer/View.aspx?q=1', 'https://login.microsoftonline.com/x', `https://example.org/${SECRET}#/home/${SECRET}`, 'about:blank', 'throw'];
+  const KEYS = new Set(['origin_class', 'route_class', 'read_state', 'page_closed', 'owned_popup_count', 'owned_popup_count_capped', 'logout_visible', 'enterprise_login_visible', 'system_chooser_visible', 'discard_visible', 'form_return_visible', 'modal_count', 'report_control_count', 'read_failures']);
+  let n = 0;
+  for (const [url, mode, closed, pops] of product(urls, ['yes', 'no', 'throw', 'hang'], [false, true, 'throw'], [undefined, 2, 99])) {
+    const read = v => mode === 'throw' ? Promise.reject(new Error(SECRET)) : mode === 'hang' ? new Promise(() => {}) : Promise.resolve(v);
+    const loc = { isVisible: () => read(mode === 'yes'), count: () => read(mode === 'yes' ? 3 : 0) };
+    const page = { url: () => { if (url === 'throw') throw new Error(SECRET); return url; }, isClosed: () => { if (closed === 'throw') throw new Error(SECRET); return closed; }, getByRole: () => loc, locator: () => loc };
+    const t0 = performance.now(), s = await reportSurface(page, { ownedPopupCount: pops, timeoutMs: 20 }), ms = performance.now() - t0;
+    assert.ok(ms < 400, `took ${ms}`);
+    assert.ok(Object.keys(s).every(k => KEYS.has(k)), JSON.stringify(s));
+    assert.ok(!JSON.stringify(s).includes(SECRET) && !JSON.stringify(s).includes('example') && !JSON.stringify(s).includes('netsmart'));
+    assert.ok(['pcnx', 'report_viewer', 'microsoft', 'netsmart_auth', 'other', 'unknown'].includes(s.origin_class));
+    assert.ok(['complete', 'partial', 'unavailable', 'timed_out', 'page_closed'].includes(s.read_state));
+    for (const x of numbers(s)) assert.ok(Number.isSafeInteger(x) && x >= 0 && x <= 64);
+    if (closed === true) assert.equal(s.read_state, 'page_closed');
+    else if (mode === 'hang') assert.equal(s.read_state, 'timed_out');
+    n++;
+  }
+  assert.equal(n, 288);
+});
+
+// INV-REPORT-38. Domain: every pair (actual, expected) of lists of length 0..4 over {P, A, B, C} with expected duplicate-free
+// (1+4+12+24+24 = 65 expected lists x 341 actual lists = 22,165 pairs). selectedMatches (report.mjs:75) must be exactly "same set, no
+// extra, no missing" whenever the expected list has no duplicates. In run() the expected list is [provider, ...requested programs]
+// (validate makes them distinct) or [provider, ...live options] for ALL; live options are not de-duplicated there (report.mjs:808),
+// unlike the confirmation gate's own check (report-date-confirmation.mjs:79). Pinned below: with a duplicated expected entry the
+// match can accept a missing program; reaching it needs PCNX to render the same program option twice (not observed).
+import { selectedMatches } from './report.mjs';
+test('INV-REPORT-38 | PROVED-EXHAUSTIVE | with a duplicate-free expected list, the provider/program selection check accepts exactly the expected set: a site request never passes with an extra or missing site', () => {
+  const alpha = ['P', 'A', 'B', 'C'], lists = n => n === 0 ? [[]] : lists(n - 1).flatMap(l => alpha.map(a => [...l, a]));
+  const all = [0, 1, 2, 3, 4].flatMap(lists), distinct = all.filter(l => new Set(l).size === l.length);
+  let n = 0;
+  for (const exp of distinct) for (const act of all) {
+    const want = act.length === exp.length && new Set(act).size === act.length && exp.every(x => act.includes(x));
+    if (selectedMatches(act, exp) !== want) assert.fail(`${act} vs ${exp}`); n++;
+  }
+  assert.equal(n, 65 * 341);
+  assert.equal(selectedMatches(['P', 'A', 'B', 'X'], ['P', 'A', 'A', 'B']), true); // the duplicated-live-option case, pinned
+});
