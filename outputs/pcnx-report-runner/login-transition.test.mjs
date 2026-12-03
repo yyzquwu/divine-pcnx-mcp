@@ -4,16 +4,16 @@ import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
-import {chromium} from 'playwright';
+import {sharedBrowser,releaseBrowser} from './browser-fixture.mjs';
 import {Runner,origin,DIALOG_SELECTOR} from './report.mjs';
 import {loginTransition} from './login-transition.mjs';
 import {createServer} from './server.mjs';
 
 const html=(text='',extra='')=>`<body>AVPM | DIVI | Synthetic <button>Logout</button>${text?`<div role="dialog">${text}</div>`:''}${extra}</body>`;
 async function fixture(t){
-  const browser=await chromium.launch({channel:'chrome',headless:true}),ctx=await browser.newContext(),page=await ctx.newPage();
+  const browser=await sharedBrowser({channel:'chrome',headless:true}),ctx=await browser.newContext(),page=await ctx.newPage();
   await page.route(origin+'/**',route=>route.fulfill({body:html(),contentType:'text/html'}));
-  await page.goto(origin+'/#/home');t.after(()=>browser.close());
+  await page.goto(origin+'/#/home');t.after(()=>releaseBrowser(browser));
   const r=new Runner('unused');Object.assign(r,{browser,ctx,page,headless:true,openingOverlayWaitMs:120,openingOverlayPollMs:15,auth:{saved:true,cfg:{reuse_session:false,headless:false}}});
   return {r,page};
 }

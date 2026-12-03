@@ -5,7 +5,7 @@ import {mkdtemp,readFile,mkdir} from 'node:fs/promises';
 import {randomUUID} from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
-import {chromium} from 'playwright';
+import {sharedBrowser,releaseBrowser} from './browser-fixture.mjs';
 import {Runner,origin} from './report.mjs';
 import {BrowserWorkers} from './browser-workers.mjs';
 import {watchDownload} from './download.mjs';
@@ -15,12 +15,12 @@ import {captureSession} from './session.mjs';
 
 const home='<div>AVPM | DIVI | Fictional provider</div><button>Logout</button><input aria-label="What can I help you find?" oninput="candidate.hidden=!this.value;candidate.textContent=(this.value===\'123\'?\'ALPHA EXAMPLE (000123)\':\'BETA EXAMPLE (000456)\')"><table hidden id="candidate" role="row"></table>';
 async function fixture(t,limit=2){
-  const browser=await chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true}),dir=await mkdtemp(path.join(os.tmpdir(),'parallel-pcnx-')),ctx=await browser.newContext();
+  const browser=await sharedBrowser({channel:'chrome',headless:true,chromiumSandbox:true}),dir=await mkdtemp(path.join(os.tmpdir(),'parallel-pcnx-')),ctx=await browser.newContext();
   const route=async r=>{const url=new URL(r.request().url());await r.fulfill(url.pathname==='/download'?{status:200,contentType:'application/pdf',headers:{'content-disposition':'attachment; filename="form.pdf"'},body:Buffer.from('%PDF-1.4\n'+url.searchParams.get('worker'))}:{contentType:'text/html',body:home});};
   await ctx.route('**/*',route);const page=await ctx.newPage();await page.goto(origin+'/#/home');await page.evaluate(()=>{sessionStorage.setItem('auth','seed');localStorage.setItem('patient','NONE');});
   let opens=0,saves=0;const launches=[],owner=new Runner(dir,{chromium:{launch:async options=>{launches.push(options);return browser;}}});Object.assign(owner,{ctx,page,browser,headless:true,auth:{cfg:{reuse_session:true},vault:{save:async()=>{saves++;}}}});owner.open=async()=>{opens++;return owner.status();};
   const newContext=browser.newContext.bind(browser);browser.newContext=async options=>{const c=await newContext(options);await c.route('**/*',route);return c;};
-  const workers=new BrowserWorkers(owner,limit);t.after(async()=>{await workers.close();await browser.close();});
+  const workers=new BrowserWorkers(owner,limit);t.after(async()=>{await workers.close();await releaseBrowser(browser);});
   return {workers,owner,browser,dir,page,launches,counts:()=>({opens,saves})};
 }
 test('simultaneous contexts isolate cookies, storage, patient searches and file identities',async t=>{

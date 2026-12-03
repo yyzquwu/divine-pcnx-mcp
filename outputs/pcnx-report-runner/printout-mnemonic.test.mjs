@@ -1,5 +1,5 @@
 import './test-routing-exemption.mjs';
-import test from 'node:test';import assert from 'node:assert/strict';import {chromium} from 'playwright';import {Runner,origin,DIALOG_SELECTOR} from './report.mjs';import {returnOwnedPrintout} from './printout-return.mjs';
+import test from 'node:test';import assert from 'node:assert/strict';import {sharedBrowser,releaseBrowser} from './browser-fixture.mjs';import {Runner,origin,DIALOG_SELECTOR} from './report.mjs';import {returnOwnedPrintout} from './printout-return.mjs';
 const form='Progress Note Printout',submitId='nxSubmitButton_USER_Report108',home='<div>AVPM | DIVI | PRIVATE-SOURCE-TEXT</div><button>Logout</button>';
 async function fixture(t,browser,kind){
   const ctx=await browser.newContext();t.after(()=>ctx.close());await ctx.route('**/*',r=>r.fulfill({contentType:'text/html',body:home}));const anchor=await ctx.newPage();await anchor.goto(origin+'/#/home');let yes=0,no=0;await ctx.exposeFunction('countYes',()=>{yes++;});await ctx.exposeFunction('countNo',()=>{no++;});
@@ -19,10 +19,10 @@ async function fixture(t,browser,kind){
   return{r,task,page,anchor,counts:()=>({yes,no})};
 }
 test('mnemonics and inline fragments preserve exact Yes/No labels through native cleanup',async t=>{
-  const browser=await chromium.launch({channel:'chrome',headless:true});t.after(()=>browser.close());
+  const browser=await sharedBrowser({channel:'chrome',headless:true});t.after(()=>releaseBrowser(browser));
   for(const kind of ['mnemonic','spans','blockwrapper','explicit','shadow','slotted','reference'])await t.test(kind,async t=>{const f=await fixture(t,browser,kind);assert.equal(await f.page.getByRole('button',{name:'Yes',exact:true}).count(),1);assert.equal(await f.page.getByRole('button',{name:'No',exact:true}).count(),1);await f.task.release({ownedForm:form,ownedSubmitId:submitId});assert.deepEqual(f.counts(),{yes:1,no:0});assert.equal(f.page.isClosed(),true);assert.equal(f.r.page,f.anchor);});
 });
 test('literal spaces, BR/block boundaries and nonactionable/naming conflicts remain holds with bounded subcheck counts',async t=>{
-  const browser=await chromium.launch({channel:'chrome',headless:true});t.after(()=>browser.close());
+  const browser=await sharedBrowser({channel:'chrome',headless:true});t.after(()=>releaseBrowser(browser));
   for(const kind of ['literal','br','block','inline-block','name-mismatch','disabled','hidden','hiddenchild'])await t.test(kind,async t=>{const f=await fixture(t,browser,kind),logs=[];assert.equal(await returnOwnedPrintout(f.page,DIALOG_SELECTOR,origin,{form,submitId,diagnostic:e=>logs.push(e)}),false);const d=logs[0];assert.equal(d.reason,kind==='hiddenchild'?'unsupported_name':'return_controls');assert.equal(d.button_count,2);assert.equal(d.control_count,2);assert.equal(JSON.stringify(d).includes('PRIVATE-SOURCE-TEXT'),false);if(kind!=='hiddenchild')for(const k of ['visible_button_count','enabled_button_count','button_name_match_count','yes_text_count','no_text_count','yes_name_count','no_name_count'])assert.ok(Number.isInteger(d[k])&&d[k]>=0&&d[k]<=2,k);if(['literal','br','block','inline-block'].includes(kind)){assert.equal(await f.page.getByRole('button',{name:'Yes',exact:true}).count(),0);assert.equal(d.yes_text_count,0);}if(kind==='name-mismatch'){assert.equal(d.yes_text_count,1);assert.equal(d.yes_name_count,0);assert.equal(d.button_name_match_count,1);}if(kind==='disabled')assert.equal(d.enabled_button_count,1);if(kind==='hidden')assert.equal(d.visible_button_count,1);await assert.rejects(f.task.release({ownedForm:form,ownedSubmitId:submitId}),e=>e.worker_review_required===true);assert.deepEqual(f.counts(),{yes:0,no:0});assert.equal(f.page.isClosed(),false);});
 });
