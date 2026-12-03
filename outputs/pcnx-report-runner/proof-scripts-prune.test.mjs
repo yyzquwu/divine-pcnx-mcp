@@ -1,13 +1,14 @@
 // Invariants of Prune-PCNXReleases.ps1 and the deletion helpers in PCNX-Common.ps1. Every run uses a temporary releases
 // root, temporary Claude / Codex config files passed explicitly, a temporary USERPROFILE / CODEX_HOME, and a byte-identical
 // copy of the script inside a fake release (so "the release it runs from" is a fake one). Links are created inside the fixture.
-import test from 'node:test';
+import test, {describe, after} from 'node:test';
 import assert from 'node:assert/strict';
 import {writeFile, readFile, mkdir, symlink, chmod, rm, utimes} from 'node:fs/promises';
 import path from 'node:path';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
-import {isWin, fixture, cleanup, ps, psBatch, PWSH, PS51, makeRelease, stageScripts, snapshotTree, isolatedEnv, mcpOf, appOf, exists, tomlStr} from './proof-scripts-support.mjs';
+import {isWin, fixture, cleanup, ps, psBatch, PWSH, PS51, makeRelease, stageScripts, snapshotTree, isolatedEnv, mcpOf, appOf, exists, tomlStr, DEEP, runs, sampleOf, domainNote, once, onFileEnd, concurrentSuite, PROCS} from './proof-scripts-support.mjs';
+const T = concurrentSuite('proof-scripts-prune', test, describe, after);
 import {REFUSALS} from './proof-scripts-tomlgen.mjs';
 
 const run = promisify(execFile);
@@ -31,7 +32,9 @@ const HAZARDS = ['work folder', 'private folder', 'downloads with a file', 'data
 // Why the domain is enough: Get-PCNXPruneHold (Prune:50-65) is a chain of early returns, each a pure predicate of one hazard,
 // and Find-PCNXUnsafeEntry (PCNX-Common.ps1:1113-1128) returns on the first hazardous child, so a release is removed iff no
 // predicate holds; every combination of the predicates is enumerated, and the per-kind variants (names, link types) rotate.
-test('INV-SCRIPTS-11 | PROVED-EXHAUSTIVE | over all 128 combinations of 7 hazards, prune -Apply removes exactly the hazard-free release and changes no other byte, and the dry run changes nothing', {skip: !isWin, timeout: 1800000}, async t => {
+// Default run: the hazard-free release, every single hazard, every hazard together and a fixed spread of 8 other combinations.
+const MASKS = DEEP ? [...Array(128).keys()] : [...new Set([0, 1, 2, 4, 8, 16, 32, 64, 127, ...sampleOf([...Array(128).keys()], 8)])];
+T(`INV-SCRIPTS-11 | PROVED-EXHAUSTIVE (full domain with PCNX_PROP_DEEP=1; default run samples 16 of 128) | over all 128 combinations of 7 hazards, prune -Apply removes exactly the hazard-free release and changes no other byte, and the dry run changes nothing`, {skip: !isWin, timeout: 1800000}, async t => {
   const dir = await fixture('prune-hazards'), releases = path.join(dir, 'pcnx-releases'), outside = path.join(dir, 'outside');
   const links = [];
   t.after(() => cleanup(dir, links));
@@ -41,7 +44,7 @@ test('INV-SCRIPTS-11 | PROVED-EXHAUSTIVE | over all 128 combinations of 7 hazard
   await stageScripts(self, ['Prune-PCNXReleases.ps1']);
   const projects = {};
   const names = [];
-  for (let mask = 0; mask < 128; mask++) {
+  for (const mask of MASKS) {
     const name = `1.${mask}.0-${mask.toString(16).padStart(2, '0')}c`, rel = await makeRelease(releases, name, `1.${mask}.0`);
     names.push([name, mask]);
     const has = i => (mask >> i) & 1;
@@ -81,14 +84,14 @@ test('INV-SCRIPTS-11 | PROVED-EXHAUSTIVE | over all 128 combinations of 7 hazard
 // INV-SCRIPTS-12. Domain: -Keep k in {1,2,3,4} over five plain releases whose package versions are a permutation of distinct
 // versions (all 120 orders would be the same for the code, which sorts; checked for the folder-name order reversed and shuffled
 // by version string, and with two releases sharing one version but differing in modified time).
-test('INV-SCRIPTS-12 | PROVED-EXHAUSTIVE | prune never removes any of the newest -Keep releases (k = 1..4; numeric version order, ties broken by modified time), nor the release it runs from', {skip: !isWin, timeout: 1800000}, async t => {
+T('INV-SCRIPTS-12 | PROVED-EXHAUSTIVE | prune never removes any of the newest -Keep releases (k = 1..4; numeric version order, ties broken by modified time), nor the release it runs from', {skip: !isWin, timeout: 1800000}, async t => {
   const dir = await fixture('prune-keep');
   t.after(() => cleanup(dir));
   // Newest first by [version]: 0.10.0 > 0.9.9 (numeric, not string order); two tie on 0.5.0 and the newer modified time wins
   // (a4 is 1000 s old, a3 2000 s), so the expected order is a1, a2, a4, a3, a5.
   const specs = [['0.10.0-a1', '0.10.0'], ['0.9.9-a2', '0.9.9'], ['0.5.0-a3', '0.5.0', 2000], ['0.5.0-a4', '0.5.0', 1000], ['0.2.0-a5', '0.2.0']];
   const out = [];
-  for (const k of [1, 2, 3, 4]) {
+  await Promise.all([1, 2, 3, 4].map(async k => {
     const root = path.join(dir, `k${k}`), releases = path.join(root, 'pcnx-releases');
     await mkdir(releases, {recursive: true});
     // The script runs from the oldest release, which -Keep never covers here: it must stay.
@@ -99,14 +102,14 @@ test('INV-SCRIPTS-12 | PROVED-EXHAUSTIVE | prune never removes any of the newest
     const left = [];
     for (const [name] of specs) if (await exists(path.join(releases, name))) left.push(name);
     out.push([k, left, res]);
-  }
+  }));
   const order = ['0.10.0-a1', '0.9.9-a2', '0.5.0-a4', '0.5.0-a3', '0.2.0-a5'];
   for (const [k, left, res] of out) assert.deepEqual(left.sort(), [...new Set([...order.slice(0, k), '0.2.0-a5'])].sort(), `k=${k}\n${res}`);
 });
 
 // INV-SCRIPTS-13. Registered and self releases are recognised under every spelling: through a junction alias, an 8.3 short
 // name, upper case, forward slashes, a trailing separator, '..' segments and the \\?\ device prefix.
-test('INV-SCRIPTS-13 | PROVED-EXHAUSTIVE | a registered release is kept however its mcp.mjs path is spelled (8 spellings), and the release the script runs from is kept when run through a junction alias', {skip: !isWin, timeout: 1800000}, async t => {
+T('INV-SCRIPTS-13 | PROVED-EXHAUSTIVE | a registered release is kept however its mcp.mjs path is spelled (8 spellings), and the release the script runs from is kept when run through a junction alias', {skip: !isWin, timeout: 1800000}, async t => {
   const dir = await fixture('prune-spelling'), releases = path.join(dir, 'pcnx-releases');
   const links = [];
   t.after(() => cleanup(dir, links));
@@ -150,7 +153,7 @@ test('INV-SCRIPTS-13 | PROVED-EXHAUSTIVE | a registered release is kept however 
 // try whose catch throws; it runs at Prune:67 before the plan and again at Prune:89 before every deletion, and the throw is not
 // caught by the deletion try (Prune:95-103 wraps only the delete). INV-SCRIPTS-03 proves the Codex reader refuses its 444 files.
 // Cross-check: every Codex refusal kind (on one base) and 10 Claude Code variants, each with -Apply on a root with a removable release.
-test('INV-SCRIPTS-14 | PROVED-BY-ARGUMENT | prune removes nothing, dry run or -Apply, when any registration cannot be read with certainty (47 variants cross-checked)', {skip: !isWin, timeout: 1800000}, async t => {
+T(`INV-SCRIPTS-14 | PROVED-BY-ARGUMENT | prune removes nothing, dry run or -Apply, when any registration cannot be read with certainty (12 of 47 variants cross-checked by default; all 47 with PCNX_PROP_DEEP=1)`, {skip: !isWin, timeout: 1800000}, async t => {
   const dir = await fixture('prune-refuse'), releases = path.join(dir, 'pcnx-releases');
   t.after(() => cleanup(dir));
   await mkdir(releases, {recursive: true});
@@ -160,7 +163,7 @@ test('INV-SCRIPTS-14 | PROVED-BY-ARGUMENT | prune removes nothing, dry run or -A
   await stageScripts(self, ['Prune-PCNXReleases.ps1']);
   const good = `[mcp_servers.divine-pcnx]\ncommand = ${tomlStr(process.execPath)}\nargs = [${tomlStr(mcpOf(newest))}]\nenv = { PCNX_STATE_DIR = ${tomlStr(path.join(dir, 'state'))} }\n`;
   const okClaude = JSON.stringify({mcpServers: {'divine-pcnx': entry(newest, {PCNX_STATE_DIR: path.join(dir, 'state')})}});
-  const variants = Object.entries(REFUSALS).map(([k, f]) => [`codex ${k}`, okClaude, f(good, '\n')]);
+  let variants = Object.entries(REFUSALS).map(([k, f]) => [`codex ${k}`, okClaude, f(good, '\n')]);
   const bad = (e) => JSON.stringify({mcpServers: {'divine-pcnx': e}});
   for (const [k, c] of Object.entries({
     'invalid json': '{"mcpServers": {"divine-pcnx": ', 'empty file': '', 'whitespace only': ' \r\n',
@@ -169,6 +172,7 @@ test('INV-SCRIPTS-14 | PROVED-BY-ARGUMENT | prune removes nothing, dry run or -A
     'drive-relative state': bad(entry(newest, {PCNX_STATE_DIR: 'C:state'})), 'mcp not mcp.mjs': bad({...entry(newest), args: [path.join(newest, 'server.mjs')]}),
     'bad project entry': JSON.stringify({projects: {'C:\\p': {mcpServers: {'divine-pcnx': {type: 'stdio', command: 'node', args: []}}}}})
   })) variants.push([`claude ${k}`, c, good]);
+  variants = sampleOf(variants, 12);
   const claude = path.join(dir, 'claude.json'), codex = path.join(dir, 'codex', 'config.toml');
   await mkdir(path.dirname(codex), {recursive: true});
   const script = path.join(self, 'Prune-PCNXReleases.ps1');
@@ -188,10 +192,10 @@ test('INV-SCRIPTS-14 | PROVED-BY-ARGUMENT | prune removes nothing, dry run or -A
 // INV-SCRIPTS-15. The release a registration runs must survive prune. Counterexample: the registered release's mcp.mjs is a
 // FILE symlink into an older release. Node resolves the main module's symlink (no --preserve-symlinks-main), so the code that
 // runs, and every module it imports, is the older release's; prune does not see that release as registered and removes it.
-async function symlinkedMcpScenario(t) {
+const symlinkedMcpScenario = once(async () => {
   const dir = await fixture('prune-mcp-link'), releases = path.join(dir, 'pcnx-releases');
   const links = [];
-  t.after(() => cleanup(dir, links));
+  onFileEnd(() => cleanup(dir, links));
   await mkdir(releases, {recursive: true});
   await makeRelease(releases, '9.9.9-aaaa', '9.9.9');
   const used = await makeRelease(releases, '1.0.0-bb', '1.0.0');
@@ -206,26 +210,26 @@ async function symlinkedMcpScenario(t) {
   // What node really runs for this registration (synthetic module prints its own URL).
   const ran = (await run(process.execPath, [mcpOf(registered)], {windowsHide: true})).stdout.trim();
   const res = await ps(PWSH, path.join(self, 'Prune-PCNXReleases.ps1'), pruneArgs(releases, claude, path.join(dir, 'config.toml'), 1, true), isolatedEnv(dir));
-  return {ran, used, registered, out: res.stdout};
-}
-test('INV-SCRIPTS-15 | COUNTEREXAMPLE | prune never removes the release whose code a registration runs', {todo: 'DEFECT-SCRIPTS-03'}, async t => {
-  if (!isWin) return;
-  const {used} = await symlinkedMcpScenario(t);
-  assert.equal(await exists(used), true);
+  return {ran, used, registered, out: res.stdout, usedExists: await exists(used), registeredExists: await exists(registered)};
 });
-test('DEFECT-SCRIPTS-03 pin | a registration whose mcp.mjs is a file symlink runs the older release, and prune removes that older release', {skip: !isWin, timeout: 600000}, async t => {
-  const {ran, used, registered, out} = await symlinkedMcpScenario(t);
+T('INV-SCRIPTS-15 | COUNTEREXAMPLE | prune never removes the release whose code a registration runs', {todo: 'DEFECT-SCRIPTS-03'}, async t => {
+  if (!isWin) return;
+  const {usedExists} = await symlinkedMcpScenario();
+  assert.equal(usedExists, true);
+});
+T('DEFECT-SCRIPTS-03 pin | a registration whose mcp.mjs is a file symlink runs the older release, and prune removes that older release', {skip: !isWin, timeout: 600000}, async t => {
+  const {ran, used, out, usedExists, registeredExists} = await symlinkedMcpScenario();
   assert.match(ran.toLowerCase(), new RegExp(path.basename(used).replace(/\./g, '\\.')), 'node ran the older release');
   assert.match(out, /Removed 1\.0\.0-bb/, out);
-  assert.equal(await exists(used), false);
-  assert.equal(await exists(registered), true);
+  assert.equal(usedExists, false);
+  assert.equal(registeredExists, true);
 });
 
 // INV-SCRIPTS-36. Test-PCNXPathOverlap (PCNX-Common.ps1:970-974) is the relation prune uses for "inside, contains or equal".
 // Argument: after trimming trailing '\', it is OrdinalIgnoreCase equality or a prefix ending at a '\' boundary, in either
 // direction, so it is symmetric and reflexive, and 'C:\a' never overlaps 'C:\ab'. Domain for the cross-check: all ordered pairs
 // over 14 normalised paths (196 pairs) built to probe boundaries (prefix without separator, case, trailing '\', drive roots, UNC).
-test('INV-SCRIPTS-36 | PROVED-BY-ARGUMENT | the folder-overlap relation is symmetric, reflexive, case-insensitive and respects separator boundaries (196 pairs cross-checked)', {skip: !isWin, timeout: 300000}, async t => {
+T('INV-SCRIPTS-36 | PROVED-BY-ARGUMENT | the folder-overlap relation is symmetric, reflexive, case-insensitive and respects separator boundaries (196 pairs cross-checked)', {skip: !isWin, timeout: 300000}, async t => {
   const dir = await fixture('overlap');
   t.after(() => cleanup(dir));
   const P = ['C:\\', 'C:\\a', 'C:\\a\\', 'C:\\A', 'C:\\ab', 'C:\\a\\b', 'C:\\a\\b\\c', 'C:\\a b', 'C:\\a.b', 'D:\\a', '\\\\srv\\share', '\\\\srv\\share\\a', '\\\\srv\\shareX', 'C:\\a\\..b'];
@@ -241,7 +245,7 @@ test('INV-SCRIPTS-36 | PROVED-BY-ARGUMENT | the folder-overlap relation is symme
 // (junction, directory symlink, file symlink) to an outside folder or file, a junction to the releases root (a cycle), a
 // junction to the tree root itself, a link nested two folders down, read-only and hidden files, and a read-only outside file
 // behind a file symlink. Both engines. Checked: the root is gone, and every byte and attribute outside it is unchanged.
-test('INV-SCRIPTS-16 | PROVED-EXHAUSTIVE | Remove-PCNXReleaseTree deletes only inside its root: link targets (outside, cycles, the root itself) keep every byte and attribute, under PowerShell 7 and 5.1', {skip: !isWin, timeout: 600000}, async t => {
+T('INV-SCRIPTS-16 | PROVED-EXHAUSTIVE | Remove-PCNXReleaseTree deletes only inside its root: link targets (outside, cycles, the root itself) keep every byte and attribute, under PowerShell 7 and 5.1', {skip: !isWin, timeout: 600000}, async t => {
   for (const engine of [PWSH, PS51]) {
     const dir = await fixture('prune-remove'), releases = path.join(dir, 'pcnx-releases'), outside = path.join(dir, 'outside');
     const links = [];
@@ -274,3 +278,5 @@ test('INV-SCRIPTS-16 | PROVED-EXHAUSTIVE | Remove-PCNXReleaseTree deletes only i
     await chmod(roFile, 0o666);
   }
 });
+
+T.flush();

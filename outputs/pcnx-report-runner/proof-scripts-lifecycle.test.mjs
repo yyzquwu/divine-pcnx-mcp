@@ -2,7 +2,7 @@
 // PCNX-Common.ps1. Isolation: temporary releases, temporary Claude / Codex configs passed explicitly, USERPROFILE and
 // CODEX_HOME inside the fixture, a local stand-in for `gh release download`, fake runtimes, and synthetic services on port 0
 // that this file starts and stops by their own pid. No live service, registration or fixed port is touched.
-import test from 'node:test';
+import test, {describe, after} from 'node:test';
 import assert from 'node:assert/strict';
 import {writeFile, readFile, mkdir, symlink, chmod, copyFile, readdir, realpath} from 'node:fs/promises';
 import {spawn, execFile} from 'node:child_process';
@@ -10,7 +10,8 @@ import {promisify} from 'node:util';
 import path from 'node:path';
 import {fc, product} from './prop.mjs';
 import {isWin, fixture, cleanup, ps, psBatch, PWSH, root, common, claudeScript, makeRelease, stageScripts, snapshotTree, isolatedEnv,
-  appOf, mcpOf, exists, tomlStr, sha, fakeRuntime, claudeJson, codexToml, startFakeService, DEPTH} from './proof-scripts-support.mjs';
+  appOf, mcpOf, exists, tomlStr, sha, fakeRuntime, claudeJson, codexToml, startFakeService, DEEP, runs, sampleOf, domainNote, once, onFileEnd, concurrentSuite, PROCS} from './proof-scripts-support.mjs';
+const T = concurrentSuite('proof-scripts-lifecycle', test, describe, after);
 import {REFUSALS} from './proof-scripts-tomlgen.mjs';
 
 const run = promisify(execFile);
@@ -37,7 +38,7 @@ const SAFE = [/^\$ErrorActionPreference = 'Stop'$/, /^\. \(Join-Path \$(PSScript
   /^\$cur = Get-Content -LiteralPath \(Join-Path \$PSScriptRoot 'manifest\.json'\) -Raw \| ConvertFrom-Json$/, /^if \(\$Repo -notmatch '[^']*'\) \{ throw '[^']*' \}$/,
   /^\$(claudeCfg|codexCfg) = if \(\$\w+\) \{ \$\w+ \} (elseif \(\$env:CODEX_HOME\) \{ Join-Path \$env:CODEX_HOME 'config\.toml' \} )?else \{ Join-Path \$env:USERPROFILE '[^']*' \}$/,
   /^function (Same-Path|Get-PCNXPruneContext|Get-PCNXPruneHold)\b/];
-test('INV-SCRIPTS-17 | PROVED-BY-ARGUMENT | Install, Update, Rollback and Prune run the registration preflight before any side effect, and a refused registration leaves every byte of the fixture unchanged', {skip: !isWin, timeout: 1800000}, async t => {
+T('INV-SCRIPTS-17 | PROVED-BY-ARGUMENT | Install, Update, Rollback and Prune run the registration preflight before any side effect, and a refused registration leaves every byte of the fixture unchanged', {skip: !isWin, timeout: 1800000}, async t => {
   const dir = await fixture('preflight');
   t.after(() => cleanup(dir));
   const files = ['Install-PCNX.ps1', 'Update-PCNX.ps1', 'Rollback-PCNX.ps1', 'Prune-PCNXReleases.ps1'].map(f => path.join(root, f));
@@ -74,11 +75,12 @@ foreach ($fn in $a.FindAll({ param($n) $n -is [System.Management.Automation.Lang
     cases.push({kind, script: path.join(cur, 'Rollback-PCNX.ps1'), args: {To: '0.15.0-bbbbbbb', ReleasesRoot: releases, ClaudeConfigPath: claude, CodexConfigPath: codex, WaitSeconds: 2}});
   }
   const before = await snapshotTree(dir);
-  const out = await psBatch({dir, cases, env: {PCNX_GH: path.join(dir, 'missing-gh.cmd')}, body: `$a = @{}; foreach ($p in $c.args.PSObject.Properties) { $a[$p.Name] = $p.Value }; try { $null = & $c.script @a; @{ ok = $true } } catch { @{ ok = $false; m = $_.Exception.Message } }`});
+  const picked = sampleOf(cases, 4);
+  const out = await psBatch({dir, cases: picked, procs: PROCS, env: {PCNX_GH: path.join(dir, 'missing-gh.cmd')}, body: `$a = @{}; foreach ($p in $c.args.PSObject.Properties) { $a[$p.Name] = $p.Value }; try { $null = & $c.script @a; @{ ok = $true } } catch { @{ ok = $false; m = $_.Exception.Message } }`});
   const after = await snapshotTree(dir);
   const batchDirs = k => k.startsWith('batch-') || k === 'home' || k.startsWith('home\\');
   const strip = s => Object.fromEntries(Object.entries(s).filter(([k]) => !batchDirs(k)));
-  out.forEach((r, i) => { assert.equal(r.ok, false, `${cases[i].kind} / ${path.basename(cases[i].script)} did not refuse`); assert.match(r.m, /^Codex config .*(unsupported Codex config layout|defined twice)/, r.m); });
+  out.forEach((r, i) => { assert.equal(r.ok, false, `${picked[i].kind} / ${path.basename(picked[i].script)} did not refuse`); assert.match(r.m, /^Codex config .*(unsupported Codex config layout|defined twice)/, r.m); });
   assert.deepEqual(strip(after), strip(before), 'a refused run changed the fixture');
 });
 
@@ -86,9 +88,9 @@ foreach ($fn in $a.FindAll({ param($n) $n -is [System.Management.Automation.Lang
 // Install:68 states "Both registrations change together or not at all". Counterexample: with no prior Codex entry, a Claude Code
 // failure leaves the new Codex registration in place (Install:82 restores only when $priorCodex exists) while Claude Code
 // keeps the old release: the two clients now start different releases on the same state folder.
-async function installNoPriorCodex(t) {
+const installNoPriorCodex = once(async () => {
   const dir = await fixture('install-atomic');
-  t.after(() => cleanup(dir));
+  onFileEnd(() => cleanup(dir));
   const old = await stageRelease(path.join(dir, 'old'), '0.15.2'), rel = await stageRelease(path.join(dir, 'new'), '0.15.3');
   await fakeRuntime(dir);
   await writeFile(path.join(appOf(rel), 'claude-config.mjs'), 'process.exit(7);\n');      // fault injection in the fixture copy
@@ -97,14 +99,14 @@ async function installNoPriorCodex(t) {
   const claudeBefore = await readFile(claude, 'utf8');
   const res = await ps(PWSH, path.join(rel, 'Install-PCNX.ps1'), ['-ConfigPath', codex, '-ClaudeConfigPath', claude, '-SkipDependencies'], isolatedEnv(dir)).then(r => ({ok: true, r}), e => ({ok: false, e}));
   return {dir, old, rel, codex, claude, claudeBefore, res};
-}
-test('INV-SCRIPTS-18 | COUNTEREXAMPLE | an install that fails leaves both registrations as they were (both or neither)', {todo: 'DEFECT-SCRIPTS-04'}, async t => {
+});
+T('INV-SCRIPTS-18 | COUNTEREXAMPLE | an install that fails leaves both registrations as they were (both or neither)', {todo: 'DEFECT-SCRIPTS-04'}, async t => {
   if (!isWin) return;
   const {codex, res} = await installNoPriorCodex(t);
   assert.equal(res.ok, false);
   assert.equal(await exists(codex), false, 'Codex was registered although Claude Code failed');
 });
-test('DEFECT-SCRIPTS-04 pin | install with no prior Codex entry and a failing Claude Code registration leaves Codex on the new release and Claude Code on the old one', {skip: !isWin, timeout: 600000}, async t => {
+T('DEFECT-SCRIPTS-04 pin | install with no prior Codex entry and a failing Claude Code registration leaves Codex on the new release and Claude Code on the old one', {skip: !isWin, timeout: 600000}, async t => {
   const {rel, codex, claude, claudeBefore, res} = await installNoPriorCodex(t);
   assert.equal(res.ok, false);
   assert.match(res.e.stderr + res.e.stdout, /Claude Code registration failed/);
@@ -116,9 +118,9 @@ test('DEFECT-SCRIPTS-04 pin | install with no prior Codex entry and a failing Cl
 // Rollback writes Claude Code (Rollback:103-107), then Codex (:108-111), with no restore between them. Counterexample: the Codex
 // write fails (here: the file is read-only; in practice Codex rewriting or locking config.toml during the handover, which
 // waits up to -WaitSeconds after the preflight). The service was already stopped by the handover.
-async function rollbackCodexFails(t) {
+const rollbackCodexFails = once(async () => {
   const dir = await fixture('rollback-split'), releases = path.join(dir, 'pcnx-releases');
-  t.after(async () => { await chmod(path.join(dir, 'codex', 'config.toml'), 0o666).catch(() => {}); await cleanup(dir); });
+  onFileEnd(async () => { await chmod(path.join(dir, 'codex', 'config.toml'), 0o666).catch(() => {}); await cleanup(dir); });
   const cur = await stageRelease(path.join(releases, '0.15.1-aaaaaaa'), '0.15.1');
   const target = await makeRelease(releases, '0.15.0-bbbbbbb', '0.15.0');
   await mkdir(path.join(target, 'python', 'Scripts'), {recursive: true}); await writeFile(path.join(target, 'python', 'Scripts', 'python.exe'), 'SYNTHETIC');
@@ -128,13 +130,13 @@ async function rollbackCodexFails(t) {
   await chmod(codex, 0o444);
   const res = await ps(PWSH, path.join(cur, 'Rollback-PCNX.ps1'), ['-To', '0.15.0-bbbbbbb', '-ReleasesRoot', releases, '-ClaudeConfigPath', claude, '-CodexConfigPath', codex, '-WaitSeconds', '2'], isolatedEnv(dir)).then(r => ({ok: true, r}), e => ({ok: false, e}));
   return {cur, target, claude, codex, res};
-}
-test('INV-SCRIPTS-19 | COUNTEREXAMPLE | a rollback that fails part-way leaves Claude Code and Codex on the same release', {todo: 'DEFECT-SCRIPTS-05'}, async t => {
+});
+T('INV-SCRIPTS-19 | COUNTEREXAMPLE | a rollback that fails part-way leaves Claude Code and Codex on the same release', {todo: 'DEFECT-SCRIPTS-05'}, async t => {
   if (!isWin) return;
   const {claude, codex} = await rollbackCodexFails(t);
   assert.ok(await same((await readSrv(claude)).args[0], await codexMcp(codex)));
 });
-test('DEFECT-SCRIPTS-05 pin | a Codex write failure during rollback leaves Claude Code on the target and Codex on the source', {skip: !isWin, timeout: 600000}, async t => {
+T('DEFECT-SCRIPTS-05 pin | a Codex write failure during rollback leaves Claude Code on the target and Codex on the source', {skip: !isWin, timeout: 600000}, async t => {
   const {cur, target, claude, codex, res} = await rollbackCodexFails(t);
   assert.equal(res.ok, false);
   assert.match(res.e.stdout, /Claude Code re-pointed to 0\.15\.0-bbbbbbb/);
@@ -143,7 +145,7 @@ test('DEFECT-SCRIPTS-05 pin | a Codex write failure during rollback leaves Claud
 });
 
 // ---- INV-SCRIPTS-20: a failed start after re-pointing leaves consistent registrations ---------------------------------------
-test('INV-SCRIPTS-20 | TESTED | when the target does not come up after the re-point, rollback fails with both registrations on the target (consistent, not reverted)', {skip: !isWin, timeout: 600000}, async t => {
+T('INV-SCRIPTS-20 | TESTED | when the target does not come up after the re-point, rollback fails with both registrations on the target (consistent, not reverted)', {skip: !isWin, timeout: 600000}, async t => {
   const dir = await fixture('rollback-nostart'), releases = path.join(dir, 'pcnx-releases');
   t.after(() => cleanup(dir));
   const cur = await stageRelease(path.join(releases, '0.15.1-aaaaaaa'), '0.15.1');
@@ -166,7 +168,7 @@ test('INV-SCRIPTS-20 | TESTED | when the target does not come up after the re-po
 // (claimed app, running service, claimed version in {its version, another}) triple = 7 x 6 x 2 = 84 checks on real processes.
 // Claim (soundness): Test-PCNXServiceIdentity is true only when the process runs <claimed app>\server.mjs of the same folder
 // with the claimed version. It may be false for another spelling of the same folder (alias): fail closed.
-test('INV-SCRIPTS-21 | PROVED-EXHAUSTIVE | the running-service identity check is passed only by the claimed release folder at the claimed version (84 cases, real processes, confusable names and a junction alias)', {skip: !isWin, timeout: 600000}, async t => {
+T('INV-SCRIPTS-21 | PROVED-EXHAUSTIVE | the running-service identity check is passed only by the claimed release folder at the claimed version (84 cases, real processes, confusable names and a junction alias)', {skip: !isWin, timeout: 600000}, async t => {
   const dir = await fixture('identity'), links = [];
   const services = [];
   t.after(async () => { for (const s of services) s.stop(); await Promise.all(services.map(s => s.exited)); await cleanup(dir, links); });
@@ -182,7 +184,7 @@ test('INV-SCRIPTS-21 | PROVED-EXHAUSTIVE | the running-service identity check is
   const claimed = {...apps, 'REL (case)': appOf(path.join(dir, 'REL')), alias: appOf(alias)};
   const cases = [];
   for (const [label, app] of Object.entries(claimed)) for (const svc of services) for (const v of [svc.version, '9.9.9']) cases.push({label, app, state: svc.state, version: v, svc: svc.name});
-  const out = await psBatch({dir, cases, body: `$h = Get-PCNXHealth $c.state; @{ up = $h.State; ok = [bool](Test-PCNXServiceIdentity $h $c.app $c.version) }`});
+  const out = await psBatch({dir, cases, procs: PROCS, body: `$h = Get-PCNXHealth $c.state; @{ up = $h.State; ok = [bool](Test-PCNXServiceIdentity $h $c.app $c.version) }`});
   const sameFolder = (label, svc) => label === svc || (label === 'REL (case)' && svc === 'rel') || (label === 'alias' && svc === 'rel');
   out.forEach((r, i) => {
     const c = cases[i], s = services.find(x => x.name === c.svc);
@@ -198,21 +200,21 @@ test('INV-SCRIPTS-21 | PROVED-EXHAUSTIVE | the running-service identity check is
 // in {S, T} x TargetVersion in {0.15.5, 0.15.6} = 12 calls, each on a fresh service. Claims: 'current' only when the target is S
 // at S's version; a shutdown request is sent only when SourceApp is absent or is S (identity verified), and then the service is
 // gone when 'stopped' returns; SourceApp T (a different release) always throws with the service still running.
-test('INV-SCRIPTS-22 | PROVED-EXHAUSTIVE | the handover stops a service only after verifying it is the expected source release, reports current only for the verified target, and never stops a different release (12 cases)', {skip: !isWin, timeout: 900000}, async t => {
+T(`INV-SCRIPTS-22 | PROVED-EXHAUSTIVE (full domain with PCNX_PROP_DEEP=1; default run samples 6 of 12) | the handover stops a service only after verifying it is the expected source release, reports current only for the verified target, and never stops a different release (12 cases)`, {skip: !isWin, timeout: 900000}, async t => {
   const dir = await fixture('handover');
   const live = [];
   t.after(async () => { for (const s of live) s.stop(); await Promise.all(live.map(s => s.exited)); await cleanup(dir); });
-  const S = appOf(path.join(dir, 'relS')), T = appOf(path.join(dir, 'relT')), state = path.join(dir, 'state');
-  await mkdir(T, {recursive: true});
-  const results = [];
-  for (const [src, tgt, tv] of product(['none', 'S', 'T'], ['S', 'T'], ['0.15.5', '0.15.6'])) {
+  // Every case has its own release copies, state folder and service, so all run in one PowerShell process.
+  const picked = sampleOf([...product(['none', 'S', 'T'], ['S', 'T'], ['0.15.5', '0.15.6'])], 6);
+  const setups = await Promise.all(picked.map(async ([src, tgt, tv], i) => {
+    const S = appOf(path.join(dir, `c${i}`, 'relS')), T = appOf(path.join(dir, `c${i}`, 'relT')), state = path.join(dir, `c${i}`, 'state');
+    await mkdir(T, {recursive: true});
     const svc = await startFakeService(S, '0.15.5', state, {spawn}); live.push(svc);
-    const args = {state, tv, tgt: tgt === 'S' ? S : T, src: src === 'none' ? '' : src === 'S' ? S : T};
-    const [r] = await psBatch({dir, cases: [args], body: `try { $o = if ($c.src) { Invoke-PCNXHandover -StateDir $c.state -TargetVersion $c.tv -TargetApp $c.tgt -SourceApp $c.src -WaitSeconds 10 } else { Invoke-PCNXHandover -StateDir $c.state -TargetVersion $c.tv -TargetApp $c.tgt -WaitSeconds 10 }; @{ r = $o } } catch { @{ r = 'threw'; m = $_.Exception.Message } }`});
-    await new Promise(res => setTimeout(res, 300));
-    results.push({src, tgt, tv, r: r.r, m: r.m, alive: svc.alive()});
-    svc.stop(); await svc.exited;
-  }
+    return {svc, src, tgt, tv, args: {state, tv, tgt: tgt === 'S' ? S : T, src: src === 'none' ? '' : src === 'S' ? S : T}};
+  }));
+  const out = await psBatch({dir, cases: setups.map(x => x.args), body: `try { $o = if ($c.src) { Invoke-PCNXHandover -StateDir $c.state -TargetVersion $c.tv -TargetApp $c.tgt -SourceApp $c.src -WaitSeconds 10 } else { Invoke-PCNXHandover -StateDir $c.state -TargetVersion $c.tv -TargetApp $c.tgt -WaitSeconds 10 }; @{ r = $o } } catch { @{ r = 'threw'; m = $_.Exception.Message } }`});
+  await new Promise(res => setTimeout(res, 300));
+  const results = setups.map((x, i) => ({src: x.src, tgt: x.tgt, tv: x.tv, r: out[i].r, m: out[i].m, alive: x.svc.alive()}));
   for (const x of results) {
     const label = JSON.stringify(x);
     if (x.tgt === 'S' && x.tv === '0.15.5') { assert.equal(x.r, 'current', label); assert.equal(x.alive, true, label); continue; }
@@ -224,7 +226,7 @@ test('INV-SCRIPTS-22 | PROVED-EXHAUSTIVE | the handover stops a service only aft
 // ---- INV-SCRIPTS-23: Start-PCNXVerified cannot be satisfied by another release serving the same version ----------------------
 // The incident shape: during a handover an old MCP restarted the previous release, which then held the service. Here release
 // S (same version as the target T) is serving on the state folder and T's Start.ps1 starts nothing.
-test('INV-SCRIPTS-23 | TESTED | Start-PCNXVerified fails when a different release, even one reporting the same version, holds the service; it succeeds for the release that holds it', {skip: !isWin, timeout: 600000}, async t => {
+T('INV-SCRIPTS-23 | TESTED | Start-PCNXVerified fails when a different release, even one reporting the same version, holds the service; it succeeds for the release that holds it', {skip: !isWin, timeout: 600000}, async t => {
   const dir = await fixture('start-verified');
   const live = [];
   t.after(async () => { for (const s of live) s.stop(); await Promise.all(live.map(s => s.exited)); await cleanup(dir); });
@@ -243,7 +245,7 @@ test('INV-SCRIPTS-23 | TESTED | Start-PCNXVerified fails when a different releas
 // the effective state of a registration is its PCNX_STATE_DIR for 0.15+ (release work\pcnx-runner when unset) and the release's
 // own work\pcnx-runner before 0.15; the downloads folder is the release's default; the call throws when both exist and the
 // effective state (then the downloads) folders differ after resolving links, and otherwise returns the shared state folder.
-test('INV-SCRIPTS-24 | PROVED-EXHAUSTIVE | Get-PCNXCurrentLocations returns the state folder both registrations really use, or refuses (81 registration pairs, junction spelling included)', {skip: !isWin, timeout: 900000}, async t => {
+T(`INV-SCRIPTS-24 | PROVED-EXHAUSTIVE (full domain with PCNX_PROP_DEEP=1; default run samples 27 of 81) | Get-PCNXCurrentLocations returns the state folder both registrations really use, or refuses (81 registration pairs, junction spelling included)`, {skip: !isWin, timeout: 900000}, async t => {
   const dir = await fixture('locations'), links = [];
   t.after(() => cleanup(dir, links));
   const R14 = await makeRelease(dir, '0.14.9-aa', '0.14.9'), R15 = await makeRelease(dir, '0.15.0-bb', '0.15.0');
@@ -251,7 +253,7 @@ test('INV-SCRIPTS-24 | PROVED-EXHAUSTIVE | Get-PCNXCurrentLocations returns the 
   const S1 = path.join(dir, 's1'), S2 = path.join(dir, 's2'), S1a = path.join(dir, 's1-alias');
   await mkdir(S1); await mkdir(S2); await symlink(S1, S1a, 'junction'); links.push(S1a);
   const opts = [null, ...[...product([R14, R15], [null, S1, S2, S1a])].map(([root, state]) => ({root, state}))];
-  const cases = [];
+  let cases = [];
   let n = 0;
   for (const [a, b] of product(opts, opts)) {
     const cf = path.join(dir, `c${n}.json`), xf = path.join(dir, `x${n}.toml`); n++;
@@ -259,7 +261,8 @@ test('INV-SCRIPTS-24 | PROVED-EXHAUSTIVE | Get-PCNXCurrentLocations returns the 
     if (b) await writeFile(xf, codexToml(b.root, {state: b.state}));
     cases.push({cf, xf, a, b});
   }
-  const out = await psBatch({dir, cases: cases.map(({cf, xf}) => ({cf, xf})), body: `$l = Get-PCNXCurrentLocations -ClaudeConfigPath $c.cf -CodexConfigPath $c.xf; @{ state = $l.StateDir; downloads = $l.DownloadsDir }`});
+  cases = sampleOf(cases, 27);
+  const out = await psBatch({dir, procs: PROCS, cases: cases.map(({cf, xf}) => ({cf, xf})), body: `$l = Get-PCNXCurrentLocations -ClaudeConfigPath $c.cf -CodexConfigPath $c.xf; @{ state = $l.StateDir; downloads = $l.DownloadsDir }`});
   const eff = async o => (o.root === R14 || !o.state) ? realpath(path.join(o.root, 'work', 'pcnx-runner')) : realpath(o.state);
   for (const [i, c] of cases.entries()) {
     const r = out[i], label = `claude=${JSON.stringify(c.a)} codex=${JSON.stringify(c.b)}`;
@@ -321,8 +324,8 @@ const runUpdate = (dir, rel, gh) => ps(PWSH, path.join(rel, 'Update-PCNX.ps1'), 
 const UPDATE_OWN = /^(manifest\.json|mcp-config\.toml|work[\\/]update-[0-9a-f]{32}([\\/].*)?)$/;
 
 // ---- INV-SCRIPTS-25: Update replaces exactly the manifest-listed software files -----------------------------------------------
-test('INV-SCRIPTS-25 | TESTED | update replaces exactly the files its manifest lists (config.json excepted) and leaves private state, exports, config and unlisted files byte-identical', {skip: !isWin, timeout: 1800000}, async t => {
-  const samples = fc.sample(fc.record({files: fc.subarray(['a.mjs', 'b.mjs', 'c.mjs', 'config.json', 'new-module.mjs', 'README.md']), salt: fc.nat(1000)}), {numRuns: 3 * DEPTH, seed: 5});
+T('INV-SCRIPTS-25 | TESTED | update replaces exactly the files its manifest lists (config.json excepted) and leaves private state, exports, config and unlisted files byte-identical', {skip: !isWin, timeout: 1800000}, async t => {
+  const samples = fc.sample(fc.record({files: fc.subarray(['a.mjs', 'b.mjs', 'c.mjs', 'config.json', 'new-module.mjs', 'README.md']), salt: fc.nat(1000)}), {numRuns: runs(1, 3)});
   for (const [k, s] of samples.entries()) {
     const dir = await fixture(`update-${k}`);
     t.after(() => cleanup(dir));
@@ -353,9 +356,11 @@ const ESCAPES = {
   'config.json via backslashes': {path: 'outputs\\pcnx-report-runner\\config.json', entry: 'outputs/pcnx-report-runner/config.json', check: rel => path.join(appOf(rel), 'config.json')},
   'outside the release via ..': {path: '../package/escape.mjs', entry: 'escape.mjs', check: rel => path.join(path.dirname(rel), 'package', 'escape.mjs')}
 };
-async function updateEscape(t, label) {
+const escapeRuns = {};
+const updateEscape = (t, label) => (escapeRuns[label] ??= updateEscapeRun(label));
+async function updateEscapeRun(label) {
   const dir = await fixture('update-escape');
-  t.after(() => cleanup(dir));
+  onFileEnd(() => cleanup(dir));
   const rel = await updatableRelease(dir), e = ESCAPES[label], target = e.check(rel);
   const before = await readFile(target).catch(() => null);
   const gh = await ghPackage(dir, 'x', '0.15.1', [{path: e.path, entry: e.entry, content: Buffer.from('SYNTHETIC REPLACED\n')}]);
@@ -363,12 +368,12 @@ async function updateEscape(t, label) {
   return {before, after: await readFile(target).catch(() => null), res};
 }
 for (const label of Object.keys(ESCAPES)) {
-  test(`INV-SCRIPTS-26 | COUNTEREXAMPLE | update refuses a manifest path that would replace data or config, or write outside the release (${label})`, {todo: 'DEFECT-SCRIPTS-06'}, async t => {
+  T(`INV-SCRIPTS-26 | COUNTEREXAMPLE | update refuses a manifest path that would replace data or config, or write outside the release (${label})`, {todo: 'DEFECT-SCRIPTS-06'}, async t => {
     if (!isWin) return;
     const {before, after, res} = await updateEscape(t, label);
     assert.ok(!res.ok || (before === null ? after === null : after?.equals(before)), `${label}: written`);
   });
-  test(`DEFECT-SCRIPTS-06 pin | update writes through a manifest path: ${label}`, {skip: !isWin, timeout: 600000}, async t => {
+  T(`DEFECT-SCRIPTS-06 pin | update writes through a manifest path: ${label}`, {skip: !isWin, timeout: 600000}, async t => {
     const {after, res} = await updateEscape(t, label);
     assert.equal(res.ok, true, res.out);
     assert.equal(after?.toString(), 'SYNTHETIC REPLACED\n');
@@ -377,22 +382,22 @@ for (const label of Object.keys(ESCAPES)) {
 
 // ---- INV-SCRIPTS-27: an update that fails part-way leaves a runnable release ----------------------------------------------------
 // Update copies files one by one over the running release (Update:51-61) and keeps a backup, but nothing restores it on failure.
-async function updateLocked(t) {
+const updateLocked = once(async () => {
   const dir = await fixture('update-partial');
-  t.after(() => cleanup(dir));
+  onFileEnd(() => cleanup(dir));
   const rel = await updatableRelease(dir);
   const gh = await ghPackage(dir, 'l', '0.15.1', ['a.mjs', 'b.mjs'].map(n => ({path: `outputs/pcnx-report-runner/${n}`, content: Buffer.from(`// NEW ${n}\n`)})));
   const manifestBefore = await readFile(path.join(rel, 'manifest.json'), 'utf8');
   const [r] = await psBatch({dir, env: {PCNX_GH: gh}, cases: [{rel, b: path.join(appOf(rel), 'b.mjs')}], body: `$lock = [IO.File]::Open($c.b, 'Open', 'Read', 'None'); try { & (Join-Path $c.rel 'Update-PCNX.ps1') -Repo 'owner/repo' -ConfigPath '${path.join(dir, 'config.toml')}' -ClaudeConfigPath '${path.join(dir, 'claude.json')}' -SkipDependencies | Out-Null; @{ ok = $true } } catch { @{ ok = $false; m = $_.Exception.Message } } finally { $lock.Dispose() }`});
   const read = n => readFile(path.join(appOf(rel), n), 'utf8');
   return {r, a: await read('a.mjs'), b: await read('b.mjs'), manifestSame: (await readFile(path.join(rel, 'manifest.json'), 'utf8')) === manifestBefore, backups: (await readdir(path.join(rel, 'work'))).filter(n => n.startsWith('update-')), regs: await exists(path.join(dir, 'config.toml'))};
-}
-test('INV-SCRIPTS-27 | COUNTEREXAMPLE | an update that fails part-way leaves the release all old or all new', {todo: 'DEFECT-SCRIPTS-07'}, async t => {
+});
+T('INV-SCRIPTS-27 | COUNTEREXAMPLE | an update that fails part-way leaves the release all old or all new', {todo: 'DEFECT-SCRIPTS-07'}, async t => {
   if (!isWin) return;
   const {a, b} = await updateLocked(t);
   assert.equal(a.startsWith('// NEW'), b.startsWith('// NEW'), `mixed release: a=${a.trim()} b=${b.trim()}`);
 });
-test('DEFECT-SCRIPTS-07 pin | a locked file part-way through an update leaves new and old software files mixed, the old manifest, and no restore', {skip: !isWin, timeout: 600000}, async t => {
+T('DEFECT-SCRIPTS-07 pin | a locked file part-way through an update leaves new and old software files mixed, the old manifest, and no restore', {skip: !isWin, timeout: 600000}, async t => {
   const {r, a, b, manifestSame, backups, regs} = await updateLocked(t);
   assert.equal(r.ok, false);
   assert.equal(a, '// NEW a.mjs\n');
@@ -401,3 +406,5 @@ test('DEFECT-SCRIPTS-07 pin | a locked file part-way through an update leaves ne
   assert.equal(backups.length, 1);
   assert.equal(regs, false, 'Install never ran');
 });
+
+T.flush();

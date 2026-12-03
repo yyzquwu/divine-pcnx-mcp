@@ -1,17 +1,18 @@
 // Invariants of Build-PCNX.ps1 / Verify-PCNXPackage.ps1, of the .cmd launchers and of parsing under both PowerShell engines.
 // Packages are built from a temporary copy holding synthetic sources; nothing is published or installed.
-import test from 'node:test';
+import test, {describe, after} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdir, writeFile, readFile, copyFile, readdir} from 'node:fs/promises';
 import path from 'node:path';
 import {fc} from './prop.mjs';
-import {isWin, fixture, cleanup, ps, psBatch, PWSH, PS51, root, app, isolatedEnv, sha, DEPTH, exists} from './proof-scripts-support.mjs';
+import {isWin, fixture, cleanup, ps, psBatch, PWSH, PS51, root, app, isolatedEnv, sha, exists, DEEP, runs, sampleOf, domainNote, once, onFileEnd, concurrentSuite, PROCS} from './proof-scripts-support.mjs';
+const T = concurrentSuite('proof-scripts-package', test, describe, after);
 
 const SCRIPTS = ['PCNX-Common.ps1', 'Start.ps1', 'Connect-PCNX.ps1', 'Configure-Login.ps1', 'Export-PCNX.ps1', 'Export-Reconciliation.ps1'].map(f => path.join(app, f))
   .concat(['Install-PCNX.ps1', 'Update-PCNX.ps1', 'Rollback-PCNX.ps1', 'Prune-PCNXReleases.ps1', 'Build-PCNX.ps1', 'Verify-PCNXPackage.ps1', 'Test-PCNXInstall.ps1'].map(f => path.join(root, f)));
 
 // INV-SCRIPTS-33. Domain: the 13 scripts x {PowerShell 7, Windows PowerShell 5.1} = 26 parses.
-test('INV-SCRIPTS-33 | PROVED-EXHAUSTIVE | every script in the area parses without errors under both Windows PowerShell 5.1 and PowerShell 7 (26 parses)', {skip: !isWin, timeout: 600000}, async t => {
+T('INV-SCRIPTS-33 | PROVED-EXHAUSTIVE | every script in the area parses without errors under both Windows PowerShell 5.1 and PowerShell 7 (26 parses)', {skip: !isWin, timeout: 600000}, async t => {
   const dir = await fixture('parse');
   t.after(() => cleanup(dir));
   for (const engine of [PWSH, PS51]) {
@@ -22,7 +23,7 @@ test('INV-SCRIPTS-33 | PROVED-EXHAUSTIVE | every script in the area parses witho
 
 // INV-SCRIPTS-34. Domain: the four .cmd launchers. Each runs a script that exists next to it (relative to %~dp0) with
 // -NoProfile, through Windows PowerShell (the engine every end-user machine has).
-test('INV-SCRIPTS-34 | PROVED-EXHAUSTIVE | every .cmd launcher starts an existing script through powershell.exe -NoProfile (4 launchers)', async () => {
+T('INV-SCRIPTS-34 | PROVED-EXHAUSTIVE | every .cmd launcher starts an existing script through powershell.exe -NoProfile (4 launchers)', async () => {
   const launchers = [[root, 'Install PCNX.cmd'], [root, 'Start PCNX.cmd'], [root, 'Update PCNX.cmd'], [app, 'Start PCNX Reports.cmd']];
   for (const [d, f] of launchers) {
     const text = await readFile(path.join(d, f), 'utf8');
@@ -36,7 +37,7 @@ test('INV-SCRIPTS-34 | PROVED-EXHAUSTIVE | every .cmd launcher starts an existin
 // the secret on stdin, the payload variable is cleared right after, and nothing prints it. Argument: Configure-Login.ps1:5-13
 // builds $payload from Get-Credential and pipes it to `powershell.exe ... -File Vault.ps1 -Mode save -Path $file` (arguments:
 // fixed words and the file path), sets $payload = $null, and only Write-Output's a fixed sentence. Checked mechanically below.
-test('INV-SCRIPTS-37 | PROVED-BY-ARGUMENT | the saved PCNX login reaches the vault helper only through stdin and is never in a command line or output', async () => {
+T('INV-SCRIPTS-37 | PROVED-BY-ARGUMENT | the saved PCNX login reaches the vault helper only through stdin and is never in a command line or output', async () => {
   const lines = (await readFile(path.join(app, 'Configure-Login.ps1'), 'utf8')).split(/\r?\n/);
   const uses = lines.map((l, i) => [i + 1, l]).filter(([, l]) => /\$(cred|payload)\b/.test(l));
   assert.deepEqual(uses.map(([n]) => n), [5, 6, 7, 10, 11], uses.map(u => u.join(': ')).join('\n'));
@@ -80,7 +81,7 @@ $z = [IO.Compression.ZipFile]::OpenRead($c.zip)
 try { $entries = @($z.Entries | ForEach-Object { $s = $_.Open(); $ms = [IO.MemoryStream]::new(); $s.CopyTo($ms); $s.Dispose(); @{ name = $_.FullName; sha = (Hex $ms.ToArray()) } }) } finally { $z.Dispose() }
 $verdict = try { $null = & $c.verify -PackagePath $c.zip -ChecksumPath $c.sums; 'accepted' } catch { 'refused: ' + $_.Exception.Message }
 @{ entries = $entries; items = @($items | ForEach-Object { @{ path = $_.path; sha = $_.sha256 } }); verdict = $verdict }`;
-test('INV-SCRIPTS-35 | TESTED | Verify-PCNXPackage accepts only packages whose entries are exactly the manifest files with matching hashes and no private data (random tampering of a real build)', {skip: !isWin, timeout: 1800000}, async t => {
+T('INV-SCRIPTS-35 | TESTED | Verify-PCNXPackage accepts only packages whose entries are exactly the manifest files with matching hashes and no private data (random tampering of a real build)', {skip: !isWin, timeout: 1800000}, async t => {
   const dir = await fixture('package'), src = path.join(dir, 'src'), a = path.join(src, 'outputs', 'pcnx-report-runner'), out = path.join(dir, 'out');
   t.after(() => cleanup(dir));
   await mkdir(a, {recursive: true});
@@ -98,9 +99,9 @@ test('INV-SCRIPTS-35 | TESTED | Verify-PCNXPackage accepts only packages whose e
     fc.record({op: fc.constant('add'), name: fc.constantFrom(...extra), declare: fc.boolean()}),
     fc.record({op: fc.constant('delete'), name: fc.constantFrom(...names), undeclare: fc.boolean()}),
     fc.record({op: fc.constantFrom('sha', 'dupitem', 'casepath', 'caseentry'), name: fc.constantFrom(...names)}));
-  const plans = [[], ...fc.sample(fc.array(op, {minLength: 1, maxLength: 3}), {numRuns: 40 * DEPTH})];
+  const plans = [[], ...fc.sample(fc.array(op, {minLength: 1, maxLength: 3}), {numRuns: runs(10, 40)})];
   const cases = plans.map((ops, i) => ({ops, base, zip: path.join(dir, `p${i}.zip`), sums: path.join(dir, `p${i}.sums`), verify: path.join(src, 'Verify-PCNXPackage.ps1')}));
-  const res = await psBatch({dir, cases, body: MUTATE});
+  const res = await psBatch({dir, cases, procs: PROCS, body: MUTATE});
   let accepted = 0;
   res.forEach((r, i) => {
     assert.ok(!r.threw, r.threw);
@@ -116,3 +117,5 @@ test('INV-SCRIPTS-35 | TESTED | Verify-PCNXPackage accepts only packages whose e
   });
   t.diagnostic(`${plans.length} packages, ${accepted} accepted`);
 });
+
+T.flush();

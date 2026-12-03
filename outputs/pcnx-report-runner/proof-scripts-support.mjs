@@ -20,8 +20,25 @@ const bundledPwsh = path.join(homedir(), '.cache', 'codex-runtimes', 'codex-prim
 export const PWSH = process.env.PCNX_POWERSHELL || (existsSync(bundledPwsh) ? bundledPwsh : 'pwsh.exe');
 export const PS51 = 'powershell.exe';
 export const isWin = process.platform === 'win32';
-// Deep runs: PCNX_PROOF_SCRIPTS_DEPTH multiplies the generated case counts of the PowerShell-backed properties.
-export const DEPTH = Math.max(1, Number(process.env.PCNX_PROOF_SCRIPTS_DEPTH ?? 1) || 1);
+// Default runs are fast: exhaustive domains are run on a fixed deterministic sample and random properties on a few cases.
+// PCNX_PROP_DEEP=1 runs every full domain and the deep case counts; PCNX_PROP_RUNS (as in prop.mjs) sets random case counts.
+export const DEEP = process.env.PCNX_PROP_DEEP === '1';
+const envRuns = Number(process.env.PCNX_PROP_RUNS);
+export const runs = (fast, deep) => (Number.isInteger(envRuns) && envRuns > 0 ? envRuns : DEEP ? deep : fast);
+// A fixed sample of n items spread over the list (stride coprime to its length, so every dimension of a product varies);
+// the whole list in deep mode or when n >= length.
+export function sampleOf(list, n) {
+  if (DEEP || n >= list.length) return list;
+  let k = 37; const gcd = (a, b) => (b ? gcd(b, a % b) : a);
+  while (gcd(k, list.length) !== 1) k += 2;
+  return Array.from({length: n}, (_, i) => list[(i * k) % list.length]);
+}
+export const domainNote = (n, m) => (DEEP || n >= m ? `full domain ${m}` : `sample ${n} of ${m}`);
+// Cleanups for scenarios shared by several tests (a counterexample and its pin): run once when the file ends.
+const shared = [];
+export const onFileEnd = f => shared.push(f);
+export const runFileEnd = async () => { for (const f of shared.splice(0)) await f(); };
+export const once = fn => { let p = null; return () => (p ??= fn()); };
 
 export const sha = b => createHash('sha256').update(b).digest('hex');
 export const tomlStr = s => '"' + s.replaceAll('\\', '\\\\').replaceAll('"', '\\"') + '"';
@@ -59,15 +76,37 @@ export function inside(dir, p) {
 
 // Runs a script file with arguments under one engine.
 // The working directory is the fixture's fake home, so nothing an engine writes relative to its cwd lands in the checkout.
+// At most MAX_PS PowerShell processes per test file at once (tests of a file run concurrently).
+const MAX_PS = Math.max(1, Number(process.env.PCNX_PROP_PROCS ?? 4) || 4);
+let active = 0; const waiting = [];
+async function slot(fn) {
+  if (active >= MAX_PS) await new Promise(r => waiting.push(r));
+  active++;
+  try { return await fn(); } finally { active--; waiting.shift()?.(); }
+}
 export function ps(engine, script, args, env, timeout = 600000) {
   const cwd = env?.USERPROFILE && existsSync(path.dirname(env.USERPROFILE)) ? path.dirname(env.USERPROFILE) : tmpdir();
-  return run(engine, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, ...args], {timeout, windowsHide: true, maxBuffer: 64 * 1024 * 1024, env, cwd});
+  return slot(() => run(engine, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, ...args], {timeout, windowsHide: true, maxBuffer: 64 * 1024 * 1024, env, cwd}));
+}
+// Registers tests now and runs them concurrently in one describe (titles unchanged), plus the shared-scenario cleanup.
+export function concurrentSuite(name, testFn, describeFn, afterFn) {
+  const list = [];
+  const T = (...a) => list.push(a);
+  T.flush = () => describeFn(name, {concurrency: true}, () => { for (const a of list) testFn(...a); afterFn(runFileEnd); });
+  return T;
 }
 
 // One PowerShell process for many cases: dot-sources PCNX-Common.ps1 (from `commonPath`), reads the cases from a JSON file and
 // runs `body` (PowerShell text using $c) for each; each case's result (a hashtable) is one JSON line. A thrown error becomes
 // {threw: message}. The process refuses to start unless USERPROFILE lies inside the fixture.
-export async function psBatch({dir, engine = PWSH, cases, body, env = {}, commonPath = common, prelude = ''}) {
+// procs > 1 splits the cases over that many PowerShell processes run at once (results keep case order).
+export const PROCS = Math.max(1, Math.min(4, Number(process.env.PCNX_PROP_PROCS ?? 3) || 3));
+export async function psBatch({dir, engine = PWSH, cases, body, env = {}, commonPath = common, prelude = '', procs = 1}) {
+  if (procs > 1 && cases.length > 1) {
+    const size = Math.ceil(cases.length / procs), parts = [];
+    for (let i = 0; i < cases.length; i += size) parts.push(cases.slice(i, i + size));
+    return (await Promise.all(parts.map(p => psBatch({dir, engine, cases: p, body, env, commonPath, prelude})))).flat();
+  }
   const work = path.join(dir, `batch-${Date.now()}-${Math.random().toString(16).slice(2)}`);
   await mkdir(work, {recursive: true});
   const casesFile = path.join(work, 'cases.json'), outFile = path.join(work, 'out.jsonl'), script = path.join(work, 'batch.ps1');
@@ -131,19 +170,26 @@ const send = (r, o) => { r.setHeader('Content-Type', 'application/json'); r.end(
 const s = http.createServer((q, r) => {
   if (q.headers['x-pcnx-token'] !== 'synthetic') { r.writeHead(401); return r.end('{}'); }
   if (q.url === '/api/health') return send(r, {version});
-  if (q.url === '/api/status') return send(r, {state: 'ready', session_surface: {at_home: true, discard_visible: false}, current_job: null, queued: 0, hold: null, paused_for_report_review: false, paused_for_sign_in: false});
-  if (q.url === '/api/workflows/status') return send(r, {pending: 0});
-  if (q.url === '/admin/shutdown' && q.method === 'POST') { send(r, {stopping: true}); s.close(() => process.exit(0)); s.closeIdleConnections(); return; }
+  if (q.url === '/api/status') return send(r, {state: 'ready', session_surface: {at_home: true, discard_visible: false}, current_job: null, queued: 0, hold: null, paused_for_report_review: false, paused_for_sign_in: false, ...JSON.parse(process.env.FAKE_STATUS || '{}')});
+  if (q.url === '/api/workflows/status') return send(r, {pending: Number(process.env.FAKE_WF_PENDING || 0)});
+  if (q.url === '/admin/shutdown' && q.method === 'POST') {
+    // FAKE_SHUTDOWN: 200 (default, stops), 200-nostop (answers without stopping), 404 / 409 / 500 (refuses), drop (closes the socket).
+    const mode = process.env.FAKE_SHUTDOWN || '200';
+    if (mode === 'drop') return q.socket.destroy();
+    if (mode === '200-nostop') return send(r, {stopping: false});
+    if (mode !== '200') { r.writeHead(Number(mode)); return r.end('{}'); }
+    send(r, {stopping: true}); s.close(() => process.exit(0)); s.closeIdleConnections(); return;
+  }
   r.writeHead(404); r.end('{}');
 });
 s.listen(0, '127.0.0.1', () => fs.writeFileSync(path.join(dir, 'connection.json'), JSON.stringify({pid: process.pid, base: 'http://127.0.0.1:' + s.address().port, token: 'synthetic'})));
 `;
-export async function startFakeService(appDir, version, stateDir, {spawn}) {
+export async function startFakeService(appDir, version, stateDir, {spawn, env = {}}) {
   await mkdir(appDir, {recursive: true});
   const script = path.join(appDir, 'server.mjs');
   await writeFile(script, FAKE_SERVER);
   await rm(path.join(stateDir, 'private', 'connection.json'), {force: true});
-  const child = spawn(process.execPath, [script], {env: {...process.env, FAKE_VERSION: version, FAKE_STATE: stateDir}, stdio: 'ignore', windowsHide: true});
+  const child = spawn(process.execPath, [script], {env: {...process.env, ...env, FAKE_VERSION: version, FAKE_STATE: stateDir}, stdio: 'ignore', windowsHide: true});
   const exited = new Promise(r => child.once('exit', r));
   const conn = path.join(stateDir, 'private', 'connection.json');
   for (let i = 0; i < 200 && !existsSync(conn); i++) await new Promise(r => setTimeout(r, 50));
