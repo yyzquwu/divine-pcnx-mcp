@@ -283,7 +283,7 @@ CSV is the default; `-Format xlsx` for Excel; `-OutputPath` saves an extra copy.
 | `PCNX_REQUESTED_BY` | Fixed caller label |
 | `PCNX_NODE`, `PCNX_PYTHON`, `DIVINE_RUNTIME`, `PCNX_NODE_MODULES` | Interpreters (checked first; a relative `PCNX_PYTHON` is ignored), runtime root (default `%USERPROFILE%\DivineTools\runtime`), Playwright fallback set by `Start.ps1` |
 
-Runtime order: Node `PCNX_NODE`, `$DIVINE_RUNTIME\node\bin\node.exe`, PATH, Codex bundled. Python `PCNX_PYTHON`, release venv, `$DIVINE_RUNTIME\pcnx-venv`, `$DIVINE_RUNTIME\python`, PATH, Codex bundled. The printout reader uses PyMuPDF (`requirements-pdf.txt`) and falls back to `pypdf`.
+Runtime order: Node `PCNX_NODE`, `$DIVINE_RUNTIME\node\bin\node.exe`, PATH, Codex bundled. Python `PCNX_PYTHON`, release venv, `$DIVINE_RUNTIME\pcnx-venv`, `$DIVINE_RUNTIME\python`, PATH, Codex bundled. The printout reader uses PyMuPDF (`requirements-pdf.txt`) and falls back to `pypdf`. With PyMuPDF the document readers also count, per page, what the text layer does not show faithfully (`pdf-inspection.mjs`, forms in `PDF_PAGE_FORMS`): an image covering at least a quarter of the page, or white, covered, invisible or transparent text. Such a page sends a printout to review (`verification.page_inspection`) and is listed in an embedded PDF's `source_extraction.page_inspection`; a small image of text is not recognised. Under `pypdf`, or when the count fails or runs out of time, `page_inspection.inspected` is false and the text checks decide as before. Billing reads the text only.
 
 ## Files
 

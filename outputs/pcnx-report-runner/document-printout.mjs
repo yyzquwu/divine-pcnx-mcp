@@ -10,6 +10,7 @@ export {openExportDialog} from './report.mjs';
 import {watchDownload} from './download.mjs';
 import {pdfPython} from './document-pdf.mjs';
 import {setInquiryDates} from './inquiry.mjs';
+import {readPdfInspection,pdfPageForms} from './pdf-inspection.mjs';
 
 const viewerOrigin='https://lasapcnx.netsmartcloud.com';
 const iso=s=>{const [m,d,y]=s.split('/');return `${y}-${m.padStart(2,'0')}-${d.padStart(2,'0')}`;};
@@ -134,7 +135,7 @@ export function printoutServiceDates(text,form,enabled=PRINTOUT_DATE_FORMS){
  }
  return out.sort((a,b)=>a.at-b.at).map(({form,iso})=>({form,iso}));
 }
-export function verifyPrintout(pages,v,identity,{forms=PRINTOUT_DESIGNATION_FORMS,dateForms=PRINTOUT_DATE_FORMS}={}){
+export function verifyPrintout(pages,v,identity,{forms=PRINTOUT_DESIGNATION_FORMS,dateForms=PRINTOUT_DATE_FORMS,inspection}={}){
  const text=pages.map(p=>p.text).join('\n'),rx=/Parameters Selected:\s*Patient:\s*([^\n]*?)\s*\((\d+)\),\s*Date Range:\s*(\d{1,2}\/\d{1,2}\/\d{4})\s*-\s*(\d{1,2}\/\d{1,2}\/\d{4})/g,params=[...text.matchAll(rx)];
  const ids=[...text.matchAll(/Patient Name \(PATID\):[\s\S]{0,100}?\((\d+)\)/g)].map(m=>canon(m[1]));
  const providers=[...text.matchAll(/Provider:\s*([^\n]+)/g)].map(m=>m[1].trim());
@@ -150,7 +151,10 @@ export function verifyPrintout(pages,v,identity,{forms=PRINTOUT_DESIGNATION_FORM
  // (DEFECT-DOCS-09) can only refuse, when it lies outside the requested range.
  const field=v.form==='Progress Note Printout'?'Date of Service':'Medication Review Date',served=printoutServiceDates(text,v.form,dateForms),inRange=d=>d>=v.start_date&&d<=v.end_date;
  const dates=served.filter(d=>d.form==='exact'&&d.iso!==null).map(d=>d.iso),added=served.filter(d=>d.form!=='exact'&&d.iso!==null).map(d=>d.iso);
- return {identity_ok,dates_ok:ranges_ok&&dates.length>0&&dates.every(inRange)&&added.every(inRange),date_field:field,document_dates:[...new Set(dates)],parameters_verified:ranges_ok,empty_marker:/No Data Found for Selected Parameters/i.test(text),designation_counts:{labelled:found.filter(d=>d.tier===1).length,unlabelled:found.filter(d=>d.tier===2).length,labels_without_number:unnumbered,other_patient:mismatched},service_date_counts:{added_forms:added.length,added_out_of_range:added.filter(d=>!inRange(d)).length,unread:served.filter(d=>d.iso===null).length}};
+ // A page with paint outside its text layer (pdfPageForms, DEFECT-DATAIN-14) was not fully inspected, so the printout is
+ // neither identity- nor date-verified. Without inspection facts, or when they are unavailable, nothing changes.
+ const unseen=inspection?.pages_recognised>0;
+ return {identity_ok:identity_ok&&!unseen,dates_ok:!unseen&&ranges_ok&&dates.length>0&&dates.every(inRange)&&added.every(inRange),date_field:field,document_dates:[...new Set(dates)],parameters_verified:ranges_ok,empty_marker:/No Data Found for Selected Parameters/i.test(text),designation_counts:{labelled:found.filter(d=>d.tier===1).length,unlabelled:found.filter(d=>d.tier===2).length,labels_without_number:unnumbered,other_patient:mismatched},service_date_counts:{added_forms:added.length,added_out_of_range:added.filter(d=>!inRange(d)).length,unread:served.filter(d=>d.iso===null).length},...(inspection===undefined?{}:{page_inspection:inspection})};
 }
 export function describePrintout(pages,form,sha){
  const field=form==='Progress Note Printout'?'Date of Service':'Medication Review Date',starts=pages.map((p,i)=>new RegExp(`${field}:\\s*\\d{1,2}/\\d{1,2}/\\d{4}`).test(p.text)?i:-1).filter(i=>i>=0);
@@ -211,9 +215,9 @@ export async function printout(r,v,id,dir,identity,update){
   await mkdir(dir,{recursive:true});const file=path.join(dir,`${id}.pdf`);await dl.saveAs(file);const b=await readFile(file);
   if(b.length<100||b.length>20*1024*1024||b.subarray(0,5).toString()!=='%PDF-')throw new ReportError('INVALID_DOWNLOAD','Printout was not a supported PDF.',502);
   const python=pdfPython();
-  const {stdout}=await promisify(execFile)(python,[fileURLToPath(new URL('./pdf_text.py',import.meta.url)),file],{windowsHide:true,timeout:30000,maxBuffer:24*1024*1024});
+  const {stdout}=await promisify(execFile)(python,[fileURLToPath(new URL('./pdf_text.py',import.meta.url)),file,'--inspect'],{windowsHide:true,timeout:30000,maxBuffer:24*1024*1024});
   const pages=JSON.parse(stdout.split('\n').find(s=>s.startsWith('PCNX_PDF_JSON='))?.slice(14)||'null');if(!Array.isArray(pages))throw new ReportError('PDF_TEXT_UNAVAILABLE','PDF text extraction failed; original retained.',502);
-  const verification=verifyPrintout(pages,v,identity);
+  const verification=verifyPrintout(pages,v,identity,{inspection:pdfPageForms(readPdfInspection(stdout),pages.length)});
   const data={action:'printout',form:v.form,identity,request:{patient,provider,start_date:v.start_date,end_date:v.end_date,verified_before_generation:true},pdf:{source_file:file,bytes:b.length,sha256:createHash('sha256').update(b).digest('hex'),source_origin:viewerOrigin},document_identity_verified:verification.identity_ok,document_dates_verified:verification.dates_ok,verification,pages,generated_at:new Date().toISOString(),coverage:{longitudinal_completeness:false,limitations:['A patient/date-specific printout does not establish all chart or medication history.','Clinical date and identity checks are retained separately from report parameter checks.']}};
   data.documents=describePrintout(pages,v.form,data.pdf.sha256);
   await writeFile(path.join(dir,`${id}.printout-review.json`),JSON.stringify(data,null,2));

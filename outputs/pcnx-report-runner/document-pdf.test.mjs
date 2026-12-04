@@ -34,6 +34,8 @@ test('embedded signed-plan PDF capture, MCP saved reading, and cleanup preserve 
   try{
    const d=await captureDetail(p,identity,entry,()=>{},{timeout:2000,settleMs:20,initialMs:20,pollMs:10,image_dir:dir,image_id:id});
    assert.equal(d.source_extraction.method,'verified_embedded_pdf');assert.equal(d.preview_pdf.pages,2);assert.equal(d.preview_pdf.sha256,hash(pdf));assert.deepEqual(await readFile(d.preview_pdf.source_file),pdf);assert.match(d.lines.map(l=>l.text).join('\n'),/Second page/);assert.deepEqual([...new Set(d.lines.map(l=>l.page))],[1,2]);assert.equal(d.changed_clinical_records,false);assert.equal(d.coverage.full_document_completeness,false);
+   // DEFECT-DATAIN-14: an ordinary PDF (here Chrome's) is listed as inspected with no page recognised; nothing else changes.
+   const pi=d.source_extraction.page_inspection;assert.equal(pi.pages_recognised,0);assert.deepEqual(pi.recognised_pages,[]);assert.equal(pi.pages_inspected,pi.inspected?2:0);assert.ok(!d.coverage.limitations.some(s=>s.includes('page_inspection')));
    await verifySavedPdf(dir,id,d.preview_pdf);
    const parent=entry.document_id.split(':')[0],raw={action:'document',identity,identity_verified:true,document:d,index_snapshot_id:parent,document_id:entry.document_id,parent_sha256:'a'.repeat(64),changed_clinical_records:false},file=path.join(dir,id+'.json'),bytes=JSON.stringify(raw);await writeFile(file,bytes);
    const job={id,state:'complete',filters:{report:'patient-documents',action:'document',index_snapshot_id:parent,document_id:entry.document_id},result:{source_file:file,sha256:hash(bytes),identity}},store={job:key=>key===id?job:null};
