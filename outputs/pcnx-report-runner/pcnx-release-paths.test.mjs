@@ -739,8 +739,9 @@ test('a Codex rewrite that does not read back is restored from its backup, byte 
  await mkdir(path.dirname(codexCfg),{recursive:true});
  const before=`model = "x"\n\n[mcp_servers.divine-pcnx]\ncommand = ${tomlStr(process.execPath)}\nargs = [${tomlStr(mcpOf(dir))}]\n`;
  await writeFile(codexCfg,before);
- // A newline in a value breaks the rewritten string, so the read-back fails and the backup must be put back.
- await writeFile(helper,`param([string]$Common,[string]$Config)\n. $Common\ntry { $null = Set-PCNXCodexRegistration -ConfigPath $Config -NodePath ('C:/broken' + [char]10 + 'node.exe') -McpPath 'C:/x/mcp.mjs' -PythonPath 'py' -StateDir 'C:/s' -DownloadsDir ''; 'WROTE' } catch { 'REFUSED ' + $_.Exception.Message }\n`);
+ // A value UTF-8 cannot hold (a lone surrogate) is written as U+FFFD, so the read-back differs and the backup must be put back.
+ // (Until DEFECT-SCRIPTS-10 was fixed on Dec 3 2026 a newline served here; it is now written escaped and reads back.)
+ await writeFile(helper,`param([string]$Common,[string]$Config)\n. $Common\ntry { $null = Set-PCNXCodexRegistration -ConfigPath $Config -NodePath ('C:/broken' + [char]0xD800 + 'node.exe') -McpPath 'C:/x/mcp.mjs' -PythonPath 'py' -StateDir 'C:/s' -DownloadsDir ''; 'WROTE' } catch { 'REFUSED ' + $_.Exception.Message }\n`);
  const out=(await ps(helper,['-Common',common,'-Config',codexCfg])).stdout;
  assert.match(out,/REFUSED .*was restored/,out);
  assert.equal(await readFile(codexCfg,'utf8'),before);
