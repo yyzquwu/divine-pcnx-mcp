@@ -255,7 +255,9 @@ test('INV-DOCS-10 | TESTED | dates_ok means the parameter range equals the reque
 // page ranges are not strictly increasing and disjoint within 1..pages (lines 38-42); it then keeps exactly the
 // documents with first_page <= last && last_page >= first for the window [offset+1, min(pages, offset+limit)]
 // (line 45). So each returned page window lists every document covering one of its pages, including continuations,
-// and no other. Cross-check: random partitions, every limit/offset.
+// and no other. Cross-check: random partitions, every limit/offset. Since Dec 3 2026 (DEFECT-DOCS-11) one exception is
+// accepted: a document carrying first_page_note may start on the page where the one before it ends, numbered one
+// after it; no older saved array carries that key, and these partitions never do (pinned in prop-docs-printout).
 test('INV-DOCS-11 | PROVED-BY-ARGUMENT | a printout page window lists exactly the documents that overlap its pages, and overlapping saved ranges are refused',()=>{
   fc.assert(fc.property(fc.array(fc.integer({min:1,max:4}),{minLength:1,maxLength:6}),fc.integer({min:0,max:3}),fc.integer({min:1,max:12}),fc.nat({max:14}),(lens,gap,limit,offset)=>{
     const docs=[];let p=1;for(const n of lens){docs.push({document_ref:'r'+p,first_page:p,last_page:p+n-1});p+=n+(gap&&docs.length%2?1:0);}

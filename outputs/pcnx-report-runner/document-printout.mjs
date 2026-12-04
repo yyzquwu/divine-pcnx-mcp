@@ -152,26 +152,105 @@ export function verifyPrintout(pages,v,identity,{forms=PRINTOUT_DESIGNATION_FORM
  const dates=served.filter(d=>d.form==='exact'&&d.iso!==null).map(d=>d.iso),added=served.filter(d=>d.form!=='exact'&&d.iso!==null).map(d=>d.iso);
  return {identity_ok,dates_ok:ranges_ok&&dates.length>0&&dates.every(inRange)&&added.every(inRange),date_field:field,document_dates:[...new Set(dates)],parameters_verified:ranges_ok,empty_marker:/No Data Found for Selected Parameters/i.test(text),designation_counts:{labelled:found.filter(d=>d.tier===1).length,unlabelled:found.filter(d=>d.tier===2).length,labels_without_number:unnumbered,other_patient:mismatched},service_date_counts:{added_forms:added.length,added_out_of_range:added.filter(d=>!inRange(d)).length,unread:served.filter(d=>d.iso===null).length}};
 }
-export function describePrintout(pages,form,sha){
- const field=form==='Progress Note Printout'?'Date of Service':'Medication Review Date',starts=pages.map((p,i)=>new RegExp(`${field}:\\s*\\d{1,2}/\\d{1,2}/\\d{4}`).test(p.text)?i:-1).filter(i=>i>=0);
- return starts.map((i,k)=>{const end=starts[k+1]??pages.length,text=pages.slice(i,end).map(p=>p.text).join('\n'),value=label=>text.match(new RegExp(`${label}:\\s*([^\\n]+)`))?.[1]?.trim()||null,ds=value(field)?.match(/\d{1,2}\/\d{1,2}\/\d{4}/)?.[0],sig=text.match(/Final - Electronically Signed:\s*(\d{2}\/\d{2}\/\d{4});\s*([^\n]+)\s*Date\/Time:\s*([^\n]+)/);
-  return {document_ref:`${sha}:p${i+1}-${end}`,source_record_id:null,document_type:form,first_page:i+1,last_page:end,service_date:field==='Date of Service'&&ds?iso(ds):null,document_date:ds?iso(ds):null,date_basis:field,site:value(form==='Progress Note Printout'?'Program':'Program Completing Form'),episode:null,service_type:value('Service Type'),note_type:value('Note Type'),service_start_time:value('Service Start Time'),service_end_time:value('Service End Time'),provider_name:value('Provider Name'),status:sig?'Final':/Draft - Electronically Signed:\s*\d{2}\//.test(text)?'Draft':null,finalized_date:sig?iso(sig[1]):null,finalized_time:sig?.[2].trim()||null,finalized_by:sig?.[3].trim()||null};
+// Note fields (DEFECT-DOCS-10). The original reader took the text after the first "<Label>:" anywhere in the note
+// (exact letter case, also inside a longer label), and when nothing followed on that line, the next non-blank line
+// whatever it was. Each rule below narrows that; switch one off by removing its line (with none, the original reader).
+export const PRINTOUT_NOTE_FIELD_RULES=Object.freeze([
+ 'whole_label',         // the label counts only where a label is printed: at the start of a line, or after a colon, a
+                        //   tab, two or more spaces or "|" on its line; never inside a longer label ("Prior Program:")
+ 'label_after_field',   // also after a single space when the text before it on its line holds a colon, i.e. another
+                        //   field: "<Other Label>: <value> Service Type: <value>" (measured in 61 saved notes, where
+                        //   two form columns were extracted onto one line)
+ 'original_fallback',   // a note with no whole label (in any recognised case) reads the field as the original reader
+                        //   did, from the first exact label anywhere; "Prior Program: Beta" alone still gives "Beta"
+ 'value_not_label',     // a value on the label's own line that begins with another known label is no value: null
+                        //   ("Note Type: Service Type: Counseling" -> note type null, service type Counseling)
+ 'next_line_not_label', // a value taken from the next line is no value when that line begins like a label ("Service
+                        //   Type: ...", "Heart Rate: 72", the "Final - Electronically Signed:" line): null
+ 'label_any_case',      // NOTE TYPE: / Note type: (first letter a capital), read only when the note has no exact label
+ // 'label_lowercase',  // note type: (first letter lowercase; needs label_any_case): OFF; a wrapped sentence can start
+ //                     //   a line with it ("... enrolled in the\nprogram: ...")
+]);
+export const PRINTOUT_NOTE_FIELD_RULES_ALL=Object.freeze([...PRINTOUT_NOTE_FIELD_RULES,'label_lowercase']);
+const NOTE_LABELS=['Program Completing Form','Program','Service Type','Note Type','Service Start Time','Service End Time','Provider Name','Date of Service','Medication Review Date','Final - Electronically Signed','Draft - Electronically Signed'];
+const KNOWN_LABEL=new RegExp(String.raw`^(?:${NOTE_LABELS.join('|')})[ \t]*:`,'i'),LABEL_LIKE=/^[A-Za-z][A-Za-z ()#\/-]*:/;
+// Pure: the value of one note field in a note's text, or null. The exact label is preferred; another letter case is
+// looked for only when no exact label is found (label_any_case); with neither, the original reader (original_fallback).
+// The value is the rest of the label's line, trimmed; when that is empty, the next non-blank line, trimmed.
+export function printoutNoteField(text,label,rules=PRINTOUT_NOTE_FIELD_RULES){
+ const on=new Set(rules),s=String(text??'');
+ const whole=i=>{if(!on.has('whole_label'))return true;const before=s.slice(s.lastIndexOf('\n',i-1)+1,i);
+  return /(?:^|\t| {2}|\||:)[ \t]*$/.test(before)||on.has('label_after_field')&&/:.*[^ \t] $/.test(before);};
+ const find=(flags,ok)=>{for(const m of s.matchAll(new RegExp(`${label}:`,flags)))if(ok(m[0])&&whole(m.index))return m;return null;};
+ const m=find('g',()=>true)??(on.has('label_any_case')?find('gi',w=>w!==`${label}:`&&(/^[A-Z]/.test(w)||on.has('label_lowercase'))):null);
+ if(!m)return on.has('whole_label')&&on.has('original_fallback')?s.match(new RegExp(`${label}:\\s*([^\\n]+)`))?.[1]?.trim()||null:null;
+ const at=m.index+m[0].length,eol=s.indexOf('\n',at),same=s.slice(at,eol<0?s.length:eol).trim();
+ if(same)return on.has('value_not_label')&&KNOWN_LABEL.test(same)?null:same;
+ for(let p=eol;p>=0;){const q=s.indexOf('\n',p+1),line=s.slice(p+1,q<0?s.length:q).trim();
+  if(line)return on.has('next_line_not_label')&&(LABEL_LIKE.test(line)||KNOWN_LABEL.test(line))?null:line;p=q;}
+ return null;
+}
+// Note boundaries (DEFECT-DOCS-11). The original rule stays: a note starts at the top of each page that holds a
+// service-date line. Each form below adds a start part-way down a page, only on positive evidence; switch one off by
+// removing its line (with none, the original rule). A note that starts part-way down a page shares that page with
+// the note before it; it carries first_page_note (its position among the notes on its first page, 2 or more) and a
+// document_ref ending in ":n<position>", so references never repeat.
+export const PRINTOUT_NOTE_SPLIT_FORMS=Object.freeze([
+ 'shared_page',         // a second (third, ...) service-date line on a page starts another note at the start of its line
+ 'signed_before_start', // a note-start page that shows, above its first service-date line, a "Final - Electronically
+                        //   Signed:" or "Draft - Electronically Signed:" label that the previous note does not hold: the
+                        //   previous note ends there and this note starts at the start of its service-date line
+]);
+const SIGNATURE_LABELS=['Final - Electronically Signed:','Draft - Electronically Signed:'];
+const lineStartAt=(s,i)=>s.lastIndexOf('\n',i-1)+1;
+// The text of pages from note start a to note start b (or the end), and the 1-based last page. Starts at the top of a
+// page are joined exactly as the original rule joined whole pages.
+function noteSpan(pages,a,b){
+ const end=b?b.page:pages.length;
+ if(!a.at&&!b?.at)return {text:pages.slice(a.page,end).map(p=>p.text).join('\n'),last:end};
+ if(b?.page===a.page)return {text:String(pages[a.page].text).slice(a.at,b.at),last:a.page+1};
+ const parts=[a.at?String(pages[a.page].text).slice(a.at):pages[a.page].text,...pages.slice(a.page+1,end).map(p=>p.text)];
+ if(b?.at)parts.push(String(pages[b.page].text).slice(0,b.at));
+ return {text:parts.join('\n'),last:b?.at?b.page+1:end};
+}
+// Pure: where each note of a printout starts, as [{page (0-based), at (character offset in that page's text, 0 = the
+// top of the page), note (position among the notes on that page, 1 = the note at its top or the first one on it)}].
+export function printoutNoteStarts(pages,form,splitForms=PRINTOUT_NOTE_SPLIT_FORMS){
+ const on=new Set(splitForms),field=form==='Progress Note Printout'?'Date of Service':'Medication Review Date',src=`${field}:\\s*\\d{1,2}/\\d{1,2}/\\d{4}`,starts=[];
+ pages.forEach((p,i)=>{
+  if(!new RegExp(src).test(p.text))return;
+  const t=String(p.text),hits=[...t.matchAll(new RegExp(src,'g'))];let at=0;
+  if(on.has('signed_before_start')&&starts.length){const cut=lineStartAt(t,hits[0].index),above=t.slice(0,cut),before=noteSpan(pages,starts.at(-1),{page:i,at:0}).text;
+   if(cut>0&&SIGNATURE_LABELS.some(l=>above.includes(l)&&!before.includes(l)))at=cut;}
+  const add=at=>{const prev=starts.at(-1);starts.push({page:i,at,note:at?(prev.page===i?prev.note:1)+1:1});};
+  add(at);
+  if(on.has('shared_page'))for(const h of hits.slice(1)){const prev=starts.at(-1),line=lineStartAt(t,h.index);add(line>prev.at?line:h.index);}
+ });
+ return starts;
+}
+export function describePrintout(pages,form,sha,{fieldRules=PRINTOUT_NOTE_FIELD_RULES,splitForms=PRINTOUT_NOTE_SPLIT_FORMS}={}){
+ const field=form==='Progress Note Printout'?'Date of Service':'Medication Review Date',starts=printoutNoteStarts(pages,form,splitForms);
+ return starts.map((a,k)=>{const {text,last:end}=noteSpan(pages,a,starts[k+1]),i=a.page,value=label=>printoutNoteField(text,label,fieldRules),ds=text.match(new RegExp(`${field}:\\s*([^\\n]+)`))?.[1]?.trim().match(/\d{1,2}\/\d{1,2}\/\d{4}/)?.[0],sig=text.match(/Final - Electronically Signed:\s*(\d{2}\/\d{2}\/\d{4});\s*([^\n]+)\s*Date\/Time:\s*([^\n]+)/);
+  return {document_ref:`${sha}:p${i+1}-${end}${a.at?`:n${a.note}`:''}`,source_record_id:null,document_type:form,first_page:i+1,last_page:end,service_date:field==='Date of Service'&&ds?iso(ds):null,document_date:ds?iso(ds):null,date_basis:field,site:value(form==='Progress Note Printout'?'Program':'Program Completing Form'),episode:null,service_type:value('Service Type'),note_type:value('Note Type'),service_start_time:value('Service Start Time'),service_end_time:value('Service End Time'),provider_name:value('Provider Name'),status:sig?'Final':/Draft - Electronically Signed:\s*\d{2}\//.test(text)?'Draft':null,finalized_date:sig?iso(sig[1]):null,finalized_time:sig?.[2].trim()||null,finalized_by:sig?.[3].trim()||null,...(a.at?{first_page_note:a.note}:{})};
  });
 }
-// Page reads include only the documents covering those PDF pages, including continuations.
+// Page reads include only the documents covering those PDF pages, including continuations. Page ranges must increase
+// without overlap, except that a note marked as starting part-way down a page (first_page_note, DEFECT-DOCS-11) may
+// begin on the page where the note before it ends, numbered one after the note before it on that page.
 export function pagePrintoutMetadata(d,{limit=50,offset=0}={}){
  if(!Number.isSafeInteger(limit)||limit<1||limit>100||!Number.isSafeInteger(offset)||offset<0)throw new ReportError('INVALID_QUERY','Limit must be 1–100 and offset nonnegative.');
  if(!Array.isArray(d?.pages)||d.documents!==undefined&&!Array.isArray(d.documents))throw new ReportError('SOURCE_CHANGED','Saved printout page metadata is invalid.',409);
  const derived=d.documents===undefined;
  if(derived&&(!['Progress Note Printout','Patient Medications Printout'].includes(d.form)||!/^([a-f0-9]{64})$/.test(d.pdf?.sha256||'')))throw new ReportError('SOURCE_CHANGED','Legacy printout provenance is incomplete.',409);
  const docs=derived?describePrintout(d.pages,d.form,d.pdf.sha256):d.documents;
- let end=0;
+ let end=0,prev=null;
  for(const m of docs){
-  if(!m||!Number.isInteger(m.first_page)||!Number.isInteger(m.last_page)||m.first_page<=end||m.last_page<m.first_page||m.last_page>d.pages.length)throw new ReportError('SOURCE_CHANGED','Saved printout metadata has invalid or overlapping page references.',409);
-  end=m.last_page;
+  const shared=!!m&&prev!==null&&m.first_page===end&&Object.hasOwn(m,'first_page_note')&&m.first_page_note===(prev.first_page===end&&Object.hasOwn(prev,'first_page_note')?prev.first_page_note:1)+1;
+  if(!m||!Number.isInteger(m.first_page)||!Number.isInteger(m.last_page)||m.first_page<=end&&!shared||m.last_page<m.first_page||m.last_page>d.pages.length)throw new ReportError('SOURCE_CHANGED','Saved printout metadata has invalid or overlapping page references.',409);
+  end=m.last_page;prev=m;
  }
  const first=offset<d.pages.length?offset+1:null,last=first===null?null:Math.min(d.pages.length,offset+limit);
- const fields=['document_ref','source_record_id','document_type','first_page','last_page','service_date','document_date','date_basis','site','episode','service_type','note_type','service_start_time','service_end_time','provider_name','status','finalized_date','finalized_time','finalized_by'];
+ const fields=['document_ref','source_record_id','document_type','first_page','last_page','service_date','document_date','date_basis','site','episode','service_type','note_type','service_start_time','service_end_time','provider_name','status','finalized_date','finalized_time','finalized_by','first_page_note'];
  const documents=first===null?[]:docs.filter(m=>m.first_page<=last&&m.last_page>=first).map(m=>{
   const out={},truncated=[];
   for(const k of fields)if(Object.hasOwn(m,k)){

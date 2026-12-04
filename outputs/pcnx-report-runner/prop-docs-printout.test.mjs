@@ -14,8 +14,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {fc} from './prop.mjs';
 import {verifyPrintout,describePrintout,pagePrintoutMetadata,printoutDesignations,PRINTOUT_DESIGNATION_FORMS,PRINTOUT_DESIGNATION_FORMS_ALL,
-  printoutServiceDates,PRINTOUT_DATE_FORMS,PRINTOUT_DATE_FORMS_ALL} from './document-printout.mjs';
-import {provider} from './report.mjs';
+  printoutServiceDates,PRINTOUT_DATE_FORMS,PRINTOUT_DATE_FORMS_ALL,printoutNoteField,PRINTOUT_NOTE_FIELD_RULES,PRINTOUT_NOTE_FIELD_RULES_ALL,
+  printoutNoteStarts,PRINTOUT_NOTE_SPLIT_FORMS} from './document-printout.mjs';
+import {provider,ReportError} from './report.mjs';
 import {canon,nameKey} from './documents.mjs';
 
 const PN='Progress Note Printout',MED='Patient Medications Printout';
@@ -428,28 +429,69 @@ test('B-HIST-048 B-DOC-119 | guard: every note field printed with its exact labe
     for(const [key,label] of FIELDS)assert.equal(m[key],reference(lines,label),key);
   }));
 });
-test('B-HIST-048 B-DOC-119 | OPEN DEFECT | every note field equals the reference reader: a blank field is null (never the next label line or the signature line) and the label is read in any letter case',{todo:'DEFECT-DOCS-10'},()=>{
+test('B-HIST-048 B-DOC-119 | TESTED, fixed Dec 3 2026 | every note field equals the reference reader: a blank field is null (never the next label line or the signature line) and the label is read in its exact case or all in capitals',()=>{
+  fc.assert(fc.property(noteFieldsArb(['same','next','blank'],['exact','upper']),note=>{
+    const lines=noteLines(note),m=describeOne(lines);
+    for(const [key,label] of FIELDS)assert.equal(m[key],reference(lines,label),key);
+  }));
+});
+test('B-HIST-048 B-DOC-119 | OPEN DEFECT (rest of DEFECT-DOCS-10) | a label printed all in lowercase ("note type:") is read; label_lowercase is built but off, because a wrapped sentence can start a line with "program:"',{todo:'DEFECT-DOCS-10'},()=>{
   fc.assert(fc.property(noteFieldsArb(['same','next','blank'],['exact','upper','lower']),note=>{
     const lines=noteLines(note),m=describeOne(lines);
     for(const [key,label] of FIELDS)assert.equal(m[key],reference(lines,label),key);
   }));
 });
-test('B-HIST-048 pin | DEFECT-DOCS-10 current behaviour: which field layouts are misread and which are read correctly',()=>{
-  const one=text=>describePrintout([{page:1,text:'Date of Service: 10/05/2026\n'+text}],PN,SHA)[0];
-  // Wrongly read.
-  assert.equal(one('Note Type:\nService Type: Counseling').note_type,'Service Type: Counseling');
-  assert.equal(one('Provider Name:\nFinal - Electronically Signed: 10/05/2026; 09:00 AM Date/Time: SYNTHETIC').provider_name,'Final - Electronically Signed: 10/05/2026; 09:00 AM Date/Time: SYNTHETIC');
-  assert.equal(one('NOTE TYPE: Individual').note_type,null);
+test('B-HIST-048 pin | DEFECT-DOCS-10 behaviour since Dec 3 2026: which field layouts are read, which are now null, and what is left',()=>{
+  const one=(text,o)=>describePrintout([{page:1,text:'Date of Service: 10/05/2026\n'+text}],PN,SHA,o)[0];
+  // Formerly misread, now right.
+  assert.equal(one('Note Type:\nService Type: Counseling').note_type,null);
+  assert.equal(one('Provider Name:\nFinal - Electronically Signed: 10/05/2026; 09:00 AM Date/Time: SYNTHETIC').provider_name,null);
+  assert.equal(one('NOTE TYPE: Individual').note_type,'Individual');
+  assert.equal(one('Note type: Individual').note_type,'Individual');
+  assert.equal(one('Prior Program: Beta Outpatient\nProgram: Alpha Outpatient').site,'Alpha Outpatient'); // whole label only
+  // A note with only the longer label falls back to the original reading (original_fallback): today's value.
+  assert.equal(one('Prior Program: Beta Outpatient').site,'Beta Outpatient');
+  assert.equal(one('Prior Program: Beta Outpatient',{fieldRules:PRINTOUT_NOTE_FIELD_RULES.filter(r=>r!=='original_fallback')}).site,null);
+  // The two-column layout measured in 61 saved notes: Service Type after another field and a single space is a whole
+  // label (label_after_field); the note type runs into the next column's unknown label, as before (still open).
+  const cols=one('Session Format: In Person Group Service Type: Counseling\nNote Type: Individual Counseling Session Note Contact Type: Face To Face');
+  assert.equal(cols.service_type,'Counseling');assert.equal(cols.note_type,'Individual Counseling Session Note Contact Type: Face To Face');
+  assert.equal(one('Session Format: In Person Group Service Type: Counseling',{fieldRules:PRINTOUT_NOTE_FIELD_RULES.filter(r=>r!=='label_after_field'&&r!=='original_fallback')}).service_type,null);
+  // The column after another field is preferred to a longer label earlier in the note; without it, the fallback
+  // would read the longer label first.
+  assert.equal(one('Prior Service Type: Assessment\nSession Format: In Person Group Service Type: Counseling').service_type,'Counseling');
+  assert.equal(one('Prior Service Type: Assessment\nSession Format: In Person Group Service Type: Counseling',{fieldRules:PRINTOUT_NOTE_FIELD_RULES.filter(r=>r!=='label_after_field')}).service_type,'Assessment');
+  // Text before the label without a colon is not another field: a single space after it is still a longer label.
+  assert.equal(one('Prior Program: Beta\nClient Program: Gamma\nProgram: Alpha').site,'Alpha');
+  // A blank field followed on its line by a known label (not seen in saved printouts): no value.
+  for(const sep of [' ','  ','\t']){const m=one(`Note Type:${sep}Service Type: Counseling`);assert.equal(m.note_type,null);assert.equal(m.service_type,'Counseling');}
+  // The exact label is preferred: another case is looked for only when the note has no exact label.
+  assert.equal(one('NOTE TYPE: Group\nNote Type: Individual').note_type,'Individual');
+  // A label after another field's value on the same line still counts after a tab, two spaces or "|"; the earlier
+  // field's value is not cut at it (not recorded as a defect; unchanged).
+  assert.equal(one('Note Type: Individual    Service Type: Counseling').service_type,'Counseling');
+  assert.equal(one('Note Type: Individual    Service Type: Counseling').note_type,'Individual    Service Type: Counseling');
+  assert.equal(one('Site | Program: Alpha Outpatient').site,'Alpha Outpatient');
+  // Left as it was (rest of DEFECT-DOCS-10): an all-lowercase label is not read with default settings.
   assert.equal(one('note type: Individual').note_type,null);
-  assert.equal(one('Prior Program: Beta Outpatient\nProgram: Alpha Outpatient').site,'Beta Outpatient'); // label matched inside a longer label
-  // Correctly read.
+  assert.equal(one('note type: Individual',{fieldRules:PRINTOUT_NOTE_FIELD_RULES_ALL}).note_type,'Individual');
+  // Correctly read, unchanged.
   assert.equal(one('Note Type: Individual').note_type,'Individual');
   assert.equal(one('Note Type:\nIndividual').note_type,'Individual');
+  assert.equal(one('Note Type:\n\n  Individual').note_type,'Individual');
   assert.equal(one('Note Type:').note_type,null);
-  // Ambiguous, not counted as wrong: a blank field followed by a plain heading line ("Relapse Prevention Group") cannot
-  // be told from a value printed on the next line; the base and the reference reader both return the heading.
+  assert.equal(one('Service Start Time: 10:00 AM').service_start_time,'10:00 AM');
+  assert.equal(one('Service Start Time:\n10:00 AM').service_start_time,'10:00 AM'); // a time is not a label
+  // Ambiguous, unchanged: a blank field followed by a plain heading line ("Relapse Prevention Group") cannot be told
+  // from a value printed on the next line; both readers return the heading.
   assert.equal(one('Provider Name:\nRelapse Prevention Group').provider_name,'Relapse Prevention Group');
   assert.equal(one('Service Type: Counseling\nNote Type: Group').service_type,'Counseling');
+  // A next line that begins like any label is no value ("Heart Rate: 72").
+  assert.equal(one('Provider Name:\nHeart Rate: 72').provider_name,null);
+  // The helper reads one field from a note's text; with no rules it is the original reader.
+  assert.equal(printoutNoteField('Prior Program: Beta\nProgram: Alpha','Program'),'Alpha');
+  assert.equal(printoutNoteField('Prior Program: Beta\nProgram: Alpha','Program',[]),'Beta');
+  assert.equal(printoutNoteField('Note Type:\nService Type: Counseling','Note Type',[]),'Service Type: Counseling');
 });
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -486,24 +528,197 @@ function checkLayout({texts,expected}){
 test('B-HIST-049 B-DOC-120 B-DOC-119 | guard: when every note starts at the top of a page, there is one document per note with its own pages, service date, signature and status, and every page read lists exactly the notes on that page',()=>{
   fc.assert(fc.property(layoutArb,l=>checkLayout(layout(l,{freshStarts:true}))));
 });
-test('B-HIST-049 B-DOC-119 | OPEN DEFECT | for every layout of 1-5 notes over pages (two notes on one page, a note starting at the foot or middle of a page), there is one document per note with its own pages, service date and signature, and every page read lists every note on that page',{todo:'DEFECT-DOCS-11'},()=>{
-  fc.assert(fc.property(layoutArb,l=>checkLayout(layout(l,{freshStarts:false}))),
+const signedLayoutArb=layoutArb.map(l=>({...l,notes:l.notes.map((n,k)=>({...n,sig:n.sig??1+(n.day+k)%28}))}));
+test('B-HIST-049 B-DOC-119 | TESTED, fixed Dec 3 2026 | for every layout of 1-5 signed notes over pages (two notes on one page, a note starting at the foot or middle of a page), there is one document per note with its own pages, service date and signature, and every page read lists every note on that page',()=>{
+  fc.assert(fc.property(signedLayoutArb,l=>checkLayout(layout(l,{freshStarts:false}))),
     {examples:[[{notes:[{day:5,sig:5,body:[]},{day:7,sig:8,body:[]}],cover:false,cuts:[],split:false}]]});
 });
-test('B-HIST-049 pin | DEFECT-DOCS-11 current behaviour: notes that share a page are merged or credited with the wrong signature',()=>{
+test('B-HIST-049 B-DOC-119 | OPEN DEFECT (rest of DEFECT-DOCS-11) | a note that starts part-way down a page after the last lines of an unsigned note (nothing on the page shows where the earlier note ends) is still split at the top of the page',{todo:'DEFECT-DOCS-11'},()=>{
+  fc.assert(fc.property(layoutArb,l=>checkLayout(layout(l,{freshStarts:false}))),
+    {examples:[[{notes:[{day:5,sig:null,body:['Heart Rate: 72']},{day:7,sig:8,body:[]}],cover:false,cuts:[false,true],split:true}]]});
+});
+test('B-HIST-049 pin | DEFECT-DOCS-11 behaviour since Dec 3 2026: notes that share a page get their own documents, dates and signers, and what is left',()=>{
   const sig=(d,who)=>`Final - Electronically Signed: ${mdy(10,d)}; 09:00 AM Date/Time: ${who}`;
   const run=texts=>describePrintout(asPages(texts),PN,SHA).map(m=>[m.first_page,m.last_page,m.service_date,m.finalized_date,m.finalized_by]);
-  // Two notes on one page: one document, the second note's date and signer are lost.
-  assert.deepEqual(run([`Date of Service: 10/05/2026\n${sig(5,'SIGNER ONE')}\nDate of Service: 10/07/2026\n${sig(8,'SIGNER TWO')}`]),[[1,1,'2026-10-05','2026-10-05','SIGNER ONE']]);
-  // Second note's heading at the foot of page 1: still one document for both pages.
-  assert.deepEqual(run([`Date of Service: 10/05/2026\n${sig(5,'SIGNER ONE')}\nDate of Service: 10/07/2026`,`Service Type: Group\n${sig(8,'SIGNER TWO')}`]),[[1,2,'2026-10-05','2026-10-05','SIGNER ONE']]);
-  // Second note starting mid-page 2: note 1 loses its own signature page; note 2 is credited with note 1's signer.
+  const refs=texts=>describePrintout(asPages(texts),PN,SHA).map(m=>[m.document_ref.slice(SHA.length),m.first_page_note]);
+  // Two notes on one page: two documents, each with its own date and signer, and references that do not repeat.
+  const shared=[`Date of Service: 10/05/2026\n${sig(5,'SIGNER ONE')}\nDate of Service: 10/07/2026\n${sig(8,'SIGNER TWO')}`];
+  assert.deepEqual(run(shared),[[1,1,'2026-10-05','2026-10-05','SIGNER ONE'],[1,1,'2026-10-07','2026-10-08','SIGNER TWO']]);
+  assert.deepEqual(refs(shared),[[':p1-1',undefined],[':p1-1:n2',2]]);
+  // Second note's heading at the foot of page 1: note 2 covers pages 1-2 with its own signer.
+  const foot=[`Date of Service: 10/05/2026\n${sig(5,'SIGNER ONE')}\nDate of Service: 10/07/2026`,`Service Type: Group\n${sig(8,'SIGNER TWO')}`];
+  assert.deepEqual(run(foot),[[1,1,'2026-10-05','2026-10-05','SIGNER ONE'],[1,2,'2026-10-07','2026-10-08','SIGNER TWO']]);
+  // Second note starting mid-page 2 below note 1's signature: note 1 keeps its signature page, note 2 its own signer.
   const mid=[`Date of Service: 10/05/2026\nService Type: Individual`,`Heart Rate: 72\n${sig(5,'SIGNER ONE')}\nDate of Service: 10/07/2026`,sig(8,'SIGNER TWO')];
-  assert.deepEqual(run(mid),[[1,1,'2026-10-05',null,null],[2,3,'2026-10-07','2026-10-05','SIGNER ONE']]);
-  // A page read of page 2 omits note 1 although its signature is on that page.
-  assert.deepEqual(pagePrintoutMetadata({form:PN,pages:asPages(mid),pdf:{sha256:SHA}},{limit:1,offset:1}).documents.map(m=>m.service_date),['2026-10-07']);
-  // Correct neighbour: the same notes each starting on a new page.
+  assert.deepEqual(run(mid),[[1,2,'2026-10-05','2026-10-05','SIGNER ONE'],[2,3,'2026-10-07','2026-10-08','SIGNER TWO']]);
+  assert.deepEqual(refs(mid),[[':p1-2',undefined],[':p2-3:n2',2]]);
+  // A page read of page 2 lists both notes.
+  assert.deepEqual(pagePrintoutMetadata({form:PN,pages:asPages(mid),pdf:{sha256:SHA}},{limit:1,offset:1}).documents.map(m=>m.service_date),['2026-10-05','2026-10-07']);
+  // Correct neighbour, unchanged: the same notes each starting on a new page.
   assert.deepEqual(run([`Date of Service: 10/05/2026\n${sig(5,'SIGNER ONE')}`,`Date of Service: 10/07/2026\n${sig(8,'SIGNER TWO')}`]),[[1,1,'2026-10-05','2026-10-05','SIGNER ONE'],[2,2,'2026-10-07','2026-10-08','SIGNER TWO']]);
+  // A signature above the service date that the previous note already holds does not move the start.
+  assert.deepEqual(run([`Date of Service: 10/05/2026\n${sig(5,'SIGNER ONE')}`,`${sig(5,'SIGNER ONE')}\nDate of Service: 10/07/2026\n${sig(8,'SIGNER TWO')}`]),[[1,1,'2026-10-05','2026-10-05','SIGNER ONE'],[2,2,'2026-10-07','2026-10-05','SIGNER ONE']]);
+  // Left as it was (rest of DEFECT-DOCS-11): after an unsigned note, a start part-way down a page is not recognised.
+  const unsigned=[`Date of Service: 10/05/2026\nService Type: Individual`,`Heart Rate: 72\nDate of Service: 10/07/2026`,sig(8,'SIGNER TWO')];
+  assert.deepEqual(run(unsigned),[[1,1,'2026-10-05',null,null],[2,3,'2026-10-07','2026-10-08','SIGNER TWO']]);
+  // The note starts, and the original rule with no forms switched on.
+  assert.deepEqual(printoutNoteStarts(asPages(mid),PN),[{page:0,at:0,note:1},{page:1,at:mid[1].indexOf('Date of Service'),note:2}]);
+  assert.deepEqual(describePrintout(asPages(shared),PN,SHA,{splitForms:[]}).map(m=>[m.first_page,m.last_page,m.finalized_by]),[[1,1,'SIGNER ONE']]);
+  // Saved metadata: a shared first page is accepted only with first_page_note numbered one after the note before it.
+  const docs=describePrintout(asPages(shared),PN,SHA),code=f=>{try{f();return 'ok';}catch(e){return e.code;}};
+  const read=documents=>code(()=>pagePrintoutMetadata({form:PN,pages:asPages(shared),documents},{}));
+  assert.equal(read(docs),'ok');
+  for(const bad of [{first_page_note:undefined},{first_page_note:3},{first_page_note:1},{first_page_note:'2'}]){
+    const m={...docs[1],...bad};if(bad.first_page_note===undefined)delete m.first_page_note;assert.equal(read([docs[0],m]),'SOURCE_CHANGED',JSON.stringify(bad));}
+  assert.equal(read([docs[0],docs[1],{...docs[1],first_page_note:3}]),'ok');
+  assert.equal(read([docs[0],docs[1],{...docs[1],first_page_note:2}]),'SOURCE_CHANGED');
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Guard for DEFECT-DOCS-10 and DEFECT-DOCS-11: the fixes may change an answer only for the recorded wrong cases.
+// Oracle = frozen copy of describePrintout and pagePrintoutMetadata as they were before the fixes (2df5613,
+// document-printout.mjs:154-183). Domain = ordinary printouts as measured on the 617 saved progress-note printouts:
+// every note starts on its own page, 1 to 5 pages per note, every field label once at the start of a line, values
+// with colons, times, slashes, parentheses and commas, an optional cover page, page headers repeated or not, extra
+// page breaks anywhere inside a note, both signature lines or either or none.
+function describePrintoutBefore(pages,form,sha){
+ const iso=s=>{const [m,d,y]=s.split('/');return `${y}-${m.padStart(2,'0')}-${d.padStart(2,'0')}`;};
+ const field=form==='Progress Note Printout'?'Date of Service':'Medication Review Date',starts=pages.map((p,i)=>new RegExp(`${field}:\\s*\\d{1,2}/\\d{1,2}/\\d{4}`).test(p.text)?i:-1).filter(i=>i>=0);
+ return starts.map((i,k)=>{const end=starts[k+1]??pages.length,text=pages.slice(i,end).map(p=>p.text).join('\n'),value=label=>text.match(new RegExp(`${label}:\\s*([^\\n]+)`))?.[1]?.trim()||null,ds=value(field)?.match(/\d{1,2}\/\d{1,2}\/\d{4}/)?.[0],sig=text.match(/Final - Electronically Signed:\s*(\d{2}\/\d{2}\/\d{4});\s*([^\n]+)\s*Date\/Time:\s*([^\n]+)/);
+  return {document_ref:`${sha}:p${i+1}-${end}`,source_record_id:null,document_type:form,first_page:i+1,last_page:end,service_date:field==='Date of Service'&&ds?iso(ds):null,document_date:ds?iso(ds):null,date_basis:field,site:value(form==='Progress Note Printout'?'Program':'Program Completing Form'),episode:null,service_type:value('Service Type'),note_type:value('Note Type'),service_start_time:value('Service Start Time'),service_end_time:value('Service End Time'),provider_name:value('Provider Name'),status:sig?'Final':/Draft - Electronically Signed:\s*\d{2}\//.test(text)?'Draft':null,finalized_date:sig?iso(sig[1]):null,finalized_time:sig?.[2].trim()||null,finalized_by:sig?.[3].trim()||null};
+ });
+}
+function pagePrintoutMetadataBefore(d,{limit=50,offset=0}={}){
+ if(!Number.isSafeInteger(limit)||limit<1||limit>100||!Number.isSafeInteger(offset)||offset<0)throw new ReportError('INVALID_QUERY','Limit must be 1–100 and offset nonnegative.');
+ if(!Array.isArray(d?.pages)||d.documents!==undefined&&!Array.isArray(d.documents))throw new ReportError('SOURCE_CHANGED','Saved printout page metadata is invalid.',409);
+ const derived=d.documents===undefined;
+ if(derived&&(!['Progress Note Printout','Patient Medications Printout'].includes(d.form)||!/^([a-f0-9]{64})$/.test(d.pdf?.sha256||'')))throw new ReportError('SOURCE_CHANGED','Legacy printout provenance is incomplete.',409);
+ const docs=derived?describePrintoutBefore(d.pages,d.form,d.pdf.sha256):d.documents;
+ let end=0;
+ for(const m of docs){
+  if(!m||!Number.isInteger(m.first_page)||!Number.isInteger(m.last_page)||m.first_page<=end||m.last_page<m.first_page||m.last_page>d.pages.length)throw new ReportError('SOURCE_CHANGED','Saved printout metadata has invalid or overlapping page references.',409);
+  end=m.last_page;
+ }
+ const first=offset<d.pages.length?offset+1:null,last=first===null?null:Math.min(d.pages.length,offset+limit);
+ const fields=['document_ref','source_record_id','document_type','first_page','last_page','service_date','document_date','date_basis','site','episode','service_type','note_type','service_start_time','service_end_time','provider_name','status','finalized_date','finalized_time','finalized_by'];
+ const documents=first===null?[]:docs.filter(m=>m.first_page<=last&&m.last_page>=first).map(m=>{
+  const out={},truncated=[];
+  for(const k of fields)if(Object.hasOwn(m,k)){
+   const v=m[k];
+   if(v!==null&&!['string','number','boolean'].includes(typeof v))throw new ReportError('SOURCE_CHANGED','Saved printout metadata contains an unsupported field value.',409);
+   out[k]=typeof v==='string'&&v.length>500?(truncated.push(k),v.slice(0,500)):v;
+  }
+  return {...out,...(truncated.length?{truncated_fields:truncated}:{})};
+ });
+ return {documents_total:docs.length,documents,document_metadata_scope:{unit:'PDF pages',first_page:first,last_page:last,overlapping_documents:documents.length,derived,metadata_values_truncated:documents.some(m=>m.truncated_fields),limitations:['Metadata describes documents overlapping the returned PDF pages; page ranges refer to the original saved PDF.']}};
+}
+const outcome=f=>{try{return {ok:f()};}catch(e){return {code:e.code,message:e.message,status:e.status};}};
+const NOTE_FIELD_VALUES=['Alpha Outpatient','DIVI 405 West Manchester Blvd, Ste A+4','Individual','Individual Counseling (1:1)','Group: Relapse Prevention',
+  'Case Management/Care Coordination','Crisis Intervention, Telehealth','ASAM 1.0 / OP','10:00 AM','1:30 PM','10/05/2026 10:00 AM','09:00',
+  'SMITH, ALEX LCSW (12345)','SMITH,ALEX','Fictional Clinician, CADC-II','N/A','(none)','Family - Collateral','Outpatient: Level 1','12:00 PM (PST)'];
+const NOTE_BODY=[...ORDINARY,...DATED_ORDINARY].flatMap(l=>l.split('\n')).filter(l=>!/(?:Program|Service Type|Note Type|Service Start Time|Service End Time|Provider Name|Program Completing Form):/.test(l)).concat([
+  'Staff: SMITH, ALEX LCSW (12345)','Plan: continue 2x weekly (Tue/Thu), reassess 11/01/2026','Address: 123 Main St., Apt 4, City, ST 90805',
+  'Dose: buprenorphine 8 mg SL daily','Group: Relapse Prevention (Mon, Wed)','Client program goals discussed: housing, employment.',
+  'Discussed the program: attendance and goals.','NOTE: client arrived late (10 min)','Service type and note type reviewed with client.',
+  'Time In: 10:02 AM  Time Out: 10:58 AM','Location: Office / Telehealth (audio)','Next Session: 10/12/2026 at 1:30 PM','','  ',
+  'Signature of client on file','Date/Time: 10/05/2026 11:00 AM','Electronic Signature']);
+const SIGS={draft:'Draft - Electronically Signed: 10/05/2026; 09:00 AM',final:'Final - Electronically Signed: 10/06/2026; 10:15 AM Date/Time: SMITH, ALEX LCSW'};
+const header=(form,k)=>[form.toUpperCase(),params(),`Provider: ${provider}`,'Patient Name (PATID):','DOB:','DOE, JOHN (000999)'].slice(0,k);
+const ordinaryNoteArb=form=>fc.record({day:fc.integer({min:1,max:28}),head:fc.integer({min:4,max:6}),pre:fc.array(fc.constantFrom(...NOTE_BODY),{maxLength:4}),
+  fields:fc.tuple(...[form===PN?'Program':'Program Completing Form','Service Type','Note Type','Service Start Time','Service End Time','Provider Name'].map(label=>
+    fc.record({label:fc.constant(label),value:fc.constantFrom(...NOTE_FIELD_VALUES),next:fc.boolean(),sep:fc.constantFrom(' ','  ','\t','')}))),
+  body:fc.array(fc.constantFrom(...NOTE_BODY),{maxLength:10}),sigs:fc.subarray(['draft','final']),
+  pages:fc.integer({min:1,max:5}),cuts:fc.array(fc.nat(),{minLength:4,maxLength:4}),heads:fc.array(fc.integer({min:0,max:6}),{minLength:4,maxLength:4}),
+  shape61:fc.boolean()}).chain(n=>{
+    const items=[...n.fields.map(f=>f.next&&!/^[A-Za-z][A-Za-z ()#\/-]*:/.test(f.value)?`${f.label}:\n${f.value}`:`${f.label}:${f.sep||' '}${f.value}`),...n.body,...n.sigs.map(s=>SIGS[s])];
+    return fc.shuffledSubarray(items.map((_,i)=>i),{minLength:items.length,maxLength:items.length}).map(order=>({...n,items:order.map(i=>items[i])}));
+  });
+// The layout measured in 61 saved notes: two form columns extracted onto one line. A field whose label this code does
+// not know (5 or 6 words with a colon) is followed after one space by "Service Type: <value>", and the next line is
+// "Note Type: <words> <Unknown Label>: <letters and spaces>". Invented labels and values only.
+const OTHER_FIELDS=['Session Format: In Person Group','Location Of Service: Main Office','Billable Service: Yes Billable Visit','Group Name: Relapse Prevention Skills Group'];
+const OTHER_TAILS=['Contact Type: Face To Face','Level Of Care: Outpatient Services','Attendance: Present','Session Length: Full Session Attended'];
+const NOTE_TYPE_WORDS=['Individual Counseling Session Note','Group Counseling Session Progress Note','Case Management Contact Note'];
+function twoColumns(items,n){
+  const st=items.find(l=>l.startsWith('Service Type:')),nt=items.find(l=>l.startsWith('Note Type:'));if(!st||!nt)return items;
+  const value=st.replace(/^Service Type:\s*/,''),line1=`${OTHER_FIELDS[n.day%4]} Service Type: ${value}`,line2=`Note Type: ${NOTE_TYPE_WORDS[n.day%3]} ${OTHER_TAILS[n.head%4]}`;
+  return items.filter(l=>l!==nt).flatMap(l=>l===st?[line1,line2]:[l]);
+}
+// Pages of one note: page 1 = header, optional lines, the service-date line, items; later pages = optional header, items.
+// twoColumns: 'note' applies the measured two-column layout to the notes that drew it, 'all' to every note.
+function notePages(form,n,{twoColumn=null}={}){
+  let items=n.items;
+  if(twoColumn==='all'||twoColumn==='note'&&n.shape61)items=twoColumns(items,n);
+  const cuts=[...new Set(n.cuts.slice(0,n.pages-1).map(c=>c%(items.length+1)))].sort((a,b)=>a-b),pages=[];
+  let from=0;
+  for(const [k,c] of [...cuts,items.length].entries()){
+    const lines=k===0?[...header(form,n.head),...n.pre,`${FIELD[form]}: ${mdy(10,n.day)}`]:header(form,n.heads[k-1]);
+    pages.push([...lines,...items.slice(from,c)].join('\n'));from=c;
+  }
+  return pages;
+}
+const ordinaryPrintoutArb=fc.constantFrom(PN,PN,PN,MED).chain(form=>fc.record({form:fc.constant(form),cover:fc.boolean(),notes:fc.array(ordinaryNoteArb(form),{minLength:1,maxLength:4})}));
+const ordinaryPages=({form,cover,notes},opts)=>asPages([...(cover?[`${form.toUpperCase()}\n${params()}\nCover page`]:[]),...notes.flatMap(n=>notePages(form,n,opts))]);
+test('B-HIST-048 B-HIST-049 B-DOC-119 | guard: on ordinary printouts (every note on its own page, every field label once at the start of a line) describePrintout returns exactly what it returned before the fixes, every key and value, and so do derived page reads',t=>{
+  const seen={printouts:0,notes:0,pages:0,multiPage:0,nextLine:0,final:0};
+  fc.assert(fc.property(ordinaryPrintoutArb,fc.integer({min:1,max:100}),fc.nat({max:30}),(p,limit,offset)=>{
+    const pages=ordinaryPages(p,{twoColumn:'note'}),before=describePrintoutBefore(pages,p.form,SHA);
+    Object.assign(seen,{printouts:seen.printouts+1,notes:seen.notes+before.length,pages:seen.pages+pages.length,multiPage:seen.multiPage+before.filter(m=>m.last_page>m.first_page).length,
+      nextLine:seen.nextLine+p.notes.flatMap(n=>n.items).filter(l=>/^[^\n]*:\n/.test(l)).length,final:seen.final+before.filter(m=>m.status==='Final').length});
+    assert.deepStrictEqual(describePrintout(pages,p.form,SHA),before);
+    const d={form:p.form,pages,pdf:{sha256:SHA}};
+    assert.deepStrictEqual(outcome(()=>pagePrintoutMetadata(d,{limit,offset})),outcome(()=>pagePrintoutMetadataBefore(d,{limit,offset})));
+  }),{numRuns:2000});
+  t.diagnostic(`${seen.printouts} printouts, ${seen.notes} notes (${seen.multiPage} over 2+ pages, ${seen.final} Final), ${seen.pages} pages, ${seen.nextLine} values on the next line`);
+});
+test('B-HIST-048 B-DOC-119 | guard: the two-column layout measured in 61 saved notes ("<Other Label>: <words> Service Type: <value>", then "Note Type: <words> <Other Label>: <words>") reads every field exactly as before, service type and note type included',()=>{
+  fc.assert(fc.property(ordinaryPrintoutArb,p=>{
+    const pages=ordinaryPages(p,{twoColumn:'all'}),before=describePrintoutBefore(pages,p.form,SHA);
+    for(const m of before){assert.notEqual(m.service_type,null);assert.ok(NOTE_TYPE_WORDS.some(w=>m.note_type.startsWith(w+' '))&&m.note_type.includes(': '),m.note_type);}
+    assert.deepStrictEqual(describePrintout(pages,p.form,SHA),before);
+  }),{numRuns:1000});
+});
+test('B-HIST-048 B-DOC-119 | OPEN DEFECT (rest of DEFECT-DOCS-10) | in the two-column layout the note type stops where the next column\'s label begins ("Note Type: <words> <Other Label>: <words>" gives <words>); left as before, because the other labels are not known and a note type value may itself hold a colon',{todo:'DEFECT-DOCS-10'},()=>{
+  for(const [k,words] of NOTE_TYPE_WORDS.entries()){const tail=OTHER_TAILS[k];
+    const m=describePrintout([{page:1,text:`Date of Service: 10/05/2026\n${OTHER_FIELDS[k]} Service Type: Counseling\nNote Type: ${words} ${tail}`}],PN,SHA)[0];
+    assert.equal(m.note_type,words);}
+});
+// Saved documents arrays written by older versions (every key optional, ranges possibly invalid or overlapping,
+// extra keys; never first_page_note, which no older version wrote): page reads answer exactly as before.
+const SAVED_MUTATIONS=[d=>d,d=>{delete d[0].site;},d=>{delete d.at(-1).document_ref;delete d.at(-1).status;},d=>{if(d[1])d[1].first_page=d[0].last_page;},
+  d=>{if(d[1])d[1].first_page=d[0].last_page-1;},d=>{d[0].first_page=0;},d=>{d.at(-1).last_page+=1;},d=>{d[0].last_page=d[0].first_page-1;},
+  d=>{d[0].text='Narrative';d[0].page_note=2;},d=>{d[0].site={};},d=>{d[0].first_page=1.5;},d=>{d[0].note_type='x'.repeat(600);},d=>{d.push(null);},
+  d=>{if(d[1])Object.assign(d[1],{first_page:d[0].last_page,note:2,first_page_part:2});}];
+test('B-HIST-049 B-DOC-119 | guard: page reads of saved documents arrays as older versions wrote them (valid, overlapping, out of range, missing or extra keys) answer exactly as before the fix',()=>{
+  fc.assert(fc.property(ordinaryPrintoutArb,fc.constantFrom(...SAVED_MUTATIONS.keys()),fc.integer({min:1,max:100}),fc.nat({max:30}),(p,k,limit,offset)=>{
+    const pages=ordinaryPages(p),docs=structuredClone(describePrintoutBefore(pages,p.form,SHA));SAVED_MUTATIONS[k](docs);
+    const d={form:p.form,pages,pdf:{sha256:SHA},documents:docs};
+    assert.deepStrictEqual(outcome(()=>pagePrintoutMetadata(d,{limit,offset})),outcome(()=>pagePrintoutMetadataBefore(d,{limit,offset})));
+  }),{numRuns:2000});
+});
+// With every rule and form switched off, describePrintout is the original function on any input, including the
+// recorded wrong cases.
+const WILD_LINES=['Date of Service: 10/05/2026','Date of Service: 10/07/2026','Medication Review Date: 10/06/2026','Note Type:','NOTE TYPE: Individual','note type: Group',
+  'Note Type: Service Type: Counseling','Service Type: Counseling','Service Type:','Provider Name:','Provider Name: SMITH, ALEX','Prior Program: Beta Outpatient',
+  'Program: Alpha Outpatient','Program Completing Form: Alpha','Program:','Service Start Time:\t10:00 AM','Service End Time:','SERVICE END TIME: 11:00 AM',
+  SIGS.draft,SIGS.final,'Final - Electronically Signed: 10/08/2026; 09:00 AM Date/Time: SIGNER TWO','Heart Rate: 72','Relapse Prevention Group','','Note Type: Individual  Service Type: Group'];
+const wildArb=fc.record({form:fc.constantFrom(PN,MED),pages:fc.array(fc.array(fc.constantFrom(...WILD_LINES),{maxLength:8}),{minLength:1,maxLength:6})});
+test('B-HIST-048 B-HIST-049 | with no field rules and no split forms switched on, describePrintout equals the original function on any input',()=>{
+  fc.assert(fc.property(wildArb,w=>{
+    const pages=asPages(w.pages.map(l=>l.join('\n')));
+    assert.deepStrictEqual(describePrintout(pages,w.form,SHA,{fieldRules:[],splitForms:[]}),describePrintoutBefore(pages,w.form,SHA));
+    for(const [label] of WILD_LINES.map(l=>l.split(':')))assert.equal(printoutNoteField(pages.map(p=>p.text).join('\n'),label,[]),pages.map(p=>p.text).join('\n').match(new RegExp(`${label}:\\s*([^\\n]+)`))?.[1]?.trim()||null);
+  }),{numRuns:2000});
+});
+test('B-HIST-049 | on any input, the documents describePrintout returns have distinct references, follow each other without gaps from the first note start to the last page, and every page read accepts them',()=>{
+  fc.assert(fc.property(wildArb,fc.integer({min:1,max:6}),fc.nat({max:6}),(w,limit,offset)=>{
+    const pages=asPages(w.pages.map(l=>l.join('\n'))),docs=describePrintout(pages,w.form,SHA);
+    assert.equal(new Set(docs.map(m=>m.document_ref)).size,docs.length);
+    for(const [k,m] of docs.entries()){if(k)assert.ok(m.first_page===docs[k-1].last_page+1||m.first_page===docs[k-1].last_page&&m.first_page_note>=2);assert.ok(m.last_page>=m.first_page);}
+    if(docs.length)assert.equal(docs.at(-1).last_page,pages.length);
+    assert.equal(outcome(()=>pagePrintoutMetadata({form:w.form,pages,documents:docs},{limit,offset})).code,undefined);
+    assert.equal(outcome(()=>pagePrintoutMetadata({form:w.form,pages,pdf:{sha256:SHA}},{limit,offset})).code,undefined);
+  }),{numRuns:2000});
 });
 
 // ---------------------------------------------------------------------------------------------------------------
