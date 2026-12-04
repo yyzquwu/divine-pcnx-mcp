@@ -266,9 +266,18 @@ export function pagePrintoutMetadata(d,{limit=50,offset=0}={}){
  });
  return {documents_total:docs.length,documents,document_metadata_scope:{unit:'PDF pages',first_page:first,last_page:last,overlapping_documents:documents.length,derived,metadata_values_truncated:documents.some(m=>m.truncated_fields),limitations:['Metadata describes documents overlapping the returned PDF pages; page ranges refer to the original saved PDF.']}};
 }
-export async function openPrintoutViewer(p,{timeout=120000}={}){
- const popup=p.waitForEvent('popup',{timeout});popup.catch(()=>{});
- await p.getByRole('button',{name:'Process',exact:true}).click();
+// Dec 3 2026 (DEFECT-DOCS-12, as REPORT_VIEWER_BINDING in download.mjs for the report viewer): only a popup that fires after this
+// printout's Process click is called is its viewer; one delivered before is skipped by the wait's predicate and the wait goes on
+// to the same deadline. Only synchronous code runs between registering the wait and calling the click, so with Playwright no popup
+// can be delivered in that gap: this changes nothing observable today. A popup that arrives after the click call and before the
+// printout's own viewer is still taken (it cannot be told apart by timing).
+export const PRINTOUT_VIEWER_BINDING=true;
+export async function openPrintoutViewer(p,{timeout=120000,bound=PRINTOUT_VIEWER_BINDING}={}){
+ let processClicked=false;
+ const popup=p.waitForEvent('popup',{timeout,...(bound?{predicate:()=>processClicked}:{})});popup.catch(()=>{});
+ const button=p.getByRole('button',{name:'Process',exact:true});
+ processClicked=true;
+ await button.click();
  return await popup;
 }
 export async function printout(r,v,id,dir,identity,update){

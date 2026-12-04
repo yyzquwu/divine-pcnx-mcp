@@ -2,12 +2,17 @@ import { Runner,dateText } from './report.mjs';
 import { createHash } from 'node:crypto';
 import { writeFile,mkdir,readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { todayPacific } from './catalog-plans-drafts.mjs';
 
 const iso=s=>/^\d{4}-\d{2}-\d{2}$/.test(s)?s:s.replace(/^(\d{2})\/(\d{2})\/(\d{4})$/,'$3-$1-$2');
-export function dates(month){
+// Dec 3 2026 (DEFECT-DATAIN-07): the window is decided on Pacific calendar dates. A month is accepted once its first day has begun in
+// Pacific time, and while that first day is after the same Pacific date one year ago (Feb 29 rolls to Mar 1). Before, the first
+// day was taken as UTC midnight against the local clock, so from 4 PM (5 PM PDT) on a month's last day the next month counted.
+export function dates(month,now=new Date()){
  if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(month))throw Error('Invalid month');
- const [y,m]=month.split('-').map(Number),a=month+'-01',z=month+'-'+new Date(y,m,0).getDate(),now=new Date();
- if(new Date(a)>now||new Date(a)<new Date(now.getFullYear()-1,now.getMonth(),now.getDate()))throw Error('Month outside supported historical year');
+ const [y,m]=month.split('-').map(Number),a=month+'-01',z=month+'-'+new Date(y,m,0).getDate();
+ const today=todayPacific(now),[ty,tm,td]=today.split('-').map(Number),yearAgo=new Date(Date.UTC(ty-1,tm-1,td)).toISOString().slice(0,10);
+ if(a>today||a<=yearAgo)throw Error('Month outside supported historical year');
  return {a,z};
 }
 export function episode(options,a,z){

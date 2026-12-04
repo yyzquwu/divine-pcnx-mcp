@@ -9,6 +9,22 @@ import {discover} from './discovery.mjs';
 import {Runner,ReportError,finishExport,returnReportPage,origin,provider,programs} from './report.mjs';
 import {Queue} from './queue.mjs';
 import {reportById} from './catalog.mjs';
+import {crc32} from 'node:zlib';
+// A minimal real XLSX container: a stored ZIP whose central directory lists [Content_Types].xml and xl/workbook.xml (readExport
+// reads the ZIP directory since DEFECT-REPORT-08, Dec 3 2026; before, the two names after "PK" were enough).
+function miniXlsx() {
+  const h = (...f) => Buffer.concat(f.map(([v, n]) => { const b = Buffer.alloc(n); if (n === 2) b.writeUInt16LE(v); else b.writeUInt32LE(v >>> 0); return b; }));
+  const parts = [['[Content_Types].xml', '<Types/>'], ['xl/workbook.xml', '<workbook/>'], ['xl/worksheets/sheet1.xml', ' '.repeat(200)]], loc = [], cen = [];
+  let off = 0;
+  for (const [name, text] of parts) {
+    const nm = Buffer.from(name), d = Buffer.from(text), crc = crc32(d);
+    const l = Buffer.concat([h([0x04034b50, 4], [20, 2], [0, 2], [0, 2], [0, 2], [0, 2], [crc, 4], [d.length, 4], [d.length, 4], [nm.length, 2], [0, 2]), nm, d]);
+    cen.push(Buffer.concat([h([0x02014b50, 4], [20, 2], [20, 2], [0, 2], [0, 2], [0, 2], [0, 2], [crc, 4], [d.length, 4], [d.length, 4], [nm.length, 2], [0, 2], [0, 2], [0, 2], [0, 2], [0, 4], [off, 4]), nm]));
+    loc.push(l); off += l.length;
+  }
+  const c = Buffer.concat(cen);
+  return Buffer.concat([...loc, c, h([0x06054b50, 4], [0, 2], [0, 2], [parts.length, 2], [parts.length, 2], [c.length, 4], [off, 4], [0, 2])]);
+}
 
 test('completed-report return verifies the exact owned dialog before restoring authentication',async()=>{
  for(const [count,matched,ready]of[[0,0,true],[2,1,true],[1,0,true],[1,1,false],[1,1,true]]){
@@ -56,7 +72,7 @@ test('a verified export completes once when its viewer cleanup fails',async t=>{
  let runs=0,closes=0,releases=0,processes=0,dropCriteria=false,openChoice;
  const simple={count:async()=>0,click:async()=>{},waitFor:async()=>{},check:async()=>{},uncheck:async()=>{},selectOption:async()=>{},fill:async()=>{},isVisible:async()=>true,filter(){return this;},getByRole(){return this;},locator(){return this;},innerText:async()=> 'Census Report'};
  const heading={first(){return this;},waitFor:async()=>{},innerText:async()=> 'Provider Site Admission Dates: 10/01/2026 - 10/02/2026'};
- const dl={failure:async()=>null,saveAs:async file=>writeFile(file,Buffer.from('PK'+ '[Content_Types].xml xl/workbook.xml '.padEnd(200,'x')))};
+ const dl={failure:async()=>null,saveAs:async file=>writeFile(file,miniXlsx())};
  const frame={frameLocator:()=>({getByText:s=>typeof s==='string'?{count:async()=>0}:heading}),locator:()=>simple,getByRole:(role,{name}={})=>name==='Ok'?{click:async()=>viewer.emit('download',dl)}:role==='combobox'?{nth:()=>simple}:simple};
  const viewer=Object.assign(new EventEmitter(),{waitForURL:async()=>{},frameLocator:()=>frame,close:async()=>{assert.equal(r.page,p);assert.equal(r.busy,true);throw Error('viewer already disconnected');}});
  const dropdowns={filter:({has})=>({

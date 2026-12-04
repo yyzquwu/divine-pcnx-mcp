@@ -64,17 +64,80 @@ test('INV-DATAIN-43 | TESTED | during the day, the accepted months are exactly t
   }), {numRuns: RUNS > 200 ? RUNS : 300});
 });
 
-// DEFECT-DATAIN-07: inquiry.mjs:10 compares new Date('YYYY-MM-01') (UTC midnight) with the local clock. Between 4 PM (PDT 5 PM)
-// and midnight Pacific on the last day of a month, UTC is already in the next month, so the NEXT month is accepted although it
-// has not started locally. The inquiry is then sent for a future month (From = the 1st, which is tomorrow).
-test('INV-DATAIN-44 | COUNTEREXAMPLE | an inquiry month whose first day is after today (Pacific) is refused', {todo: 'DEFECT-DATAIN-07'}, t => {
+// DEFECT-DATAIN-07 (fixed Dec 3 2026): inquiry.mjs dates() compared new Date('YYYY-MM-01') (UTC midnight) with the local clock, so
+// between 4 PM (PDT 5 PM) and midnight Pacific on the last day of a month the NEXT month counted as started. It now compares
+// Pacific calendar dates (todayPacific, catalog-plans-drafts.mjs): a month is accepted once its first day has begun in Pacific time.
+test('INV-DATAIN-44 | TESTED, fixed Dec 3 2026 | an inquiry month whose first day is after today (Pacific) is refused', t => {
   at(t, Date.UTC(2026, 11, 1, 6)); // Nov 30 2026, 10:00 PM Pacific
   assert.equal(new Date().getDate(), 30);
-  assert.throws(() => dates('2026-12'));
+  assert.throws(() => dates('2026-12'), /Month outside supported historical year/);
+  // Every month end of 2020-2030, at 4:00 PM PST / 5:00 PM PDT (the first instant the old rule slipped) and at 11:59 PM Pacific:
+  // the next month is refused, and accepted from 00:00 Pacific on its first day.
+  for (let y = 2020; y <= 2030; y++) for (let m = 1; m <= 12; m++) {
+    const next = `${m === 12 ? y + 1 : y}-${String(m % 12 + 1).padStart(2, '0')}`, utcFirst = Date.UTC(m === 12 ? y + 1 : y, m % 12, 1);
+    for (const ms of [utcFirst, utcFirst + 36e5 * 3, pacificMidnight(next + '-01') - 6e4]) assert.throws(() => dates(next, new Date(ms)), /Month outside/, `${next} at ${new Date(ms).toISOString()}`);
+    assert.equal(dates(next, new Date(pacificMidnight(next + '-01'))).a, next + '-01');
+  }
 });
-test('DEFECT-DATAIN-07 pin | on Nov 30 at 10 PM Pacific the month 2026-12 is accepted', t => {
+test('DEFECT-DATAIN-07 pin (fixed Dec 3 2026) | on Nov 30 at 10 PM Pacific the month 2026-12 is refused; from Dec 1 00:00 Pacific it is accepted with the same dates', t => {
   at(t, Date.UTC(2026, 11, 1, 6));
+  assert.throws(() => dates('2026-12'), /Month outside supported historical year/);
+  t.mock.timers.reset(); at(t, Date.UTC(2026, 11, 1, 8)); // Dec 1 2026, 00:00 Pacific
   assert.deepEqual(dates('2026-12'), {a: '2026-12-01', z: '2026-12-31'});
+});
+
+// GUARD (DEFECT-DATAIN-07). Oracle: a frozen copy of dates() as it was before Dec 3 2026, with the clock passed in. The new dates()
+// must give exactly the old answer (the same {a, z}, or a refusal with the same message) except in one case: the month is the one
+// that starts tomorrow (Pacific) and the clock is at or after that month's first day 00:00 UTC (4 PM PST / 5 PM PDT on the last
+// day), where the old rule accepted it and the new one refuses. TZ is pinned to Pacific above, as on the connector's laptop.
+function datesBefore(month, now) {
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw Error('Invalid month');
+  const [y, m] = month.split('-').map(Number), a = month + '-01', z = month + '-' + new Date(y, m, 0).getDate();
+  if (new Date(a) > now || new Date(a) < new Date(now.getFullYear() - 1, now.getMonth(), now.getDate())) throw Error('Month outside supported historical year');
+  return {a, z};
+}
+const outcome = (f, month, now) => { try { return JSON.stringify(f(month, now)); } catch (e) { return 'refused: ' + e.message; } };
+const PACIFIC = new Intl.DateTimeFormat('en-CA', {timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit'});
+const pacificDay = ms => PACIFIC.format(ms);
+// The instant a Pacific calendar day begins (TZ is pinned, so the local Date constructor is Pacific).
+function pacificMidnight(iso) { const [y, m, d] = iso.split('-').map(Number); return new Date(y, m - 1, d).getTime(); }
+const monthAt = (ms, k) => { const [y, m] = pacificDay(ms).split('-').map(Number), i = y * 12 + m - 1 + k; return `${Math.floor(i / 12)}-${String(i % 12 + 1).padStart(2, '0')}`; };
+function guardCase(ms, month) {
+  const now = new Date(ms), before = outcome(datesBefore, month, now), after = outcome(dates, month, now);
+  const tomorrow = pacificDay(pacificMidnight(pacificDay(ms)) + 36 * 36e5);
+  const slip = month + '-01' === tomorrow && ms >= Date.parse(month + '-01T00:00:00Z');
+  if (slip) { assert.ok(!before.startsWith('refused'), `${month} at ${now.toISOString()}: expected the old slip`); assert.equal(after, 'refused: Month outside supported historical year'); }
+  else assert.equal(after, before, `${month} at ${now.toISOString()}`);
+  return slip;
+}
+// Domain A (exhaustive over a grid): the last day, the first day and the 15th of every month of 2024-2030, at 9 Pacific hours
+// (0, 7, 8, 12, 15, 16, 17, 20, 23) at :00 and :59, so on both sides of 4 PM PST / 5 PM PDT and of Pacific and UTC midnight, for the
+// months 13, 12 and 11 back, the current month and the next one and two. 84 months x 3 days x 18 instants x 6 months.
+test('DEFECT-DATAIN-07 GUARD | PROVED-EXHAUSTIVE over the grid | dates() answers exactly as before, except the next month in the evening of a month\'s last day', () => {
+  let n = 0, slips = 0;
+  for (let y = 2024; y <= 2030; y++) for (let m = 1; m <= 12; m++) {
+    const last = new Date(y, m, 0).getDate();
+    for (const d of [1, 15, last]) {
+      const day = pacificMidnight(`${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`);
+      for (const h of [0, 7, 8, 12, 15, 16, 17, 20, 23]) for (const min of [0, 59]) {
+        const ms = day + h * 36e5 + min * 6e4;
+        for (const k of [-13, -12, -11, 0, 1, 2]) { slips += guardCase(ms, monthAt(ms, k)); n++; }
+      }
+    }
+  }
+  // Slips: one month per month end, at 16:00, 16:59, 17:00, 17:59, 20:00, 20:59, 23:00, 23:59 PST, or the six from 17:00 PDT.
+  assert.equal(n, 84 * 3 * 18 * 6);
+  assert.ok(slips >= 84 * 6 && slips <= 84 * 8, String(slips));
+});
+// Domain B (random): any instant 1971-2099 and any month from 30 back to 3 ahead; same assertion. Also the clock default: dates(month)
+// without a clock reads the mocked clock exactly as dates(month, new Date()).
+test('DEFECT-DATAIN-07 GUARD | TESTED | at random instants 1971-2099, dates() answers exactly as before except the evening slip; the default clock is the current time', t => {
+  fc.assert(fc.property(fc.integer({min: Date.UTC(1971, 1, 1), max: Date.UTC(2099, 10, 1)}), fc.integer({min: -30, max: 3}), (ms, k) => {
+    const month = monthAt(ms, k);
+    guardCase(ms, month);
+    t.mock.timers.reset(); at(t, ms);
+    assert.equal(outcome(dates, month), outcome(dates, month, new Date(ms)));
+  }), {numRuns: RUNS > 300 ? RUNS : 300});
 });
 
 // ---- episode -----------------------------------------------------------------------------------------------------------
