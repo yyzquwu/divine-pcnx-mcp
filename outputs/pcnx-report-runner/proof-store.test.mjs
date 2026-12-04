@@ -5,7 +5,11 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import {writeFile} from 'node:fs/promises';
 import {DatabaseSync} from 'node:sqlite';
-import {Store, key} from './store.mjs';
+import {Store, key, continuationVerdict, CONTINUATION_CHECK, CONTINUATION_WINDOW_MS} from './store.mjs';
+import {createHash} from 'node:crypto';
+import {Client} from '@modelcontextprotocol/sdk/client/index.js';
+import {InMemoryTransport} from '@modelcontextprotocol/sdk/inMemory.js';
+import {buildServer} from './mcp-server.mjs';
 import {validate, programs as packagedPrograms, provider} from './report.mjs';
 import {fc, RUNS, product, subsets, explore, exploreReplay} from './prop.mjs';
 import {runs, tempDir, ingestCensus, censusColumns, censusFilters, seedBatch, fingerprint, dump, cellArb, patidArb} from './proof-store-support.mjs';
@@ -313,28 +317,205 @@ test('INV-STORE-13 | PROVED-BOUNDED | history pages, followed by next_offset, co
   t.diagnostic(`${cases} (n, limit) cases`);
 });
 
-// The continuation of an unpinned query (no snapshot_id) re-selects "the latest ALL-sites capture" on every page
-// (store.mjs:240). A capture that completes between two pages is read from offset k onward with no error and no
-// continuation pin, so a paged listing silently mixes two captures (rows missed or repeated).
+// The continuation of an unpinned query (no snapshot_id) re-selects "the latest ALL-sites capture" on every page. Before
+// Dec 3 2026 a capture that completed between two pages was read from offset k onward with no error and no continuation
+// pin, so a paged listing silently mixed two captures (rows missed or repeated). DEFECT-STORE-01 (fixed Dec 3 2026): a page
+// with a next page carries next_query pinned to its capture, and an unpinned later page is refused when this Store served
+// the earlier page of the same listing from a capture that is no longer the default (store.mjs continuationVerdict).
 const unpinnedPaging = t => {
   const s = new Store(':memory:'); t.after(() => s.close());
   const rows = tag => Array.from({length: 4}, (_, i) => ({patid: String(i), d: {'Patient ID': String(i), tag: `${tag}${i}`}}));
-  seedBatch(s, 'X', rows('X'));
+  // Distinct content, so distinct hashes (a real ingest hashes the exported bytes).
+  seedBatch(s, 'X', rows('X'), {extra: {sha256: '1'.repeat(64)}});
   const first = s.query('census', {limit: 2});
-  seedBatch(s, 'Y', rows('Y'));
-  return {first, second: () => s.query('census', {limit: 2, offset: first.next_offset})};
+  seedBatch(s, 'Y', rows('Y'), {extra: {sha256: '2'.repeat(64)}});
+  return {s, first, second: () => s.query('census', {limit: 2, offset: first.next_offset})};
 };
-test('INV-STORE-14 | COUNTEREXAMPLE | a query continuation never mixes captures: a source that changes between pages is detected', {todo: 'DEFECT-STORE-01'}, t => {
+test('INV-STORE-14 | TESTED | fixed Dec 3 2026 | a query continuation never mixes captures: a source that changes between pages is detected', t => {
   const {first, second} = unpinnedPaging(t);
   let page2; try { page2 = second(); } catch (e) { assert.equal(e.code, 'SOURCE_READ_FAILED'); return; }
   assert.equal(page2.snapshot.id, first.snapshot.id, 'page 2 must read the capture page 1 read');
 });
-test('INV-STORE-14 pin | today the second unpinned page reads the newer capture without error', t => {
-  const {first, second} = unpinnedPaging(t);
-  const page2 = second();
+test('INV-STORE-14 pin | fixed Dec 3 2026: page 1 offers next_query pinned to its capture; the unpinned second page is refused and names that capture; the pinned continuation and a restart at offset 0 both work', t => {
+  const {s, first, second} = unpinnedPaging(t);
   assert.equal(first.snapshot.id, 'X'); assert.deepStrictEqual(first.rows.map(r => r.tag), ['X0', 'X1']);
-  assert.equal(page2.snapshot.id, 'Y'); assert.deepStrictEqual(page2.rows.map(r => r.tag), ['Y2', 'Y3']);
-  assert.equal('next_query' in first, false, 'no pinned continuation is offered');
+  assert.deepStrictEqual(first.next_query, {limit: 2, snapshot_id: 'X', offset: 2});
+  assert.equal(first.next_offset, 2);
+  assert.throws(second, e => e.code === 'SOURCE_READ_FAILED' && e.status === 409 && /snapshot_id "X"/.test(e.message) && /offset 0/.test(e.message));
+  const pinned = s.query('census', first.next_query);
+  assert.equal(pinned.snapshot.id, 'X'); assert.deepStrictEqual(pinned.rows.map(r => r.tag), ['X2', 'X3']);
+  assert.equal(pinned.next_offset, null); assert.equal('next_query' in pinned, false, 'no next page, no next_query');
+  const restart = s.query('census', {limit: 2});
+  assert.equal(restart.snapshot.id, 'Y'); assert.deepStrictEqual(restart.rows.map(r => r.tag), ['Y0', 'Y1']);
+  // Once the new capture has been served for this listing, unpinned later pages answer as before the fix.
+  assert.deepStrictEqual(second().rows.map(r => r.tag), ['Y2', 'Y3']);
+});
+
+// End to end through the compact MCP tool: pcnx_query returns next_query as a ready pcnx_query call pinned to the capture page 1
+// read; following it after a newer capture still reads that capture; dropping the pin is refused with the instruction.
+test('INV-STORE-14 mcp | TESTED | fixed Dec 3 2026 | pcnx_query next_query is a pinned pcnx_query call and an unpinned later page after a capture change is refused', async t => {
+  const {s, first} = unpinnedPaging(t);
+  const api = async (url, body) => { if (url !== '/api/data/census') throw new Error('unexpected ' + url); return JSON.parse(JSON.stringify(s.query('census', body))); };
+  const server = buildServer({api, readFile: async () => Buffer.alloc(0), toolset: 'compact'});
+  const [ct, st] = InMemoryTransport.createLinkedPair();
+  await server.connect(st);
+  const client = new Client({name: 'store-14', version: '1'}); await client.connect(ct);
+  t.after(() => client.close());
+  const callTool = async args => { const r = await client.callTool({name: 'pcnx_query', arguments: args}); return {error: r.isError === true, data: JSON.parse(r.content[0].text)}; };
+  assert.equal(first.snapshot.id, 'X');
+  // Y is now the newest capture. A first page reads Y and offers a pinned continuation.
+  const p1 = await callTool({domain: 'census', limit: 2, fields: ['tag']});
+  assert.equal(p1.error, false); assert.equal(p1.data.snapshot.id, 'Y'); assert.deepStrictEqual(p1.data.rows, [{tag: 'Y0'}, {tag: 'Y1'}]);
+  assert.deepStrictEqual(p1.data.next_query, {tool: 'pcnx_query', arguments: {domain: 'census', limit: 2, snapshot_id: 'Y', offset: 2, fields: ['tag']}});
+  const p2 = await callTool(p1.data.next_query.arguments);
+  assert.equal(p2.error, false); assert.deepStrictEqual(p2.data.rows, [{tag: 'Y2'}, {tag: 'Y3'}]); assert.equal('next_query' in p2.data, false);
+  // Capture Z arrives. The unpinned continuation of the listing just read from Y is refused, naming Y; pinned to Y it works.
+  seedBatch(s, 'Z', Array.from({length: 4}, (_, i) => ({patid: String(i), d: {'Patient ID': String(i), tag: `Z${i}`}})), {extra: {sha256: '3'.repeat(64)}});
+  const refused = await callTool({domain: 'census', limit: 2, offset: 2});
+  assert.equal(refused.error, true); assert.equal(refused.data.code, 'SOURCE_READ_FAILED');
+  assert.match(refused.data.message, /snapshot_id "Y"/); assert.match(refused.data.message, /newest capture is now Z/);
+  const y2 = await callTool({domain: 'census', snapshot_id: 'Y', limit: 2, offset: 2});
+  assert.equal(y2.error, false); assert.deepStrictEqual(y2.data.rows.map(r => r.tag), ['Y2', 'Y3']);
+});
+
+// Frozen copy of store.mjs at 2df5613 (before DEFECT-STORE-01): default selection (latest), query() and history() answers.
+// The guard's oracle. Validation is not copied: the guard generates only valid calls.
+const frozenLatest = (s, report, history = false) => {
+  for (const r of s.db.prepare("SELECT d FROM batches WHERE report=? AND json_extract(d,'$.filters.programs')='[\"ALL\"]' ORDER BY rowid DESC").all(report)) { const b = JSON.parse(r.d); if (!history || b.quality) return b; }
+};
+const frozenQuery = (s, report, v) => {
+  const limit = v.limit ?? 100, offset = v.offset ?? 0;
+  const b = v.snapshot_id ? s.batch(v.snapshot_id) : frozenLatest(s, report);
+  if (!b || b.report !== report) return {code: 'NO_SNAPSHOT'};
+  const w = ['batch=?'], args = [b.id];
+  for (const [k, c] of [['patid', 'patid'], ['site', 'site'], ['status', 'status'], ['level_of_care', 'loc']]) if (v[k]) { w.push(`${c}=? COLLATE NOCASE`); args.push(v[k].trim()); }
+  const where = w.join(' AND ');
+  const totals = s.db.prepare(`SELECT COUNT(*) records,COUNT(DISTINCT patid) unique_clients FROM rows WHERE ${where}`).get(...args);
+  const groups = s.db.prepare(`SELECT site site,status status,COUNT(*) records,COUNT(DISTINCT patid) unique_clients FROM rows WHERE ${where} GROUP BY 1,2 ORDER BY 1,2`).all(...args);
+  const rows = s.db.prepare(`SELECT d FROM rows WHERE ${where} ORDER BY seq LIMIT ? OFFSET ?`).all(...args, limit, offset).map(r => JSON.parse(r.d));
+  return {snapshot: s.fresh(b), filters: v, ...totals, groups: structuredClone(groups), rows, offset, limit, next_offset: offset + rows.length < totals.records ? offset + rows.length : null};
+};
+const frozenHistory = (s, report, v) => {
+  const limit = v.limit ?? 100, offset = v.offset ?? 0;
+  const b = v.snapshot_id ? s.batch(v.snapshot_id) : frozenLatest(s, report, true);
+  if (!b || b.report !== report || !b.quality) return {code: 'NO_SNAPSHOT'};
+  const w = ['batch=?'], args = [b.id];
+  if (v.patid) { w.push('patid=?'); args.push(v.patid.trim()); }
+  if (v.status) { w.push('status=? COLLATE NOCASE'); args.push(v.status.trim()); }
+  const where = w.join(' AND ');
+  const counts = s.db.prepare(`SELECT COUNT(*) records,COUNT(DISTINCT patid) unique_clients,COUNT(DISTINCT seq) source_rows FROM history_entries WHERE ${where}`).get(...args);
+  const rows = s.db.prepare(`SELECT d FROM history_entries WHERE ${where} ORDER BY seq,slot LIMIT ? OFFSET ?`).all(...args, limit, offset).map(r => JSON.parse(r.d));
+  return {snapshot: s.fresh(b), filters: v, ...counts, record_unit: 'recorded medication slot; repeated form history retained', rows, limit, offset, next_offset: offset + rows.length < counts.records ? offset + rows.length : null, date_filter_note: 'Inclusive filter on the selected recorded date. Missing/unreadable dates do not match. This is not an active-during-quarter calculation.'};
+};
+// Guard captures: census rows (patid, site, status) or medication-history entries, ALL sites or one site, each with a hash
+// that identifies its content (a repeat of the previous capture's content keeps its hash, as a real re-export of the same bytes).
+const guardCapture = (s, id, report, all, cells, sha) => {
+  const filters = {report, start_date: '2026-01-01', end_date: '2026-01-31', programs: all ? ['ALL'] : ['SITE A'], format: 'csv'}, at = new Date(Date.now() - 600000).toISOString();
+  const b = {id, report, filters, generated_at: at, imported_at: new Date().toISOString(), records: cells.length, sha256: sha, ...(report === 'medication-history' ? {quality: {source_rows: cells.length}} : {})};
+  s.db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)').run(id, report, key(filters), at, JSON.stringify(b));
+  s.save({id, filters, state: 'complete', result: {snapshot_id: id}});
+  cells.forEach(([patid, site, status], i) => {
+    if (report === 'census') s.db.prepare('INSERT INTO rows VALUES (?,?,?,?,?,?,?,?)').run(id, i, patid, site, status, '', null, JSON.stringify({'Patient ID': patid, tag: `${id}.${i}`}));
+    else s.db.prepare('INSERT INTO history_entries VALUES (?,?,?,?,?,?,?)').run(id, i, 1, patid, site, status, JSON.stringify({patid, tag: `${id}.${i}`}));
+  });
+};
+const guardCell = fc.tuple(fc.constantFrom('000999', '999', '000998'), fc.constantFrom('SITE A', 'SITE B'), fc.constantFrom('Active', 'Discharged', 'active'));
+const guardOp = fc.oneof(
+  {weight: 2, arbitrary: fc.record({op: fc.constant('capture'), report: fc.constantFrom('census', 'medication-history'), all: fc.constantFrom(true, true, true, false), repeat: fc.constantFrom(false, false, true), cells: fc.array(guardCell, {maxLength: 7})})},
+  {weight: 5, arbitrary: fc.record({op: fc.constant('read'), report: fc.constantFrom('census', 'medication-history'), pin: fc.constantFrom('none', 'none', 'none', 'newest', 'oldest', 'other-report'), offset: fc.oneof(fc.constant('follow'), fc.constant('follow'), fc.nat({max: 8})), limit: fc.integer({min: 1, max: 4}), filter: fc.constantFrom('none', 'none', 'patid', 'status', 'status-padded')})});
+
+// Guard for DEFECT-STORE-01. Generated sequences of captures (census and medication history, ALL sites or one site, empty to 7
+// rows, some repeating the previous capture's content) interleaved with query()/history() calls (first pages, pinned to the
+// newest, the oldest or another report's capture, unpinned at offset 0, at a random offset or following the previous answer's
+// next_offset, with patid/status filters, limits 1-4). Oracle: the frozen 2df5613 code above. Every answer equals the
+// oracle byte for byte apart from the added next_query; next_query is present exactly when next_offset is not null and
+// pins the capture that was read; a refusal (SOURCE_READ_FAILED) happens exactly when the model below finds positive
+// evidence: an unpinned, offset > 0 call whose same listing (report, filters) this Store answered earlier, unpinned, from
+// another capture with that next_offset and different content, and never from the current default capture. So first pages,
+// pinned calls and unpinned later pages without such evidence (in particular when no capture arrived) answer as today.
+test('INV-STORE-14 guard | TESTED | first pages, pinned pages and unpinned later pages without positive evidence answer exactly as the frozen pre-fix query()/history(); next_query pins the capture read; refusals happen only on evidence', t => {
+  const tally = {first: 0, pinned: 0, unpinnedLater: 0, refused: 0, noSnapshot: 0, withNext: 0};
+  fc.assert(fc.property(fc.array(guardCell, {minLength: 3, maxLength: 7}), fc.array(guardCell, {minLength: 3, maxLength: 7}), fc.array(guardOp, {minLength: 1, maxLength: 24}), (census0, history0, rest) => {
+    // Each sequence starts with one ALL-sites capture per report, so most reads have a default capture to page through.
+    const ops = [{op: 'capture', report: 'census', all: true, repeat: false, cells: census0}, {op: 'capture', report: 'medication-history', all: true, repeat: false, cells: history0}, ...rest];
+    const s = new Store(':memory:'), ids = {census: [], 'medication-history': []}, served = [], lastNext = new Map();
+    let n = 0;
+    try {
+      for (const o of ops) {
+        if (o.op === 'capture') {
+          const id = `c${n++}`, prev = ids[o.report].at(-1), cells = o.repeat && prev ? prev.cells : o.cells;
+          const sha = (o.repeat && prev ? prev.sha : createHash('sha256').update(id).digest('hex'));
+          guardCapture(s, id, o.report, o.all, cells, sha); ids[o.report].push({id, cells, sha, all: o.all}); continue;
+        }
+        const other = o.report === 'census' ? 'medication-history' : 'census';
+        const pin = o.pin === 'newest' ? ids[o.report].at(-1)?.id : o.pin === 'oldest' ? ids[o.report][0]?.id : o.pin === 'other-report' ? ids[other][0]?.id : undefined;
+        const filter = o.filter === 'patid' ? {patid: '000999'} : o.filter === 'status' ? {status: 'active'} : o.filter === 'status-padded' ? {status: ' Active '} : {};
+        const fkey = JSON.stringify([o.report, filter]);
+        const offset = o.offset === 'follow' ? lastNext.get(fkey) ?? 0 : o.offset;
+        const v = {...(pin ? {snapshot_id: pin} : {}), ...filter, limit: o.limit, ...(offset || o.offset !== 'follow' ? {offset} : {})};
+        const oracle = (o.report === 'census' ? frozenQuery : frozenHistory)(s, o.report, v);
+        let got; try { got = o.report === 'census' ? s.query(o.report, v) : s.history(o.report, v); } catch (e) { got = {code: e.code, error: e}; }
+        if (oracle.code) { assert.equal(got.code, oracle.code); tally.noSnapshot++; continue; }
+        const cur = ids[o.report].find(c => c.id === oracle.snapshot.id), off = v.offset ?? 0;
+        // Model of the evidence rule (all calls fall inside the window).
+        const same = served.filter(e => e.fkey === fkey), matches = same.filter(e => e.next === off && e.id !== cur.id);
+        const evidence = !pin && off > 0 && !same.some(e => e.id === cur.id) && matches.length > 0 && !matches.some(e => e.sha === cur.sha && e.records === cur.cells.length);
+        if (evidence) {
+          assert.equal(got.code, 'SOURCE_READ_FAILED', `expected a refusal: ${JSON.stringify({v, served: same, cur: cur.id})}`);
+          assert.ok(matches.some(e => got.error.message.includes(`snapshot_id "${e.id}"`)), got.error.message);
+          tally.refused++; continue;
+        }
+        assert.equal(got.code, undefined, `unexpected refusal ${got.code}: ${JSON.stringify({v, served: same, cur: cur.id})}`);
+        const {next_query, ...rest} = got;
+        assert.equal(JSON.stringify(rest), JSON.stringify(oracle));
+        if (oracle.next_offset === null) assert.equal('next_query' in got, false);
+        else { assert.deepStrictEqual(next_query, {...v, snapshot_id: oracle.snapshot.id, limit: o.limit, offset: oracle.next_offset}); tally.withNext++; }
+        if (!pin) served.push({fkey, id: oracle.snapshot.id, next: oracle.next_offset, sha: cur.sha, records: cur.cells.length});
+        if (oracle.next_offset !== null) lastNext.set(fkey, oracle.next_offset); else lastNext.delete(fkey);
+        tally[pin ? 'pinned' : off === 0 ? 'first' : 'unpinnedLater']++;
+      }
+    } finally { s.close(); }
+  }), {numRuns: runs(300)});
+  assert.ok(tally.refused > 0 && tally.unpinnedLater > 0 && tally.pinned > 0 && tally.first > 0, JSON.stringify(tally));
+  t.diagnostic(JSON.stringify(tally));
+});
+
+// Domain (exhaustive): enabled {on, off} x snapshot_id {absent, 'X'} x offset {0, 1, 2} x current capture {X, Y} x served =
+// every set of 0 to 2 entries from a pool of 40 (capture X or Y; next_offset 1, 2 or null; served now, exactly one window
+// ago, just outside the window or in the future; content of its own capture or a copy of the other capture's content, the
+// copy only with a next_offset): 821 lists, 2 x 2 x 3 x 2 x 821 = 19,704 cases.
+// The verdict refuses exactly when the check is on, the call is unpinned, offset > 0, no entry inside the window was served
+// from the current capture, and at least one entry inside the window ended at this offset on another capture, none of which
+// had the current capture's content; a refusal names those captures, newest first. A future time stamp never counts.
+test('INV-STORE-14 decision | PROVED-EXHAUSTIVE | continuationVerdict refuses only on positive evidence that the earlier page came from a replaced capture', () => {
+  const W = CONTINUATION_WINDOW_MS, now = 10 * W, sha = c => c.repeat(64);
+  const caps = {X: {id: 'X', sha256: sha('1'), records: 4}, Y: {id: 'Y', sha256: sha('2'), records: 4}};
+  // copied: the entry's capture holds the OTHER capture's content (same hash and count), e.g. an X entry equal to current Y.
+  const entries = [];
+  for (const id of ['X', 'Y']) for (const next of [1, 2, null]) for (const age of [0, W, W + 1, -1]) for (const copied of [false, true]) {
+    if (copied && next === null) continue; // a null next_offset never matches an offset, so content is irrelevant there
+    const other = id === 'X' ? 'Y' : 'X';
+    entries.push({snapshot_id: id, next_offset: next, at: now - age, sha256: copied ? caps[other].sha256 : caps[id].sha256, records: 4});
+  }
+  assert.equal(entries.length, 40);
+  const lists = [[]];
+  for (let i = 0; i < entries.length; i++) { lists.push([entries[i]]); for (let j = i + 1; j < entries.length; j++) lists.push([entries[i], entries[j]]); }
+  assert.equal(lists.length, 821);
+  let n = 0, refusals = 0;
+  for (const enabled of [true, false]) for (const snapshot_id of [undefined, 'X']) for (const offset of [0, 1, 2]) for (const cur of ['X', 'Y']) for (const served of lists) {
+    const current = caps[cur];
+    const v = continuationVerdict({offset, snapshot_id, current, served, now, window_ms: W, enabled});
+    const recent = served.filter(e => now - e.at >= 0 && now - e.at <= W);
+    const matches = recent.filter(e => e.next_offset === offset && e.snapshot_id !== cur);
+    const want = enabled && snapshot_id === undefined && offset > 0 && !recent.some(e => e.snapshot_id === cur) && matches.length > 0 && !matches.some(e => e.sha256 === current.sha256 && e.records === current.records);
+    assert.equal(v.refuse, want, JSON.stringify({enabled, snapshot_id, offset, cur, served}));
+    if (want) { assert.deepStrictEqual(v.earlier, [...new Set([...matches].sort((a, b) => b.at - a.at).map(e => e.snapshot_id))]); refusals++; }
+    assert.equal(continuationVerdict({offset, snapshot_id, current, served, now, window_ms: W, enabled}).refuse, v.refuse, 'same input, same verdict');
+    n++;
+  }
+  assert.equal(n, 2 * 2 * 3 * 2 * lists.length);
+  assert.ok(refusals > 0);
+  assert.equal(continuationVerdict({offset: 2, current: caps.Y, served: [{snapshot_id: 'X', next_offset: 2, at: now, sha256: sha('1'), records: 4}], now}).refuse, CONTINUATION_CHECK, 'defaults: the exported switch and window');
 });
 
 // ---------------------------------------------------------------- calculation cache

@@ -54,6 +54,7 @@ Installing, updating, rolling back and pruning releases are covered in the packa
 - New note and service exports (`progress-note-status`, both provider-services reports) span at most 31 inclusive days (`EXPORT_WINDOW_TOO_LARGE`). For longer periods, auto mode and `pcnx_source_set` return non-overlapping saved, pending and missing windows; export only the missing ones. Other reports allow 3,660 days, census and diagnosis history 36,525.
 - Pending, failed and sign-in-waiting jobs have unknown rows and never fall back to older data. A failed refresh keeps the previous validated data.
 - Default census and authorization queries read the latest ALL-sites snapshot; narrower ones need `snapshot_id`. Queries never union snapshots.
+- A saved-data page with a next page (`pcnx_query`, `/api/data/*` queries and history) carries `next_query`, the next page's request pinned to the snapshot just read; continue with it. An unpinned later page is refused (`SOURCE_READ_FAILED`) when this service answered the same listing's earlier page from a snapshot that has since been replaced; repeat with the named `snapshot_id` or start again at offset 0.
 - `wait_ms` is 0 to 50,000 (server request timeout 70 s). Compact tools default to 8,000 for submissions, 0 for `pcnx_job`. Page a finished job with `pcnx_job` (`output: "rows"`, `offset`); never export again for page 2.
 - Viewer and download bounds: census 3 minutes and 10 minutes, history reports 10 and 10 (not retried on timeout), other reports 3 and 2.
 

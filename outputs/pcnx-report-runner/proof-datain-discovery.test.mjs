@@ -9,7 +9,7 @@ import {discoveryFilters, discoveryTargetIds, historyForms, billingForms, titleF
 import {EXPECTED, expectedFor, allowedOptions, normalize, BUTTONS} from './discovery-expected.mjs';
 import {newReports, rowColumns, requiredColumns, endDateReports, todayPacific, patientDomainDefinitions, patientNameFields} from './catalog-plans-drafts.mjs';
 import {SUBMIT_ID as PLAN_SUBMIT_ID, pinFormId, scopeField} from './report-plans-drafts.mjs';
-import {derivedSources, derivedValue, fallbackSql} from './derived-columns.mjs';
+import {derivedSources, derivedValue, fallbackSql, fallbackValue, registerReadFunctions} from './derived-columns.mjs';
 import {reports} from './catalog.mjs';
 import {ReportError, provider, programs} from './report.mjs';
 
@@ -237,7 +237,7 @@ const sqlDerived = (db, report, field, stored, row) => {
   db.prepare('INSERT INTO rows VALUES (?,?,?)').run(field === 'status' ? stored : '', field === 'site' ? stored : '', JSON.stringify(row));
   return db.prepare(`SELECT ${fallbackSql(report, field)} v FROM rows`).get().v;
 };
-const fallbackDb = () => { const db = new DatabaseSync(':memory:'); db.exec('CREATE TABLE rows(status TEXT, site TEXT, d TEXT)'); return db; };
+const fallbackDb = () => { const db = registerReadFunctions(new DatabaseSync(':memory:')); db.exec('CREATE TABLE rows(status TEXT, site TEXT, d TEXT)'); return db; };
 
 // Domain: the 4 derived reports x their listed fields (6 report/field pairs) x stored column {'', 'Open'} x each listed column's
 // value in {absent, '', '  ', 'Closed', ' Closed ', 'A B'} (values whose only whitespace is single spaces): 6 x 2 x 6^k cases.
@@ -256,20 +256,89 @@ test('INV-DATAIN-74 | PROVED-EXHAUSTIVE | for values whose only whitespace is si
   assert.equal(fallbackSql('census', 'status'), 'status'); // no listed source: the stored column as is
 });
 
-// DEFECT-DATAIN-08: ingest normalises with /\s+/ -> ' ' and trim (derived-columns.mjs:12), the read-time fallback with SQLite
-// TRIM, which removes only spaces at the ends (:30). A legacy row whose 'Form Status' is "Closed\t" or "A  B" or "\n" is stored
-// by ingest as "Closed" / "A B" / skipped, but read as "Closed\t" / "A  B" / "\n" through the fallback, so a status filter
-// for "Closed" misses it on rows saved before the derivation existed.
-test('INV-DATAIN-75 | COUNTEREXAMPLE | the read-time SQL fallback returns what ingest would have derived for every source value', {todo: 'DEFECT-DATAIN-08'}, () => {
-  const db = fallbackDb();
-  try { for (const v of ['Closed\t', 'A  B', '\n']) assert.equal(sqlDerived(db, 'discharge-reason', 'status', '', {'Form Status': v}), derivedValue('discharge-reason', 'status', {'Form Status': v}, '')); } finally { db.close(); }
+// DEFECT-DATAIN-08 (fixed Dec 3 2026): ingest normalises with /\s+/ -> ' ' and trim (derived-columns.mjs norm). Before the
+// fix the read-time fallback used SQLite TRIM, which removes only spaces at the ends, so a legacy row whose 'Form Status' was
+// "Closed\t", "A  B" or "\n" was read as "Closed\t" / "A  B" / "\n" and a status filter for "Closed" missed it. The fallback
+// now calls the same norm through the connection function pcnx_norm (registerReadFunctions), so it returns what ingest
+// derives for any stored text. Domain (exhaustive): the 6 (report, field) pairs x stored column {'', 'Open'} x every string of
+// length 0 to 4 over {a, b, space, tab, LF, NBSP} (1,555 strings) as the listed column's value, plus an absent column:
+// 6 x 2 x 1,556 = 18,672 cases. Each SQL result equals derivedValue (?? '') and the exported replay function fallbackValue.
+// Random cross-check: any Unicode text with mixed whitespace (CR, LF, tab, NBSP, U+2028, BOM, ideographic space).
+test('INV-DATAIN-75 | PROVED-BOUNDED | fixed Dec 3 2026 | the read-time SQL fallback returns what ingest would have derived for every source value', () => {
+  const db = fallbackDb(), alphabet = ['a', 'b', ' ', '\t', '\n', ' '], strings = [''];
+  for (let len = 1, layer = ['']; len <= 4; len++) { layer = layer.flatMap(p => alphabet.map(c => p + c)); strings.push(...layer); }
+  assert.equal(strings.length, 1555);
+  let n = 0;
+  try {
+    for (const [report, f] of Object.entries(derivedSources)) for (const [field, listed] of Object.entries(f)) for (const stored of ['', 'Open']) for (const value of [undefined, ...strings]) {
+      const row = value === undefined ? {} : {[listed[0]]: value};
+      const sql = sqlDerived(db, report, field, stored, row);
+      assert.equal(sql, derivedValue(report, field, row, stored) ?? '', JSON.stringify({report, field, stored, row}));
+      assert.equal(sql, fallbackValue(report, field, row, stored));
+      n++;
+    }
+    const ws = fc.constantFrom(' ', '  ', '\t', '\n', '\r\n', ' ', ' ', '﻿', '　', '\v', '\f');
+    const text = fc.array(fc.oneof(fc.string({unit: 'grapheme', maxLength: 6}), ws), {maxLength: 6}).map(a => a.join(''));
+    fc.assert(fc.property(fc.constantFrom(...Object.entries(derivedSources).flatMap(([r, f]) => Object.keys(f).map(k => [r, k]))), fc.constantFrom('', 'Open'), text, ([report, field], stored, value) => {
+      const row = {[derivedSources[report][field][0]]: value};
+      const sql = sqlDerived(db, report, field, stored, row);
+      assert.equal(sql, derivedValue(report, field, row, stored) ?? '');
+      assert.equal(sql, fallbackValue(report, field, row, stored));
+    }));
+  } finally { db.close(); }
+  assert.equal(n, 6 * 2 * 1556);
+  for (const v of ['Closed\t', 'A  B', '\n']) { const db2 = fallbackDb(); try { assert.equal(sqlDerived(db2, 'discharge-reason', 'status', '', {'Form Status': v}), derivedValue('discharge-reason', 'status', {'Form Status': v}, '') ?? ''); } finally { db2.close(); } }
 });
-test('DEFECT-DATAIN-08 pin | the SQL fallback keeps tabs, newlines and double spaces that ingest normalises away', () => {
+test('DEFECT-DATAIN-08 pin | fixed Dec 3 2026: the SQL fallback now removes tabs, newlines and double spaces the way ingest does', () => {
   const db = fallbackDb();
   try {
-    assert.deepEqual(['Closed\t', 'A  B', '\n'].map(v => sqlDerived(db, 'discharge-reason', 'status', '', {'Form Status': v})), ['Closed\t', 'A  B', '\n']);
+    assert.deepEqual(['Closed\t', 'A  B', '\n'].map(v => sqlDerived(db, 'discharge-reason', 'status', '', {'Form Status': v})), ['Closed', 'A B', '']);
     assert.deepEqual(['Closed\t', 'A  B', '\n'].map(v => derivedValue('discharge-reason', 'status', {'Form Status': v}, '')), ['Closed', 'A B', '']);
+    assert.deepEqual(['Closed\t', 'A  B', '\n'].map(v => fallbackValue('discharge-reason', 'status', {'Form Status': v}, '')), ['Closed', 'A B', '']);
   } finally { db.close(); }
+});
+
+// Frozen copy of derived-columns.mjs fallbackSql at 2df5613 (before DEFECT-DATAIN-08), the guard's oracle. Plain SQLite: no
+// connection function needed.
+const frozenLit = c => `'$.${JSON.stringify(c).replace(/'/g, "''")}'`;
+const frozenFallbackSql = (report, field) => {
+  const cols = derivedSources[report]?.[field];
+  return cols?.length ? `COALESCE(NULLIF(${field},''),${cols.map(c => `NULLIF(TRIM(json_extract(d,${frozenLit(c)})),'')`).join(',')},'')` : field;
+};
+const frozenDerived = (db, report, field, stored, row) => {
+  db.exec('DELETE FROM rows');
+  db.prepare('INSERT INTO rows VALUES (?,?,?)').run(field === 'status' ? stored : '', field === 'site' ? stored : '', JSON.stringify(row));
+  return db.prepare(`SELECT ${frozenFallbackSql(report, field)} v FROM rows`).get().v;
+};
+// Guard for DEFECT-DATAIN-08: every value that the pre-fix fallback already read correctly (its only whitespace is the space
+// character, with no run of two or more spaces between other characters; leading and trailing spaces of any length) reads
+// exactly as before, for all 12 (report, field) pairs including reports and fields without a listed column, both stored
+// values, and the stored column itself. Exhaustive over strings of length 0 to 5 from {a, space, comma, '(', '0'} that meet
+// the condition, plus random clinical-looking text (staff names with credentials and numbers, dates, phone numbers,
+// addresses, dosage lines, parentheses) joined by single spaces.
+test('DEFECT-DATAIN-08 guard | PROVED-BOUNDED | values whose only whitespace the pre-fix fallback handled (single spaces inside, any spaces at the ends) read exactly as before the fix', () => {
+  const now = fallbackDb(), before = new DatabaseSync(':memory:'); before.exec('CREATE TABLE rows(status TEXT, site TEXT, d TEXT)');
+  const covered = s => !/[^\S ]/.test(s) && !/\S {2,}\S/.test(s);
+  const pairs = [...product([...Object.keys(derivedSources), 'census', 'unknown'], ['status', 'site'])];
+  const check = (report, field, stored, row) => assert.equal(sqlDerived(now, report, field, stored, row), frozenDerived(before, report, field, stored, row), JSON.stringify({report, field, stored, row}));
+  const listedCol = (report, field) => derivedSources[report]?.[field]?.[0] ?? 'Form Status';
+  let n = 0, domain = [];
+  try {
+    const alphabet = ['a', ' ', ',', '(', '0'], strings = [''];
+    for (let len = 1, layer = ['']; len <= 5; len++) { layer = layer.flatMap(p => alphabet.map(c => p + c)); strings.push(...layer); }
+    domain = strings.filter(covered);
+    for (const [report, field] of pairs) for (const stored of ['', 'Open', ' Open ']) for (const value of domain) { check(report, field, stored, {[listedCol(report, field)]: value}); n++; }
+    const token = fc.oneof(
+      fc.constantFrom('Closed', 'Draft', 'Final', 'Routed for Approval', 'SMITH, JANE LCSW', 'DOE, JOHN (000999)', 'ACSW #12', '01/05/2026', '(555) 010-0000',
+        '405 W Sample Blvd, Ste A+4', 'Group: Relapse Prevention', 'Buprenorphine 8 mg SL BID', '[000999]', 'Ph.D.', 'N/A', '-', '#', 'é', '中文'),
+      fc.string({unit: 'grapheme', minLength: 1, maxLength: 5}).filter(s => !/\s/.test(s)));
+    const value = fc.tuple(fc.array(token, {maxLength: 5}), fc.nat({max: 3}), fc.nat({max: 3})).map(([ts, l, r]) => ' '.repeat(l) + ts.join(' ') + ' '.repeat(r));
+    fc.assert(fc.property(fc.constantFrom(...pairs), fc.constantFrom('', 'Open'), value, ([report, field], stored, v) => {
+      assert.ok(covered(v)); check(report, field, stored, {[listedCol(report, field)]: v});
+    }));
+  } finally { now.close(); before.close(); }
+  assert.equal(n, 12 * 3 * domain.length);
+  assert.ok(domain.length > 2000 && domain.includes(' a(0 ') && domain.includes('  a  ') && !domain.includes('a  0'), String(domain.length));
 });
 
 test('INV-DATAIN-76 | PROVED-EXHAUSTIVE | the fallback SQL is built only from constant column names: every listed column is a plain label and each expression is a fixed string per (report, field)', () => {
