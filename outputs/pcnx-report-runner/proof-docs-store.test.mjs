@@ -3,14 +3,14 @@
 // Temporary folders only (os.tmpdir); invented identities; nothing touches a browser or the live connector.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdir,writeFile,readFile,rm,unlink,symlink,mkdtemp,copyFile} from 'node:fs/promises';
+import {mkdir,writeFile,readFile,rm,unlink,symlink,mkdtemp,copyFile,realpath} from 'node:fs/promises';
 import {randomUUID} from 'node:crypto';
 import path from 'node:path';
 import {tmpdir} from 'node:os';
 import {fc,product,RUNS} from './prop.mjs';
 import {Store} from './store.mjs';
 import {canon,nameKey,validateDocuments} from './documents.mjs';
-import {documentFile,readDocuments} from './document-store.mjs';
+import {documentFile,readDocuments,printoutPdfMatch} from './document-store.mjs';
 import {submitDocuments} from './document-cache.mjs';
 import {documentCoverage} from './document-coverage.mjs';
 import {resolveDocument} from './document-detail.mjs';
@@ -91,16 +91,114 @@ async function printoutFixture(t,{saveThroughAlias}){
   const s=await seedSnapshot(w,{id,action:'printout',data,filters:{patid:'000999',form:'Progress Note Printout',start_date:'2026-10-01',end_date:'2026-10-31'},result:{pdf:data.pdf}});
   return {w,id,aliasDir,s};
 }
-test('INV-DOCS-22 | COUNTEREXAMPLE | saved printout evidence is readable through any alias that resolves to the canonical private folder',{todo:'DEFECT-DOCS-05'},async t=>{
-  const a=await printoutFixture(t,{saveThroughAlias:false});
-  assert.equal(await codeOf(readDocuments(a.w.store,a.aliasDir,{snapshot_id:a.id})),'ok');
+// Printout PDF path domain for DEFECT-DOCS-05 (complete over these forms): 26 recorded source_file spellings x 4 states of
+// the canonical <id>.pdf (regular, same-length byte flip, missing, replaced by a junction to an outside folder) x 2
+// reader folders (canonical, release alias) = 208 reads. Spellings that name the canonical file: canonical, through the
+// alias junction, the realpath (long-name) form of the folder, the other drive-letter case, '..' and '.' segments kept
+// as text, forward slashes, a doubled separator, a trailing separator, and the same through the alias. Spellings that
+// do not: an identical copy outside, another name in the folder, the upper-case UUID, a junction inside the folder that
+// escapes, a relative name, a trailing dot, a missing parent, <id>.json, <id>.preview.pdf, the escaping junction reached
+// through the alias, and five non-string values (absent, null, a number, an object, an array).
+const PRINTOUT_SAME_FILE_FORMS=['canonical','alias','real','drive_case','dotdot','dot','forward_slash','double_sep','trailing_sep','alias_dotdot','alias_forward_slash'];
+const PDF_STATES=['regular','changed','missing','dir_junction'];
+// Frozen copy of the printout PDF path rule as it was before Dec 3 2026 (readDocuments, the d.pdf branch): the oracle.
+const oldPrintoutPdfRule=(source,dir,id)=>typeof source==='string'&&path.resolve(source)===path.resolve(path.join(dir,`${id}.pdf`));
+const realOrNull=async p=>{try{return await realpath(p);}catch{return null;}};
+const outcomeOf=async p=>{try{return {code:'ok',value:await p};}catch(e){return {code:e.code||e.message};}};
+async function printoutDomain(t){
+  const w=await workspace(t),alias=path.join(w.root,'alias'),outside=path.join(w.root,'outside'),aliasDir=path.join(alias,'documents');
+  await junction(path.join(w.root,'private'),alias);await mkdir(outside);await mkdir(path.join(w.dir,'sub'));await junction(outside,path.join(w.dir,'escape'));
+  const realDir=await realpath(w.dir),S=path.sep,slash=s=>s.split(S).join('/'),drive=s=>/^[a-z]:/i.test(s)?(s[0]===s[0].toUpperCase()?s[0].toLowerCase():s[0].toUpperCase())+s.slice(1):s;
+  const pdfBytes=Buffer.from('%PDF-1.4\n'+'synthetic (000999) 10/01/2026 '.repeat(8));
+  const forms={
+    canonical:id=>path.join(w.dir,id+'.pdf'),alias:id=>path.join(aliasDir,id+'.pdf'),real:id=>path.join(realDir,id+'.pdf'),drive_case:id=>drive(path.join(w.dir,id+'.pdf')),
+    dotdot:id=>w.dir+S+'sub'+S+'..'+S+id+'.pdf',dot:id=>w.dir+S+'.'+S+id+'.pdf',forward_slash:id=>slash(path.join(w.dir,id+'.pdf')),double_sep:id=>w.dir+S+S+id+'.pdf',
+    trailing_sep:id=>path.join(w.dir,id+'.pdf')+S,alias_dotdot:id=>aliasDir+S+'sub'+S+'..'+S+id+'.pdf',alias_forward_slash:id=>slash(path.join(aliasDir,id+'.pdf')),
+    outside:id=>path.join(outside,id+'.pdf'),other_name:()=>path.join(w.dir,'other.pdf'),upper:id=>path.join(w.dir,id.toUpperCase()+'.pdf'),escape:id=>path.join(w.dir,'escape',id+'.pdf'),
+    relative:id=>id+'.pdf',trailing_dot:id=>path.join(w.dir,id+'.pdf')+'.',missing_parent:id=>path.join(w.root,'missing',id+'.pdf'),json_name:id=>path.join(w.dir,id+'.json'),
+    preview_name:id=>path.join(w.dir,id+'.preview.pdf'),alias_escape:id=>path.join(aliasDir,'escape',id+'.pdf'),
+    absent:()=>undefined,null:()=>null,number:()=>42,object:()=>({}),array:id=>[path.join(w.dir,id+'.pdf')]};
+  await writeFile(path.join(w.dir,'other.pdf'),pdfBytes);
+  async function seed(source_file,id=randomUUID()){
+    await writeFile(path.join(outside,id+'.pdf'),pdfBytes);await writeFile(path.join(w.dir,id+'.preview.pdf'),pdfBytes);
+    const generated_at=new Date().toISOString(),data={action:'printout',form:'Progress Note Printout',identity:ALPHA,identity_verified:true,pdf:{source_file,bytes:pdfBytes.length,sha256:hash(pdfBytes)},pages:[{page:1,text:'Group (Relapse Prevention) 10/01/2026 SMITH, ANN LCSW #4471, 555-0100'}],documents:[],generated_at};
+    await seedSnapshot(w,{id,action:'printout',data,filters:{patid:'000999',form:'Progress Note Printout',start_date:'2026-10-01',end_date:'2026-10-31'},result:{pdf:data.pdf}});
+    return {id,data};
+  }
+  async function setState(id,state){
+    const f=path.join(w.dir,id+'.pdf');await rm(f,{recursive:true,force:true});
+    if(state==='regular')await writeFile(f,pdfBytes);
+    if(state==='changed'){const b=Buffer.from(pdfBytes);b[20]^=1;await writeFile(f,b);}
+    if(state==='dir_junction')await junction(outside,f);
+  }
+  return {w,aliasDir,realDir,forms,seed,setState,dirs:{canonical:w.dir,alias:aliasDir}};
+}
+// Today's answer for a recorded path the old rule accepts: the outcome is decided by the canonical file alone.
+const OLD_ACCEPTED={regular:'ok',changed:'SOURCE_CHANGED',missing:'SOURCE_UNAVAILABLE',dir_junction:'SOURCE_UNAVAILABLE'};
+const assertPrintoutAnswer=(r,id,data,dir,kind)=>{
+  assert.equal(r.snapshot_id,id,kind);assert.equal(r.records,1,kind);assert.deepEqual(r.rows,data.pages,kind);
+  assert.equal(r.source.source_file,path.join(dir,id+'.json'),kind);assert.deepEqual(r.source.pdf,data.pdf,kind);
+};
+
+// GUARD for DEFECT-DOCS-05 (passes before and after the fix). Every printout the old path rule accepts gets exactly
+// today's outcome and answer; a printout it refuses is still refused as SOURCE_CHANGED unless its recorded path is
+// named <id>.pdf, sits in a folder whose real path is the reader's real folder, and resolves to the same real file as
+// <reader folder>/<id>.pdf, and the canonical file is intact. Exhaustive part: the 208 reads above. Random part:
+// recorded paths built from 0..6 path tokens (folders, aliases, '.', '..', separators of both kinds, file names).
+test('INV-DOCS-22 guard | TESTED | a printout PDF path the old rule accepts keeps its exact answer; any other path is accepted only when it is the same real canonical file',async t=>{
+  const D=await printoutDomain(t);let n=0,oldAccepted=0;
+  const check=async(kind,source,id,data,state,dir)=>{
+    const o=await outcomeOf(readDocuments(D.w.store,dir,{snapshot_id:id}));n++;
+    if(oldPrintoutPdfRule(source,dir,id)){oldAccepted++;assert.equal(o.code,OLD_ACCEPTED[state],`${kind} ${state} ${dir}`);if(o.code==='ok')assertPrintoutAnswer(o.value,id,data,dir,kind);return;}
+    if(o.code==='SOURCE_CHANGED')return;
+    const canonical=path.join(dir,id+'.pdf'),s=typeof source==='string'?path.resolve(source):null,base=await realOrNull(dir);
+    assert.equal(o.code,'ok',`${kind} ${state} ${o.code}`);assert.equal(state,'regular',kind);
+    assert.equal(path.basename(s),id+'.pdf',kind);assert.equal(await realOrNull(path.dirname(s)),base,kind);
+    assert.equal(await realOrNull(canonical),path.join(base,id+'.pdf'),kind);assert.equal(await realOrNull(s),path.join(base,id+'.pdf'),kind);
+    assertPrintoutAnswer(o.value,id,data,dir,kind);
+  };
+  for(const [kind,form] of Object.entries(D.forms)){
+    const id=randomUUID(),{data}=await D.seed(form(id),id);
+    for(const state of PDF_STATES){await D.setState(id,state);for(const dir of Object.values(D.dirs))await check(kind,form(id),id,data,state,dir);}
+  }
+  assert.equal(n,Object.keys(D.forms).length*PDF_STATES.length*2);
+  const S=path.sep,tokens=[D.w.dir,D.aliasDir,D.realDir,D.w.root,'sub','escape','missing','.','..','',S,'/'];
+  await fc.assert(fc.asyncProperty(fc.array(fc.constantFrom(...tokens),{maxLength:6}),fc.constantFrom('id','ID','other','json','preview','none'),fc.constantFrom(S,'/',S+S),fc.constantFrom(...PDF_STATES),fc.boolean(),async(parts,name,sep,state,viaAlias)=>{
+    const id=randomUUID(),file={id:id+'.pdf',ID:id.toUpperCase()+'.pdf',other:'other.pdf',json:id+'.json',preview:id+'.preview.pdf',none:''}[name],source=[...parts,file].join(sep);
+    const {data}=await D.seed(source,id);await D.setState(id,state);
+    await check('random '+JSON.stringify(source),source,id,data,state,viaAlias?D.aliasDir:D.w.dir);
+  }),{numRuns:process.env.PCNX_PROP_RUNS?RUNS:300});
+  assert.ok(oldAccepted>=16,`old rule accepted ${oldAccepted}`);
 });
-test('INV-DOCS-22 pin | current behaviour: the printout JSON passes through the alias but its PDF path check refuses it',async t=>{
+
+test('INV-DOCS-22 | PROVED-EXHAUSTIVE | saved printout evidence is readable through any alias that resolves to the canonical private folder (DEFECT-DOCS-05, fixed Dec 3 2026)',async t=>{
+  const D=await printoutDomain(t);
+  for(const [kind,form] of Object.entries(D.forms)){
+    const id=randomUUID(),{data}=await D.seed(form(id),id),source=form(id);
+    for(const state of PDF_STATES){
+      await D.setState(id,state);
+      for(const [dirName,dir] of Object.entries(D.dirs)){
+        const same=PRINTOUT_SAME_FILE_FORMS.includes(kind),old=oldPrintoutPdfRule(source,dir,id);
+        const want=old?OLD_ACCEPTED[state]:same&&state==='regular'?'ok':'SOURCE_CHANGED';
+        const o=await outcomeOf(readDocuments(D.w.store,dir,{snapshot_id:id}));
+        assert.equal(o.code,want,`${kind} ${state} via ${dirName}`);
+        if(o.code==='ok')assertPrintoutAnswer(o.value,id,data,dir,kind);
+        const m=await printoutPdfMatch(source,dir,id);
+        assert.deepEqual(m,old?{accepted:true,rule:'same_text'}:same&&state!=='missing'&&state!=='dir_junction'?{accepted:true,rule:'same_real_file'}:{accepted:false,rule:null},`${kind} ${state} via ${dirName}`);
+      }
+    }
+  }
+  // The decision ignores the file's bytes: a changed file still matches by path and is refused by the hash check.
+  const id=randomUUID();await D.seed(D.forms.alias(id),id);await D.setState(id,'changed');
+  assert.deepEqual(await printoutPdfMatch(D.forms.alias(id),D.w.dir,id),{accepted:true,rule:'same_real_file'});
+  assert.equal((await outcomeOf(readDocuments(D.w.store,D.w.dir,{snapshot_id:id}))).code,'SOURCE_CHANGED');
+});
+test('INV-DOCS-22 pin | DEFECT-DOCS-05 fixed Dec 3 2026: a printout saved through either folder name is readable through both',async t=>{
   const a=await printoutFixture(t,{saveThroughAlias:false});
   assert.equal(await codeOf(readDocuments(a.w.store,a.w.dir,{snapshot_id:a.id})),'ok');
-  assert.equal(await codeOf(readDocuments(a.w.store,a.aliasDir,{snapshot_id:a.id})),'SOURCE_CHANGED');
+  assert.equal(await codeOf(readDocuments(a.w.store,a.aliasDir,{snapshot_id:a.id})),'ok');
   const b=await printoutFixture(t,{saveThroughAlias:true});
-  assert.equal(await codeOf(readDocuments(b.w.store,b.w.dir,{snapshot_id:b.id})),'SOURCE_CHANGED');
+  assert.equal(await codeOf(readDocuments(b.w.store,b.w.dir,{snapshot_id:b.id})),'ok');
   assert.equal(await codeOf(readDocuments(b.w.store,b.aliasDir,{snapshot_id:b.id})),'ok');
 });
 

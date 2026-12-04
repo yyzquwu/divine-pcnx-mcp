@@ -71,25 +71,46 @@ T('INV-SCRIPTS-30 | TESTED | setServerFile keeps an exact backup, leaves no temp
 // keep (integers beyond 2^53, -0, 1e400, integer-like keys reordered) change outside the entry. Claude Code is a JavaScript
 // program and rewrites this file the same way, so only hand-edited content can be affected.
 const LOSSY = '{"big": 12345678901234567890, "neg0": -0, "huge": 1e400, "b": 1, "2": 2, "mcpServers": {}}';
-T('INV-SCRIPTS-31 | COUNTEREXAMPLE | setServerFile changes nothing outside the entry for any valid JSON file', {todo: 'DEFECT-SCRIPTS-08'}, async t => {
+// Fixed Dec 3 2026 by refusing: such a file is left exactly as it is and nothing is written (no backup, no temporary file).
+// Each lossy member alone, beside ordinary members, is refused for its own reason; the same members in the form JavaScript
+// writes them are accepted. The wide property (refused exactly when the old rewrite would change another entry, and the old
+// bytes otherwise) is INV-SURFACE-07 guard / 07b in proof-surface-config.test.mjs.
+const ONE_LOSSY = {
+  big: ['{"a": 1, "big": 12345678901234567890, "mcpServers": {}}', 'the number 12345678901234567890 would be written as 12345678901234567000'],
+  neg0: ['{"a": 1, "neg0": -0, "mcpServers": {}}', 'the number -0 would be written as 0'],
+  huge: ['{"a": 1, "huge": 1e400, "mcpServers": {}}', 'the number 1e400 would be written as null'],
+  intKey: ['{"b": 1, "2": 2, "mcpServers": {}}', 'integer-like keys ("2") would move ahead of the other keys'],
+  repeated: ['{"theme": "dark", "mcpServers": {}, "theme": "light"}', 'the key "theme" appears more than once in one object'],
+  nested: ['{"projects": {"C:\\\\p": {"cost": 0.30000000000000000001, "x": [1, {"2": 0, "a": 0, "1": 0}]}}, "mcpServers": {}}', 'the number 0.30000000000000000001 would be written as 0.3'],
+};
+const KEPT = ['{"a": 1, "big": 1234567890123456, "neg0": 0, "huge": 1e+300, "c": 1.0, "mcpServers": {}}', '{"1": 0, "2": 2, "b": 1, "mcpServers": {"x": {"n": 1.5}}}'];
+T('INV-SCRIPTS-31 | TESTED | setServerFile changes nothing outside the entry for any valid JSON file, or refuses the file and writes nothing (DEFECT-SCRIPTS-08 = DEFECT-SURFACE-01, fixed Dec 3 2026)', async t => {
   const dir = await fixture('claude-lossy');
   t.after(() => cleanup(dir));
-  const file = path.join(dir, 'claude.json');
-  await writeFile(file, LOSSY);
-  await setServerFile(file, {type: 'stdio', command: 'C:\\n\\node.exe', args: []});
-  const after = await readFile(file, 'utf8');
-  for (const lit of ['12345678901234567890', '-0', '1e400']) assert.ok(after.includes(lit), `${lit} was rewritten`);
+  const e = {type: 'stdio', command: 'C:\\n\\node.exe', args: []};
+  for (const [name, [text, why]] of Object.entries({all: [LOSSY, ONE_LOSSY.big[1]], ...ONE_LOSSY})) {
+    const sub = path.join(dir, name), file = path.join(sub, 'claude.json');
+    await (await import('node:fs/promises')).mkdir(sub); await writeFile(file, text);
+    await assert.rejects(setServerFile(file, e), err => err.message === `${file} was not changed: it cannot be rewritten without altering another entry (${why}). Correct that entry by hand, or let Claude Code rewrite the file, and retry.`, name);
+    assert.equal(await readFile(file, 'utf8'), text, name);
+    assert.deepEqual(await readdir(sub), ['claude.json'], name);
+  }
+  for (const [n, text] of KEPT.entries()) {
+    const file = path.join(dir, `kept${n}.json`);
+    await writeFile(file, text);
+    await setServerFile(file, e);
+    const doc = JSON.parse(text); doc.mcpServers['divine-pcnx'] = e;
+    assert.equal(await readFile(file, 'utf8'), JSON.stringify(doc, null, 2) + '\n');
+  }
 });
-T('DEFECT-SCRIPTS-08 pin | a hand-edited big integer, -0 and 1e400 are rewritten and integer-like keys move first', async t => {
+T('DEFECT-SCRIPTS-08 pin | fixed Dec 3 2026 (= DEFECT-SURFACE-01): a hand-edited big integer, -0, 1e400 or integer-like key order is refused, and the file is left as it was', async t => {
   const dir = await fixture('claude-lossy-pin');
   t.after(() => cleanup(dir));
   const file = path.join(dir, 'claude.json');
   await writeFile(file, LOSSY);
-  await setServerFile(file, {type: 'stdio', command: 'C:\\n\\node.exe', args: []});
-  const out = JSON.parse(await readFile(file, 'utf8'));
-  assert.equal(out.big, 12345678901234567000);
-  assert.equal(out.huge, null);
-  assert.deepEqual(Object.keys(out).slice(0, 2), ['2', 'big']);
+  await assert.rejects(setServerFile(file, {type: 'stdio', command: 'C:\\n\\node.exe', args: []}), /was not changed: it cannot be rewritten without altering another entry \(the number 12345678901234567890 would be written as 12345678901234567000\)/);
+  assert.equal(await readFile(file, 'utf8'), LOSSY);
+  assert.deepEqual(await readdir(dir), ['claude.json']);
 });
 
 // INV-SCRIPTS-32. The PowerShell readers must see the entry Claude Code runs under the exact (case-sensitive) name.
