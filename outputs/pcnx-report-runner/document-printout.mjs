@@ -152,9 +152,41 @@ export function verifyPrintout(pages,v,identity,{forms=PRINTOUT_DESIGNATION_FORM
  const dates=served.filter(d=>d.form==='exact'&&d.iso!==null).map(d=>d.iso),added=served.filter(d=>d.form!=='exact'&&d.iso!==null).map(d=>d.iso);
  return {identity_ok,dates_ok:ranges_ok&&dates.length>0&&dates.every(inRange)&&added.every(inRange),date_field:field,document_dates:[...new Set(dates)],parameters_verified:ranges_ok,empty_marker:/No Data Found for Selected Parameters/i.test(text),designation_counts:{labelled:found.filter(d=>d.tier===1).length,unlabelled:found.filter(d=>d.tier===2).length,labels_without_number:unnumbered,other_patient:mismatched},service_date_counts:{added_forms:added.length,added_out_of_range:added.filter(d=>!inRange(d)).length,unread:served.filter(d=>d.iso===null).length}};
 }
-export function describePrintout(pages,form,sha){
+// Note fields (DEFECT-DOCS-10). The original reader took the text after the first "<Label>:" anywhere in the note
+// (exact letter case, also inside a longer label), and when nothing followed on that line, the next non-blank line
+// whatever it was. Each rule below narrows that; switch one off by removing its line (with none, the original reader).
+export const PRINTOUT_NOTE_FIELD_RULES=Object.freeze([
+ 'whole_label',         // the label counts only where a label is printed: at the start of a line, or after a colon, a
+                        //   tab, two or more spaces or "|" on its line; never inside a longer label ("Prior Program:")
+ 'value_not_label',     // a value on the label's own line that begins with another known label is no value: null
+                        //   ("Note Type: Service Type: Counseling" -> note type null, service type Counseling)
+ 'next_line_not_label', // a value taken from the next line is no value when that line begins like a label ("Service
+                        //   Type: ...", "Heart Rate: 72", the "Final - Electronically Signed:" line): null
+ 'label_any_case',      // NOTE TYPE: / Note type: (first letter a capital), read only when the note has no exact label
+ // 'label_lowercase',  // note type: (first letter lowercase; needs label_any_case): OFF; a wrapped sentence can start
+ //                     //   a line with it ("... enrolled in the\nprogram: ...")
+]);
+export const PRINTOUT_NOTE_FIELD_RULES_ALL=Object.freeze([...PRINTOUT_NOTE_FIELD_RULES,'label_lowercase']);
+const NOTE_LABELS=['Program Completing Form','Program','Service Type','Note Type','Service Start Time','Service End Time','Provider Name','Date of Service','Medication Review Date','Final - Electronically Signed','Draft - Electronically Signed'];
+const KNOWN_LABEL=new RegExp(String.raw`^(?:${NOTE_LABELS.join('|')})[ \t]*:`,'i'),LABEL_LIKE=/^[A-Za-z][A-Za-z ()#\/-]*:/;
+// Pure: the value of one note field in a note's text, or null. The exact label is preferred; another letter case is
+// looked for only when no exact label is found (label_any_case). The value is the rest of the label's line, trimmed;
+// when that is empty, the next non-blank line, trimmed.
+export function printoutNoteField(text,label,rules=PRINTOUT_NOTE_FIELD_RULES){
+ const on=new Set(rules),s=String(text??'');
+ const whole=i=>!on.has('whole_label')||/(?:^|\t| {2}|\||:)[ \t]*$/.test(s.slice(s.lastIndexOf('\n',i-1)+1,i));
+ const find=(flags,ok)=>{for(const m of s.matchAll(new RegExp(`${label}:`,flags)))if(ok(m[0])&&whole(m.index))return m;return null;};
+ const m=find('g',()=>true)??(on.has('label_any_case')?find('gi',w=>w!==`${label}:`&&(/^[A-Z]/.test(w)||on.has('label_lowercase'))):null);
+ if(!m)return null;
+ const at=m.index+m[0].length,eol=s.indexOf('\n',at),same=s.slice(at,eol<0?s.length:eol).trim();
+ if(same)return on.has('value_not_label')&&KNOWN_LABEL.test(same)?null:same;
+ for(let p=eol;p>=0;){const q=s.indexOf('\n',p+1),line=s.slice(p+1,q<0?s.length:q).trim();
+  if(line)return on.has('next_line_not_label')&&(LABEL_LIKE.test(line)||KNOWN_LABEL.test(line))?null:line;p=q;}
+ return null;
+}
+export function describePrintout(pages,form,sha,{fieldRules=PRINTOUT_NOTE_FIELD_RULES}={}){
  const field=form==='Progress Note Printout'?'Date of Service':'Medication Review Date',starts=pages.map((p,i)=>new RegExp(`${field}:\\s*\\d{1,2}/\\d{1,2}/\\d{4}`).test(p.text)?i:-1).filter(i=>i>=0);
- return starts.map((i,k)=>{const end=starts[k+1]??pages.length,text=pages.slice(i,end).map(p=>p.text).join('\n'),value=label=>text.match(new RegExp(`${label}:\\s*([^\\n]+)`))?.[1]?.trim()||null,ds=value(field)?.match(/\d{1,2}\/\d{1,2}\/\d{4}/)?.[0],sig=text.match(/Final - Electronically Signed:\s*(\d{2}\/\d{2}\/\d{4});\s*([^\n]+)\s*Date\/Time:\s*([^\n]+)/);
+ return starts.map((i,k)=>{const end=starts[k+1]??pages.length,text=pages.slice(i,end).map(p=>p.text).join('\n'),value=label=>printoutNoteField(text,label,fieldRules),ds=text.match(new RegExp(`${field}:\\s*([^\\n]+)`))?.[1]?.trim().match(/\d{1,2}\/\d{1,2}\/\d{4}/)?.[0],sig=text.match(/Final - Electronically Signed:\s*(\d{2}\/\d{2}\/\d{4});\s*([^\n]+)\s*Date\/Time:\s*([^\n]+)/);
   return {document_ref:`${sha}:p${i+1}-${end}`,source_record_id:null,document_type:form,first_page:i+1,last_page:end,service_date:field==='Date of Service'&&ds?iso(ds):null,document_date:ds?iso(ds):null,date_basis:field,site:value(form==='Progress Note Printout'?'Program':'Program Completing Form'),episode:null,service_type:value('Service Type'),note_type:value('Note Type'),service_start_time:value('Service Start Time'),service_end_time:value('Service End Time'),provider_name:value('Provider Name'),status:sig?'Final':/Draft - Electronically Signed:\s*\d{2}\//.test(text)?'Draft':null,finalized_date:sig?iso(sig[1]):null,finalized_time:sig?.[2].trim()||null,finalized_by:sig?.[3].trim()||null};
  });
 }
