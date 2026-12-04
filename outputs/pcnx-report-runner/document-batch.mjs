@@ -33,8 +33,11 @@ async function checkContext(p,identity){
  guard(p);
 }
 
-// Only close the single successfully captured read-only preview owned by this batch.
-export async function closeVerifiedPreview(p,identity,entry,captured){
+// Read-only: the owned preview still shows the verified document captured by this batch (identity, episode, one panel,
+// no editable form, the source row still uniquely selected, and the kind-specific source proof). No click. For a close
+// it also requires one enabled Close All control and returns it; the final item (DEFECT-DOCS-13) is not closed, so its
+// check skips only that control lookup.
+async function checkOwnedPreview(p,identity,entry,captured,{forClose=true}={}){
  if(captured?.source_selection_verified!==true||captured.preview_identity_context_verified!==true||!same(captured.identity,identity)||captured.document?.document_id!==entry.document_id||captured.document?.metadata_fingerprint!==entry.metadata_fingerprint)fail('DOCUMENT_CLEANUP_UNVERIFIED','Only the verified preview captured by this batch may be closed.');
  await checkContext(p,identity);
  const anchor=p.getByRole('button',{name:'Console Widget Viewer Undock Widget',exact:true});if(await anchor.count()!==1)fail('DOCUMENT_CLEANUP_UNVERIFIED','One owned Console viewer is required.');
@@ -50,7 +53,7 @@ export async function closeVerifiedPreview(p,identity,entry,captured){
   const aria=rows.filter(r=>r.aria==='true'),high=rows.filter(r=>r.highlight),mode=captured.selection_evidence?.mode,chosen=mode==='aria-selected'?aria:mode==='pcnx-highlight'&&!rows.some(r=>r.aria!==null)?high:[];
   if(rows.some(r=>r.aria!==null&&!['true','false'].includes(r.aria))||chosen.length!==1||high.length>1||high.length===1&&high[0]!==chosen[0]||hash(JSON.stringify([entry.category,chosen[0].cells]))!==entry.metadata_fingerprint)fail('DOCUMENT_CLEANUP_UNVERIFIED','The captured source row is no longer uniquely selected.');
  };await selection();
- const close=viewer.getByRole('button',{name:'Close All',exact:true});if(await close.count()!==1||!await close.isEnabled())fail('DOCUMENT_CLEANUP_UNVERIFIED','One enabled owned preview close control is required.');
+ const close=viewer.getByRole('button',{name:'Close All',exact:true});if(forClose&&(await close.count()!==1||!await close.isEnabled()))fail('DOCUMENT_CLEANUP_UNVERIFIED','One enabled owned preview close control is required.');
  await checkContext(p,identity);
  if(embedded){
   const verify=async()=>{await checkContext(p,identity);await selection();const d=await content.evaluate(readPreview);if(await viewer.getByRole('tabpanel',{includeHidden:true}).count()!==1||!await content.isVisible()||!await viewer.getByRole('button',{name:'Print',exact:true}).isEnabled()||await viewer.getByRole('progressbar').count()||d.busy||d.editable||d.readonly_controls||d.extraction.native_controls_total||d.extraction.iframe_count!==1||d.extraction.limit_exceeded||await p.getByRole('button',{name:'Discard',exact:true}).isVisible())fail('DOCUMENT_CLEANUP_UNVERIFIED','Embedded PDF scope or readiness changed before cleanup.');};
@@ -71,6 +74,12 @@ export async function closeVerifiedPreview(p,identity,entry,captured){
   if(proof?.verified!==true)fail('DOCUMENT_CLEANUP_UNVERIFIED','The final PDF page could not be verified before cleanup.');
   await checkContext(p,identity);await selection();if(!await ready()||await viewer.getByRole('tabpanel',{includeHidden:true}).count()!==1||await p.getByRole('button',{name:'Discard',exact:true}).isVisible())fail('DOCUMENT_CLEANUP_UNVERIFIED','The verified PDF preview stopped being ready before cleanup.');
  }
+ return {viewer,content,close};
+}
+
+// Only close the single successfully captured read-only preview owned by this batch.
+export async function closeVerifiedPreview(p,identity,entry,captured){
+ const {viewer,content,close}=await checkOwnedPreview(p,identity,entry,captured);
  await close.click();await content.waitFor({state:'detached',timeout:5000});await checkContext(p,identity);
  if(await viewer.getByRole('tabpanel',{includeHidden:true}).count())fail('DOCUMENT_CLEANUP_UNVERIFIED','The preview did not close completely.');
 }
@@ -93,6 +102,10 @@ export async function captureDocumentBatch(store,dir,parentId,p,identity,resolve
    const error=safeError(e),finished_at=new Date().toISOString();store.save({id,parent_snapshot_id:parentId,filters,state:'failed',code:error.code,message:error.message,created_at:started,finished_at,attempts:1});Object.assign(item,{state:'failed',snapshot_id:id,failure_code:error.code,message:error.message});stop_error={...error,phase:'capture',document_id:entry.document_id};break;
   }
   if(index<items.length-1)try{await closeVerifiedPreview(p,identity,entry,captured);item.cleanup_state='closed';}catch(e){const error=safeError(e);item.cleanup_state='failed';item.cleanup_failure_code=error.code;stop_error={...error,phase:'cleanup',document_id:entry.document_id};break;}
+  // DEFECT-DOCS-13: the final preview is left open as before (no click, no close), after the same read-only check the
+  // earlier items get before their close. A failure keeps the published child and is reported like an earlier cleanup
+  // failure: cleanup_state 'failed', its code, stop_error phase 'cleanup', batch_status 'partial'.
+  else try{await checkOwnedPreview(p,identity,entry,captured,{forClose:false});item.final_preview_verified=true;}catch(e){const error=safeError(e);item.cleanup_state='failed';item.cleanup_failure_code=error.code;item.final_preview_verified=false;stop_error={...error,phase:'cleanup',document_id:entry.document_id};}
  }
  const counts={requested:items.length,captured:items.filter(i=>i.state==='preview_captured').length,failed:items.filter(i=>i.state==='failed').length,not_attempted:items.filter(i=>i.state==='not_attempted').length};
  return {action:'documents',identity,identity_verified:true,index_snapshot_id:source.snapshot_id,parent_sha256:source.sha256,items,batch_status:stop_error?'partial':'complete',counts,records:items.length,stop_error,coverage:{single_browser_session:true,stop_on_first_failure:true,automatic_resume:false,parent_job_completion_means:'The bounded batch attempt finished; inspect batch_status and every item. It does not mean every document was captured.',completed_children_published_individually:true,preview_only:true,full_document_completeness:false,longitudinal_completeness:false,limitations:['Each preview retains its own source hash and capture time.','Failed and unattempted rows are not absent documents. Request exact remaining IDs to retry.','Metadata duplicates remain ambiguous; DOM references are not stable source record identifiers.','A captured preview is not a verified original document or a complete chart.']},generated_at:new Date().toISOString(),changed_clinical_records:false};
