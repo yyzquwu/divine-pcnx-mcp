@@ -6,10 +6,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fc, product } from './prop.mjs';
-import { restartOwnSignIn, settleOpeningOverlay, SIGNIN_RESET_GAP_MS, LOGIN_TRANSITION_STUCK_MS } from './auth.mjs';
-import { ReportError } from './report.mjs';
+import { restartOwnSignIn, closeStaleSignInPopups, settleOpeningOverlay, SIGNIN_RESET_GAP_MS, LOGIN_TRANSITION_STUCK_MS } from './auth.mjs';
+import { ReportError, DIALOG_SELECTOR } from './report.mjs';
+import { ENTERPRISE } from './billing-auth.mjs';
 import { fakePage } from './proof-auth-support.mjs';
-import { h, FakeContext, FakePage, HOME, NETSMART_URL, MICROSOFT_URL, matOverlay, errorModal, loginButton, chooser, netsmartIdBody } from './prop-auth-support.mjs';
+import { h, FakeContext, FakePage, HOME, NETSMART_URL, MICROSOFT_URL, matOverlay, errorModal, loginButton, chooser, netsmartIdBody, inPageFunctions } from './prop-auth-support.mjs';
 import { createHash } from 'node:crypto';
 
 const MIN = 60000;
@@ -106,14 +107,16 @@ const reloadAllowedNow = (s, start) => !s.extra && s.page.currentUrl === HOME &&
   !s.page.query('button').some(b => b.innerText === 'Discard') && !s.page.document.body.innerText.includes('Unsaved') &&
   !(start === 'expired' && s.runner.taskAuthInvalid);
 const REFUSALS = ['changed', 'signed_in_or_unknown', 'form', 'not_home_route', 'other_page', 'dialog', 'signin_error_other', 'unavailable'];
-// Exhaustive part: start x mutation x every read index of the unmutated run (10 reads for the modal, 10 for the overlay).
-async function mutationCases(kinds, check) {
+// Exhaustive part: start x mutation x every read index of the unmutated run (13 reads for the modal, 15 for the overlay
+// since the fix of DEFECT-AUTH-07; 10 and 12 before it). `skip` leaves out the cases the fix does not cover.
+async function mutationCases(kinds, check, skip = () => false) {
   let cases = 0;
   for (const start of ['expired', 'enterprise']) {
     const base = restartScenario(start, []);
     const out0 = await restartOwnSignIn(base.runner, { now: () => 10 * MIN });
     assert.equal(out0.outcome, 'reloaded'); const R = base.reads;
     for (const [m, at] of product(kinds, [...Array(R).keys()])) {
+      if (skip({ m, at, R })) continue;
       const s = restartScenario(start, [[at, m]]);
       const out = await restartOwnSignIn(s.runner, { now: () => 10 * MIN });
       check({ start, m, at, out, s }); cases++;
@@ -121,35 +124,202 @@ async function mutationCases(kinds, check) {
   }
   return cases;
 }
+// Since DEFECT-AUTH-07 the last three reads before the reload are the repeated form check, the Discard check and
+// isAuthenticated (sign-in last), after the re-classification. A change at one of them is seen only by that read or a
+// later one, or by the synchronous ownership check that follows the last read (route, extra page, taskAuthInvalid mark).
+// RESIDUAL: what nothing reads after it lands: a form at the Discard or sign-in read, a Discard at the sign-in read, and
+// a dialog replacing the page at any of the three (the page is not re-classified after them). Each of these moments came
+// after today's reload had already been issued, so they are not newly unseen; they stay under DEFECT-AUTH-07 below.
+const residual = ({ m, at, R }) => (m === 'replaceDialog' && at >= R - 3) || (m === 'form' && at >= R - 2) || (m === 'discard' && at >= R - 1);
 const SEEN_KINDS = ['offHome', 'extraPage', 'replaceDialog', 'taskAuthInvalid'];
-test('B-DOC-008 | a change of ownership, route, extra page, dialog or taskAuthInvalid mark landing at any asynchronous step inside restartOwnSignIn is seen before the reload: the page is reloaded only if it still qualifies when the reload is issued, otherwise the outcome is "changed" or the matching refusal', async () => {
+test('B-DOC-008 | a change of ownership, route, extra page, dialog or taskAuthInvalid mark landing at any asynchronous step inside restartOwnSignIn is seen before the reload (a replaced dialog: at any step up to the re-classification): the page is reloaded only if it still qualifies when the reload is issued, otherwise the outcome is "changed" or the matching refusal', async () => {
   const cases = await mutationCases(SEEN_KINDS, ({ start, m, at, out, s }) => {
     if (out.reloaded) assert.equal(s.atReload, true, JSON.stringify({ start, m, at, out }));
     else assert.ok(REFUSALS.includes(out.outcome), out.outcome);
-  });
-  assert.equal(cases, SEEN_KINDS.length * (10 + 12)); // 10 reads on the modal path, 12 on the overlay path
-  await fc.assert(fc.asyncProperty(fc.constantFrom('expired', 'enterprise'), fc.array(fc.tuple(fc.nat(11), fc.constantFrom(...SEEN_KINDS)), { maxLength: 2 }), async (start, muts) => {
+  }, residual);
+  // 13 reads on the modal path, 15 on the overlay path; a replaced dialog at the last three of each is the residual.
+  assert.equal(cases, SEEN_KINDS.length * (13 + 15) - 2 * 3);
+  await fc.assert(fc.asyncProperty(fc.constantFrom('expired', 'enterprise'), fc.array(fc.tuple(fc.nat(14), fc.constantFrom(...SEEN_KINDS)), { maxLength: 2 }), async (start, muts) => {
+    const R = start === 'expired' ? 13 : 15;
+    fc.pre(!muts.some(([at, m]) => residual({ m, at, R })));
     const s = restartScenario(start, muts);
     const out = await restartOwnSignIn(s.runner, { now: () => 10 * MIN });
     if (out.reloaded) assert.equal(s.atReload, true, JSON.stringify({ start, muts }));
   }));
 });
-// DEFECT-AUTH-07. The final check (auth.mjs:871-875) re-reads ownership and the dialog class, but (a) the form and
-// Discard checks run only once, at :849, and (b) "not authenticated" is re-read at :872 BEFORE the three awaited reads of
-// the re-classification at :874. A form or Discard appearing after :849 on the error-modal page, or a sign-in completing
-// during the re-classification, is reloaded over.
-test('B-DOC-008 | OPEN DEFECT | a page that becomes signed in, or acquires a form or Discard, at any asynchronous step inside restartOwnSignIn is never reloaded', { todo: 'DEFECT-AUTH-07' }, async () => {
-  await mutationCases(['authenticated', 'form', 'discard'], ({ start, m, at, out, s }) => {
-    if (out.reloaded) assert.equal(s.atReload, true, JSON.stringify({ start, m, at, out }));
-  });
+// DEFECT-AUTH-07, fixed Dec 3 2026. The final check used to re-read ownership and the dialog class only: (a) the form and
+// Discard checks ran once, at the start, and (b) "not authenticated" was re-read BEFORE the three awaited reads of the
+// re-classification. Now, after the re-classification, the form and Discard check and isAuthenticated are read again,
+// sign-in last, then ownership is checked synchronously and the reload follows with no await in between.
+test('B-DOC-008 DEFECT-AUTH-07 | TESTED, fixed Dec 3 2026 | a page that becomes signed in at any asynchronous step inside restartOwnSignIn, or acquires a form or Discard at any step up to the repeated form check (form) or Discard check (Discard), is never reloaded; it ends as "form" or "signed_in_or_unknown" (or another existing refusal), with nothing reloaded', async () => {
+  const kinds = ['authenticated', 'form', 'discard'];
+  const cases = await mutationCases(kinds, ({ start, m, at, out, s }) => {
+    const facts = JSON.stringify({ start, m, at, out });
+    assert.equal(out.reloaded, false, facts); assert.equal(s.page.reloads, 0, facts);
+    assert.ok(REFUSALS.includes(out.outcome), facts);
+  }, residual);
+  assert.equal(cases, kinds.length * (13 + 15) - 2 * (2 + 1));
+  await fc.assert(fc.asyncProperty(fc.constantFrom('expired', 'enterprise'), fc.array(fc.tuple(fc.nat(14), fc.constantFrom(...kinds, ...SEEN_KINDS)), { minLength: 1, maxLength: 3 }), async (start, muts) => {
+    const R = start === 'expired' ? 13 : 15;
+    fc.pre(!muts.some(([at, m]) => residual({ m, at, R })));
+    const s = restartScenario(start, muts);
+    const out = await restartOwnSignIn(s.runner, { now: () => 10 * MIN });
+    if (out.reloaded) assert.equal(s.atReload, true, JSON.stringify({ start, muts }));
+  }), { numRuns: 400 });
 });
-test('DEFECT-AUTH-07 pin | on the expiry-modal page a form appearing after the first form check is reloaded over; on the Enterprise overlay a sign-in completing during the final re-classification is reloaded over', async () => {
+test('B-DOC-008 | OPEN DEFECT (remaining part) | a form appearing during the last two reads before the reload (Discard, sign-in), a Discard appearing during the last one, or a dialog replacing the page during the last three, is never reloaded over', { todo: 'DEFECT-AUTH-07' }, async () => {
+  await mutationCases(['form', 'discard', 'replaceDialog'], ({ start, m, at, out, s }) => {
+    if (out.reloaded) assert.equal(s.atReload, true, JSON.stringify({ start, m, at, out }));
+  }, args => !residual(args));
+});
+test('DEFECT-AUTH-07 pin | fixed Dec 3 2026: on the expiry-modal page a form appearing after the first form check now ends as "form" with no reload; on the Enterprise overlay a sign-in completing during the final re-classification now ends as "signed_in_or_unknown" with no reload', async () => {
   const s1 = restartScenario('expired', [[2, 'form']]);
   const o1 = await restartOwnSignIn(s1.runner, { now: () => 10 * MIN });
-  assert.equal(o1.outcome, 'reloaded'); assert.equal(s1.atReload, false, 'a form was visible when the reload was issued');
+  assert.deepEqual(o1, { closed: 0, left: 0, reloaded: false, outcome: 'form' }); assert.equal(s1.page.reloads, 0);
+  assert.equal(s1.runner.lastSignInReloadAt, undefined, 'the reset gap is not started');
   const s2 = restartScenario('enterprise', [[8, 'authenticated']]);
   const o2 = await restartOwnSignIn(s2.runner, { now: () => 10 * MIN });
-  assert.equal(o2.outcome, 'reloaded'); assert.equal(s2.auth, true, 'the page was signed in when the reload was issued');
+  assert.deepEqual(o2, { closed: 0, left: 0, reloaded: false, outcome: 'signed_in_or_unknown' }); assert.equal(s2.page.reloads, 0);
+  assert.equal(s2.runner.lastSignInReloadAt, undefined);
+});
+
+// ---- DEFECT-AUTH-07 guard: today's restartOwnSignIn as the oracle ------------------------------------------------
+// restartOwnSignInToday is restartOwnSignIn at 92c33ea, verbatim, with three changes that cannot move a decision: the
+// in-page classifiers are the real ones captured from auth.mjs (inPageFunctions), `now` must be passed (every call here
+// passes it), and readDialogShape is not copied (it only adds out.dialog on the 'dialog' and 'signin_error_other'
+// returns, after the decision; that field is left out of the comparison).
+let IN_PAGE = null;
+const visibleToday = loc => loc.isVisible().catch(() => false);
+async function enterpriseButtonToday(page) {
+  const named=page.getByRole('button',{name:ENTERPRISE,exact:true});
+  if(await visibleToday(named))return named;
+  const unlock=page.locator('#app-login-niam-unlock-button').filter({hasText:/^Login with Enterprise Credentials$/});
+  return await visibleToday(unlock)?unlock:named;
+}
+async function restartOwnSignInToday(runner,{now}){
+  const {surfaceFence,signinErrorDialog}=IN_PAGE,visible=visibleToday,enterpriseButton=enterpriseButtonToday,PCNX_HOME=HOME,readDialogShape=async()=>null;
+  const out={closed:0,left:0,reloaded:false,outcome:null};
+  let keepTransition=false;
+  try{
+    if(!runner?.page||runner.page.isClosed?.()||!runner.ctx){out.outcome='no_page';return out;}
+    if(runner.busy||runner.authPending||runner.passwordSubmission){out.outcome='auth_in_progress';return out;}
+    Object.assign(out,await closeStaleSignInPopups(runner,{detail:true}));
+    const p=runner.page,ctx=runner.ctx;
+    const owned=()=>!ctx.pages().some(q=>q!==p&&!q.isClosed())&&runner.page===p&&runner.ctx===ctx&&!runner.busy&&!runner.authPending&&!runner.passwordSubmission&&!p.isClosed()&&p.url()===PCNX_HOME;
+    const invalid=()=>runner.taskAuthInvalid?.context===runner.ctx&&runner.taskAuthInvalid?.anchor===p;
+    const classify=async()=>{
+      if(await p.locator(DIALOG_SELECTOR).count()){
+        if(await p.evaluate(surfaceFence)===true){
+          if(await visible(p.locator('#niam-system-code-header')))return 'routable';
+          const phrase=await p.evaluate(surfaceFence,'waiting_phrase');
+          if(phrase==='enterprise')return 'enterprise_wait';
+          if(phrase==='login')return 'login_wait';
+          if(phrase!=='none')return 'benign_other';
+        }else{
+          const kind=await p.evaluate(signinErrorDialog).catch(()=>null);
+          return kind==='expired'?'error_expired':kind==='other'?'error_other':'dialog';
+        }
+      }
+      if(await visible(await enterpriseButton(p))||await visible(p.locator('#niam-system-code-header')))return 'routable';
+      return 'blank';
+    };
+    try{
+      if(ctx.pages().some(q=>q!==p&&!q.isClosed())){out.outcome='other_page';return out;}
+      if(p.url()!==PCNX_HOME){out.outcome='not_home_route';return out;}
+      if(await runner.isAuthenticated?.().catch(()=>true)!==false){out.outcome='signed_in_or_unknown';return out;}
+      if(await p.locator('[id^="nxSubmitButton_"]:visible').count()||await p.getByRole('button',{name:'Discard',exact:true}).isVisible()){out.outcome='form';return out;}
+      const kind=await classify();
+      if(kind==='routable'){out.outcome='routable';return out;}
+      if(['dialog','error_other','benign_other'].includes(kind)||(kind==='error_expired'&&invalid())){
+        const held=kind==='error_other'&&!invalid();
+        out.outcome=held?'signin_error_other':'dialog';
+        if(held&&runner.authStats)runner.authStats.signin_error_held=(runner.authStats.signin_error_held||0)+1;
+        const shape=await readDialogShape(p);if(shape)out.dialog=shape;
+        return out;
+      }
+      if(kind==='login_wait'){
+        const seen=runner.loginTransitionSeen;
+        keepTransition=true;
+        if(!seen||seen.page!==p||!Number.isFinite(seen.at)){runner.loginTransitionSeen={page:p,at:now()};out.outcome='login_transition';return out;}
+        if(now()-seen.at<LOGIN_TRANSITION_STUCK_MS){out.outcome='login_transition';return out;}
+      }
+      const last=runner.lastSignInReloadAt;
+      if(Number.isFinite(last)&&now()-last<SIGNIN_RESET_GAP_MS){out.outcome='reset_wait';return out;}
+      if(!owned()){out.outcome='changed';return out;}
+      if(await runner.isAuthenticated?.().catch(()=>true)!==false){out.outcome='signed_in_or_unknown';return out;}
+      if(!owned()){out.outcome='changed';return out;}
+      const again=await classify().catch(()=>null);
+      if(again!==kind||!owned()||(kind==='error_expired'&&invalid())){out.outcome='changed';return out;}
+      runner.lastSignInReloadAt=now();keepTransition=false;
+      await p.reload({waitUntil:'domcontentloaded',timeout:15000});
+      out.reloaded=true;out.outcome='reloaded';
+      if(runner.authStats){
+        runner.authStats.signin_page_resets=(runner.authStats.signin_page_resets||0)+1;
+        if(kind==='error_expired')runner.authStats.signin_error_resets=(runner.authStats.signin_error_resets||0)+1;
+      }
+    }catch{out.outcome=out.reloaded?'reloaded':'unavailable';}
+  }finally{
+    if(runner){
+      out.outcome??='unavailable';
+      if(!keepTransition)runner.loginTransitionSeen=null;
+      runner.lastSignInRestart={outcome:out.outcome,reloaded:out.reloaded,closed:out.closed,left:out.left,...(out.dialog?{dialog:out.dialog}:{})};
+    }
+  }
+  return out;
+}
+// Start pages: every class the restart decides on. The waiting overlays reach the reload; the others stop earlier.
+const GUARD_STARTS = {
+  expired: () => expiredBody(), enterprise: () => enterpriseWait(), login: () => loginWait(), blank: () => [h('div', {}, 'PCNX')],
+  errorOther: () => [errorModal({ message: 'Your licence is not valid.' })], chooser: () => [chooser()],
+  enterpriseButton: () => [loginButton()], dialog: () => [h('div', { role: 'dialog' }, 'Unsaved changes')],
+};
+const MUTATION_KINDS = Object.keys(MUTATE);
+function guardScenario(g, mutations) {
+  const ctx = new FakeContext(), page = new FakePage(ctx, HOME, GUARD_STARTS[g.start]()), other = { isClosed: () => false };
+  const s = { page, ctx: { pages: () => s.extra ? [page, other] : [page] }, auth: false, extra: false, reads: 0, atReload: null };
+  s.runner = { page, ctx: s.ctx, signInPopups: [], authStats: {}, isAuthenticated: async () => { s.tick(); return s.auth; } };
+  if (g.last !== null) s.runner.lastSignInReloadAt = 10 * MIN - g.last;
+  if (g.sighted) s.runner.loginTransitionSeen = { page, at: 10 * MIN - 3 * MIN };
+  if (g.invalid) s.runner.taskAuthInvalid = { context: s.ctx, anchor: page };
+  s.tick = () => { for (const [at, m] of mutations) if (at === s.reads) MUTATE[m](s); s.reads++; };
+  page.onRead = s.tick;
+  const reload = page.reload.bind(page);
+  page.reload = async o => { s.atReload = reloadAllowedNow(s, g.start === 'expired' ? 'expired' : 'other'); return reload(o); };
+  return s;
+}
+const visibleForm = s => s.page.query('[id^="nxSubmitButton_"]:visible').length > 0 || s.page.query('button').some(b => b.innerText === 'Discard');
+const guardView = (s, out) => {
+  const { dialog, ...o } = out, r = s.runner, seen = r.loginTransitionSeen;
+  const { dialog: d2, ...last } = r.lastSignInRestart || {};
+  return { out: o, last, reloadAt: r.lastSignInReloadAt ?? null, seen: seen ? { same: seen.page === s.page, at: seen.at } : null, stats: { ...r.authStats }, reloads: s.page.reloads };
+};
+// Compares one start and one mutation schedule. Returns 'same', or 'skipped' when only today's function reloads.
+async function compareRestart(g, muts) {
+  const a = guardScenario(g, muts), outA = await restartOwnSignInToday(a.runner, { now: () => 10 * MIN });
+  const b = guardScenario(g, muts), outB = await restartOwnSignIn(b.runner, { now: () => 10 * MIN });
+  const facts = JSON.stringify({ g, muts, today: outA.outcome, now: outB.outcome });
+  if (outB.reloaded) assert.equal(outA.reloaded, true, 'reloads only where today reloads: ' + facts);
+  if (!outA.reloaded || outB.reloaded) { assert.deepEqual(guardView(b, outB), guardView(a, outA), facts); return { kind: outA.reloaded ? 'reloaded' : 'same', reads: a.reads }; }
+  // Today reloads, the new function does not. Its outcome is one today already returns from the same place, and at its
+  // decision the page no longer met today's own reload rule; when every change landed at a read today's function also
+  // made, what it saw was a form, a Discard control or a signed-in page.
+  assert.ok(['form', 'signed_in_or_unknown', 'changed'].includes(outB.outcome), facts);
+  assert.equal(reloadAllowedNow(b, g.start === 'expired' ? 'expired' : 'other'), false, facts);
+  if (muts.every(([at]) => at < a.reads)) assert.ok(b.auth || visibleForm(b), facts);
+  assert.equal(b.page.reloads, 0, facts); assert.equal(b.runner.lastSignInReloadAt ?? null, g.last === null ? null : 10 * MIN - g.last, facts);
+  return { kind: 'skipped', reads: a.reads };
+}
+const guardStarts = () => product(Object.keys(GUARD_STARTS), [null, 1 * MIN, 6 * MIN], [false, true], [false, true]).map(([start, last, sighted, invalid]) => ({ start, last, sighted, invalid }));
+test('DEFECT-AUTH-07 guard | against today\'s restartOwnSignIn (frozen copy) over every start page, reset gap, login sighting and taskAuthInvalid mark, with no change and with any one change at any read: the new function reloads only where today\'s does, decides identically wherever today\'s does not reload, and skips a reload only when the page then showed a form, Discard or a signed-in state (or, for a change after today\'s last read, failed today\'s own reload rule)', async () => {
+  IN_PAGE ??= await inPageFunctions(restartOwnSignIn);
+  const counts = { same: 0, reloaded: 0, skipped: 0 };
+  for (const g of guardStarts()) {
+    const base = await compareRestart(g, []); counts[base.kind]++;
+    for (const [m, at] of product(MUTATION_KINDS, [...Array(base.reads + 4).keys()])) counts[(await compareRestart(g, [[at, m]])).kind]++;
+  }
+  assert.ok(counts.same > 1000 && counts.reloaded > 100, JSON.stringify(counts));
+  console.log('[DEFECT-AUTH-07 guard] exhaustive single changes:', JSON.stringify(counts));
+  await fc.assert(fc.asyncProperty(fc.constantFrom(...guardStarts()), fc.array(fc.tuple(fc.nat(18), fc.constantFrom(...MUTATION_KINDS)), { maxLength: 3 }), async (g, muts) => { await compareRestart(g, muts); }), { numRuns: 2000 });
 });
 
 // ---- B-DOC-012: person prompts are never touched -----------------------------------------------------------------

@@ -800,6 +800,9 @@ export async function closeStaleSignInPopups(runner,{detail=false}={}){
 // 'login_transition' and remembers the time (runner.loginTransitionSeen); only the same state on the same page seen again
 // at least LOGIN_TRANSITION_STUCK_MS later is reloaded (still rate-limited). (c) Immediately before the reload the full
 // ownership check, not-authenticated and the dialog classification are repeated; any difference returns 'changed'.
+// 0.19 (DEFECT-AUTH-07): after that re-classification the form and Discard check ('form') and not-authenticated
+// ('signed_in_or_unknown') are read once more, sign-in last, and the ownership check is repeated with no await between
+// it and the reload ('changed'). These can only stop a reload.
 // (d) isAuthenticated() is deliberately false on a main page that taskAuthInvalid marks (report.mjs), and that page may
 // be signed in behind a dialog: there the error modal or any non-benign dialog is never reloaded ('dialog').
 // (e) runner.lastSignInRestart is recorded for every outcome, the early returns included.
@@ -873,6 +876,10 @@ export async function restartOwnSignIn(runner,{now=restartClock(runner)}={}){
       if(!owned()){out.outcome='changed';return out;}
       const again=await classify().catch(()=>null);
       if(again!==kind||!owned()||(kind==='error_expired'&&invalid())){out.outcome='changed';return out;}
+      if(await p.locator('[id^="nxSubmitButton_"]:visible').count()||await p.getByRole('button',{name:'Discard',exact:true}).isVisible()){out.outcome='form';return out;}
+      if(await runner.isAuthenticated?.().catch(()=>true)!==false){out.outcome='signed_in_or_unknown';return out;}
+      // Nothing is awaited from here to the reload.
+      if(!owned()||(kind==='error_expired'&&invalid())){out.outcome='changed';return out;}
       runner.lastSignInReloadAt=now();keepTransition=false;
       await p.reload({waitUntil:'domcontentloaded',timeout:15000});
       out.reloaded=true;out.outcome='reloaded';
