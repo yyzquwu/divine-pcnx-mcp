@@ -590,13 +590,18 @@ T('INV-SCRIPTS-25 | TESTED | update replaces exactly the files its manifest list
 });
 
 // ---- INV-SCRIPTS-26: Update never writes outside the software files of its own release ---------------------------------------
-// The manifest path filter (Update:45) only recognises '/' separators, and the destination is not checked against the release
-// root. Minimal manifests: a private file named with backslashes, config.json named with backslashes, and a path that leaves the
-// release through ..\package (which resolves back inside the extracted package, so the package-side check passes).
+// Until Dec 3 2026 the manifest path filter only recognised '/' separators and the destination was not checked against the release
+// root (DEFECT-SCRIPTS-06). Now a manifest path must be a plain relative path (Test-PCNXUpdatePath in Update-PCNX.ps1), checked
+// before anything is copied; its destination must resolve inside the release; and the keep-local-config rule compares resolved
+// paths. Minimal manifests: a private file named with backslashes, config.json named with backslashes, a path that leaves the
+// release through ..\package (which resolves back inside the extracted package, so the package-side check passes), and config.json
+// with a trailing dot (Windows drops it, so it names config.json). Controls that are still accepted, exactly as before: config.json
+// spelled in another case (the local config is kept), and one module named twice in two spellings (copied once).
 const ESCAPES = {
   'private file via backslashes': {path: 'work\\pcnx-runner\\private\\archive-worker.json', entry: 'work/pcnx-runner/private/archive-worker.json', check: rel => path.join(rel, 'work', 'pcnx-runner', 'private', 'archive-worker.json')},
   'config.json via backslashes': {path: 'outputs\\pcnx-report-runner\\config.json', entry: 'outputs/pcnx-report-runner/config.json', check: rel => path.join(appOf(rel), 'config.json')},
-  'outside the release via ..': {path: '../package/escape.mjs', entry: 'escape.mjs', check: rel => path.join(path.dirname(rel), 'package', 'escape.mjs')}
+  'outside the release via ..': {path: '../package/escape.mjs', entry: 'escape.mjs', check: rel => path.join(path.dirname(rel), 'package', 'escape.mjs')},
+  'config.json with a trailing dot': {path: 'outputs/pcnx-report-runner/config.json.', entry: 'outputs/pcnx-report-runner/config.json', check: rel => path.join(appOf(rel), 'config.json')}
 };
 const escapeRuns = {};
 const updateEscape = (t, label) => (escapeRuns[label] ??= updateEscapeRun(label));
@@ -604,23 +609,78 @@ async function updateEscapeRun(label) {
   const dir = await fixture('update-escape');
   onFileEnd(() => cleanup(dir));
   const rel = await updatableRelease(dir), e = ESCAPES[label], target = e.check(rel);
-  const before = await readFile(target).catch(() => null);
+  const before = await readFile(target).catch(() => null), treeBefore = await snapshotTree(rel);
   const gh = await ghPackage(dir, 'x', '0.15.1', [{path: e.path, entry: e.entry, content: Buffer.from('SYNTHETIC REPLACED\n')}]);
   const res = await runUpdate(dir, rel, gh).then(r => ({ok: true, out: r.stdout}), err => ({ok: false, out: err.stderr + err.stdout}));
-  return {before, after: await readFile(target).catch(() => null), res};
+  return {before, after: await readFile(target).catch(() => null), res, treeBefore, treeAfter: await snapshotTree(rel)};
 }
+const notUpdateWork = s => Object.fromEntries(Object.entries(s).filter(([k]) => !/^work[\\/]update-[0-9a-f]{32}([\\/]|$)/.test(k)));
 for (const label of Object.keys(ESCAPES)) {
-  T(`INV-SCRIPTS-26 | COUNTEREXAMPLE | update refuses a manifest path that would replace data or config, or write outside the release (${label})`, {todo: 'DEFECT-SCRIPTS-06'}, async t => {
-    if (!isWin) return;
+  T(`INV-SCRIPTS-26 | TESTED (fixed Dec 3 2026, DEFECT-SCRIPTS-06) | update refuses a manifest path that would replace data or config, or write outside the release (${label})`, {skip: !isWin, timeout: 600000}, async t => {
     const {before, after, res} = await updateEscape(t, label);
     assert.ok(!res.ok || (before === null ? after === null : after?.equals(before)), `${label}: written`);
   });
-  T(`DEFECT-SCRIPTS-06 pin | update writes through a manifest path: ${label}`, {skip: !isWin, timeout: 600000}, async t => {
-    const {after, res} = await updateEscape(t, label);
-    assert.equal(res.ok, true, res.out);
-    assert.equal(after?.toString(), 'SYNTHETIC REPLACED\n');
+  T(`DEFECT-SCRIPTS-06 pin (fixed Dec 3 2026) | update refuses the manifest path before anything is copied, and the release is byte-identical: ${label}`, {skip: !isWin, timeout: 600000}, async t => {
+    const {before, after, res, treeBefore, treeAfter} = await updateEscape(t, label);
+    assert.equal(res.ok, false, res.out);
+    assert.match(res.out, /Unexpected release file path\./);
+    assert.ok(before === null ? after === null : after?.equals(before), `${label}: the target changed`);
+    assert.deepEqual(notUpdateWork(treeAfter), notUpdateWork(treeBefore), `${label}: the release changed`);
   });
 }
+const STILL_ACCEPTED = {
+  'config.json in another case (the local config is kept)': {files: [{path: 'OUTPUTS/PCNX-Report-Runner/CONFIG.JSON', entry: 'outputs/pcnx-report-runner/config.json'}], expect: 'kept'},
+  'one module named twice in two spellings (copied once)': {files: [{path: 'outputs/pcnx-report-runner/a.mjs'}, {path: 'outputs/pcnx-report-runner/A.MJS', entry: 'second/a.mjs'}], expect: 'replaced'}
+};
+T('DEFECT-SCRIPTS-06 | TESTED (fixed Dec 3 2026) | plain manifest paths that were accepted before are still accepted with the same effect: config.json spelled in another case keeps the local config, a module named twice is replaced', {skip: !isWin, timeout: 900000}, async t => {
+  await Promise.all(Object.entries(STILL_ACCEPTED).map(async ([label, x]) => {
+    const dir = await fixture('update-accepted');
+    t.after(() => cleanup(dir));
+    const rel = await updatableRelease(dir), configBefore = await readFile(path.join(appOf(rel), 'config.json'));
+    const gh = await ghPackage(dir, 'a', '0.15.1', x.files.map(f => ({...f, content: Buffer.from('SYNTHETIC REPLACED\n')})));
+    const res = await runUpdate(dir, rel, gh).then(r => ({ok: true, out: r.stdout}), err => ({ok: false, out: err.stderr + err.stdout}));
+    assert.equal(res.ok, true, `${label}: ${res.out}`);
+    if (x.expect === 'kept') assert.ok((await readFile(path.join(appOf(rel), 'config.json'))).equals(configBefore), `${label}: the local config changed`);
+    else assert.equal(await readFile(path.join(appOf(rel), 'a.mjs'), 'utf8'), 'SYNTHETIC REPLACED\n', label);
+  }));
+});
+
+// The path rule itself: Test-PCNXUpdatePath taken from the real Update-PCNX.ps1 by its syntax tree, run under PowerShell 7 and 5.1.
+// Accepted: every path today's manifest.json lists, and random plain paths (1-4 names of letters, digits, spaces, dots, brackets,
+// punctuation and non-ASCII letters; no name '.', '..', ending in '.' or ' ', containing '~', or a device name). Refused: a fixed
+// list of every refused form, and random plain paths with one such form put in.
+const UPDATE_PATH_FN = `$tk = $null; $er = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($c.script, [ref]$tk, [ref]$er)
+$fn = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-PCNXUpdatePath' }, $true))[0]
+. ([scriptblock]::Create($fn.Extent.Text))
+@{ v = @(foreach ($p in $c.paths) { [bool](Test-PCNXUpdatePath $p) }) }`;
+const NAME_CHARS = [...'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789', ' ', '.', '_', '-', '(', ')', '+', ',', ';', '=', '@', '#', '$', '%', '&', "'", '!', '{', '}', '[', ']', '\u00e9', '\u00fc', '\u00df', '\u0416', '\u4e2d'];
+const DEVICE = /^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(\.|$)/i;
+const plainName = fc.string({unit: fc.constantFrom(...NAME_CHARS), minLength: 1, maxLength: 12}).filter(s => s !== '.' && s !== '..' && !/[. ]$/.test(s) && !DEVICE.test(s));
+const plainPath = fc.array(plainName, {minLength: 1, maxLength: 4}).map(a => a.join('/'));
+const BAD_PATHS = ['', '/', 'a/', '/a.mjs', '//server/share/a.mjs', 'a//b.mjs', './a.mjs', 'a/./b.mjs', '../a.mjs', 'a/../b.mjs', 'outputs/..', 'a\\b.mjs',
+  'outputs\\pcnx-report-runner\\config.json', 'C:/a.mjs', 'C:a.mjs', 'c:\\a.mjs', 'a.mjs:stream', 'outputs/pcnx-report-runner/config.json.', 'outputs/pcnx-report-runner/config.json ',
+  'a./b.mjs', 'a /b.mjs', 'OUTPUT~1/PCNX-R~1/config.json', 'a~b.mjs', 'a*b.mjs', 'a?b.mjs', 'a"b.mjs', 'a<b.mjs', 'a>b.mjs', 'a|b.mjs', 'a\u0001b.mjs', 'a\tb.mjs', 'a\u001fb.mjs',
+  'NUL', 'nul.mjs', 'outputs/CON/a.mjs', 'COM1', 'lpt9.log', 'Aux.json', 7, null, true];
+const INJECT = ['\\', '/../', '/./', '//', ':', '~', '*', '?', '"', '<', '>', '|', '\u0000', '\u0007'];
+T('DEFECT-SCRIPTS-06 | PROVED-BOUNDED | Test-PCNXUpdatePath accepts every path today\'s manifest.json lists and every generated plain relative path, and refuses every listed non-plain form and every generated path with one such form put in (PowerShell 7 and 5.1)', {skip: !isWin, timeout: 900000}, async t => {
+  const dir = await fixture('update-path-rule');
+  t.after(() => cleanup(dir));
+  const listed = JSON.parse(await readFile(path.join(root, 'manifest.json'), 'utf8')).files.map(f => f.path);
+  const good = [...listed, ...fc.sample(plainPath, {numRuns: runs(300, 3000)})];
+  const injected = fc.sample(fc.tuple(plainPath, fc.constantFrom(...INJECT), fc.nat()), {numRuns: runs(100, 1000)})
+    .map(([p, bad, k]) => { const i = 1 + (k % Math.max(1, p.length - 1)); return p.slice(0, i) + bad + p.slice(i); });
+  const tail = fc.sample(fc.tuple(plainPath, fc.constantFrom('.', ' ')), {numRuns: runs(30, 300)}).map(([p, end]) => p + end);
+  const bad = [...BAD_PATHS, ...injected, ...tail];
+  const script = path.join(root, 'Update-PCNX.ps1');
+  for (const engine of [PWSH, 'powershell.exe']) {
+    const [r] = await psBatch({dir, engine, cases: [{script, paths: [...good, ...bad]}], body: UPDATE_PATH_FN});
+    assert.equal(r.v.length, good.length + bad.length, engine);
+    good.forEach((p, i) => assert.equal(r.v[i], true, `${engine}: refused a plain path ${JSON.stringify(p)}`));
+    bad.forEach((p, i) => assert.equal(r.v[good.length + i], false, `${engine}: accepted ${JSON.stringify(p)}`));
+  }
+  t.diagnostic(`accepted ${listed.length} manifest paths and ${good.length - listed.length} generated plain paths; refused ${bad.length} (${BAD_PATHS.length} listed, ${injected.length + tail.length} generated); both engines`);
+});
 
 // ---- INV-SCRIPTS-27: an update that fails part-way leaves a runnable release ----------------------------------------------------
 // Update copies files one by one over the running release (Update:51-61) and keeps a backup, but nothing restores it on failure.

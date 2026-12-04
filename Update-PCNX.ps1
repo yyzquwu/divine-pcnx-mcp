@@ -9,6 +9,22 @@ $claudeCfg = if ($ClaudeConfigPath) { $ClaudeConfigPath } else { Join-Path $env:
 $codexCfg = if ($ConfigPath) { $ConfigPath } elseif ($env:CODEX_HOME) { Join-Path $env:CODEX_HOME 'config.toml' } else { Join-Path $env:USERPROFILE '.codex\config.toml' }
 # Preflight before the download, the file copies and the Install call: an unsupported registration stops the update here.
 Assert-PCNXRegistrationsSupported -ClaudeConfigPath $claudeCfg -CodexConfigPath $codexCfg
+
+# A manifest path must be a plain relative path as Build-PCNX writes it: names separated by '/', no backslash, drive, colon or
+# leading '/', no empty, '.' or '..' name, no name ending in '.' or ' ' (Windows drops those, so 'config.json.' would be
+# config.json), no '~' (8.3 short-name aliases), no character Windows forbids in a file name and no device name (CON, NUL, COM1...).
+# Every path Build-PCNX emits is such a path. Verify-PCNXPackage.ps1 is not run here: it needs PowerShell 7.2 and Update PCNX.cmd
+# runs Windows PowerShell 5.1.
+function Test-PCNXUpdatePath($Path) {
+    if ($Path -isnot [string] -or !$Path) { return $false }
+    $bad = [IO.Path]::GetInvalidFileNameChars()
+    foreach ($name in $Path.Split('/')) {
+        if (!$name -or $name -eq '.' -or $name -eq '..' -or $name.EndsWith('.') -or $name.EndsWith(' ') -or $name.Contains('~') -or $name.IndexOfAny($bad) -ge 0) { return $false }
+        if ($name -match '^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(\.|$)') { return $false }
+    }
+    return $true
+}
+
 $loc = Get-PCNXCurrentLocations -ClaudeConfigPath $claudeCfg -CodexConfigPath $codexCfg -IgnoreState:([bool]$StateDir) -IgnoreDownloads:([bool]$DownloadsDir)
 if (!$StateDir) { $StateDir = $loc.StateDir }
 if (!$DownloadsDir) { $DownloadsDir = $loc.DownloadsDir }
@@ -40,9 +56,15 @@ Expand-Archive -LiteralPath $zip -DestinationPath $pkg
 $new = Get-Content -LiteralPath (Join-Path $pkg 'manifest.json') -Raw | ConvertFrom-Json
 if ($new.repository -ne $Repo) { throw 'Release repository does not match.' }
 $prefix = [IO.Path]::GetFullPath($pkg) + '\'
+# Every destination must resolve inside this release; the local config is recognised by its resolved path, not one spelling.
+$releaseRoot = [IO.Path]::GetFullPath($PSScriptRoot).TrimEnd('\') + '\'
+$localConfig = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'outputs\pcnx-report-runner\config.json'))
 foreach ($f in $new.files) {
+    if (!(Test-PCNXUpdatePath $f.path)) { throw 'Unexpected release file path.' }
     $path = [IO.Path]::GetFullPath((Join-Path $pkg $f.path))
     if (!$path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -or $f.path -match '(^|/)(work|downloads|node_modules)/|\.(sqlite|dpapi|csv|pdf|png|xlsx)|connection\.json') { throw 'Unexpected release file path.' }
+    $target = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot $f.path))
+    if (!$target.StartsWith($releaseRoot, [StringComparison]::OrdinalIgnoreCase)) { throw 'Unexpected release file path.' }
     if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $f.sha256) { throw "File checksum failed: $($f.path)" }
 }
 $backup = Join-Path $tmp 'previous-software'
@@ -55,7 +77,7 @@ foreach ($rel in $paths) {
         New-Item -ItemType Directory -Force -Path (Split-Path $bak) | Out-Null
         Copy-Item -LiteralPath $dst -Destination $bak
     }
-    if ($rel -eq 'outputs/pcnx-report-runner/config.json' -and (Test-Path -LiteralPath $dst)) { continue }
+    if ([string]::Equals([IO.Path]::GetFullPath($dst), $localConfig, [StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $dst)) { continue }
     New-Item -ItemType Directory -Force -Path (Split-Path $dst) | Out-Null
     Copy-Item -LiteralPath (Join-Path $pkg $rel) -Destination $dst -Force
 }
