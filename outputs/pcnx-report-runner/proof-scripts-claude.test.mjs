@@ -7,6 +7,7 @@ import {writeFile, readFile, readdir} from 'node:fs/promises';
 import path from 'node:path';
 import {fc} from './prop.mjs';
 import {setServer, setServerFile, validateEntry} from './claude-config.mjs';
+import {FROZEN_PS} from './proof-scripts-frozen.mjs';
 import {isWin, fixture, cleanup, psBatch, PWSH, PS51, mcpOf, DEEP, runs, sampleOf, domainNote, once, onFileEnd, concurrentSuite, PROCS} from './proof-scripts-support.mjs';
 const T = concurrentSuite('proof-scripts-claude', test, describe, after);
 
@@ -117,7 +118,7 @@ T('DEFECT-SCRIPTS-08 pin | fixed Dec 3 2026 (= DEFECT-SURFACE-01): a hand-edited
 // Domain: mcpServers holding, at top level or in a project, a server named divine-pcnx, Divine-PCNX, DIVINE-PCNX, divine-pcnx
 // plus a case variant, or none; both engines. Claude Code keys are case-sensitive JavaScript property names.
 const VARIANTS = {exact: ['divine-pcnx'], title: ['Divine-PCNX'], upper: ['DIVINE-PCNX'], both: ['divine-pcnx', 'Divine-PCNX'], none: ['other']};
-const READ = `try { $e = Get-PCNXClaudeEntry -ConfigPath $c.f; $l = New-Object System.Collections.ArrayList; Find-PCNXClaudeEntries (Read-PCNXClaudeConfig $c.f) $l; @{ top = [bool]$e; found = $l.Count } } catch { @{ err = $_.Exception.Message } }`;
+const READ = `try { $e = Get-PCNXClaudeEntry -ConfigPath $c.f; $l = New-Object System.Collections.ArrayList; Find-PCNXClaudeEntries (Read-PCNXClaudeConfig $c.f) $l; $a = @(Get-PCNXAllRegistrations -ClaudeConfigPath $c.f -CodexConfigPath $c.x); $r = Get-PCNXRegistrations -ClaudeConfigPath $c.f -CodexConfigPath $c.x; @{ top = [bool]$e; found = $l.Count; all = $a.Count; reg = [bool]$r.Claude } } catch { @{ err = $_.Exception.Message } }`;
 const variantRuns = {};
 const readVariants = (t, engine) => (variantRuns[engine] ??= readVariantsRun(engine));
 async function readVariantsRun(engine) {
@@ -128,25 +129,89 @@ async function readVariantsRun(engine) {
   for (const [label, names] of Object.entries(VARIANTS)) for (const where of ['top', 'project']) {
     const servers = Object.fromEntries(names.map(nm => [nm, e])), f = path.join(dir, `${label}-${where}.json`);
     await writeFile(f, JSON.stringify(where === 'top' ? {mcpServers: servers} : {projects: {'C:\\p': {mcpServers: servers}}}));
-    cases.push({f, label, where, exact: names.includes('divine-pcnx')});
+    cases.push({f, x: path.join(dir, 'absent-config.toml'), label, where, exact: names.includes('divine-pcnx')});
   }
   return {cases, out: await psBatch({dir, engine, cases, body: READ})};
 }
-T('INV-SCRIPTS-32 | COUNTEREXAMPLE | the PowerShell readers report a divine-pcnx registration exactly when Claude Code has a server named divine-pcnx', {todo: 'DEFECT-SCRIPTS-09'}, async t => {
-  if (!isWin) return;
+// Except where it throws (a file holding two spellings, which ConvertFrom-Json refuses), the readers see the entry exactly when
+// the name is divine-pcnx; Get-PCNXAllRegistrations (prune and the preflight) still counts a case variant, as before the fix,
+// because Claude Code runs that server too.
+T('INV-SCRIPTS-32 | TESTED (fixed Dec 3 2026; both engines, 5 name sets x 2 places) | the PowerShell readers report a divine-pcnx registration exactly when Claude Code has a server named divine-pcnx (DEFECT-SCRIPTS-09)', {skip: !isWin, timeout: 300000}, async t => {
   for (const engine of [PWSH, PS51]) {
     const {cases, out} = await readVariants(t, engine);
-    out.forEach((r, i) => { const c = cases[i]; assert.ok(!r.err, `${c.label}/${c.where}: ${r.err}`); assert.equal(c.where === 'top' ? r.top : r.found > 0, c.exact, `${engine} ${c.label}/${c.where}`); });
+    out.forEach((r, i) => {
+      const c = cases[i];
+      if (c.label === 'both') { assert.ok(r.err, `${engine} both/${c.where}: a file with two spellings must still be refused`); return; }
+      assert.ok(!r.err, `${c.label}/${c.where}: ${r.err}`);
+      assert.equal(c.where === 'top' ? r.top : r.found > 0, c.exact, `${engine} ${c.label}/${c.where}`);
+      if (c.where === 'top') assert.equal(r.reg, c.exact, `${engine} ${c.label}: Get-PCNXRegistrations (Install, Update, Rollback locations)`);
+      assert.equal(r.all, c.label === 'none' ? 0 : 1, `${engine} ${c.label}/${c.where}: Get-PCNXAllRegistrations (prune) keeps counting a case variant`);
+    });
   }
 });
-T('DEFECT-SCRIPTS-09 pin | a server named Divine-PCNX is read as the divine-pcnx registration (both engines), and a file holding both spellings cannot be read at all', {skip: !isWin, timeout: 300000}, async t => {
+T('DEFECT-SCRIPTS-09 pin (fixed Dec 3 2026) | a server named Divine-PCNX is no longer read as the divine-pcnx registration (both engines), prune still keeps its release, and a file holding both spellings is still refused', {skip: !isWin, timeout: 300000}, async t => {
   for (const engine of [PWSH, PS51]) {
     const {cases, out} = await readVariants(t, engine);
     const get = (label, where) => out[cases.findIndex(c => c.label === label && c.where === where)];
-    assert.equal(get('title', 'top').top, true, engine);
-    assert.equal(get('upper', 'project').found, 1, engine);
+    assert.equal(get('title', 'top').top, false, engine);
+    assert.equal(get('title', 'top').all, 1, engine);
+    assert.equal(get('upper', 'project').found, 0, engine);
+    assert.equal(get('upper', 'project').all, 1, engine);
     assert.ok(get('both', 'top').err, `${engine}: ${JSON.stringify(get('both', 'top'))}`);
+    assert.ok(get('both', 'project').err, `${engine}: ${JSON.stringify(get('both', 'project'))}`);
   }
+});
+
+// DEFECT-SCRIPTS-09 guard. Oracle: today's module (fd0bcb9: the current PCNX-Common.ps1 followed by the frozen text of the
+// changed functions, proof-scripts-frozen.mjs) in one PowerShell process, the current module in another, on the same files.
+// Domain: random Claude Code configs: top-level keys, mcpServers at the top and per project (and inside arrays), server names
+// from divine-pcnx, other names and names that differ by one character (divine-pcnx-dev, divine_pcnx, ' divine-pcnx', a soft hyphen,
+// dotless i, Kelvin sign), entries valid (fully qualified paths, state and downloads folders set or not, pre-0.15 and 0.15+ releases)
+// or invalid (bare command, relative mcp.mjs, args not an array, http entries, null). Without a case variant of divine-pcnx every
+// reader answers as today: Get-PCNXClaudeEntry, Find-PCNXClaudeEntries, Get-PCNXAllRegistrations, Get-PCNXRegistrations,
+// Get-PCNXCurrentLocations and the preflight (values, or the same error message). With case variants (Divine-PCNX, DIVINE-PCNX,
+// divine-PCNX) Get-PCNXAllRegistrations and the preflight still answer as today (prune unchanged).
+const VARIANT_NAMES = ['Divine-PCNX', 'DIVINE-PCNX', 'divine-PCNX'];
+const NEAR_NAMES = ['other', 'divine-pcnx-dev', 'divine_pcnx', ' divine-pcnx', 'divine\u00ad-pcnx', 'd\u0131vine-pcnx', 'divine-pcn\u212a', 'pcnx'];
+const GUARD = `
+function Try-It([scriptblock]$f) { try { $v = & $f; ConvertTo-Json -InputObject $v -Depth 6 -Compress } catch { 'ERR ' + $_.Exception.Message } }
+@{
+  top = Try-It { Get-PCNXClaudeEntry -ConfigPath $c.f }
+  found = Try-It { $l = New-Object System.Collections.ArrayList; Find-PCNXClaudeEntries (Read-PCNXClaudeConfig $c.f) $l; ,@($l.ToArray()) }
+  all = Try-It { ,@(Get-PCNXAllRegistrations -ClaudeConfigPath $c.f -CodexConfigPath $c.x) }
+  regs = Try-It { Get-PCNXRegistrations -ClaudeConfigPath $c.f -CodexConfigPath $c.x }
+  loc = Try-It { Get-PCNXCurrentLocations -ClaudeConfigPath $c.f -CodexConfigPath $c.x }
+  pre = Try-It { Assert-PCNXRegistrationsSupported -ClaudeConfigPath $c.f -CodexConfigPath $c.x; 'ok' }
+}`;
+T('DEFECT-SCRIPTS-09 guard | without a case variant of divine-pcnx every Claude Code reader answers exactly as before the fix; with one, prune and the preflight still do (random configs, today\'s module as oracle)', {skip: !isWin, timeout: 900000}, async t => {
+  const dir = await fixture('claude-guard');
+  t.after(() => cleanup(dir));
+  const rel = v => `C:\\synthetic-releases\\${v}-aaaa`;
+  const goodEntry = fc.record({v: fc.constantFrom('0.14.0', '0.15.0', '0.19.0'), state: fc.constantFrom(null, 'C:\\synthetic-state', 'D:/synthetic state/x'), dl: fc.constantFrom(null, 'C:\\synthetic-dl'), type: fc.constantFrom('stdio', undefined), extra: fc.boolean()})
+    .map(({v, state, dl, type, extra}) => { const env = {PCNX_PYTHON: 'C:\\synthetic-py\\python.exe'}; if (state) env.PCNX_STATE_DIR = state; if (dl) env.PCNX_DOWNLOADS_DIR = dl; const e = {command: 'C:\\synthetic-node\\node.exe', args: [`${rel(v)}\\outputs\\pcnx-report-runner\\mcp.mjs`], env}; if (type) e.type = type; if (extra) e.timeout = 30; return e; });
+  const badEntry = fc.constantFrom({type: 'stdio', command: 'node', args: []}, {type: 'stdio', command: 'C:\\n\\node.exe', args: ['outputs\\pcnx-report-runner\\mcp.mjs']}, {type: 'http', url: 'https://example.invalid/mcp'}, {command: 'C:\\n\\node.exe', args: 'C:\\r\\outputs\\pcnx-report-runner\\mcp.mjs'}, null);
+  const servers = withVariants => fc.dictionary(fc.constantFrom('divine-pcnx', ...NEAR_NAMES, ...(withVariants ? VARIANT_NAMES : [])), fc.oneof({weight: 12, arbitrary: goodEntry}, {weight: 1, arbitrary: badEntry}), {maxKeys: 3})
+    .filter(s => Object.keys(s).filter(k => k.toLowerCase() === 'divine-pcnx').length <= 1);
+  const config = withVariants => fc.record({top: fc.option(servers(withVariants)), projects: fc.dictionary(fc.constantFrom('C:\\p1', 'C:\\p2', 'D:\\p3'), fc.record({mcpServers: servers(withVariants), other: fc.boolean()}), {maxKeys: 2}), arr: fc.boolean(), misc: fc.dictionary(safeKey, leaf, {maxKeys: 3})})
+    .map(({top, projects, arr, misc}) => { const d = {...misc}; if (top) d.mcpServers = top; if (Object.keys(projects).length) d.projects = projects; if (arr) d.history = [{mcpServers: top ?? {}}]; return d; });
+  const plain = fc.sample(config(false), {numRuns: runs(60, 300)}), mixed = fc.sample(config(true), {numRuns: runs(30, 150)});
+  const cases = [];
+  for (const [n, d] of [...plain, ...mixed].entries()) { const f = path.join(dir, `c${n}.json`); await writeFile(f, JSON.stringify(d, null, n % 2 ? 2 : undefined)); cases.push({f, x: path.join(dir, 'absent-config.toml')}); }
+  const [now, before] = await Promise.all([psBatch({dir, cases, body: GUARD}), psBatch({dir, cases, body: GUARD, prelude: FROZEN_PS})]);
+  let variants = 0, entries = 0;
+  for (const [n, c] of cases.entries()) {
+    const text = await readFile(c.f, 'utf8'), ctx = `case ${n}\n${text}`;
+    const hasVariant = VARIANT_NAMES.some(v => text.includes(`"${v}"`));
+    if (hasVariant) { variants++; for (const k of ['all', 'pre']) assert.equal(now[n][k], before[n][k], `${k}\n${ctx}`); }
+    else assert.deepEqual(now[n], before[n], ctx);
+    if (!String(now[n].all).startsWith('ERR') && now[n].all !== '[]') entries++;
+  }
+  assert.ok(variants >= 5 && entries >= 15, `positive control: the domain holds case variants (${variants}) and readable registrations (${entries})`);
+  // Positive control: the frozen module is today's module (it still takes Divine-PCNX as the entry).
+  const f = path.join(dir, 'variant.json');
+  await writeFile(f, JSON.stringify({mcpServers: {'Divine-PCNX': {type: 'stdio', command: 'C:\\n\\node.exe', args: ['C:\\r\\outputs\\pcnx-report-runner\\mcp.mjs']}}}));
+  const [[a], [b]] = await Promise.all([psBatch({dir, cases: [{f, x: cases[0].x}], body: GUARD}), psBatch({dir, cases: [{f, x: cases[0].x}], body: GUARD, prelude: FROZEN_PS})]);
+  assert.equal(a.top, 'null'); assert.notEqual(b.top, 'null');
 });
 
 T.flush();

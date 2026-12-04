@@ -10,6 +10,7 @@ import {promisify} from 'node:util';
 import {isWin, fixture, cleanup, ps, psBatch, PWSH, PS51, makeRelease, stageScripts, snapshotTree, isolatedEnv, mcpOf, appOf, exists, tomlStr, DEEP, runs, sampleOf, domainNote, once, onFileEnd, concurrentSuite, PROCS} from './proof-scripts-support.mjs';
 const T = concurrentSuite('proof-scripts-prune', test, describe, after);
 import {REFUSALS} from './proof-scripts-tomlgen.mjs';
+import {FROZEN_PS} from './proof-scripts-frozen.mjs';
 
 const run = promisify(execFile);
 const entry = (rel, env = {}) => ({type: 'stdio', command: process.execPath, args: [mcpOf(rel)], env: {PCNX_PYTHON: process.execPath, ...env}});
@@ -189,9 +190,11 @@ T(`INV-SCRIPTS-14 | PROVED-BY-ARGUMENT | prune removes nothing, dry run or -Appl
   assert.equal(await exists(path.join(releases, '1.0.0-bb')), false);
 });
 
-// INV-SCRIPTS-15. The release a registration runs must survive prune. Counterexample: the registered release's mcp.mjs is a
-// FILE symlink into an older release. Node resolves the main module's symlink (no --preserve-symlinks-main), so the code that
-// runs, and every module it imports, is the older release's; prune does not see that release as registered and removes it.
+// INV-SCRIPTS-15. The release a registration runs must survive prune. Former counterexample (DEFECT-SCRIPTS-03, fixed Dec 3 2026):
+// the registered release's mcp.mjs is a FILE symlink into an older release. Node resolves the main module's symlink (no
+// --preserve-symlinks-main), so the code that runs, and every module it imports, is the older release's; prune did not see that
+// release as registered and removed it. Get-PCNXAllRegistrations now adds the folder mcp.mjs really lives in
+// (Get-PCNXLinkedRegistration), so prune keeps it as registered.
 const symlinkedMcpScenario = once(async () => {
   const dir = await fixture('prune-mcp-link'), releases = path.join(dir, 'pcnx-releases');
   const links = [];
@@ -212,17 +215,113 @@ const symlinkedMcpScenario = once(async () => {
   const res = await ps(PWSH, path.join(self, 'Prune-PCNXReleases.ps1'), pruneArgs(releases, claude, path.join(dir, 'config.toml'), 1, true), isolatedEnv(dir));
   return {ran, used, registered, out: res.stdout, usedExists: await exists(used), registeredExists: await exists(registered)};
 });
-T('INV-SCRIPTS-15 | COUNTEREXAMPLE | prune never removes the release whose code a registration runs', {todo: 'DEFECT-SCRIPTS-03'}, async t => {
-  if (!isWin) return;
+T('INV-SCRIPTS-15 | TESTED (fixed Dec 3 2026) | prune never removes the release whose code a registration runs (DEFECT-SCRIPTS-03)', {skip: !isWin, timeout: 600000}, async t => {
   const {usedExists} = await symlinkedMcpScenario();
   assert.equal(usedExists, true);
 });
-T('DEFECT-SCRIPTS-03 pin | a registration whose mcp.mjs is a file symlink runs the older release, and prune removes that older release', {skip: !isWin, timeout: 600000}, async t => {
+T('DEFECT-SCRIPTS-03 pin (fixed Dec 3 2026) | a registration whose mcp.mjs is a file symlink runs the older release, and prune keeps that older release as registered', {skip: !isWin, timeout: 600000}, async t => {
   const {ran, used, out, usedExists, registeredExists} = await symlinkedMcpScenario();
   assert.match(ran.toLowerCase(), new RegExp(path.basename(used).replace(/\./g, '\\.')), 'node ran the older release');
-  assert.match(out, /Removed 1\.0\.0-bb/, out);
-  assert.equal(usedExists, false);
+  assert.doesNotMatch(out, /Removed 1\.0\.0-bb/, out);
+  assert.equal(actionOf(out, '1.0.0-bb'), 'keep: registered', out);
+  assert.match(out, /Removed 9\.9\.9-aaaa/, `positive control: the unregistered plain release is still removed\n${out}`);
+  assert.equal(usedExists, true);
   assert.equal(registeredExists, true);
+});
+
+// DEFECT-SCRIPTS-03 guard. Prune must never remove more than before the fix, and exactly as much wherever no link is involved.
+// Oracle: today's module (fd0bcb9) = the current PCNX-Common.ps1 followed by the frozen text of the functions the fix changed
+// (proof-scripts-frozen.mjs); the same staged Prune-PCNXReleases.ps1 runs a dry run with each module on the same root, and the plans
+// are compared line for line. Domain (no link): a registered release under each of 7 spellings of its mcp.mjs path (plain, upper
+// case, forward slashes, '..', \\?\, 8.3 short name, doubled separator), Claude Code top-level and per-project entries, a Codex
+// entry, a release holding a registered state folder, a release holding a registered downloads folder, a release whose mcp.mjs is
+// missing, a pre-0.15 registration, and plain releases. Link domain: the registration reaches its release through a junction
+// alias, through an outputs junction into another release, through a file symlink to another release's mcp.mjs, through a file
+// symlink to a file outside any release, and through a dangling file symlink; there every release the new plan removes is one the
+// old plan removes as well. Get-PCNXAllRegistrations is compared directly too: the same list without links, a superset with them.
+const pruneWith = async (dir, self, frozen, args) => {
+  const app = appOf(self), common = path.join(app, 'PCNX-Common.ps1'), current = await readFile(common, 'utf8');
+  if (frozen) await writeFile(common, current + '\n' + FROZEN_PS + '\n');
+  try { return (await ps(PWSH, path.join(self, 'Prune-PCNXReleases.ps1'), args, isolatedEnv(dir))).stdout; }
+  finally { await writeFile(common, current); }
+};
+const planOf = out => out.split(/\r?\n/).map(l => l.trimEnd()).filter(l => /^\d+\.\d+\.\d+-[0-9a-f]+\s/.test(l));
+T('DEFECT-SCRIPTS-03 guard | without links prune plans exactly as before the fix (same plan, same registrations); with links it never removes a release the old plan keeps', {skip: !isWin, timeout: 1800000}, async t => {
+  const dir = await fixture('prune-guard'), releases = path.join(dir, 'pcnx-releases'), outside = path.join(dir, 'outside');
+  const links = [];
+  t.after(() => cleanup(dir, links));
+  await mkdir(releases, {recursive: true}); await mkdir(outside, {recursive: true});
+  await makeRelease(releases, '9.9.9-aaaa', '9.9.9');
+  const self = await makeRelease(releases, '0.0.1-5e1f', '0.0.1');
+  await stageScripts(self, ['Prune-PCNXReleases.ps1']);
+  // No-link registrations.
+  const projects = {}, regs = [];
+  const spell = {plain: p => p, upper: p => p.toUpperCase(), slashes: p => p.replaceAll('\\', '/'), dotdot: p => p.replace(`${path.sep}outputs${path.sep}`, `${path.sep}outputs${path.sep}..${path.sep}outputs${path.sep}`),
+    device: p => '\\\\?\\' + p, short: null, doubled: p => p.replace(`${path.sep}outputs`, `${path.sep}${path.sep}outputs`)};
+  let i = 1;
+  for (const [label, f] of Object.entries(spell)) {
+    const rel = await makeRelease(releases, `1.${i}.0-${i.toString(16)}b`, `1.${i}.0`);
+    const mcp = f ? f(mcpOf(rel)) : path.join(await shortName(rel), 'outputs', 'pcnx-report-runner', 'mcp.mjs');
+    projects[`C:\\p${i}`] = {mcpServers: {'divine-pcnx': {...entry(rel, {PCNX_STATE_DIR: path.join(dir, 'state')}), args: [mcp]}}};
+    regs.push(label); i++;
+  }
+  const stateHolder = await makeRelease(releases, '1.20.0-5a', '1.20.0'); await mkdir(path.join(stateHolder, 'kept-state'));
+  const dlHolder = await makeRelease(releases, '1.21.0-5b', '1.21.0'); await mkdir(path.join(dlHolder, 'kept-downloads'));
+  const noMcp = await makeRelease(releases, '1.22.0-5c', '1.22.0'); await rm(mcpOf(noMcp));
+  const old = await makeRelease(releases, '0.14.0-5d', '0.14.0');
+  const codexRel = await makeRelease(releases, '1.23.0-5e', '1.23.0');
+  for (const n of ['0.9.0-6a', '0.8.0-6b', '1.24.0-6c']) await makeRelease(releases, n, n.split('-')[0]);
+  projects['C:\\q1'] = {mcpServers: {'divine-pcnx': entry(noMcp, {PCNX_STATE_DIR: path.join(stateHolder, 'kept-state')})}};
+  projects['C:\\q2'] = {mcpServers: {'divine-pcnx': entry(old, {PCNX_DOWNLOADS_DIR: path.join(dlHolder, 'kept-downloads')})}, other: {mcpServers: {x: {command: 'y'}}}};
+  const claude = path.join(dir, 'claude.json'), codex = path.join(dir, 'codex', 'config.toml');
+  await mkdir(path.dirname(codex), {recursive: true});
+  await writeFile(claude, JSON.stringify({numStartups: 1, mcpServers: {'divine-pcnx': entry(path.join(releases, '9.9.9-aaaa'), {PCNX_STATE_DIR: path.join(dir, 'state')})}, projects}));
+  await writeFile(codex, `model = "m"\n\n[mcp_servers.other]\ncommand = "uvx"\n\n[mcp_servers.divine-pcnx]\ncommand = ${tomlStr(process.execPath)}\nargs = [${tomlStr(mcpOf(codexRel))}]\nenv = { PCNX_STATE_DIR = ${tomlStr(path.join(dir, 'state'))} }\n`);
+  const args = keep => pruneArgs(releases, claude, codex, keep, false);
+  const regsBody = `$l = @(Get-PCNXAllRegistrations -ClaudeConfigPath $c.claude -CodexConfigPath $c.codex); @{ regs = @($l | ForEach-Object { "$($_.Source)|$($_.Root)|$($_.Mcp)|$($_.StateDir)|$($_.DownloadsDir)" }) }`;
+  const compareRegs = async () => {
+    const [[a], [b]] = await Promise.all([psBatch({dir, cases: [{claude, codex}], body: regsBody}), psBatch({dir, cases: [{claude, codex}], body: regsBody, prelude: FROZEN_PS})]);
+    assert.ok(!a.threw && !b.threw, a.threw ?? b.threw);
+    return {now: a.regs, before: b.regs};
+  };
+  for (const keep of [1, 3]) {
+    const [now, before] = [await pruneWith(dir, self, false, args(keep)), await pruneWith(dir, self, true, args(keep))];
+    assert.deepEqual(planOf(now), planOf(before), `no-link plan changed (keep ${keep})\n--- now ---\n${now}\n--- before ---\n${before}`);
+    assert.ok(planOf(now).length >= 17 && planOf(now).some(l => / remove(\s|$)/.test(l)), `positive control: the plan lists every release and removes some\n${now}`);
+  }
+  const r0 = await compareRegs();
+  assert.deepEqual(r0.now, r0.before, 'Get-PCNXAllRegistrations changed without a link');
+  assert.equal(r0.now.length, regs.length + 4);
+  // Positive control: the frozen module really is today's module (it still misses the linked release of DEFECT-SCRIPTS-03, below).
+  // Link cases, added one after another to the same root.
+  const target = await makeRelease(releases, '0.7.0-7a', '0.7.0');
+  const viaOutputs = path.join(releases, '1.30.0-7b');
+  await mkdir(viaOutputs); await writeFile(path.join(viaOutputs, 'marker.txt'), 'x');
+  const outputsTarget = await makeRelease(releases, '0.6.0-7c', '0.6.0');
+  await symlink(path.join(outputsTarget, 'outputs'), path.join(viaOutputs, 'outputs'), 'junction'); links.push(path.join(viaOutputs, 'outputs'));
+  const fileLink = await makeRelease(releases, '1.31.0-7d', '1.31.0');
+  await rm(mcpOf(fileLink)); await symlink(mcpOf(target), mcpOf(fileLink), 'file'); links.push(mcpOf(fileLink));
+  const strayLink = await makeRelease(releases, '1.32.0-7e', '1.32.0');
+  await writeFile(path.join(outside, 'mcp.mjs'), '// synthetic\n');
+  await rm(mcpOf(strayLink)); await symlink(path.join(outside, 'mcp.mjs'), mcpOf(strayLink), 'file'); links.push(mcpOf(strayLink));
+  const dangling = await makeRelease(releases, '1.33.0-7f', '1.33.0');
+  await rm(mcpOf(dangling)); await symlink(path.join(outside, 'missing.mjs'), mcpOf(dangling), 'file'); links.push(mcpOf(dangling));
+  const alias = path.join(dir, 'alias'); const aliased = await makeRelease(releases, '0.5.0-7g', '0.5.0');
+  await symlink(aliased, alias, 'junction'); links.push(alias);
+  for (const [k, rel] of [['l1', viaOutputs], ['l2', fileLink], ['l3', strayLink], ['l4', dangling]]) projects[`C:\\${k}`] = {mcpServers: {'divine-pcnx': entry(rel, {PCNX_STATE_DIR: path.join(dir, 'state')})}};
+  projects['C:\\l5'] = {mcpServers: {'divine-pcnx': {...entry(aliased, {PCNX_STATE_DIR: path.join(dir, 'state')}), args: [mcpOf(alias)]}}};
+  await writeFile(claude, JSON.stringify({mcpServers: {'divine-pcnx': entry(path.join(releases, '9.9.9-aaaa'), {PCNX_STATE_DIR: path.join(dir, 'state')})}, projects}));
+  for (const keep of [1, 3]) {
+    const [now, before] = [await pruneWith(dir, self, false, args(keep)), await pruneWith(dir, self, true, args(keep))];
+    const removes = out => planOf(out).filter(l => / remove(\s+[\d.]+)?$/.test(l)).map(l => l.split(/\s+/)[0]);
+    for (const name of removes(now)) assert.ok(removes(before).includes(name), `the new plan removes ${name}, which the old plan keeps\n${now}\n${before}`);
+    assert.equal(actionOf(now, '0.7.0-7a'), 'keep: registered', now);
+    assert.equal(actionOf(before, '0.7.0-7a'), 'remove', `positive control: today's module misses the file-symlink target\n${before}`);
+  }
+  const r1 = await compareRegs();
+  assert.deepEqual(r1.now.slice(0, r1.before.length), r1.before, 'the old registrations are kept, in order');
+  const extra = r1.now.slice(r1.before.length).map(s => s.split('|'));
+  assert.deepEqual(extra.map(e => path.basename(e[1])).sort(), ['0.6.0-7c', '0.7.0-7a', 'outside'].sort(), `extra registrations: ${JSON.stringify(extra)}`);
 });
 
 // INV-SCRIPTS-36. Test-PCNXPathOverlap (PCNX-Common.ps1:970-974) is the relation prune uses for "inside, contains or equal".
