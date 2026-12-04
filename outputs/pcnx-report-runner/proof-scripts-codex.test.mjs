@@ -232,13 +232,16 @@ T('INV-SCRIPTS-06 | TESTED | registering into a Codex config without an entry ap
 // INV-SCRIPTS-07. Domain: every code point U+0000..U+00FF and U+0100..U+FFFF minus surrogates (the full domain with
 // PCNX_PROP_DEEP=1; the default run checks U+0000-U+0020 and ten marks) as a one-character path inside a longer path.
 // Claim: when Set-PCNXCodexRegistration succeeds, the file is valid strict TOML 1.0 and holds exactly the value; otherwise it
-// throws and the file is byte-identical to before (fail closed). ConvertTo-PCNXTomlString (PCNX-Common.ps1:219-221) writes control
-// characters and DEL raw, which TOML forbids. The read-back (:312-320) rejects most of them only by accident: PowerShell's -eq
-// compares with the current culture, where those characters are ignorable and equal '' (end of text) in
-// Read-PCNXTomlBasicString (:392). The ones that are not ignorable (PINNED_BROKEN) pass the read-back and the file is left
-// invalid for Codex. None of them can occur in an NTFS file name (U+0001..U+001F are forbidden there). The culture rule also refuses soft hyphen and other ignorable characters (fail closed).
-// The run is shared by the counterexample and its pin; failures are collected, not stopped at the first.
-const PINNED_BROKEN = ['000b', '000c'];
+// throws and the file is byte-identical to before (fail closed). Former counterexample (DEFECT-SCRIPTS-10, fixed Dec 3 2026):
+// ConvertTo-PCNXTomlString wrote control characters and DEL raw, which TOML forbids; U+000B and U+000C passed the read-back and
+// left the file invalid for Codex (the others were refused only by accident: PowerShell's -eq compares with the current culture,
+// where those characters are ignorable and equal '' (end of text) in Read-PCNXTomlBasicString). Now every character TOML forbids
+// raw (U+0000-U+001F except tab, and U+007F) is written as \uXXXX and reads back exactly. None of them can occur in an NTFS file
+// name. Still open (not this fix; the reader's culture-sensitive end-of-text test, not the writer): a character that is ignorable
+// in the current culture and legal in TOML, such as soft hyphen U+00AD, U+05AF, U+0610 or the C1 controls U+0080-U+009F, is still
+// refused on read-back (fail closed: the write is undone and the file is left byte-identical). REFUSED_STILL lists the ones in the
+// default sample. The run is shared by the proof and its pin; failures are collected, not stopped at the first.
+const REFUSED_STILL = ['0080', '009f', '00ad', '05af', '0610'];
 const runChars = once(async () => {
   const dir = await fixture('codex-chars');
   onFileEnd(() => cleanup(dir));
@@ -262,15 +265,25 @@ const runChars = once(async () => {
   console.log(`[INV-SCRIPTS-07] checked ${cps.length}: written ${written.length}, refused ${refused.length} (${hex(refused).join(' ')}), written-but-invalid ${hex(broken).join(' ')}`);
   return {broken: hex(broken), wrong: hex(wrong), refused: hex(refused), checked: cps.length};
 });
-T(`INV-SCRIPTS-07 | COUNTEREXAMPLE (domain U+0000-U+00FF and every 97th BMP code point = 908 with PCNX_PROP_DEEP=1; default run checks 43 of them: U+0000-U+0020 and ten marks) | a Codex write that succeeds always leaves valid strict TOML holding exactly the written path, and one that fails leaves the file byte-identical `, {todo: 'DEFECT-SCRIPTS-10'}, async () => {
-  if (!isWin || !hasTomlOracle) return;
+T(`INV-SCRIPTS-07 | PROVED-EXHAUSTIVE (fixed Dec 3 2026; domain U+0000-U+00FF and every 97th BMP code point = 908 with PCNX_PROP_DEEP=1; default run checks 43 of them: U+0000-U+0020 and ten marks) | a Codex write that succeeds always leaves valid strict TOML holding exactly the written path, and one that fails leaves the file byte-identical (DEFECT-SCRIPTS-10)`, {skip: !isWin || !hasTomlOracle, timeout: 1800000}, async () => {
   const r = await runChars();
   assert.deepEqual(r.broken, []);
+  assert.deepEqual(r.wrong, [], 'a written value differs or a refused write changed the file');
 });
-T('DEFECT-SCRIPTS-10 pin | the characters written raw that pass the read-back but break strict TOML; nothing else written wrongly, every refusal leaves the file intact', {skip: !isWin || !hasTomlOracle, timeout: 1800000}, async () => {
+T('DEFECT-SCRIPTS-10 pin (fixed Dec 3 2026) | U+000B and U+000C, and every other character TOML forbids raw, are written escaped and read back exactly; only culture-ignorable characters TOML allows are still refused, with the file intact', {skip: !isWin || !hasTomlOracle, timeout: 1800000}, async () => {
   const r = await runChars();
   assert.deepEqual(r.wrong, [], 'a written value differs or a refused write changed the file');
-  assert.deepEqual(r.broken, PINNED_BROKEN);
+  assert.deepEqual(r.broken, []);
+  for (const cp of ['000b', '000c', '0000', '0001', '000a', '000d', '001f', '007f']) assert.ok(!r.refused.includes(cp), `${cp} is refused`);
+  assert.ok(r.refused.every(h => parseInt(h, 16) >= 0x80), `only characters TOML allows raw are refused: ${r.refused}`);
+  if (!DEEP) assert.deepEqual(r.refused, REFUSED_STILL, 'the characters still refused (culture-ignorable; open, not this fix)');
+  // The same escaping and read-back under Windows PowerShell 5.1 (the engine the .cmd launchers use), on every forbidden character.
+  const dir = await fixture('codex-chars-51');
+  try {
+    const cases = [...[...Array(32).keys()].filter(c => c !== 9), 0x7f].map(cp => ({cp}));
+    const out = await psBatch({dir, engine: PS51, cases, body: `$s = 'C:\\a' + [string][char][int]$c.cp + '"b\\'; $q = ConvertTo-PCNXTomlString $s; $doc = ConvertFrom-PCNXToml ('k = ' + $q); @{ q = $q; back = [string]::Equals($doc.Pairs[0].Value.V, $s, [StringComparison]::Ordinal) }`});
+    out.forEach((o, i) => { assert.equal(o.q, `"C:\\\\a\\u${cases[i].cp.toString(16).toUpperCase().padStart(4, '0')}\\"b\\\\"`, `5.1 U+${cases[i].cp.toString(16)}`); assert.equal(o.back, true, `5.1 read-back U+${cases[i].cp.toString(16)}`); });
+  } finally { await cleanup(dir); }
 });
 
 // INV-SCRIPTS-08. Encoding. Former counterexample (DEFECT-SCRIPTS-01, fixed Dec 3 2026): a file that is not valid UTF-8 (or is
@@ -413,7 +426,9 @@ T('INV-SCRIPTS-09 | PROVED-BY-ARGUMENT | a rewrite keeps every other key of the 
 // and values (INV-SCRIPTS-02 generator), files shaped like the measured live config (LF, no BOM, three server tables, the entry
 // unquoted with inline env or none, runs of three or more blank lines, comments, other tables; 72, default 12), files without an
 // entry (append) including an empty and an absent file, and the refusal domain of INV-SCRIPTS-03 (444; default 13).
-// Expected differences, and nothing else: none so far.
+// Expected differences, and nothing else: DEFECT-SCRIPTS-01 refuses non-UTF-8 files (one control row); DEFECT-SCRIPTS-10 escapes
+// the characters TOML forbids raw (checked on CTL_STRINGS against an independent oracle; the other strings, values and files hold
+// none, so they must come out the same).
 const GUARD_PRELUDE = tag => `${SUM}\n$tag = '${tag}'`;
 const GUARD_BODY = `
 function Try-It([scriptblock]$f) { try { $v = & $f; ConvertTo-Json -InputObject $v -Depth 6 -Compress } catch { 'ERR ' + $_.Exception.Message.Replace($copy, 'COPY') } }
@@ -430,6 +445,7 @@ $e = $null; try { $e = Get-PCNXCodexEntry -ConfigPath $file } catch {}
   setb = if (Test-Path -LiteralPath $copy) { [Convert]::ToBase64String([IO.File]::ReadAllBytes($copy)) } else { '' }
   block = New-PCNXCodexBlock -NodePath $n.command -McpPath $n.mcp -PythonPath $n.python -StateDir $n.state -DownloadsDir $n.downloads
   toml = @($c.strings | ForEach-Object { ConvertTo-PCNXTomlString $_ })
+  ctl = @($c.ctl | ForEach-Object { ConvertTo-PCNXTomlString $_ })
 }`;
 // Files shaped like the measured live config.toml (booleans and counts only were measured; every value here is synthetic).
 function liveLike({pos, blanks, env, extras, eofNewline}) {
@@ -477,7 +493,7 @@ const guardRun = once(async () => {
     const work = path.join(dir, `g${i}`), file = path.join(work, 'config.toml');
     await mkdir(path.join(work, 'now'), {recursive: true}); await mkdir(path.join(work, 'before'), {recursive: true});
     if (r.bytes) { await writeFile(file, r.bytes); await writeFile(path.join(work, 'now', 'config.toml'), r.bytes); await writeFile(path.join(work, 'before', 'config.toml'), r.bytes); }
-    cases.push({file, work, absent: path.join(dir, 'absent-claude.json'), n: r.n, strings: i === 0 ? strings : []});
+    cases.push({file, work, absent: path.join(dir, 'absent-claude.json'), n: r.n, strings: i === 0 ? strings : [], ctl: i === 0 ? CTL_STRINGS() : []});
   }
   const [now, before] = await Promise.all([
     psBatch({dir, procs: PROCS, cases, body: GUARD_BODY, prelude: GUARD_PRELUDE('now')}),
@@ -504,6 +520,18 @@ T(`scripts-common guard | PROVED-EXHAUSTIVE over the layout, live-shaped and ref
     if (r.kind === 'live') assert.equal(b.pre, '"ok"', `positive control: a live-shaped file is accepted\n${ctx}`);
   }
   assert.ok(kinds.layout >= 30 && kinds.live >= 12 && kinds.append >= 3 && kinds.refusal >= 12, JSON.stringify(kinds));
+  // DEFECT-SCRIPTS-10: strings holding characters TOML forbids raw. Independent oracle: TOML 1.0 basic-string escaping as written
+  // here; the old module wrote them raw (positive control that the oracle module is today's).
+  const ctl = CTL_STRINGS(), quoteRaw = s => '"' + s.replaceAll('\\', '\\\\').replaceAll('"', '\\"') + '"';
+  const quoteToml = s => quoteRaw(s).replace(/[\x00-\x08\x0a-\x1f\x7f]/g, ch => '\\u' + ch.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0'));
+  assert.equal(now[0].ctl.length, ctl.length);
+  ctl.forEach((s, i) => { assert.equal(now[0].ctl[i], quoteToml(s), JSON.stringify(s)); assert.equal(before[0].ctl[i], quoteRaw(s), JSON.stringify(s)); });
+});
+// Every character TOML forbids raw in a basic string, alone and inside path-like text, and mixed random strings.
+const CTL_STRINGS = once(() => {
+  const forbidden = [...Array(32).keys()].filter(c => c !== 9).concat([0x7f]).map(c => String.fromCharCode(c));
+  return [...forbidden, ...forbidden.map(ch => `C:\\pcnx${ch}x\\"q"\\outputs\\mcp.mjs`), '\t\x0b\x0c\r\n', 'a\x7fb\\c"d',
+    ...fc.sample(fc.array(fc.oneof(fc.constantFrom(...forbidden, '\t'), fc.constantFrom(...PIECES)), {minLength: 1, maxLength: 8}).map(a => a.join('')), runs(40, 400))];
 });
 
 T.flush();

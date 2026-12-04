@@ -216,8 +216,13 @@ function Start-PCNXVerified([string]$App, [string]$Version, [string]$StateDir, [
     throw 'The target service failed version/process identity verification.'
 }
 
+# TOML basic string. Backslash and quote are escaped, and so is every character TOML 1.0 forbids raw in a basic string: U+0000 to
+# U+001F except tab, and U+007F, each as \uXXXX (the reader, Read-PCNXTomlEscape, reads that back). Any other character is written
+# as it is, so a value without those characters is written exactly as before.
 function ConvertTo-PCNXTomlString([string]$Value) {
-    return '"' + $Value.Replace('\', '\\').Replace('"', '\"') + '"'
+    $text = $Value.Replace('\', '\\').Replace('"', '\"')
+    $text = [regex]::Replace($text, '[\x00-\x08\x0A-\x1F\x7F]', { param($m) '\u{0:X4}' -f [int][char]$m.Value })
+    return '"' + $text + '"'
 }
 
 # The canonical Codex entry (the only layout written): [mcp_servers.divine-pcnx] with command, args and env, where env is an inline
