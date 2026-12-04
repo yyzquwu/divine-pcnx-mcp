@@ -72,10 +72,9 @@ async function roundTrip(t, specs, engine = PWSH) {
     assert.deepEqual([...(r.old.top ?? [])].sort(), [...c.doc.topExtras].sort(), `top-level extras as read\n${ctx}`);
     assert.equal((r.e1.envx ?? []).length, c.doc.envExtrasCount, `env extras\n${ctx}`);
     assert.deepEqual(r.e1.envx ?? [], r.e2.envx ?? [], ctx);
-    // Idempotence: a second rewrite with the same values gives the same text, except DEFECT-SCRIPTS-02: an env sub-table
-    // entry gains exactly one more line ending on each rewrite (pinned here, asserted as a todo in INV-SCRIPTS-10).
-    if (r.e1.style === 'table') assert.ok(insertedOneEol(r.t1, r.t2, c.spec.eol), `table rewrite changed more than one blank line\n${ctx}`);
-    else assert.equal(r.t2, r.t1, `rewrite is not idempotent\n${ctx}`);
+    // Idempotence: a second rewrite with the same values gives the same text, env sub-table entries included (DEFECT-SCRIPTS-02,
+    // fixed Dec 3 2026: such an entry used to gain one more line ending on each rewrite).
+    assert.equal(r.t2, r.t1, `rewrite is not idempotent\n${ctx}`);
     // The backup is the exact original; the restore reads back as the original values.
     assert.ok((await readFile(r.bak)).equals(c.orig), `backup differs from the original\n${ctx}`);
     for (const k of ['command', 'mcp', 'python', 'state', 'downloads']) assert.equal(nul(r.e2[k]), nul(r.old[k]), `${k} after restore\n${ctx}`);
@@ -380,23 +379,57 @@ T('DEFECT-SCRIPTS-01 pin (fixed Dec 3 2026) | a Latin-1 byte in a comment and a 
 // INV-SCRIPTS-10. Idempotence of the rewrite, minimal reproduction: an entry with an env sub-table.
 const TABLE_ENTRY = '[mcp_servers.divine-pcnx]\ncommand = "C:\\\\n\\\\node.exe"\nargs = ["C:\\\\r\\\\outputs\\\\pcnx-report-runner\\\\mcp.mjs"]\n\n[mcp_servers.divine-pcnx.env]\nPCNX_STATE_DIR = "C:\\\\s"\n';
 const REWRITE3 = `$t = [IO.File]::ReadAllText($c.file); $o = @($t); for ($i = 0; $i -lt 3; $i++) { $t = Get-PCNXCodexRewrite -Text $t -ConfigPath $c.file -NodePath 'C:\\n\\node.exe' -McpPath 'C:\\r\\outputs\\pcnx-report-runner\\mcp.mjs' -PythonPath '' -StateDir 'C:\\s' -DownloadsDir ''; $o += $t }; @{ texts = $o }`;
-T('INV-SCRIPTS-10 | COUNTEREXAMPLE | rewriting a Codex entry with the values it already holds changes nothing (idempotence)', {todo: 'DEFECT-SCRIPTS-02'}, async t => {
-  if (!isWin) return;
+// Domain of the fixed test: the minimal entry above, and the same entry with CRLF, a BOM, no blank line between the tables,
+// three blank lines (one with spaces) between them, env table first, more text after the entry, the inline and no-env styles,
+// and a Set-PCNXCodexRegistration write with the entry's own values (exact bytes). Also the rewrite with NEW values is
+// idempotent from its second application on.
+const IDEM_FILES = () => {
+  const crlf = s => s.replaceAll('\n', '\r\n');
+  const inline = '[mcp_servers.divine-pcnx]\ncommand = "C:\\\\n\\\\node.exe"\nargs = ["C:\\\\r\\\\outputs\\\\pcnx-report-runner\\\\mcp.mjs"]\nenv = { PCNX_STATE_DIR = "C:\\\\s" }\n';
+  const [main, env] = TABLE_ENTRY.split('\n\n');
+  return [['minimal', TABLE_ENTRY], ['CRLF', crlf(TABLE_ENTRY)], ['BOM', '\ufeff' + TABLE_ENTRY], ['no blank line', main + '\n' + env],
+    ['three blank lines', main + '\n\n \t\n\n' + env], ['env table first', env + '\n' + main + '\n', 'normalises'], ['text after', 'model = "m"\n\n' + TABLE_ENTRY + '\n\n\n[mcp_servers.other]\ncommand = "uvx"\n'],
+    ['no final newline', TABLE_ENTRY.slice(0, -1), 'normalises'], ['inline env', inline], ['CRLF inline env, text around', crlf('# top\n' + inline + '\n\n[x]\ny = 1\n')]];
+};
+const IDEM_BODY = `$t0 = [IO.File]::ReadAllText($c.file); $t = $t0; $o = @($t)
+for ($i = 0; $i -lt 3; $i++) { $t = Get-PCNXCodexRewrite -Text $t -ConfigPath $c.file -NodePath 'C:\\n\\node.exe' -McpPath 'C:\\r\\outputs\\pcnx-report-runner\\mcp.mjs' -PythonPath '' -StateDir 'C:\\s' -DownloadsDir ''; $o += $t }
+$u = $t0; $p = @()
+for ($i = 0; $i -lt 3; $i++) { $u = Get-PCNXCodexRewrite -Text $u -ConfigPath $c.file -NodePath 'C:\\n2\\node.exe' -McpPath 'C:\\r2\\outputs\\pcnx-report-runner\\mcp.mjs' -PythonPath 'C:\\py.exe' -StateDir 'C:\\s2' -DownloadsDir 'C:\\d2'; $p += $u }
+$before = [IO.File]::ReadAllBytes($c.file)
+$null = Set-PCNXCodexRegistration -ConfigPath $c.file -NodePath 'C:\\n\\node.exe' -McpPath 'C:\\r\\outputs\\pcnx-report-runner\\mcp.mjs' -PythonPath '' -StateDir 'C:\\s' -DownloadsDir ''
+@{ texts = $o; fresh = $p; same = [Convert]::ToBase64String($before) -ceq [Convert]::ToBase64String([IO.File]::ReadAllBytes($c.file)) }`;
+const idemRun = once(async () => {
   const dir = await fixture('codex-idem');
-  t.after(() => cleanup(dir));
-  const file = path.join(dir, 'config.toml');
-  await writeFile(file, TABLE_ENTRY);
-  const [{texts}] = await psBatch({dir, cases: [{file}], body: REWRITE3});
-  assert.equal(texts[1], texts[0]);
+  onFileEnd(() => cleanup(dir));
+  const files = IDEM_FILES(), out = [];
+  for (const [e, engine] of [PWSH, PS51].entries()) {
+    const cases = [];
+    for (const [i, [, text]] of files.entries()) { const d = path.join(dir, `e${e}-i${i}`); await mkdir(d); const file = path.join(d, 'config.toml'); await writeFile(file, text); cases.push({file}); }
+    (await psBatch({dir, engine, cases, body: IDEM_BODY})).forEach((r, i) => out.push({engine, name: files[i][0], text: files[i][1], normalises: !!files[i][2], r}));
+  }
+  return out;
 });
-T('DEFECT-SCRIPTS-02 pin | each rewrite of an env sub-table entry adds one blank line after the entry', {skip: !isWin, timeout: 300000}, async t => {
-  const dir = await fixture('codex-idem-pin');
-  t.after(() => cleanup(dir));
-  const file = path.join(dir, 'config.toml');
-  await writeFile(file, TABLE_ENTRY);
-  const [{texts}] = await psBatch({dir, cases: [{file}], body: REWRITE3});
-  assert.deepEqual(texts.map(x => x.length - texts[0].length), [0, 1, 2, 3]);
-  assert.ok(texts[3].endsWith('PCNX_STATE_DIR = "C:\\\\s"\n\n\n\n') || texts[3].includes('\n\n\n'), texts[3]);
+T('INV-SCRIPTS-10 | TESTED (fixed Dec 3 2026; 10 files, both engines) | rewriting a Codex entry with the values it already holds changes nothing (idempotence), env sub-table entries included (DEFECT-SCRIPTS-02)', {skip: !isWin, timeout: 600000}, async () => {
+  for (const {engine, name, normalises, r} of await idemRun()) {
+    const ctx = `${engine}: ${name}`;
+    assert.ok(!r.threw, `${ctx}: ${r.threw}`);
+    // A file already in the written layout is a fixed point. The two others (env table first, no final newline) are put in that
+    // layout by the first rewrite, as before the fix, and are a fixed point from then on.
+    if (normalises) assert.notEqual(r.texts[1], r.texts[0], `${ctx}: positive control`);
+    else assert.equal(r.texts[1], r.texts[0].replace(/^\ufeff/, ''), ctx);
+    assert.equal(r.texts[2], r.texts[1], ctx);
+    assert.equal(r.texts[3], r.texts[1], ctx);
+    assert.equal(r.fresh[2], r.fresh[1], `${ctx}: rewriting to new values twice`);
+    assert.equal(r.same, !normalises, `${ctx}: Set-PCNXCodexRegistration with the entry's own values`);
+  }
+});
+T('DEFECT-SCRIPTS-02 pin (fixed Dec 3 2026) | rewriting an env sub-table entry with its own values no longer adds a blank line', {skip: !isWin, timeout: 600000}, async () => {
+  const minimal = (await idemRun()).filter(x => x.name === 'minimal');
+  assert.equal(minimal.length, 2);
+  for (const {r} of minimal) {
+    assert.deepEqual(r.texts.map(x => x.length - r.texts[0].length), [0, 0, 0, 0]);
+    assert.ok(r.texts[3].endsWith('PCNX_STATE_DIR = "C:\\\\s"\n') && !r.texts[3].includes('\n\n\n'), r.texts[3]);
+  }
 });
 
 // INV-SCRIPTS-09. The rewrite keeps every key of the entry it does not set, except arguments after the first (mcp.mjs reads
@@ -428,7 +461,8 @@ T('INV-SCRIPTS-09 | PROVED-BY-ARGUMENT | a rewrite keeps every other key of the 
 // entry (append) including an empty and an absent file, and the refusal domain of INV-SCRIPTS-03 (444; default 13).
 // Expected differences, and nothing else: DEFECT-SCRIPTS-01 refuses non-UTF-8 files (one control row); DEFECT-SCRIPTS-10 escapes
 // the characters TOML forbids raw (checked on CTL_STRINGS against an independent oracle; the other strings, values and files hold
-// none, so they must come out the same).
+// none, so they must come out the same); DEFECT-SCRIPTS-02 writes an env sub-table entry whose tables have only blank lines
+// between them with one line ending fewer (see the test).
 const GUARD_PRELUDE = tag => `${SUM}\n$tag = '${tag}'`;
 const GUARD_BODY = `
 function Try-It([scriptblock]$f) { try { $v = & $f; ConvertTo-Json -InputObject $v -Depth 6 -Compress } catch { 'ERR ' + $_.Exception.Message.Replace($copy, 'COPY') } }
@@ -501,11 +535,12 @@ const guardRun = once(async () => {
   ]);
   return {rows, now, before, strings};
 });
-// Today's output, changed only where a fix says so (see the list above the guard).
+// Today's output for every key compared as is (the DEFECT-SCRIPTS-02 difference is checked separately in the test).
 const expectedNow = (key, before) => before;
 T(`scripts-common guard | PROVED-EXHAUSTIVE over the layout, live-shaped and refusal samples, TESTED over random files (full domains with PCNX_PROP_DEEP=1) | for every accepted or refused Codex config the reader, the preflight, the rewrite, the written bytes, the Install block and the TOML string writer answer exactly as before the fixes, except the recorded differences`, {skip: !isWin, timeout: 1800000}, async () => {
   const {rows, now, before} = await guardRun();
   const kinds = {};
+  let tables = 0;
   for (const [i, r] of rows.entries()) {
     const a = now[i], b = before[i], ctx = `row ${i} (${r.kind}, ${r.style})\n--- input ---\n${r.bytes?.toString('utf8') ?? '(absent)'}`;
     assert.ok(!a.threw && !b.threw, `${ctx}\n${a.threw ?? b.threw}`);
@@ -514,12 +549,22 @@ T(`scripts-common guard | PROVED-EXHAUSTIVE over the layout, live-shaped and ref
     const js = v => (typeof v === 'string' && !v.startsWith('ERR ') ? JSON.parse(v) : v);   // PowerShell hashtables have no key order
     for (const key of ['read', 'pre', 'set']) assert.deepEqual(js(a[key]), js(expectedNow(key, b[key], r)), `${key}\n${ctx}`);
     for (const key of ['block', 'toml']) assert.deepEqual(a[key], expectedNow(key, b[key], r), `${key}\n${ctx}`);
-    for (const key of ['rw', 'same']) assert.equal(a[key], expectedNow(key, b[key], r), `${key}\n${ctx}\n--- now ---\n${a[key]}\n--- before ---\n${b[key]}`);
-    assert.equal(a.setb, expectedNow('setb', b.setb, r), `written bytes\n${ctx}\n--- now ---\n${Buffer.from(a.setb, 'base64')}\n--- before ---\n${Buffer.from(b.setb, 'base64')}`);
+    // DEFECT-SCRIPTS-02: an env sub-table entry whose two tables have only blank lines between them (the generator's 'table' and
+    // 'table-before' styles) is now written with that gap in place of the block's own blank line, so the text is the old text
+    // with exactly one line ending fewer (the one the old code added after the entry). Every other file: identical.
+    const tableGap = r.kind === 'layout' && (r.envStyle === 'table' || r.envStyle === 'table-before');
+    const texts = {rw: [js(a.rw), js(b.rw)], same: [js(a.same), js(b.same)], setb: [Buffer.from(a.setb, 'base64').toString('utf8'), Buffer.from(b.setb, 'base64').toString('utf8')]};
+    for (const [key, [x, y]] of Object.entries(texts)) {
+      const msg = `${key}\n${ctx}\n--- now ---\n${x}\n--- before ---\n${y}`;
+      if (tableGap && !String(y).startsWith('ERR ')) assert.ok(insertedOneEol(x, y, r.eol), `not exactly one line ending fewer: ${msg}`);
+      else if (key === 'setb') assert.equal(a.setb, b.setb, msg);
+      else assert.equal(a[key], b[key], msg);
+    }
+    if (tableGap) tables++;
     if (r.kind === 'refusal') assert.match(b.read, /^"?ERR /, `positive control: a refusal-domain file is refused\n${ctx}`);
     if (r.kind === 'live') assert.equal(b.pre, '"ok"', `positive control: a live-shaped file is accepted\n${ctx}`);
   }
-  assert.ok(kinds.layout >= 30 && kinds.live >= 12 && kinds.append >= 3 && kinds.refusal >= 12, JSON.stringify(kinds));
+  assert.ok(kinds.layout >= 30 && kinds.live >= 12 && kinds.append >= 3 && kinds.refusal >= 12 && tables >= 6, JSON.stringify({...kinds, tables}));
   // DEFECT-SCRIPTS-10: strings holding characters TOML forbids raw. Independent oracle: TOML 1.0 basic-string escaping as written
   // here; the old module wrote them raw (positive control that the oracle module is today's).
   const ctl = CTL_STRINGS(), quoteRaw = s => '"' + s.replaceAll('\\', '\\\\').replaceAll('"', '\\"') + '"';

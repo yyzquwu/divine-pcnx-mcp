@@ -284,7 +284,23 @@ function Get-PCNXCodexRewrite {
         return $Text + $sep + ((New-PCNXCodexBlock @blockArgs) -replace '\r?\n', $nl)
     }
     $layout = $entry.Layout
-    $block = (New-PCNXCodexBlock @blockArgs -TopExtras $layout.TopExtras -EnvExtras $layout.EnvExtras -EnvTable:($layout.EnvStyle -eq 'table')) -replace '\r?\n', $nl
+    $raw = New-PCNXCodexBlock @blockArgs -TopExtras $layout.TopExtras -EnvExtras $layout.EnvExtras -EnvTable:($layout.EnvStyle -eq 'table')
+    $removals = @($layout.Removals)
+    # An env sub-table entry is written as the main table, one blank line, then the env table. When only blank lines lie between
+    # the two tables in the file (always so for a file this function wrote), those lines take the place of the block's own blank
+    # line and are not copied again after it, so rewriting with the same values gives the same text instead of one more blank line
+    # each time. Any other text between the tables (a comment, another table) is kept after the entry as before.
+    if ($layout.EnvStyle -eq 'table' -and $removals.Count -eq 2) {
+        $gap = $Text.Substring($removals[0].End, $removals[1].Start - $removals[0].End)
+        $probe = New-PCNXCodexBlock -NodePath $NodePath -McpPath $McpPath -TopExtras $layout.TopExtras -EnvTable
+        $envHeader = "`n[mcp_servers.divine-pcnx.env]`n"
+        $main = if ($probe.EndsWith($envHeader, [StringComparison]::Ordinal)) { $probe.Substring(0, $probe.Length - $envHeader.Length) } else { $null }
+        if ($null -ne $main -and [regex]::IsMatch($gap, '\A(?:[ \t]*\r?\n)*\z') -and $raw.StartsWith($main + "`n[mcp_servers.divine-pcnx.env]", [StringComparison]::Ordinal)) {
+            $envPart = $raw.Substring($main.Length + 1)
+            return $Text.Substring(0, $removals[0].Start) + ($main -replace '\r?\n', $nl) + $gap + ($envPart -replace '\r?\n', $nl) + $Text.Substring($removals[1].End)
+        }
+    }
+    $block = $raw -replace '\r?\n', $nl
     $out = New-Object System.Text.StringBuilder
     $pos = 0
     $placed = $false
