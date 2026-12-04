@@ -101,7 +101,7 @@ const refuseScope = (rows, header, request, spec) => {
   const verdict = printedScopeVerdict(preambleCells(rows, header), request, spec);
   if (verdict.contradicts) throw Object.assign(new Error('Printed report parameters differ from the request.'), {printed_scope: verdict});
 };
-// DEFECT-DATAIN-02, DEFECT-DATAIN-03 (fixed Dec 3 2026): the rows below the column header of a non-history
+// DEFECT-DATAIN-02, DEFECT-DATAIN-03, DEFECT-DATAIN-10 (fixed Dec 3 2026): the rows below the column header of a non-history
 // export are classified, and a file whose rows positively contradict the measured layouts is refused instead of being
 // returned as a valid (possibly empty) export with rows left out or foreign rows counted. Measured on 994 real exports of 8
 // reports (Dec 3 2026, counts only): the client records always form one contiguous run; the only other rows are blank rows,
@@ -114,6 +114,7 @@ export const CSV_ROW_CHECKS = Object.freeze([
   'empty_marker_with_records', // "No data found" / "No records found" anywhere in a file that has client records (ingest refused it already)
   'header_width_non_record',   // layout reports only: a non-blank header-width row that is not a record (blank, shifted or
                                // unreadable ID) and not the Provider Services totals row (blank ID, 1 to 3 filled cells)
+  'record_after_non_record',   // layout reports only: a client record below a non-blank row that is not a record (a second table)
 ]);
 // The two structural checks apply only to the reports whose real layout was measured. Problem List Reminder and Documents in
 // Draft had no saved export (their real files may group records under heading or subtotal rows), the history reports take

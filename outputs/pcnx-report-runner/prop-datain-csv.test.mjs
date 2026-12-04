@@ -252,24 +252,44 @@ test('DEFECT-DATAIN-03 pin (pipeline, fixed Dec 3 2026) | a blank-ID row and a s
   }
   await assert.rejects(P.ingest('progress-note-status', csvBytes([...preamble(), PNS_HEAD, ['000123', 'Sample', '01/02/2026', 'Final'], ['000124', 'Sample']])), e => rowsRefused(e) && e.message === 'A client record has an unexpected column count.');
 });
-test('B-HIST-041 | OPEN DEFECT | for every export followed by a second table (blank line, its own header, numeric first cells), no row of the second table is saved as a record of the report; the file is refused or those rows are left out', {todo: 'DEFECT-DATAIN-10'}, async () => {
+test('B-HIST-041 | TESTED, fixed Dec 3 2026 | for every export followed by a second table (blank line, its own header, numeric first cells), no row of the second table is saved as a record of the report; the file is refused or those rows are left out', async () => {
   await fc.assert(fc.asyncProperty(fc.array(idText, {minLength: 1, maxLength: 3}), fc.array(fc.integer({min: 1, max: 99999}), {minLength: 1, maxLength: 3}), fc.boolean(), async (ids, refs, sameWidth) => {
     const second = sameWidth ? [['Referral No', 'Reason', 'Status', 'Date'], ...refs.map(r => [String(r), 'Declined', 'Closed', '01/04/2026'])] : [['Referral No', 'Reason'], ...refs.map(r => [String(r), 'Declined'])];
     const run = P.ingest('progress-note-status', csvBytes([...preamble(), PNS_HEAD, ...ids.map(id => [id, 'Sample', '01/02/2026', 'Final']), [''], ...second]));
     try { const b = await run; assert.equal(b.records, ids.length, 'second-table rows imported as client records'); } catch (e) { if (e instanceof assert.AssertionError) throw e; }
   }), {numRuns: 40});
 });
-test('DEFECT-DATAIN-10 pin (DEFECT-DATAIN-03 rows) | the reproduction from the history review is refused by inspectCsv through its blank-ID and short rows; the second table row "555" itself is not yet recognised', async () => {
+// FIXED PROPERTY, wider than the record: on every measured report layout, a second table after the records (with or without a
+// blank line; its heading of the header's width, narrower, or absent; its rows of the header's width with numbers in the ID
+// column) is refused by inspectCsv, so none of its rows becomes a client record.
+test('DEFECT-DATAIN-10 | TESTED, fixed Dec 3 2026 | on every measured report layout, a second table of the header\'s width after the records is refused by inspectCsv and nothing is saved', async () => {
+  await fc.assert(fc.asyncProperty(fc.constantFrom(...CSV_ROW_LAYOUT_REPORTS), fc.array(idText, {minLength: 1, maxLength: 3}), fc.array(idText, {minLength: 1, maxLength: 3}), fc.constantFrom('wide', 'narrow', 'none'), fc.boolean(), async (report, ids, others, heading, gap) => {
+    const t = TEMPLATES[report], spec = reportById(report), W = t.head.length;
+    const head2 = heading === 'wide' ? Array.from({length: W}, (_, i) => `Referral Field ${i + 1}`) : heading === 'narrow' ? ['Referral No', 'Reason'] : null;
+    // Without a heading, the gap must be a non-blank row: a blank line alone between two runs of records is not a contradiction.
+    const sep = heading === 'none' ? [['Other Activity']] : gap ? [['']] : [];
+    const bytes = csvBytes([...t.title, t.head, ...ids.map(id => t.row(id, 'Sample')), ...sep, ...(head2 ? [head2] : []), ...others.map(id => t.row(id, 'Declined'))]), before = batchCount();
+    // Financial Eligibility: a row narrower than the "Audit Value" column (here the blank line) already made its audit check
+    // throw a TypeError before the fix (a neighbouring defect, reported, not changed); the file is refused either way.
+    const fe = report === 'financial-eligibility-change', why = e => rowsRefused(e) ? e.row_check.contradictions.some(c => c.check === 'record_after_non_record') : fe && e instanceof TypeError;
+    assert.throws(() => inspectCsv(bytes, spec), why, `${report} ${heading}`);
+    await assert.rejects(P.ingest(report, bytes), why);
+    assert.equal(batchCount(), before);
+  }), {numRuns: 120});
+});
+test('DEFECT-DATAIN-10 pin (fixed Dec 3 2026) | the reproduction from the history review is refused by inspectCsv: the blank-ID row, the short row with an ID, and the second table row "555" are each recognised', async () => {
   const head = ['Patient ID', 'Name', 'Date of Service'];
   const spec = {id: 'progress-note-status', form: 'Progress Note Status'};
   assert.throws(() => inspectCsv(Buffer.from('Progress Note Status\nPatient ID,Name,Date of Service\n000123,A,01/02/2026\n,A,01/03/2026\n000124,B\nReferral No,Reason,Status\n555,Declined,01/04/2026\n'), spec), e => {
     assert.ok(rowsRefused(e));
-    assert.deepEqual(e.row_check.contradictions, [{check: 'other_width_record', first_row: 4, rows: 1}, {check: 'header_width_non_record', first_row: 3, rows: 2}]);
+    assert.equal(e.message, 'A client record has an unexpected column count.');
+    assert.deepEqual(e.row_check.contradictions, [{check: 'other_width_record', first_row: 4, rows: 1}, {check: 'header_width_non_record', first_row: 3, rows: 2}, {check: 'record_after_non_record', first_row: 6, rows: 1}]);
+    assert.deepEqual(e.row_check.kinds, {record: 2, blank: 0, other_width: 0, other_width_record: 1, totals_row: 0, header_width_non_record: 2});
     return true;
   });
-  // A second table whose heading is narrower than the report header and whose rows have its width is still read as records.
-  const csv = inspectCsv(csvBytes([...preamble(), [...head, 'Form Status'], ['000123', 'A', '01/02/2026', 'Final'], ['Referral No', 'Reason'], ['555', 'Declined', 'Closed', '01/04/2026']]), PNS);
-  assert.deepEqual(csv.dataRows.map(r => r[0]), ['000123', '555']);
+  const before = batchCount();
+  await assert.rejects(P.ingest('progress-note-status', csvBytes([...preamble(), [...head, 'Form Status'], ['000123', 'A', '01/02/2026', 'Final'], [''], ['Referral No', 'Reason', 'Status', 'Date'], ['555', 'Declined', 'Closed', '01/04/2026']])), rowsRefused);
+  assert.equal(batchCount(), before);
 });
 
 // ---- B-HIST-042 (open): an all-patient County and Aid Code file narrowed to one patient -------------------------------------
