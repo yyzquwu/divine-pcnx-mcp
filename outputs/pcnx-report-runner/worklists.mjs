@@ -156,6 +156,44 @@ function planRulesData(store,ctx,as_of) {
   return {groupOf,reviewOf:(patid,program)=>reviews.get(JSON.stringify([patid,String(program??'').trim().toLowerCase()]))??null,uncovered:ctx.pns.gaps.map(([a,z])=>({from:a,to:z}))};
 }
 
+// The report can list several plans per patient; the guide says the most recent Date Created is the current one.
+// DEFECT-SURFACE-04 (Dec 3 2026): when several plans share the newest Date Created, the answer no longer depends on row
+// order. For each kind (review, update) the due date is the earliest among the tied plans (a due date is never hidden),
+// and the item's plan fields (plan type, counselor, snapshot, source row) come from the tied plan that carries that date;
+// among several carrying it, the one with the earliest other date, then the smallest Problem List Type, then the smallest
+// Primary Counselor (code-unit order; missing values last), then the first in report order (only plans equal in all of
+// these remain, so only the row pointer can follow row order). same_day_plans_differ is set when the tied plans do not
+// all have the same Next Review and Next Update dates. One newest plan, or tied plans that agree on all of these, give
+// exactly the item of the first newest plan in report order, as before.
+const cmpDate=(a,b)=>a===b?0:a==null?1:b==null?-1:a<b?-1:1;
+const cmpText=(a,b)=>a==null&&b==null?0:a==null?1:b==null?-1:String(a)<String(b)?-1:String(a)>String(b)?1:0;
+export function currentPlans(rows) {
+  const newest=rows.reduce((m,x)=>(x.created??'')>m?(x.created??''):m,''),tied=rows.filter(x=>(x.created??'')===newest);
+  const pick=(kind,other)=>[...tied].sort((a,b)=>cmpDate(a[kind],b[kind])||cmpDate(a[other],b[other])||cmpText(a.plan_type,b.plan_type)||cmpText(a.counselor,b.counselor))[0];
+  return {tied,differ:tied.some(x=>x.next_review!==tied[0].next_review||x.next_update!==tied[0].next_update),review:pick('next_review','next_update'),update:pick('next_update','next_review')};
+}
+// Pure: the plans-due items of one patient and program. rows: that group's plans in report order, as plansDue builds them
+// ({patid, program, created, plan_type, next_review, next_update, recorded_next_review, recorded_next_update, counselor,
+// snapshot_id, source_row_number}); to: the horizon; rd: planRulesData's {groupOf, reviewOf, uncovered} or null; rules:
+// whether the rule fields are added. Returns {items, used, undated, ruleListed}.
+export function planDueItems(rows,{as_of,to,rd=null,rules=false}) {
+  const items=[],used=[],cur=currentPlans(rows),first=cur.review;let undated=0,ruleListed=0;
+  const lg=rd?rd.groupOf(first.patid,first.program):null,iv=lg?.group?planIntervals[lg.group]:null,lastReview=rd?rd.reviewOf(first.patid,first.program):null;
+  for(const kind of ['review','update']){
+    const newest=cur[kind],recordedDate=newest['next_'+kind];
+    // L rules: the latest date the SAPC interval allows, measured from Date Created (update) or from the later of Date Created and the latest Final review note (review).
+    const base=kind==='update'?newest.created:[newest.created,lastReview].filter(Boolean).sort().at(-1)??null,ruleDate=iv&&base?addDays(base,iv[kind]):null;
+    const date=[recordedDate,ruleDate].filter(Boolean).sort()[0]??null,byRule=!!ruleDate&&ruleDate===date&&ruleDate!==recordedDate;
+    if(!date){if(cur.tied.some(x=>has(x['recorded_next_'+kind])))undated++;continue;}if(date>to)continue;
+    if(items.some(i=>i.kind===kind&&i.due_date===date))continue;
+    const id=kind==='update'?'sapc-problem-list-update-interval':'sapc-problem-list-review-interval';if(byRule){used.push(id);ruleListed++;}
+    items.push({patid:newest.patid,program:newest.program,kind,due_date:date,days_until_due:daysBetween(date,as_of),past_due:date<as_of,plan_created:newest.created,plan_type:newest.plan_type,primary_counselor:newest.counselor,snapshot_id:newest.snapshot_id,source_row_number:newest.source_row_number,other_plans_in_source:rows.length-1,identity_verified:false,
+      ...(rules?{recorded_due_date:recordedDate,rule_due_date:ruleDate,level_of_care_group:lg.group,...(kind==='review'?{latest_review_note:lastReview}:{}),listed_by:byRule?ruleRef(id,{interval_days:iv[kind],measured_from:base,measured_from_field:kind==='update'||base!==lastReview?'Date Created':'latest Final Problem List development/review progress note'}):{rule:'recorded_next_date',text:`Next ${kind==='review'?'Review':'Update'} Date recorded on the plan`,source:'Problem List Reminder Report'}}:{}),
+      review_flags:[...(!newest.created?['missing_date_created']:[]),...(cur.differ?['same_day_plans_differ']:[]),...(rules&&lg.flag?[lg.flag]:[]),...(rules&&ruleDate&&recordedDate&&recordedDate>ruleDate?['recorded_date_later_than_sapc_interval']:[]),...(byRule&&kind==='update'?['date_created_used_as_signing_date']:[]),...(byRule&&kind==='review'&&rd.uncovered.length?['review_notes_not_fully_covered']:[])]});
+  }
+  return {items,used,undated,ruleListed};
+}
+
 function plansDue(store,v,as_of,days,useRules=false) {
   const to=addDays(as_of,days),pins=v.pins?new Set(v.pins):null,list=reportBatches(store,'problem-list-reminder',pins);
   if(!list.length)return notCaptured('problem-list-reminder');
@@ -177,24 +215,9 @@ function plansDue(store,v,as_of,days,useRules=false) {
     }
     const items=[],used=[],rd=ctx?planRulesData(store,ctx,as_of):null;let undated=0,ruleListed=0;
     if(ctx){if(ctx.census)sources.push(sourceMeta(store,ctx.census.batch,'level_of_care',{rule:'Census Level of Care Admitted for the same patient and program; Active rows preferred.'}));for(const b of ctx.pns.chosen)sources.push(sourceMeta(store,b,'problem_list_review_notes'));}
-    for(const rows of plans.values()){
-      // The report can list several plans per patient; the guide says the most recent Date Created is the current one.
-      const newest=rows.reduce((a,b)=>(b.created??'')>(a.created??'')?b:a),ties=rows.filter(x=>(x.created??'')===(newest.created??'')&&x!==newest&&(x.next_review!==newest.next_review||x.next_update!==newest.next_update));
-      const lg=rd?rd.groupOf(newest.patid,newest.program):null,iv=lg?.group?planIntervals[lg.group]:null,lastReview=rd?rd.reviewOf(newest.patid,newest.program):null;
-      for(const [kind,recordedDate,recorded] of [['review',newest.next_review,newest.recorded_next_review],['update',newest.next_update,newest.recorded_next_update]]){
-        // L rules: the latest date the SAPC interval allows, measured from Date Created (update) or from the later of Date Created and the latest Final review note (review).
-        const base=kind==='update'?newest.created:[newest.created,lastReview].filter(Boolean).sort().at(-1)??null,ruleDate=iv&&base?addDays(base,iv[kind]):null;
-        const date=[recordedDate,ruleDate].filter(Boolean).sort()[0]??null,byRule=!!ruleDate&&ruleDate===date&&ruleDate!==recordedDate;
-        if(!date){if(has(recorded))undated++;continue;}if(date>to)continue;
-        if(items.some(i=>i.patid===newest.patid&&i.program===newest.program&&i.kind===kind&&i.due_date===date))continue;
-        const id=kind==='update'?'sapc-problem-list-update-interval':'sapc-problem-list-review-interval';if(byRule){used.push(id);ruleListed++;}
-        items.push({patid:newest.patid,program:newest.program,kind,due_date:date,days_until_due:daysBetween(date,as_of),past_due:date<as_of,plan_created:newest.created,plan_type:newest.plan_type,primary_counselor:newest.counselor,snapshot_id:newest.snapshot_id,source_row_number:newest.source_row_number,other_plans_in_source:rows.length-1,identity_verified:false,
-          ...(ctx?{recorded_due_date:recordedDate,rule_due_date:ruleDate,level_of_care_group:lg.group,...(kind==='review'?{latest_review_note:lastReview}:{}),listed_by:byRule?ruleRef(id,{interval_days:iv[kind],measured_from:base,measured_from_field:kind==='update'||base!==lastReview?'Date Created':'latest Final Problem List development/review progress note'}):{rule:'recorded_next_date',text:`Next ${kind==='review'?'Review':'Update'} Date recorded on the plan`,source:'Problem List Reminder Report'}}:{}),
-          review_flags:[...(!newest.created?['missing_date_created']:[]),...(ties.length?['same_day_plans_differ']:[]),...(ctx&&lg.flag?[lg.flag]:[]),...(ctx&&ruleDate&&recordedDate&&recordedDate>ruleDate?['recorded_date_later_than_sapc_interval']:[]),...(byRule&&kind==='update'?['date_created_used_as_signing_date']:[]),...(byRule&&kind==='review'&&rd.uncovered.length?['review_notes_not_fully_covered']:[])]});
-      }
-    }
+    for(const rows of plans.values()){const r=planDueItems(rows,{as_of,to,rd,rules:!!ctx});items.push(...r.items);used.push(...r.used);undated+=r.undated;ruleListed+=r.ruleListed;}
     items.sort((a,b)=>a.due_date.localeCompare(b.due_date)||a.patid.localeCompare(b.patid)||a.kind.localeCompare(b.kind));
-    const recordedRule='For each patient and program, the plan with the latest Date Created; listed when its Next Review Date or Next Update Date is on or before the horizon, including past-due dates. The report itself omits plans created before a CalOMS discharge and dates outside its export window.';
+    const recordedRule='For each patient and program, the plan with the latest Date Created; listed when its Next Review Date or Next Update Date is on or before the horizon, including past-due dates. When several plans share the latest Date Created, each date is the earliest among them (flag same_day_plans_differ when they differ). The report itself omits plans created before a CalOMS discharge and dates outside its export window.';
     return {state:items.length?'available':'empty',sources,column_map:maps,window:{due_on_or_before:to},rules:!!ctx,rule:ctx?`${recordedRule} With rules, the due date is the earlier of the recorded date and the SAPC Table 18 interval for the census level of care (OP/IOP/RS: review 30, update 90 days; residential: 15 and 30): update measured from Date Created (used as the signing date), review from the later of Date Created and the latest Final progress note with a Problem List development/review service type in the last ${reviewLookback} days. Patients whose level of care is unknown keep the recorded date only.`:recordedRule,...(ctx?{rules_applied:rulesApplied(used),...(rd.uncovered.length?{review_note_coverage:{uncovered:rd.uncovered}}:{}),...(!ctx.census?{level_of_care_source:'unavailable: no saved ALL-sites census with Program and Level of Care Admitted; recorded dates only'}:{})}:{}),counts:{patient_programs:plans.size,listed:items.length,unreadable_due_dates:undated,...(ctx?{listed_by_sapc_interval:ruleListed}:{})},items};
   });
 }

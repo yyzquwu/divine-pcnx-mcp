@@ -3,8 +3,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {fc, product} from './prop.mjs';
 import {Store, key} from './store.mjs';
-import {worklist, worklists} from './worklists.mjs';
-import {addDays} from './worklist-rules.mjs';
+import {worklist, worklists, planDueItems} from './worklists.mjs';
+import {addDays, planIntervals, rules as ruleTexts} from './worklist-rules.mjs';
 
 const RUNS = Math.min(Number(process.env.PCNX_PROP_RUNS ?? 80), 100000);
 const POOL = ['000999', '0999', '999', '000998'];
@@ -82,15 +82,88 @@ const orderMismatch = (w, v, order) => {
   const b = withStore(s => { build(s, w, rows => order(rows)); return worklist(s, {...v, limit: 500}).items ?? []; });
   return {sameSet: JSON.stringify(asSet(a)) === JSON.stringify(asSet(b)), a, b};
 };
-test('INV-SURFACE-30 | COUNTEREXAMPLE | reordering the rows of a snapshot never changes which items are listed or their dates', {todo: 'DEFECT-SURFACE-04'}, () => {
-  fc.assert(fc.property(world, request, (w, v) => orderMismatch(w, v, rows => [...rows].reverse()).sameSet), {numRuns: RUNS});
+// Dec 3 2026: scoped to plans-due. Over all lists a deep run (20,000) also finds authorizations-ending items whose capped
+// evidence arrays follow row order; that cosmetic case is INV-SURFACE-30b's refinement below, which covers the other lists.
+test('INV-SURFACE-30 | TESTED | fixed Dec 3 2026 | DEFECT-SURFACE-04 | plans-due: reordering the rows of a snapshot never changes which items are listed, their dates or their fields (row numbers aside)', () => {
+  fc.assert(fc.property(world, request.map(v => ({...v, list: 'plans-due'})), fc.func(fc.integer()), (w, v, rnd) => {
+    assert.ok(orderMismatch(w, v, rows => [...rows].reverse()).sameSet);
+    assert.ok(orderMismatch(w, v, rows => rows.map((r, i) => [rnd(i), i, r]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(x => x[2])).sameSet);
+  }), {numRuns: RUNS});
 });
-test('DEFECT-SURFACE-04 pinned: two same-day plans in reverse row order give different plans-due answers', () => {
-  const plan = (review, update) => ({patid: '000999', Program: 'Cedar Alpha', 'Date Created': '11/1/2026', 'Problem List Type': 'Update', 'Next Review Date': review, 'Next Update Date': update, 'Primary Counselor': 'Counselor One'});
-  const rows = [plan('11/20/2026', '1/30/2027'), plan('2/20/2027', '1/30/2027')];
-  const run = rr => withStore(s => { seed(s, 'p', 'problem-list-reminder', rr, {basis: 'next-review'}); return worklist(s, {list: 'plans-due', as_of: '2026-11-15', days: 14}).items.map(i => [i.kind, i.due_date, i.review_flags]); });
-  assert.deepEqual(run(rows), [['review', '2026-11-20', ['same_day_plans_differ']]]);
-  assert.deepEqual(run([...rows].reverse()), []);
+test('DEFECT-SURFACE-04 pinned (fixed Dec 3 2026): two same-day plans give the same plans-due answer in either row order, with the earlier review date and the flag', () => {
+  const plan = (review, update, counselor = 'Counselor One') => ({patid: '000999', Program: 'Cedar Alpha', 'Date Created': '11/1/2026', 'Problem List Type': 'Update', 'Next Review Date': review, 'Next Update Date': update, 'Primary Counselor': counselor});
+  const rows = [plan('11/20/2026', '1/30/2027'), plan('2/20/2027', '1/30/2027', 'Counselor Two')];
+  const run = rr => withStore(s => { seed(s, 'p', 'problem-list-reminder', rr, {basis: 'next-review'}); return worklist(s, {list: 'plans-due', as_of: '2026-11-15', days: 14}).items.map(i => [i.kind, i.due_date, i.primary_counselor, i.source_row_number, i.review_flags]); });
+  assert.deepEqual(run(rows), [['review', '2026-11-20', 'Counselor One', 1, ['same_day_plans_differ']]]);
+  assert.deepEqual(run([...rows].reverse()), [['review', '2026-11-20', 'Counselor One', 2, ['same_day_plans_differ']]], 'the item points at the row that carries the due date');
+  // Same dates, different counselors: the counselor no longer follows row order (smallest Primary Counselor).
+  const same = [plan('11/20/2026', '1/30/2027', 'Counselor Two'), plan('11/20/2026', '1/30/2027', 'Counselor One')];
+  assert.deepEqual(run(same), [['review', '2026-11-20', 'Counselor One', 2, []]]);
+  assert.deepEqual(run([...same].reverse()), [['review', '2026-11-20', 'Counselor One', 1, []]]);
+});
+
+// Guard for DEFECT-SURFACE-04 (pure, planDueItems). Oracle: a frozen copy of the per-patient loop body of plansDue as it was on
+// Dec 3 2026 before the fix (worklists.mjs:181-197 at 2df5613), with ctx replaced by the rules flag. Domain: one patient and
+// program with 1-7 plans: Date Created null or one of three dates (ties are frequent), Next Review / Next Update a date in
+// as_of-60..as_of+60 or unreadable ('', 'n/a', null), plan types, counselors in several forms (null, "LAST, FIRST LCSW"), two
+// snapshots and the row pointer; with or without the SAPC rules (any level-of-care group or flag, any latest review note,
+// review notes covered or not), any as_of and horizon. No real Problem List Reminder snapshot exists in the live store
+// (0 captures), so every input here is invented.
+const todayRuleRef = (id, extra = {}) => ({rule: id, source: ruleTexts[id].source, ...extra});
+const todayDaysBetween = (a, b) => Math.round((Date.parse(a) - Date.parse(b)) / 864e5);
+const todayHas = x => x != null && String(x).trim() !== '';
+function todayPlanDueItems(rows, {as_of, to, rd = null, rules = false}) {
+  const items = [], used = []; let undated = 0, ruleListed = 0; const ctx = rules;
+  const newest = rows.reduce((a, b) => (b.created ?? '') > (a.created ?? '') ? b : a), ties = rows.filter(x => (x.created ?? '') === (newest.created ?? '') && x !== newest && (x.next_review !== newest.next_review || x.next_update !== newest.next_update));
+  const lg = rd ? rd.groupOf(newest.patid, newest.program) : null, iv = lg?.group ? planIntervals[lg.group] : null, lastReview = rd ? rd.reviewOf(newest.patid, newest.program) : null;
+  for (const [kind, recordedDate, recorded] of [['review', newest.next_review, newest.recorded_next_review], ['update', newest.next_update, newest.recorded_next_update]]) {
+    const base = kind === 'update' ? newest.created : [newest.created, lastReview].filter(Boolean).sort().at(-1) ?? null, ruleDate = iv && base ? addDays(base, iv[kind]) : null;
+    const date = [recordedDate, ruleDate].filter(Boolean).sort()[0] ?? null, byRule = !!ruleDate && ruleDate === date && ruleDate !== recordedDate;
+    if (!date) { if (todayHas(recorded)) undated++; continue; } if (date > to) continue;
+    if (items.some(i => i.patid === newest.patid && i.program === newest.program && i.kind === kind && i.due_date === date)) continue;
+    const id = kind === 'update' ? 'sapc-problem-list-update-interval' : 'sapc-problem-list-review-interval'; if (byRule) { used.push(id); ruleListed++; }
+    items.push({patid: newest.patid, program: newest.program, kind, due_date: date, days_until_due: todayDaysBetween(date, as_of), past_due: date < as_of, plan_created: newest.created, plan_type: newest.plan_type, primary_counselor: newest.counselor, snapshot_id: newest.snapshot_id, source_row_number: newest.source_row_number, other_plans_in_source: rows.length - 1, identity_verified: false,
+      ...(ctx ? {recorded_due_date: recordedDate, rule_due_date: ruleDate, level_of_care_group: lg.group, ...(kind === 'review' ? {latest_review_note: lastReview} : {}), listed_by: byRule ? todayRuleRef(id, {interval_days: iv[kind], measured_from: base, measured_from_field: kind === 'update' || base !== lastReview ? 'Date Created' : 'latest Final Problem List development/review progress note'}) : {rule: 'recorded_next_date', text: `Next ${kind === 'review' ? 'Review' : 'Update'} Date recorded on the plan`, source: 'Problem List Reminder Report'}} : {}),
+      review_flags: [...(!newest.created ? ['missing_date_created'] : []), ...(ties.length ? ['same_day_plans_differ'] : []), ...(ctx && lg.flag ? [lg.flag] : []), ...(ctx && ruleDate && recordedDate && recordedDate > ruleDate ? ['recorded_date_later_than_sapc_interval'] : []), ...(byRule && kind === 'update' ? ['date_created_used_as_signing_date'] : []), ...(byRule && kind === 'review' && rd.uncovered.length ? ['review_notes_not_fully_covered'] : [])]});
+  }
+  return {items, used, undated, ruleListed};
+}
+const planDay = fc.integer({min: -60, max: 60}).map(i => addDays('2026-11-15', i));
+const dueArb = fc.oneof({weight: 4, arbitrary: planDay.map(d => [d, mdy(d)])}, {weight: 1, arbitrary: fc.constantFrom([null, ''], [null, 'n/a'], [null, null])});
+const planArb = fc.record({created: fc.constantFrom(null, '2026-09-01', '2026-10-15', '2026-11-01'), review: dueArb, update: dueArb, plan_type: fc.constantFrom('Initial', 'Update', 'Annual', null),
+  counselor: fc.constantFrom('Counselor One', 'Counselor Two', 'SYNTHETIC, PERSON LCSW', 'SYNTHETIC, PERSON (000999)', null), snapshot_id: fc.constantFrom('s-review', 's-update')});
+const toPlan = (p, i) => ({patid: '000999', program: 'Cedar Alpha', created: p.created, plan_type: p.plan_type, next_review: p.review[0], next_update: p.update[0], recorded_next_review: p.review[1], recorded_next_update: p.update[1], counselor: p.counselor, snapshot_id: p.snapshot_id, source_row_number: i + 1});
+const rdArb = fc.option(fc.record({group: fc.constantFrom({group: 'residential', flag: null}, {group: 'op_iop_rs', flag: null}, {group: null, flag: 'level_of_care_not_in_census'}, {group: null, flag: 'level_of_care_ambiguous'}), review: fc.option(planDay, {nil: null}), uncovered: fc.constantFrom([], [{from: '2026-09-01', to: '2026-09-10'}])})
+  .map(r => ({groupOf: () => r.group, reviewOf: () => r.review, uncovered: r.uncovered})), {nil: null});
+const optsArb = fc.record({as_of: planDay, days: fc.integer({min: 0, max: 40}), rd: rdArb}).map(o => ({as_of: o.as_of, to: addDays(o.as_of, o.days), rd: o.rd, rules: !!o.rd}));
+const pointerFree = r => ({...r, items: r.items.map(({snapshot_id, source_row_number, ...rest}) => rest)});
+// Tied plans made identical in everything but the row pointer: each later plan with the same Date Created copies the first.
+const sameTies = plans => plans.map((p, i) => { const j = plans.findIndex(q => (q.created ?? '') === (p.created ?? '')); return j < i ? {...plans[j], snapshot_id: p.snapshot_id, source_row_number: p.source_row_number} : p; });
+test('INV-SURFACE-30 guard | TESTED | DEFECT-SURFACE-04 fix: one newest plan, or tied newest plans that agree on everything, give exactly today\'s items in any row order (frozen oracle)', () => {
+  let tiedCases = 0;
+  fc.assert(fc.property(fc.array(planArb, {minLength: 1, maxLength: 7}), optsArb, fc.func(fc.integer()), (ps, o, rnd) => {
+    const rows = sameTies(ps.map(toPlan)), shuffled = rows.map((r, i) => [rnd(i), i, r]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(x => x[2]);
+    for (const order of [rows, shuffled, [...rows].reverse()]) assert.deepStrictEqual(planDueItems(order, o), todayPlanDueItems(order, o));
+    if (rows.filter(r => (r.created ?? '') === [...rows.map(x => x.created ?? '')].sort().at(-1)).length > 1) tiedCases++;
+  }), {numRuns: Math.max(RUNS, 400)});
+  assert.ok(tiedCases > 0);
+});
+test('INV-SURFACE-30 permutations | TESTED | DEFECT-SURFACE-04 fix: every row order of one patient\'s plans gives the same plans-due items (row pointers aside); each tied due date is listed at the earliest; the flag is order-free', () => {
+  fc.assert(fc.property(fc.array(planArb, {minLength: 1, maxLength: 6}), optsArb, fc.func(fc.integer()), (ps, o, rnd) => {
+    const rows = ps.map(toPlan), want = planDueItems(rows, o);
+    const orders = [[...rows].reverse(), rows.map((r, i) => [rnd(i), i, r]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(x => x[2])];
+    for (const order of orders) assert.deepStrictEqual(pointerFree(planDueItems(order, o)), pointerFree(want));
+    // Independent check of the due dates without rules: the earliest readable date among the tied newest plans, listed when on
+    // or before the horizon; the flag exactly when the tied plans' dates differ.
+    const newest = rows.map(r => r.created ?? '').sort().at(-1), tied = rows.filter(r => (r.created ?? '') === newest);
+    if (!o.rd) for (const kind of ['review', 'update']) {
+      const earliest = tied.map(r => r['next_' + kind]).filter(Boolean).sort()[0] ?? null, item = want.items.find(i => i.kind === kind);
+      assert.equal(item?.due_date ?? null, earliest && earliest <= o.to ? earliest : null);
+      if (item) assert.equal(rows.some(r => r.snapshot_id === item.snapshot_id && r.source_row_number === item.source_row_number && r['next_' + kind] === earliest && (r.created ?? '') === newest), true, 'the item points at a tied plan carrying its date');
+    }
+    const differ = tied.some(r => r.next_review !== tied[0].next_review || r.next_update !== tied[0].next_update);
+    for (const i of want.items) assert.equal(i.review_flags.includes('same_day_plans_differ'), differ);
+  }), {numRuns: Math.max(RUNS, 400)});
 });
 // Refinement learned (deep run, seed 999575839): inside an authorizations-ending item, later_requests_other_status (and the other
 // evidence arrays) list entries in row order and keep at most 3 (worklists.mjs:80). That order is cosmetic; the claim compares
