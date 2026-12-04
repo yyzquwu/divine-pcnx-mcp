@@ -278,20 +278,21 @@ test('DEFECT-REPORT-07 pin | every auto-reconnect refusal code is stored as OTHE
 });
 
 // ---------------------------------------------------------------------------------------------------------------------------
-// B-HIST-039 (open in base; the safety half is DEFECT-REPORT-02). readCatalogHeader reads at most MAX_MATCHES heading elements, run
-// against a fake viewer content locator (only the calls readCatalogHeader makes). Pinned: (a) a contradicting range on a later
-// heading is ignored, but a contradicting range on heading 1 is ignored as well (DEFECT-REPORT-02: dates are a set), so the cap is
-// not the cause; (b) the cap makes the verdict depend on position: the requested header placed after heading 8 is refused.
+// B-HIST-039 (the safety half is DEFECT-REPORT-02, fixed Dec 3 2026). readCatalogHeader reads at most MAX_MATCHES heading elements,
+// run against a fake viewer content locator (only the calls readCatalogHeader makes). Pinned: (a) a contradicting labelled range on
+// any heading that is read (the first MAX_MATCHES) is now refused (before the fix it verified at every position: dates were a set);
+// one beyond the cap is not read and so still verifies; (b) the cap makes the verdict depend on position: the requested header
+// placed after heading 8 is refused (a false hold, not a safety issue; unchanged).
 function viewer(headings) {
   const el = t => ({ innerText: async () => t, locator: () => ({ innerText: async () => t }) });
   return { getByText: (q, o) => typeof q === 'string' ? { count: async () => 0 } : { first: () => ({ waitFor: async () => {} }), count: async () => headings.length, nth: i => el(headings[i]) } };
 }
 const plr = reportById('problem-list-reminder'), plrV = { report: plr.id, start_date: '2026-12-10', end_date: '2027-02-28', date_basis: 'next-review', programs: ['ALL'], format: 'csv' };
 const good = 'Begin Date: 12/10/2026 End Date: 02/28/2027 Report Type: Review', contra = 'Date Range: 01/01/2025 - 12/31/2025', blankHead = 'Date Range:';
-test('B-HIST-039 pin (DEFECT-REPORT-02) | a contradicting range verifies at any heading position; the requested header verifies only within the first MAX_MATCHES headings', async () => {
+test('B-HIST-039 pin (DEFECT-REPORT-02, fixed Dec 3 2026) | a contradicting range is refused at every heading position that is read and ignored beyond the cap; the requested header verifies only within the first MAX_MATCHES headings', async () => {
   for (const k of [0, 1, MAX_MATCHES - 1, MAX_MATCHES, 20, 39]) {
     const h = Array.from({ length: Math.max(k + 1, 2) }, (_, i) => i === k ? contra : blankHead); h[0] = k === 0 ? `${good}\n${contra}` : good;
-    assert.equal((await readCatalogHeader(viewer(h), plr, plrV)).ok, true, 'contradiction at ' + k);
+    assert.equal((await readCatalogHeader(viewer(h), plr, plrV)).ok, k >= MAX_MATCHES, 'contradiction at ' + k);
   }
   for (const k of [1, MAX_MATCHES - 1, MAX_MATCHES, 39]) {
     const h = Array.from({ length: k + 1 }, (_, i) => i === k ? good : blankHead);

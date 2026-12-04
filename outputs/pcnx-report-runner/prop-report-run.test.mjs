@@ -32,8 +32,15 @@ const timeout = () => Object.assign(new Error('synthetic timeout'), { name: 'Tim
 
 // fail: a key of FAILS or null. release: 'ok' | a ReportError code | 'plain' (a non-ReportError). probe: missing-date probe answer
 // after Process ('clear' | 'rejected' | 'hang' | 'throws'). stalePopup / staleDownload: an earlier operation's viewer or download
-// arrives before this job's Process / OK click.
-function harness({ request, fail = null, release = 'ok', probe = 'clear', stalePopup = false, staleDownload = false, popupNever = false }) {
+// arrives before this job's Process / OK click (stalePopup true: and no viewer of this job follows; 'then-current': this job's viewer
+// follows its click). popupAfter / downloadAfter: when this job's own viewer / download arrives after its click ('sync' = inside
+// the click, before it returns; else milliseconds). downloadVia 'export-page': the viewer first opens an export page, which then
+// downloads (Crystal's other route). popupTimeout: the fake popup wait rejects with a TimeoutError after this many ms (Playwright's
+// own timeout is 180 s; without it the fake wait has no timer). lateStale: an earlier operation's viewer / download that arrives
+// after this job's click was dispatched ('popup' | 'download'), i.e. the case no click binding can tell apart.
+// Dec 3 2026: the page's waitForEvent is modelled as Playwright's (listeners, the predicate option, a timeout); before, the fake
+// returned the stale viewer whatever the options said.
+function harness({ request, fail = null, release = 'ok', probe = 'clear', stalePopup = false, staleDownload = false, popupNever = false, popupAfter = 5, downloadAfter = 1, downloadVia = 'viewer', popupTimeout = null, lateStale = null }) {
   const spec = reportById(request.report), all = request.programs[0] === 'ALL', blank = request.programs[0] === 'BLANK';
   const values = new Map(), log = [], state = { releases: [], viewerEditions: [] };
   const act = (name, f) => async (...a) => { log.push(name); if (f) return f(...a); };
@@ -41,19 +48,27 @@ function harness({ request, fail = null, release = 'ok', probe = 'clear', staleP
   const listeners = new Map(), on = (ev, fn) => { if (!listeners.has(ev)) listeners.set(ev, new Set()); listeners.get(ev).add(fn); }, off = (ev, fn) => listeners.get(ev)?.delete(fn);
   const emit = (ev, x) => { for (const fn of [...(listeners.get(ev) || [])]) fn(x); };
   const download = edition => ({ edition, failure: async () => fail === 'download' ? 'blocked' : null, saveAs: async f => { await writeFile(f, fail === 'bytes' ? Buffer.from('<html>Sign in</html>' + ' '.repeat(200)) : Buffer.concat([XLSX, Buffer.from(edition)])); } });
+  const later = (when, fn) => when === 'sync' ? fn() : setTimeout(fn, when);
+  const exportPage = edition => { const own = new Map(); const pg = { on: (ev, fn) => { if (!own.has(ev)) own.set(ev, new Set()); own.get(ev).add(fn); }, off: (ev, fn) => own.get(ev)?.delete(fn) }; pg.emit = (ev, x) => { for (const fn of [...(own.get(ev) || [])]) fn(x); }; pg.edition = edition; return pg; };
+  const okClicked = edition => {
+    if (lateStale === 'download') setTimeout(() => emit('download', download('PREVIOUS')), 0);
+    later(downloadAfter, () => { if (downloadVia === 'export-page') { const pg = exportPage(edition); emit('popup', pg); later(downloadAfter, () => pg.emit('download', download(edition))); } else emit('download', download(edition)); });
+  };
   const makeViewer = edition => {
     const header = fail === 'header' ? `Date Range: ${dateText(request.start_date)} - 01/01/1999` : `Date Range: ${dateText(request.start_date)} - ${dateText(request.end_date)} ${spec.date_bases ? spec.date_bases[request.date_basis] : ''}`;
     let formatOpen = false;
     const frame = {
       getByRole: (role, o = {}) => ({
         waitFor: async () => { if (o.name === 'Export') boom('export_controls'); }, check: act(`check:${o.name}`), uncheck: act(`uncheck:${o.name}`),
-        click: async () => { log.push(`frame:${o.name}`); if (o.name === 'Export') formatOpen = fail !== 'export_dialog'; if (o.name === 'Ok') setTimeout(() => emit('download', download(edition)), 1); },
+        click: async () => { log.push(`frame:${o.name}`); if (o.name === 'Export') formatOpen = fail !== 'export_dialog'; if (o.name === 'Ok') okClicked(edition); },
         nth: () => ({ selectOption: act('select:combobox') })
       }),
       locator: sel => ({ waitFor: async () => { if (sel === '#FormatOptions' && !formatOpen) throw timeout(); }, selectOption: act(`select:${sel}`), fill: act(`fill:${sel}`) }),
       frameLocator: () => ({ getByText: (q, o) => typeof q === 'string' ? { count: async () => 0 } : { first: () => ({ waitFor: async () => {}, innerText: async () => header, locator: () => ({ innerText: async () => header }) }) } })
     };
-    return { edition, on, off, isClosed: () => false, close: act('viewer.close'), url: () => 'https://lasapcnx.netsmartcloud.com/AvatarNX-ReportViewer/View.aspx?x=1',
+    // staleDownload: an earlier export of this viewer is delivered to the download listener the moment it is attached, before OK.
+    const onViewer = (ev, fn) => { on(ev, fn); if (staleDownload && ev === 'download') fn(download('PREVIOUS')); };
+    return { edition, on: onViewer, off, isClosed: () => false, close: act('viewer.close'), url: () => 'https://lasapcnx.netsmartcloud.com/AvatarNX-ReportViewer/View.aspx?x=1',
       waitForURL: async () => { boom('viewer_url'); }, frameLocator: () => frame, locator: () => ({ count: async () => 0 }) };
   };
   const selectedOpts = () => {
@@ -63,13 +78,30 @@ function harness({ request, fail = null, release = 'ok', probe = 'clear', staleP
     if (!all && !blank) live.forEach(o => { o.selected = request.programs.includes(o.name); });
     return [{ name: provider, selected: true }, ...(spec.program ? live : [])];
   };
-  let popupResolve, popupReject;
-  const popup = new Promise((res, rej) => { popupResolve = res; popupReject = rej; });
+  // Playwright's page.waitForEvent('popup', { predicate, timeout }): resolves with the first popup the predicate accepts, keeps
+  // waiting past the ones it rejects, rejects with a TimeoutError at the timeout (modelled only when popupTimeout is given).
+  const popupWaiters = new Set();
+  const emitPopup = pg => { for (const w of [...popupWaiters]) w(pg); }, failPopup = err => { for (const w of [...popupWaiters]) w(null, err); };
+  const waitPopup = (opts = {}) => new Promise((resolve, reject) => {
+    const predicate = typeof opts === 'function' ? opts : opts.predicate; let timer;
+    const w = (pg, err) => {
+      if (err) { popupWaiters.delete(w); clearTimeout(timer); reject(err); return; }
+      Promise.resolve(predicate ? predicate(pg) : true).then(yes => { if (!yes || !popupWaiters.has(w)) return; popupWaiters.delete(w); clearTimeout(timer); resolve(pg); });
+    };
+    popupWaiters.add(w);
+    if (popupTimeout !== null) timer = setTimeout(() => { if (popupWaiters.delete(w)) reject(timeout()); }, popupTimeout);
+    if (stalePopup) emitPopup(makeViewer('PREVIOUS'));
+  });
   const combos = new Map([...(spec.choices || []), ...(spec.reporting_criteria ? [['Report Criteria', spec.reporting_criteria]] : []), ...(spec.date_bases ? [[spec.basis_label ?? 'Date Selector', spec.date_bases[request.date_basis]]] : [])]);
   const p = {
     on() {}, off() {}, isClosed: () => false, url: () => `${origin}/#/form/report`, waitForTimeout: async () => {}, waitForURL: async () => {},
     locator: sel => {
-      if (sel === `[id="nxSubmitButton_${spec.form_id}"]`) return { isVisible: async () => true, waitFor: async () => {}, click: async () => { log.push('process'); boom('process'); if (stalePopup) return; if (!popupNever) setTimeout(() => fail === 'popup' ? popupReject(timeout()) : popupResolve(makeViewer('CURRENT')), 5); } };
+      if (sel === `[id="nxSubmitButton_${spec.form_id}"]`) return { isVisible: async () => true, waitFor: async () => {}, click: async () => {
+        log.push('process'); boom('process');
+        if (lateStale === 'popup') setTimeout(() => emitPopup(makeViewer('PREVIOUS')), 0);
+        if (stalePopup === true || popupNever) return;
+        later(lateStale === 'popup' && popupAfter !== 'sync' ? Math.max(5, popupAfter) : popupAfter, () => fail === 'popup' ? failPopup(timeout()) : emitPopup(makeViewer('CURRENT')));
+      } };
       if (sel === '.p-dropdown') return { filter: ({ has }) => ({ getByRole: () => ({ click: act(`trigger:${has.combo}`) }), locator: () => ({ innerText: async () => combos.get(has.combo) ?? '', elementHandle: async () => ({}) }) }) };
       if (sel === '[id^="nxSubmitButton_"]:visible' || sel === `[id="nxSubmitButton_${spec.form_id}"]:visible`) return { count: async () => 1 };
       if (sel === '[role="dialog"]:visible,[role="alertdialog"]:visible') return { count: async () => 0, evaluateAll: () => probe === 'rejected' ? Promise.resolve(true) : probe === 'hang' ? new Promise(() => {}) : probe === 'throws' ? Promise.reject(new Error('detached SYNTHETIC')) : Promise.resolve(false) };
@@ -82,17 +114,16 @@ function harness({ request, fail = null, release = 'ok', probe = 'clear', staleP
       if (role === 'option' && !o.name) return { evaluateAll: async () => selectedOpts() };
       return { click: async () => { log.push(`${role}:${o.name}`); if (o.name === `${spec.provider} Clear`) boom('provider'); }, waitFor: async () => {} };
     },
-    waitForEvent: (ev, opts) => { if (stalePopup) return Promise.resolve(makeViewer('PREVIOUS')); return popup; }
+    waitForEvent: (ev, opts) => { assert.equal(ev, 'popup'); return waitPopup(opts); }
   };
   const ctx = { on() {}, off() {}, pages: () => [p] };
   const r = new Runner(dir);
   Object.assign(r, { ctx, page: p, status: async () => ({ state: 'ready' }), guardReportForm: async () => {},
     acquireReportPage: async () => ({ page: p, ownedPopupCount: () => 0, release: async opts => { state.releases.push(opts); if (release === 'plain') throw new Error('synthetic cleanup'); if (release !== 'ok') throw new ReportError(release, 'synthetic cleanup', 409); } }) });
-  if (staleDownload) {
-    // The viewer emits a download (an earlier export of the same viewer) as soon as a listener is attached, before OK is clicked.
-    p.waitForEvent = () => popup.then(v => { const add = v.on; v.on = (ev, fn) => { add(ev, fn); if (ev === 'download') setTimeout(() => fn(download('PREVIOUS')), 0); }; return v; });
-  }
-  return { r, log, state, run: () => r.run(request, 'synthetic-' + Math.random().toString(16).slice(2), () => {}) };
+  // staleDownload (makeViewer onViewer): before Dec 3 2026 the fake delivered it on a 0 ms timer, which fires after run() has
+  // already called the OK click; it is now delivered when the listener is attached, i.e. really before OK.
+  const id = 'synthetic-' + Math.random().toString(16).slice(2);
+  return { r, log, state, id, run: () => r.run(request, id, () => {}) };
 }
 const outcome = h => h.run().then(result => ({ result }), error => ({ error }));
 const pns = { report: 'progress-note-status', start_date: '2026-10-01', end_date: '2026-10-31', programs: ['ALL'], format: 'xlsx' };
@@ -196,27 +227,87 @@ test('B-DOC-175 | a BLANK export never clicks Program All and is saved as BLANK;
 });
 
 // ---------------------------------------------------------------------------------------------------------------------------
-// B-HIST-026 / B-HIST-044 (open in base) -> DEFECT-REPORT-10 / DEFECT-REPORT-11. run() takes the first popup after it starts
-// waiting (report.mjs:816), registered before its own Process click (report.mjs:819), and the first download event of that viewer
-// (download.mjs: watchDownload(..., viewer)), registered before its own OK click (report.mjs:870-872). Neither is bound to this job's
-// click: an earlier operation's viewer or download that arrives in those windows is saved as this job's result.
-test('B-HIST-026 | OPEN DEFECT | a report viewer that appeared before this job clicked Process is never exported as its result', { todo: 'DEFECT-REPORT-10' }, async () => {
-  const h = harness({ request: pns, stalePopup: true }), out = await outcome(h);
+// B-HIST-026 / B-HIST-044 -> DEFECT-REPORT-10 / DEFECT-REPORT-11 (fixed Dec 3 2026). Before the fix run() took the first popup after it
+// started waiting, registered before its own Process click, and the first download event of that viewer, registered before its own
+// OK click: an earlier operation's viewer or download that arrived in those windows was saved as this job's result. Now the popup
+// wait has a predicate that is true only once this job has dispatched its Process click, and the download wait is armed only when
+// this job dispatches its OK click (download.mjs REPORT_VIEWER_BINDING / REPORT_DOWNLOAD_BINDING). An earlier one is ignored and the
+// wait goes on to its usual deadline; if nothing of this job's arrives, the usual timeout path runs and nothing is saved.
+import { readFile } from 'node:fs/promises';
+const saved = async out => (await readFile(path.join(dir, out.result.name))).toString();
+const savedFor = async h => (await readdir(dir)).filter(f => f.includes(h.id));
+test('B-HIST-026 | TESTED, fixed Dec 3 2026 | a report viewer that appeared before this job clicked Process is never exported as its result', async () => {
+  const h = harness({ request: pns, stalePopup: true, popupTimeout: 60 }), out = await outcome(h);
   assert.ok(!out.result, 'the previous edition was saved as ' + out.result?.name);
+  assert.equal(out.error.code, 'PCNX_TIMEOUT'); assert.equal(out.error.report_failure.primary_stage, 'wait_report_popup');
+  assert.deepEqual(await savedFor(h), []); assert.equal(h.log.filter(x => x === 'process').length, 1); assert.ok(!h.log.includes('frame:Ok'));
 });
-test('DEFECT-REPORT-10 pin | a popup delivered before the Process click is accepted and its download saved', async () => {
-  const h = harness({ request: pns, stalePopup: true }), out = await outcome(h);
-  assert.ok(out.result); assert.equal(h.log.indexOf('process') > -1, true);
-  const { readFile } = await import('node:fs/promises');
-  assert.ok((await readFile(path.join(dir, out.result.name))).toString().endsWith('PREVIOUS'));
+test('DEFECT-REPORT-10 pin (fixed Dec 3 2026) | a popup delivered before the Process click is ignored: with no viewer of its own the job times out and saves nothing; when its own viewer follows, that one is exported', async () => {
+  const h = harness({ request: pns, stalePopup: true, popupTimeout: 60 }), out = await outcome(h);
+  assert.ok(!out.result); assert.equal(out.error.code, 'PCNX_TIMEOUT'); assert.equal(h.log.indexOf('process') > -1, true); assert.deepEqual(await savedFor(h), []);
+  const g = harness({ request: pns, stalePopup: 'then-current', popupTimeout: 2000 }), next = await outcome(g);
+  assert.ok(next.result, JSON.stringify(next.error?.report_failure)); assert.ok((await saved(next)).endsWith('CURRENT'));
 });
-test('B-HIST-044 | OPEN DEFECT | a download is accepted only as the response to the OK click this job issued', { todo: 'DEFECT-REPORT-11' }, async () => {
+test('B-HIST-044 | TESTED, fixed Dec 3 2026 | a download is accepted only as the response to the OK click this job issued', async () => {
   const h = harness({ request: pns, staleDownload: true }), out = await outcome(h);
-  const { readFile } = await import('node:fs/promises');
-  assert.ok(!out.result || !(await readFile(path.join(dir, out.result.name))).toString().endsWith('PREVIOUS'), 'a download that fired before OK was saved');
+  assert.ok(!out.result || !(await saved(out)).endsWith('PREVIOUS'), 'a download that fired before OK was saved');
+  assert.ok(out.result); assert.ok((await saved(out)).endsWith('CURRENT'));
 });
-test('DEFECT-REPORT-11 pin | a viewer download that fires before the OK click is saved as the result', async () => {
-  const h = harness({ request: pns, staleDownload: true }), out = await outcome(h);
-  const { readFile } = await import('node:fs/promises');
-  assert.ok(out.result); assert.ok((await readFile(path.join(dir, out.result.name))).toString().endsWith('PREVIOUS'));
+test('DEFECT-REPORT-11 pin (fixed Dec 3 2026) | a viewer download that fires before the OK click is ignored and the one after OK is saved, by either download route', async () => {
+  for (const downloadVia of ['viewer', 'export-page']) {
+    const h = harness({ request: pns, staleDownload: true, downloadVia }), out = await outcome(h);
+    assert.ok(out.result, downloadVia); assert.ok((await saved(out)).endsWith('CURRENT'), downloadVia); assert.equal(h.log.filter(x => x === 'frame:Ok').length, 1);
+  }
+});
+
+// What the binding cannot do (limitation, pinned): an earlier operation's viewer or download that arrives AFTER this job's click was
+// dispatched is indistinguishable by timing from this job's own and is still taken if it comes first. Only the click order is bound.
+test('DEFECT-REPORT-10/11 limitation pin | a stale viewer or download arriving after this job\'s own click is still taken when it comes first', async () => {
+  const a = harness({ request: pns, lateStale: 'popup', popupTimeout: 2000 }), x = await outcome(a);
+  assert.ok(x.result); assert.ok((await saved(x)).endsWith('PREVIOUS'));
+  const b = harness({ request: pns, lateStale: 'download', downloadAfter: 5 }), y = await outcome(b);
+  assert.ok(y.result); assert.ok((await saved(y)).endsWith('PREVIOUS'));
+});
+
+// GUARD for DEFECT-REPORT-10/11: in every ordinary flow the viewer and the download are caused by this job's click and come after it,
+// at any speed: inside the click before it returns ('sync'), at once (0 ms), or later; directly from the viewer or through an export
+// page the viewer opens first; for every report shape the harness models (CSV-less XLSX path, bases, programs). Expected: exactly
+// the outcome of the default-timing run; every combination is run (4 x 5 x 5 x 2 = 200) (result saved from this job's viewer, the same actions in the same order). This property
+// passes on the unfixed code as well (checked before the fix).
+const TIMES = ['sync', 0, 1, 5, 30];
+const REQS = [pns, { ...pns, report: 'census' }, { report: 'authorization-status', date_basis: 'authorization-end', start_date: '2026-10-01', end_date: '2026-10-31', programs: ['ALL'], format: 'xlsx' },
+  { report: 'discharge-reason', start_date: '2026-10-01', end_date: '2026-10-31', programs: [programs[2], programs[5]], format: 'xlsx' }];
+test('DEFECT-REPORT-10/11 GUARD | a viewer and a download caused by this job\'s own clicks are taken exactly as before, whatever their timing and route', async () => {
+  const base = new Map();
+  for (const request of REQS) { const h = harness({ request }), out = await outcome(h); assert.ok(out.result, request.report); base.set(request, { log: h.log.join('|'), result: { ...out.result, name: undefined } }); }
+  let n = 0;
+  for (const [request, popupAfter, downloadAfter, downloadVia] of product(REQS, TIMES, TIMES, ['viewer', 'export-page'])) {
+    const h = harness({ request, popupAfter, downloadAfter, downloadVia, popupTimeout: 5000 }), out = await outcome(h), label = JSON.stringify({ report: request.report, popupAfter, downloadAfter, downloadVia });
+    assert.ok(out.result, label + JSON.stringify(out.error?.report_failure)); assert.ok((await saved(out)).endsWith('CURRENT'), label);
+    assert.equal(h.log.join('|'), base.get(request).log, label);
+    assert.deepEqual({ ...out.result, name: undefined }, base.get(request).result, label);
+    n++;
+  }
+  assert.equal(n, REQS.length * TIMES.length * TIMES.length * 2);
+});
+
+// watchDownload itself: unbound (every other caller) it takes the first download as before; bound, it ignores every download until
+// arm() and then takes the first, from the source page or a popup of it; timeout and dispose behave as before.
+import { watchDownload, REPORT_VIEWER_BINDING, REPORT_DOWNLOAD_BINDING } from './download.mjs';
+import { EventEmitter } from 'node:events';
+test('DEFECT-REPORT-11 | watchDownload: unbound takes the first download; bound ignores every download before arm() and takes the first after it; switches default on', async () => {
+  assert.equal(REPORT_VIEWER_BINDING, true); assert.equal(REPORT_DOWNLOAD_BINDING, true);
+  const ctx = () => Object.assign(new EventEmitter(), { pages: () => [] });
+  for (const bound of [false, true]) for (const route of ['source', 'popup']) {
+    const c = ctx(), src = new EventEmitter(), w = watchDownload(c, 1000, src, { bound }), target = route === 'source' ? src : new EventEmitter();
+    if (route === 'popup') src.emit('popup', target);
+    target.emit('download', { n: 'early' });
+    w.arm(); target.emit('download', { n: 'own' }); target.emit('download', { n: 'later' });
+    assert.equal((await w.promise).n, bound ? 'own' : 'early', `${bound} ${route}`);
+    assert.equal(src.listenerCount('download') + target.listenerCount('download') + c.listenerCount('response'), 0);
+  }
+  const c = ctx(), src = new EventEmitter(), w = watchDownload(c, 20, src, { bound: true });
+  src.emit('download', { n: 'early' });
+  await assert.rejects(w.promise, e => e.name === 'TimeoutError'); assert.equal(src.listenerCount('download'), 0);
+  const d = watchDownload(ctx(), 1000, src, { bound: true }); d.dispose(); assert.equal(src.listenerCount('download'), 0);
 });

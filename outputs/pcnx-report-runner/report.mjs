@@ -8,7 +8,7 @@ import { reportById, reports } from './catalog.mjs';
 import { todayPacific } from './catalog-plans-drafts.mjs';
 import { pinFormId, scopeField } from './report-plans-drafts.mjs';
 import { inspectCsv, dateScope } from './csv.mjs';
-import { watchDownload } from './download.mjs';
+import { watchDownload, REPORT_VIEWER_BINDING, REPORT_DOWNLOAD_BINDING } from './download.mjs';
 import {captureSession,installSessionStorage,sessionState,sessionStorage} from './session.mjs';
 import {reportCode,reportFailure,reportSurface} from './report-diagnostics.mjs';
 import {reportDateConfirmation,waitReportPopup} from './report-date-confirmation.mjs';
@@ -17,7 +17,7 @@ import {loginTransition} from './login-transition.mjs';
 import {returnOwnedPrintout} from './printout-return.mjs';
 import {reloadLockedHome,lockedHome} from './idle-session.mjs';
 import {gatedBootstrap,routingAttempt,guardFor,isRefusal,noteRoutingFailure,routingFailure} from './auto-reconnect.mjs';
-import {readCatalogHeader,readControlDefaults,dateShapes} from './report-header.mjs'; // workstream J
+import {readCatalogHeader,readControlDefaults,dateShapes,headerVerdict} from './report-header.mjs'; // workstream J
 import {withTitleOverride} from './report-title-overrides.mjs'; // workstream J
 import {runStarted,viewerWaitState} from './report-viewer-wait.mjs'; // workstream J: blank-viewer diagnosis
 import {isBlankProgramRequest,BLANK_PROGRAMS,blankProgramSelection} from './program-scope.mjs';
@@ -67,10 +67,10 @@ export function validate(v) {
   return { report: v.report, start_date: v.start_date, end_date: v.end_date, programs: [...v.programs], format, ...(spec.date_bases ? { date_basis: v.date_basis } : {}) };
 }
 export const dateText = d => `${d.slice(5, 7)}/${d.slice(8, 10)}/${d.slice(0, 4)}`;
+// Dec 3 2026 (DEFECT-REPORT-02..05): the decision is report-header.mjs headerVerdict (today's rule plus refusal on a recognised
+// contradiction: another labelled range, another selected basis, another report's title, a named patient; HEADER_RULES switches).
 export function headerMatches(header, v) {
-  const dates = (header.match(/\d{1,2}\/\d{1,2}\/\d{4}/g) || []).map(d => { const [m, day, y] = d.split('/'); return `${y}-${m.padStart(2, '0')}-${day.padStart(2, '0')}`; });
-  const basis = ({'diagnosis-date':'Diagnosis Date','diagnosis-entry':'Submission Date'})[v.date_basis] || reportById(v.report)?.date_bases?.[v.date_basis];
-  return dates.includes(v.start_date) && (dates.includes(v.end_date) || reportById(v.report)?.end === null) && (!basis || header.replace(/\s+/g, ' ').includes(basis));
+  return headerVerdict(header, v, reportById(v.report)).ok;
 }
 export function selectedMatches(actual, expected) {
   return actual.length === expected.length && expected.every(p => actual.includes(p));
@@ -816,10 +816,13 @@ export class Runner {
       const formDefaults = spec.default_controls ? await readControlDefaults(p, spec) : null; // workstream J: left untouched, recorded
       mark('report_filters_ms','Running PCNX report',now=>{split('report_entry_ms',now);return phase;});
       const popupDeadline=Date.now()+180000;
-      const popup = p.waitForEvent('popup', { timeout: 180000 });
+      // Dec 3 2026 (DEFECT-REPORT-10): only a popup that fires after this job's Process click is dispatched is its viewer; an earlier
+      // one (another pending PCNX operation) is ignored by the predicate and the wait goes on to the same deadline.
+      let processClicked=false;
+      const popup = p.waitForEvent('popup', { timeout: 180000, ...(REPORT_VIEWER_BINDING ? { predicate: () => processClicked } : {}) });
       popup.catch(() => {});
       stage='process_click';
-      await confirmation.perform(()=>process.click());
+      await confirmation.perform(()=>{processClicked=true;return process.click();});
       stage='wait_report_popup';viewerFrom=Date.now();
       viewer = await waitReportPopup(popup,confirmation,{deadline:popupDeadline,validation:active=>checkRejectedReportDates(p,spec,active,reviewDate)});
       stage='wait_report_viewer';viewerFrom=Date.now();
@@ -870,9 +873,11 @@ export class Runner {
         for (const name of ['Export object formatting', 'Maintain relative object position', 'Maintain column alignment'])
           await frame.getByRole('checkbox', { name, exact: true }).check();
       }
-      download = watchDownload(this.ctx, spec.id === 'census' || spec.history ? 600000 : 120000, viewer);
+      // Dec 3 2026 (DEFECT-REPORT-11): only a download that fires after this job's OK click is dispatched is its file (arm() below).
+      download = watchDownload(this.ctx, spec.id === 'census' || spec.history ? 600000 : 120000, viewer, { bound: REPORT_DOWNLOAD_BINDING });
       mark('report_export_options_ms','Waiting for the report download');
-      await frame.getByRole('button', { name: 'Ok', exact: true }).click();
+      const okButton = frame.getByRole('button', { name: 'Ok', exact: true });
+      download.arm(); await okButton.click();
       stage='wait_report_download';
       const dl = await download.promise;
       update('Receiving report file');
