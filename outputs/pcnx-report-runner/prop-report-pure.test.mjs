@@ -223,7 +223,7 @@ test('B-HIST-037 | OPEN DEFECT | readExport accepts an XLSX only if it is a ZIP 
 });
 test('DEFECT-REPORT-08 pin | "PK" followed by the two part names and padding to 100 bytes is accepted as an Excel workbook', async () => {
   const b = fakeWorkbook(61); assert.equal(b.length, 100); assert.equal(zipNames(b), null);
-  assert.deepEqual(await readExport(await put(b), 'xlsx'), { bytes: 100, csv: null });
+  assert.deepEqual(await readExport(await put(b), 'xlsx'), { bytes: 100, csv: null, sha256: (await import('node:crypto')).createHash('sha256').update(b).digest('hex') }); // sha256: DEFECT-SURFACE-08
 });
 
 // B-HIST-036 (open in base) -> DEFECT-REPORT-09. stat and readFile are replaced through syncBuiltinESMExports (report.mjs imports them
