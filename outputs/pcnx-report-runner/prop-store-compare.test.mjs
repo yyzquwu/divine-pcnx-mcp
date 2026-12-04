@@ -149,7 +149,7 @@ const domainsFor = {
   authorizations: {report: 'authorization-status', field: 'Begin Date', kind: 'scheduled', filters: {date_basis: 'authorization-start'}},
   'authorizations-end': {domain: 'authorizations', report: 'authorization-status', field: 'End Date', kind: 'scheduled', filters: {date_basis: 'authorization-end'}},
 };
-test('B-DOC-234 | the same rows seen through a later rolling window are never reported removed because they aged out; event domains add exactly the newly dated rows and future-dated domains report no change, or (fixed Dec 3 2026, DEFECT-STORE-03) are refused as not comparable when the two windows share no day', t => {
+test('B-DOC-234 | the same rows seen through a later rolling window are never reported removed because they aged out; event domains add exactly the newly dated rows and future-dated domains report no change, and (fixed Dec 3 2026, DEFECT-STORE-03) any domain is refused as not comparable when the two windows share no day', t => {
   const s = memStore(t);
   fc.assert(fc.property(fc.constantFrom(...Object.keys(domainsFor)), fc.array(fc.record({patid: fc.constantFrom('7', '007', '12'), day: fc.option(fc.integer({min: -10, max: 80}), {nil: null}), n: fc.constantFrom('a', 'b')}), {maxLength: 14}),
     fc.integer({min: 0, max: 30}), fc.integer({min: 0, max: 40}), fc.integer({min: 0, max: 20}), fc.integer({min: 0, max: 20}), (name, D, s1, len, shiftStart, shiftEnd) => {
@@ -161,9 +161,10 @@ test('B-DOC-234 | the same rows seen through a later rolling window are never re
     seedBatch(s, before, capture(s1, e1), {report: dm.report, columns, generatedAt: '2026-11-01T20:00:00.000Z', filters: {start_date: ymdOf(s1), end_date: ymdOf(e1), ...dm.filters}});
     seedBatch(s, after, capture(s2, e2), {report: dm.report, columns, generatedAt: '2026-11-02T20:00:00.000Z', filters: {start_date: ymdOf(s2), end_date: ymdOf(e2), ...dm.filters}});
     const request = {domains: [domain], pins: {[domain]: {before, after}}, limit: 500};
-    // DEFECT-STORE-03 (fixed Dec 3 2026): a scheduled domain aligns both ends, so when the later window starts after the
-    // earlier one ends the shared window has no day. That used to answer "no change"; it is now refused as not comparable.
-    if (dm.kind === 'scheduled' && s2 > e1) { assert.throws(() => savedChanges(s, request), e => e.code === 'COMPARISON_SCOPE_MISMATCH' && /do not overlap/.test(e.message)); return; }
+    // DEFECT-STORE-03 (fixed Dec 3 2026): when the later window starts after the earlier one ends, the two captures share no
+    // day. A scheduled domain used to answer "no change" (empty window), an event domain "every later row added"; both are
+    // now refused as not comparable.
+    if (s2 > e1) { assert.throws(() => savedChanges(s, request), e => e.code === 'COMPARISON_SCOPE_MISMATCH' && /share no day/.test(e.message)); return; }
     const r = savedChanges(s, request).domains[domain];
     assert.equal(r.state, 'compared', JSON.stringify(r.error));
     assert.equal(r.totals.removed_content_rows, 0, 'rows that only aged out are not removals');

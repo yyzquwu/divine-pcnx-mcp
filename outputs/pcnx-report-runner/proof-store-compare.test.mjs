@@ -193,32 +193,44 @@ test('INV-STORE-27 | PROVED-EXHAUSTIVE | fairWindow picks the same, a null or th
   assert.equal(n, 11 * 256);
 });
 
-// An aligned window can be empty (from after to) when the two export windows do not overlap. Before Dec 3 2026 both sides then
-// dropped every dated row as "outside", and the comparison reported state 'compared' with no changes for two captures that
-// share no rows (DEFECT-STORE-03). fairWindow itself still returns that window (INV-STORE-27 above is unchanged); the
-// selection (selectChangePair) and the pinned path now treat an empty window as "no comparison".
+// Two captures whose export windows share no day were compared anyway before Dec 3 2026 (DEFECT-STORE-03). Later window
+// wholly after the earlier one: an event-dated domain kept the later window, the earlier capture had no row in it, and every
+// row was "added"; a scheduled domain got an empty window (from after to) and "0 changed". Later window wholly before the
+// earlier one: an empty window, "0 changed". fairWindow itself still returns those windows (INV-STORE-27 above is
+// unchanged); the selection (selectChangePair) and the pinned path now treat a dated pair that shares no day as "no
+// comparison". Test-local definition, independent of the source: a pair with an aligned window shares no day when the
+// window is empty, or when all four dates are valid, both windows are well formed and one ends before the other starts.
 const disjoint = {before: {filters: {start_date: '2026-01-01', end_date: '2026-01-31', date_basis: 'authorization-start'}}, after: {filters: {start_date: '2026-03-01', end_date: '2026-03-31', date_basis: 'authorization-start'}}};
-test('INV-STORE-28 | PROVED-EXHAUSTIVE | fixed Dec 3 2026 | DEFECT-STORE-03 | a pair pcnx_changes selects is never compared over an empty aligned window (from <= to), and every pair with a non-empty window is still selected', () => {
-  let n = 0, empty = 0;
+const noSharedDay = (before, after, fw) => {
+  if (!fw?.window) return false;
+  if (fw.window.from && fw.window.to && fw.window.from > fw.window.to) return true;
+  const [bs, be, as, ae] = [before.filters.start_date, before.filters.end_date, after.filters.start_date, after.filters.end_date];
+  return [bs, be, as, ae].every(d => /^\d{4}-\d{2}-\d{2}$/.test(d ?? '') && savedDate(d) === d) && bs <= be && as <= ae && (be < as || ae < bs);
+};
+test('INV-STORE-28 | PROVED-EXHAUSTIVE | fixed Dec 3 2026 | DEFECT-STORE-03 | pcnx_changes never compares two dated captures whose windows share no day (either direction); every pair that shares a day is still selected exactly', () => {
+  let n = 0; const seen = {empty: 0, earlierWhollyBefore: 0, earlierWhollyAfter: 0, sharedSingleDay: 0};
   for (const [[domain, basis], bs, be, as, ae] of product(fwVariants, fwDates, fwDates, fwDates, fwDates)) {
     const mk = (id, day, start_date, end_date) => ({id, generated_at: `2026-11-0${day}T20:00:00.000Z`, records: 0, columns: [], filters: {programs: ['ALL'], start_date, end_date, ...(basis ? {date_basis: basis} : {})}});
     const before = mk('b', 1, bs, be), after = mk('a', 2, as, ae), fw = fairWindow(domain, before, after);
-    const isEmpty = !!(fw?.window?.from && fw.window.to && fw.window.from > fw.window.to);
-    assert.equal(emptyWindow(fw), isEmpty); empty += isEmpty;
+    const isEmpty = !!(fw?.window?.from && fw.window.to && fw.window.from > fw.window.to), none = noSharedDay(before, after, fw);
+    assert.equal(emptyWindow(fw), isEmpty);
+    if (fw?.window) { seen.empty += isEmpty; seen.earlierWhollyBefore += none && be < as; seen.earlierWhollyAfter += none && ae < bs; seen.sharedSingleDay += !none && [bs, be, as, ae].every(valid) && (be === as || ae === bs); }
     for (const allow of [false, true]) {
       const r = selectChangePair([after, before], domain, allow ? {allow_scope_difference: true} : {}); n++;
-      if (r.state === 'selected' && r.window) assert.ok(!r.window.from || !r.window.to || r.window.from <= r.window.to, `${domain}/${basis} ${bs}..${be} vs ${as}..${ae}`);
-      if (fw && !isEmpty) assert.deepStrictEqual(r, {state: 'selected', after, before, ...fw, skipped_newer: []});
+      if (r.state === 'selected' && r.window) assert.ok(!noSharedDay(r.before, r.after, r), `${domain}/${basis} ${bs}..${be} vs ${as}..${ae}`);
+      if (fw && !none) assert.deepStrictEqual(r, {state: 'selected', after, before, ...fw, skipped_newer: []});
       else if (allow) assert.deepStrictEqual([r.state, r.rule, r.window], ['selected', 'different_window_allowed', null]);
-      else { assert.equal(r.state, 'not_comparable'); assert.equal(r.error.code, 'COMPARISON_SCOPE_MISMATCH'); assert.equal(r.skipped_newer[0].reason, isEmpty ? 'earlier_capture_windows_do_not_overlap' : 'no_earlier_capture_with_a_comparable_window'); }
+      else { assert.equal(r.state, 'not_comparable'); assert.equal(r.error.code, 'COMPARISON_SCOPE_MISMATCH'); assert.equal(r.skipped_newer[0].reason, none ? 'earlier_capture_windows_do_not_overlap' : 'no_earlier_capture_with_a_comparable_window'); }
     }
   }
-  assert.equal(n, 2 * 11 * 256); assert.ok(empty > 0);
-  // The two recorded minimal inputs, and a single-day window, which stays a comparison.
+  assert.equal(n, 2 * 11 * 256); for (const [k, c] of Object.entries(seen)) assert.ok(c > 0, k);
+  // The two recorded minimal inputs, the other direction for an event domain, and shared single days, which stay comparisons.
   const one = (domain, b, a) => selectChangePair([{id: 'a', generated_at: '2026-03-02T20:00:00.000Z', filters: {programs: ['ALL'], ...a}}, {id: 'b', generated_at: '2026-02-01T20:00:00.000Z', filters: {programs: ['ALL'], ...b}}], domain, {});
   assert.equal(one('authorizations', disjoint.before.filters, disjoint.after.filters).state, 'not_comparable');
   assert.equal(one('discharges', {start_date: '2026-02-01', end_date: '2026-02-01'}, {start_date: '2026-01-01', end_date: '2026-01-01'}).state, 'not_comparable');
+  assert.equal(one('services-closed', {start_date: '2026-10-01', end_date: '2026-10-31'}, {start_date: '2026-11-01', end_date: '2026-11-30'}).state, 'not_comparable');
   assert.deepStrictEqual(one('discharges', {start_date: '2026-01-01', end_date: '2026-02-01'}, {start_date: '2026-02-01', end_date: '2026-02-01'}).window, {field: 'Date of Discharge', from: '2026-02-01', to: '2026-02-01', kind: 'event'});
+  assert.deepStrictEqual(one('services-closed', {start_date: '2026-10-01', end_date: '2026-11-01'}, {start_date: '2026-11-01', end_date: '2026-11-30'}).window, {field: 'Date of Service', from: '2026-11-01', to: '2026-11-30', kind: 'event'});
 });
 test('INV-STORE-28 pin | fixed Dec 3 2026: two authorization captures with disjoint windows are not comparable; allow_scope_difference compares the whole captures', t => {
   assert.deepStrictEqual(fairWindow('authorizations', disjoint.before, disjoint.after).window, {field: 'Begin Date', from: '2026-03-01', to: '2026-01-31', kind: 'scheduled'});
@@ -227,7 +239,7 @@ test('INV-STORE-28 pin | fixed Dec 3 2026: two authorization captures with disjo
   seedBatch(s, 'auth-jan', rows('000999', '01/15/2026'), {report: 'authorization-status', columns: cols, filters: disjoint.before.filters, generatedAt: '2026-02-01T20:00:00.000Z'});
   seedBatch(s, 'auth-mar', rows('000998', '03/15/2026'), {report: 'authorization-status', columns: cols, filters: disjoint.after.filters, generatedAt: '2026-03-02T20:00:00.000Z'});
   const r = savedChanges(s, {domains: ['authorizations']}).domains.authorizations;
-  assert.equal(r.state, 'not_comparable'); assert.equal(r.error.code, 'COMPARISON_SCOPE_MISMATCH'); assert.match(r.error.message, /do not overlap/);
+  assert.equal(r.state, 'not_comparable'); assert.equal(r.error.code, 'COMPARISON_SCOPE_MISMATCH'); assert.match(r.error.message, /share no day/);
   assert.equal(r.totals, undefined, 'no change count is given');
   assert.deepStrictEqual([r.candidate.before.snapshot_id, r.candidate.after.snapshot_id], ['auth-jan', 'auth-mar']);
   assert.deepStrictEqual(r.skipped_newer.map(x => [x.snapshot_id, x.reason]), [['auth-mar', 'earlier_capture_windows_do_not_overlap'], ['auth-jan', 'no_earlier_day_capture']]);
@@ -236,7 +248,7 @@ test('INV-STORE-28 pin | fixed Dec 3 2026: two authorization captures with disjo
   assert.deepStrictEqual([allowed.totals.only_before, allowed.totals.only_after, allowed.totals.changed_patients], [1, 1, 2]);
   // Pinned: refused with the same code, and whole captures with allow_scope_difference.
   const pins = {authorizations: {before: 'auth-jan', after: 'auth-mar'}};
-  assert.throws(() => savedChanges(s, {domains: ['authorizations'], pins}), e => e.code === 'COMPARISON_SCOPE_MISMATCH' && /do not overlap/.test(e.message));
+  assert.throws(() => savedChanges(s, {domains: ['authorizations'], pins}), e => e.code === 'COMPARISON_SCOPE_MISMATCH' && /share no day/.test(e.message));
   const pinned = savedChanges(s, {domains: ['authorizations'], pins, allow_scope_difference: true}).domains.authorizations;
   assert.deepStrictEqual([pinned.state, pinned.rule, pinned.totals.changed_patients], ['compared', 'different_window_allowed', 2]);
   // An older capture that does overlap is used instead of the newer disjoint one.
@@ -248,15 +260,35 @@ test('INV-STORE-28 pin | fixed Dec 3 2026: two authorization captures with disjo
   assert.deepStrictEqual([moved.state, moved.rule, moved.window_handling.before.snapshot_id, moved.window_handling.from, moved.window_handling.to], ['compared', 'same_start_later_end', 'auth-mar-early', '2026-03-01', '2026-03-15']);
   assert.equal(moved.totals.changed_patients, 1);
 });
+test('INV-STORE-28 pin (event direction) | fixed Dec 3 2026: a November-window services capture is not compared with the previous day\'s October-window capture (it used to report every row added); the older November capture is used', t => {
+  const s = memStore(t), cols = ['Patient ID', 'Date of Service', 'N'];
+  const rows = (id, date) => [{patid: id, d: {'Patient ID': id, 'Date of Service': date, N: 'x'}}];
+  const cap = (store, id, date, start_date, end_date, at) => seedBatch(store, id, rows('000999', date), {report: 'provider-services-closed', columns: cols, filters: {start_date, end_date}, generatedAt: at});
+  cap(s, 'nov-1', '11/01/2026', '2026-11-01', '2026-11-30', '2026-11-01T20:00:00.000Z');
+  cap(s, 'oct-2', '10/15/2026', '2026-10-01', '2026-10-31', '2026-11-02T20:00:00.000Z');
+  cap(s, 'nov-3', '11/01/2026', '2026-11-01', '2026-11-30', '2026-11-03T20:00:00.000Z');
+  const r = savedChanges(s, {domains: ['services-closed']}).domains['services-closed'];
+  assert.deepStrictEqual([r.state, r.rule, r.window_handling.before.snapshot_id, r.window_handling.after.snapshot_id, r.totals.changed_patients], ['compared', 'same_window', 'nov-1', 'nov-3', 0]);
+  const s2 = memStore(t);
+  cap(s2, 'oct-2', '10/15/2026', '2026-10-01', '2026-10-31', '2026-11-02T20:00:00.000Z');
+  cap(s2, 'nov-3', '11/01/2026', '2026-11-01', '2026-11-30', '2026-11-03T20:00:00.000Z');
+  const refused = savedChanges(s2, {domains: ['services-closed']}).domains['services-closed'];
+  assert.deepStrictEqual([refused.state, refused.error.code, refused.skipped_newer[0].reason], ['not_comparable', 'COMPARISON_SCOPE_MISMATCH', 'earlier_capture_windows_do_not_overlap']);
+  assert.match(refused.error.message, /2026-10-01 to 2026-10-31 and the later one 2026-11-01 to 2026-11-30/);
+  assert.throws(() => savedChanges(s2, {domains: ['services-closed'], pins: {'services-closed': {before: 'oct-2', after: 'nov-3'}}}), e => e.code === 'COMPARISON_SCOPE_MISMATCH');
+});
 
 // Guard for DEFECT-STORE-03. Oracle: a frozen copy of the pair selection as it was on Dec 3 2026 before the fix (pick() over
 // a record list, with fairWindow inlined as it was). Domain: generated capture lists of 1-12 records in any stored order
 // (newest-first is typical, not assumed) over every change domain and authorization date basis: month windows, rolling
 // windows ending on the capture day, fixed long windows, single-day windows, same-day recaptures, site-only and multi-site
 // captures, an unreadable date, capture times on both sides of the Pacific midnight, and requests with or without
-// start_date, since and allow_scope_difference. Claim: whenever today's selection is not over an empty window, the new
-// selection is deep-equal to it (same after, before, rule, window, skipped_newer, error); when it is, the new one is a
-// non-empty selection, the whole-capture fallback (allow_scope_difference) or COMPARISON_SCOPE_MISMATCH.
+// start_date, since and allow_scope_difference; each list is also tried in reverse stored order, so an earlier-day capture
+// can hold a later window than the newer one (both directions). Claim: whenever today's selected pair shares a day
+// (noSharedDay false, which includes no-date domains, same_window and same_start_later_end), the new selection is
+// deep-equal to it (same after, before, rule, window, skipped_newer, error); when it does not, the new one is another pair
+// that shares a day, the whole-capture fallback (allow_scope_difference) or COMPARISON_SCOPE_MISMATCH. No new selection
+// with a window ever fails to share a day.
 const todayObj = v => v && typeof v === 'object' && !Array.isArray(v);
 const todayYmd = v => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) && savedDate(v) === v;
 const todayPacific = new Intl.DateTimeFormat('en-CA', {timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit'});
@@ -311,14 +343,16 @@ const listArb = fc.array(captureArb, {minLength: 1, maxLength: 12}).chain(caps =
 });
 const requestArb = fc.record({start_date: fc.option(fc.constantFrom('2026-11-01', '2026-10-01', '2020-01-01', '2026-10-05'), {nil: undefined}), since: fc.option(fc.constantFrom('2026-11-02', '2026-11-04', '2026-10-31'), {nil: undefined}), allow_scope_difference: fc.option(fc.boolean(), {nil: undefined})})
   .map(v => Object.fromEntries(Object.entries(v).filter(([, x]) => x !== undefined)));
-test('INV-STORE-28 guard | TESTED | DEFECT-STORE-03 fix: every selection whose window is not empty is exactly today\'s (frozen oracle over generated capture lists)', () => {
-  const tally = {identical: 0, moved_to_older_or_other_capture: 0, became_not_comparable: 0, became_whole_capture_allowed: 0};
-  fc.assert(fc.property(fc.constantFrom(...fwVariants), listArb, requestArb, ([domain, basis], list, v) => {
-    const records = basis === undefined ? list : list.map(r => ({...r, filters: {...r.filters, date_basis: r.filters.date_basis ?? basis}}));
+test('INV-STORE-28 guard | TESTED | DEFECT-STORE-03 fix: every selection whose two windows share a day is exactly today\'s (frozen oracle over generated capture lists, both directions)', () => {
+  const tally = {identical: 0, moved_to_older_or_other_capture: 0, became_not_comparable: 0, became_whole_capture_allowed: 0, old_earlier_wholly_before: 0, old_earlier_wholly_after_or_empty: 0};
+  fc.assert(fc.property(fc.constantFrom(...fwVariants), listArb, requestArb, fc.boolean(), ([domain, basis], list, v, reverse) => {
+    const based = basis === undefined ? list : list.map(r => ({...r, filters: {...r.filters, date_basis: r.filters.date_basis ?? basis}}));
+    const records = reverse ? [...based].reverse() : based;
     const old = todaySelect(records, domain, v), now = selectChangePair(records, domain, v);
-    if (now.state === 'selected' && now.window) assert.ok(!emptyWindow(now) && (!now.window.from || !now.window.to || now.window.from <= now.window.to));
-    const oldEmpty = old.state === 'selected' && !!old.window?.from && !!old.window?.to && old.window.from > old.window.to;
-    if (!oldEmpty) { assert.deepStrictEqual(now, old); tally.identical++; return; }
+    if (now.state === 'selected' && now.window) assert.ok(!noSharedDay(now.before, now.after, now) && (!now.window.from || !now.window.to || now.window.from <= now.window.to));
+    const oldNone = old.state === 'selected' && noSharedDay(old.before, old.after, old);
+    if (!oldNone) { assert.deepStrictEqual(now, old); tally.identical++; return; }
+    if (old.before.filters.end_date < old.after.filters.start_date) tally.old_earlier_wholly_before++; else tally.old_earlier_wholly_after_or_empty++;
     if (now.state === 'selected' && now.rule === 'different_window_allowed') { assert.equal(v.allow_scope_difference, true); tally.became_whole_capture_allowed++; return; }
     if (now.state === 'selected') { assert.ok(now.after !== old.after || now.before !== old.before); tally.moved_to_older_or_other_capture++; return; }
     assert.equal(now.state, 'not_comparable'); assert.equal(now.error.code, 'COMPARISON_SCOPE_MISMATCH'); tally.became_not_comparable++;
