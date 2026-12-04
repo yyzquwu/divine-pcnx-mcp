@@ -7,7 +7,7 @@ import {createHash} from 'node:crypto';
 import {writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {fc} from './prop.mjs';
-import {inspectCsv, dateScope, parseCsv, decodeCsv, printedScopeVerdict, preambleCells, PRINTED_SCOPE_LABELS} from './csv.mjs';
+import {inspectCsv, dateScope, parseCsv, decodeCsv, printedScopeVerdict, preambleCells, PRINTED_SCOPE_LABELS, csvRowVerdict, CSV_ROW_CHECKS, CSV_ROW_LAYOUT_REPORTS, CSV_ROW_KINDS} from './csv.mjs';
 import {inspectHistory, medCols, dxCols} from './history.mjs';
 import {reportById} from './catalog.mjs';
 import {provider, programs, readExport, ReportError} from './report.mjs';
@@ -481,4 +481,133 @@ test('DEFECT-DATAIN-09 | TESTED | "Print Date:" and "Run Date:" are never a rang
     for (const label of ['Print Date:', 'Run Date:', 'Print Date', 'Printed:'])
       assert.equal(printedScopeVerdict([`${label} ${mdy(a)}${sep}${mdy(b)}`], req, PNS).contradicts, false);
   }));
+});
+
+// ==== DEFECT-DATAIN-02 / DEFECT-DATAIN-03 / DEFECT-DATAIN-10: the rows below the column header =============================
+// GUARD. Oracle: inspectCsvThen above (inspectCsv before these fixes; without a request it equals inspectCsv at 2df5613, and
+// with the request's own printed range the DATAIN-09/-11 guard shows the same). Domain: every non-history catalog report; the
+// body shapes measured on 994 real exports (Dec 3 2026, counts only): one contiguous run of records; census with one fully
+// blank row before the first record and nothing after; six reports with one row narrower than the header (no client ID in
+// its ID cell, digits allowed in its other cells, as Discharge Reason prints) after the last record or alone; Provider
+// Services without client rows with one header-width row whose ID cell is blank and 1 to 3 other cells filled (the totals
+// row; 1 filled cell is the B-DOC-098 placeholder); Financial Eligibility with records only; an explicit empty marker row;
+// trailing blank rows. Records carry wide clinical free text (staff names with credentials and numbers, phone numbers,
+// addresses, group times, dosage lines, digits-only cells, labelled ranges). The two reports with no real export (Problem
+// List Reminder, Documents in Draft) also get group heading rows and same-width rows with a blank ID between records.
+// Excluded, because they are the recorded defect shapes that store.ingest already refuses: an empty-result marker together
+// with client records, and a row of another width whose ID cell holds a client ID.
+// A refusal by the row checks (csv.mjs csvRowVerdict): the code and status store.ingest uses, and the verdict attached.
+const rowsRefused = e => e.code === 'IMPORT_INVALID' && e.status === 502 && !!e.row_check;
+const ROW_MEASURED_FOOTER = new Set(['authorization-status', 'progress-note-status', 'county-aid-code', 'provider-services-closed', 'provider-services-submitted', 'discharge-reason']);
+const anyIdShape = s => /^\d+$|^\d+-\d+$|\(\d+\)$/.test(s.trim());
+const clinicalText = fc.oneof(trapCell, fc.integer({min: 0, max: 999999}).map(String), fc.constantFrom('SAMPLE, STAFF LCSW #1234', 'EXAMPLE, ALPHA MD (1234)', '(555) 010-0000',
+  '405 W Manchester Blvd, Ste A+4', 'Relapse Prevention (12 wk) 4:00-5:30 PM', 'Buprenorphine 8 mg/2 mg SL daily x 30 days', '000123', '0', 'Seen 2x; no show 1/5/2026',
+  'Records reviewed', 'Data found in chart', 'No', '', 'Totals:', 'Page 2 of 3', 'Client ID', 'Patient ID: 000999'));
+const footerIdCell = fc.oneof(fc.constantFrom('Total Records:', 'Total:', 'Grand Total', '', 'Page 1 of 2', 'Totals:', 'Count of Discharges', 'Report End', 'Confidential'), hardCell(8)).filter(s => !anyIdShape(s));
+const footerOther = fc.oneof(fc.integer({min: 0, max: 9999}).map(String), fc.constantFrom('Services: 3', 'Services: 0', '$0.00', 'Total:', '', 'Page 1 of 1'), hardCell(6));
+const bodyArb = fc.record({
+  report: fc.constantFrom(...Object.keys(TEMPLATES).filter(r => !reportById(r).history)), req: requestArb, shape: shapeArb, noise: noiseRows, opt: writerOptions,
+  rows: fc.array(fc.tuple(idText, clinicalText), {maxLength: 5}), lead: fc.constantFrom('none', 'cell', 'wide'), footer: fc.boolean(), footerWidth: fc.nat(), footerId: footerIdCell,
+  footerCells: fc.array(footerOther, {maxLength: 8}), marker: fc.boolean(), totals: fc.array(fc.tuple(fc.nat(), fc.constantFrom('Services: 0', 'Totals:', '0', '$0.00', 'Services: 12')), {minLength: 1, maxLength: 3}),
+  trailing: fc.nat({max: 2}), groups: fc.array(fc.tuple(fc.nat(), fc.constantFrom('heading', 'subtotal')), {maxLength: 3})
+});
+function bodyBytes(x) {
+  const t = TEMPLATES[x.report], W = t.head.length, recs = x.rows.map(([id, text]) => t.row(id, text)), body = [];
+  if (x.report === 'census' && x.lead !== 'none') body.push(x.lead === 'cell' ? [''] : Array(W).fill(''));
+  body.push(...recs);
+  if (['problem-list-reminder', 'documents-in-draft'].includes(x.report)) for (const [at, kind] of x.groups)
+    body.splice(Math.min(at % (body.length + 1), body.length), 0, kind === 'heading' ? ['Staff: SAMPLE, STAFF LCSW #1234'] : ['', ...Array(W - 2).fill('Subtotal'), '3']);
+  if (!recs.length && x.marker) body.push(['No Data Found']);
+  if (ROW_MEASURED_FOOTER.has(x.report) && x.footer) { const k = 1 + x.footerWidth % (W - 1); body.push([x.footerId, ...x.footerCells].concat(Array(W).fill('')).slice(0, k)); }
+  if (x.report.startsWith('provider-services-') && !recs.length) { const row = Array(W).fill(''); for (const [at, v] of x.totals) row[1 + at % (W - 1)] = v; body.push(row); }
+  for (let i = 0; i < x.trailing; i++) body.push(['']);
+  return csvBytes([...t.title, ...shapeRows(x.shape, x.req), ...x.noise, t.head, ...body], x.opt);
+}
+test('DEFECT-DATAIN-02 DEFECT-DATAIN-03 DEFECT-DATAIN-10 guard | TESTED | every export of a measured body shape (and every Problem List Reminder or Documents in Draft export with group rows between records) gets exactly the inspectCsv outcome it got before the fix, with and without the request', () => {
+  let ok = 0, n = 0;
+  fc.assert(fc.property(bodyArb, x => {
+    const bytes = bodyBytes(x), spec = reportById(x.report), then = outcomeOf(() => inspectCsvThen(bytes, spec));
+    assert.deepEqual(outcomeOf(() => inspectCsv(bytes, spec)), then);
+    assert.deepEqual(outcomeOf(() => inspectCsv(bytes, spec, asRequest(x.report, x.req))), then);
+    n++; if (then.ok) ok++;
+  }), {numRuns: 400});
+  assert.ok(ok >= n * 0.8, `only ${ok} of ${n} generated exports were valid`);
+});
+// The body shapes measured on the real exports (counts only; values invented): each is accepted exactly as before, and the verdict
+// counts the kinds of rows the measurements found.
+test('DEFECT-DATAIN-02 DEFECT-DATAIN-03 DEFECT-DATAIN-10 | TESTED | the measured real body shapes are accepted as before and classified as measured', () => {
+  const k = o => Object.fromEntries(CSV_ROW_KINDS.map(x => [x, o[x] ?? 0]));
+  const rec = (r, n) => Array.from({length: n}, (_, i) => TEMPLATES[r].row(String(999 - i).padStart(6, '0'), 'Sample'));
+  const W = r => TEMPLATES[r].head.length;
+  const cases = [
+    ['census', [[''], ...rec('census', 3)], {record: 3, blank: 1}],
+    ['census', [Array(W('census')).fill(''), ...rec('census', 2)], {record: 2, blank: 1}],
+    ['authorization-status', [...rec('authorization-status', 2), ['Total Requests:', '2']], {record: 2, other_width: 1}],
+    ['authorization-status', [['No Data Found']], {other_width: 1}],
+    ['progress-note-status', [...rec('progress-note-status', 2), ['Total Notes', '', '2']], {record: 2, other_width: 1}],
+    ['county-aid-code', [...rec('county-aid-code', 1), ['Records:', '1']], {record: 1, other_width: 1}],
+    ['provider-services-closed', [...rec('provider-services-closed', 2), ['Totals:', 'Services: 2']], {record: 2, other_width: 1}],
+    ['provider-services-submitted', [['', '', 'Totals:', '', 'Services: 0', '0'], ['Totals:', 'Services: 0']], {totals_row: 1, other_width: 1}],
+    ['provider-services-closed', [['', 'Totals:', 'Services: 0', '', '', '']], {totals_row: 1}],
+    ['discharge-reason', [...rec('discharge-reason', 2), ['Total Discharges:', '2', '']], {record: 2, other_width: 1}],
+    ['financial-eligibility-change', rec('financial-eligibility-change', 3), {record: 3}]
+  ];
+  for (const [report, body, kinds] of cases) {
+    const t = TEMPLATES[report], spec = reportById(report), bytes = csvBytes([...t.title, t.head, ...body]);
+    assert.deepEqual(outcomeOf(() => inspectCsv(bytes, spec)), outcomeOf(() => inspectCsvThen(bytes, spec)), report);
+    const rows = parseCsv(decodeCsv(bytes)), v = csvRowVerdict(rows, inspectCsvThen(bytes, spec).header, spec);
+    assert.deepEqual(v, {kinds: k(kinds), contradictions: [], contradicts: false}, report);
+  }
+});
+// One switch per check: with a check removed from the enabled list, the verdict no longer reports it, and the remaining checks
+// are unaffected. With every check removed, inspectCsv's acceptance would be exactly the frozen copy's (the verdict is the only
+// new refusal in inspectCsv).
+test('DEFECT-DATAIN-02 DEFECT-DATAIN-03 DEFECT-DATAIN-10 | TESTED | each row check is one switch in CSV_ROW_CHECKS', () => {
+  const t = TEMPLATES['progress-note-status'], spec = PNS;
+  const files = {
+    other_width_record: [t.row('000123', 'A'), ['000124', 'B']],
+    empty_marker_with_records: [t.row('000123', 'No records found')],
+    header_width_non_record: [t.row('000123', 'A'), ['', 'B', '01/15/2026', 'Final']],
+    record_after_non_record: [t.row('000123', 'A'), ['Other table'], t.row('000124', 'B')]
+  };
+  assert.ok(CSV_ROW_CHECKS.length && CSV_ROW_CHECKS.every(c => files[c]), 'a check without a test file');
+  for (const check of CSV_ROW_CHECKS) {
+    const body = files[check];
+    const rows = [...t.title, t.head, ...body], header = t.title.length;
+    assert.deepEqual(csvRowVerdict(rows, header, spec).contradictions.map(c => c.check), [check], check);
+    assert.equal(csvRowVerdict(rows, header, spec, CSV_ROW_CHECKS.filter(c => c !== check)).contradicts, false, check);
+    assert.equal(csvRowVerdict(rows, header, spec, []).contradicts, false, check);
+    assert.throws(() => inspectCsv(csvBytes(rows), spec), rowsRefused, check);
+    assert.equal(inspectCsvThen(csvBytes(rows), spec).records, body.filter(r => r.length === 4 && /^\d+$/.test(r[0])).length, check);
+  }
+  // The structural checks apply only to the measured layouts: the same shapes in a Problem List Reminder are left as before.
+  const p = TEMPLATES['problem-list-reminder'], prl = reportById('problem-list-reminder');
+  for (const body of [[p.row('000123', 'A'), ['Staff: SAMPLE, STAFF'], p.row('000124', 'B')], [p.row('000123', 'A'), ['', 'Subtotal', '', '', '', '', '2']]]) {
+    const bytes = csvBytes([...p.title, p.head, ...body]);
+    assert.deepEqual(inspectCsv(bytes, prl), inspectCsvThen(bytes, prl));
+  }
+});
+// What a caller sees. store.ingest of a file that it already refused before the fix (a marker with client rows; a client ID on a
+// row of another width) gives the same code, status and message as before; readExport (the job) now refuses the same bytes
+// before any result is reported, as INVALID_DOWNLOAD like every other inspectCsv refusal. Nothing is saved either way.
+let rawNo = 0;
+async function ingestRaw(report, bytes) {
+  const id = `raw-${process.pid}-${++rawNo}`, name = `${id}.csv`, records = inspectCsvThen(bytes, reportById(report)).records;
+  await writeFile(path.join(P.dir, name), bytes);
+  await writeFile(path.join(P.dir, `${name}.json`), JSON.stringify({report, provider, start_date: '2026-01-01', end_date: '2026-01-31', programs: ['ALL'], records, generated_at: new Date().toISOString()}));
+  return P.store.ingest({id, filters: {report, start_date: '2026-01-01', end_date: '2026-01-31', programs: ['ALL'], format: 'csv'}, state: 'running', result: {name, records, format: 'csv'}}, P.dir);
+}
+test('DEFECT-DATAIN-02 DEFECT-DATAIN-03 | TESTED | store.ingest keeps its code, status and message for the two shapes it already refused; readExport refuses them as INVALID_DOWNLOAD; nothing is saved', async () => {
+  const t = TEMPLATES['progress-note-status'];
+  const cases = [
+    ['empty_marker_with_records', [t.row('000123', 'Seen; no records found in chart')], 'Report has contradictory empty-result and client rows.'],
+    ['other_width_record', [t.row('000123', 'A'), ['000124', 'B', '01/15/2026']], 'A client record has an unexpected column count.']
+  ].filter(([check]) => CSV_ROW_CHECKS.includes(check));
+  assert.ok(cases.length);
+  for (const [, body, message] of cases) {
+    const bytes = csvBytes([...t.title, ['Parameters Selected:\nPatient:'], t.head, ...body]), before = batchCount();
+    await assert.rejects(ingestRaw('progress-note-status', bytes), e => e.code === 'IMPORT_INVALID' && e.status === 502 && e.message === message);
+    await assert.rejects(full('progress-note-status', bytes), e => e.code === 'INVALID_DOWNLOAD' && e.status === 502 && e.message === 'PCNX did not return a recognizable CSV report.');
+    assert.equal(batchCount(), before);
+  }
 });

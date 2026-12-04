@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {isUtf8} from 'node:buffer';
 import {fc, product} from './prop.mjs';
-import {parseCsv, decodeCsv, inspectCsv, dateScope} from './csv.mjs';
+import {parseCsv, decodeCsv, inspectCsv, dateScope, csvRowVerdict, CSV_ROW_CHECKS} from './csv.mjs';
 import {reports} from './catalog.mjs';
 import {serializeCsv, validYmd, ymd} from './proof-datain-support.mjs';
 
@@ -146,16 +146,33 @@ test('INV-DATAIN-10 | PROVED-BY-ARGUMENT | data rows are exactly the rows below 
   }));
 });
 
-// DEFECT-DATAIN-02: `empty` is true when "No records found" / "No data found" appears in ANY cell (csv.mjs:39,55), even next to
-// counted client rows. Mitigated downstream: store.mjs ingest refuses "contradictory empty-result and client rows", but the
-// export result written by report.mjs (result.empty, records) carries both.
-test('INV-DATAIN-11 | COUNTEREXAMPLE | inspectCsv never reports an export as empty while it also counts client records', {todo: 'DEFECT-DATAIN-02'}, () => {
-  const r = inspectCsv(enc('Patient ID,Patient Name,Comment\r\n000999,"Sample,Ana",No records found\r\n'));
-  assert.ok(!(r.empty && r.records > 0));
+// DEFECT-DATAIN-02 (fixed Dec 3 2026). Before: `empty` was true when "No records found" / "No data found" appeared in ANY cell,
+// even next to counted client rows, and only store.mjs ingest refused the contradiction. Argument: empty = marker || zeroServices
+// (csv.mjs inspectCsv); zeroServices together with a record is refused by "Zero-service total contradicts client records" (a
+// record is a header-width row with a non-blank ID); a marker together with a record is refused by csvRowVerdict
+// (empty_marker_with_records, the same flat text). So an accepted export has empty === false or records === 0. Cross-check:
+// random tables of IDs, text and both markers (anywhere: above the header, own row, inside a client's cell) under every
+// non-history spec and no spec.
+const SPECS = [undefined, ...reports.filter(s => !s.history)];
+test('INV-DATAIN-11 | PROVED-BY-ARGUMENT, fixed Dec 3 2026 | inspectCsv never reports an export as empty while it also counts client records: the contradiction is refused', () => {
+  assert.throws(() => inspectCsv(enc('Patient ID,Patient Name,Comment\r\n000999,"Sample,Ana",No records found\r\n')), /^Error: Report has contradictory empty-result and client rows\.$/);
+  const cellArb2 = fc.oneof(textCell, idArb, fc.constantFrom('No records found', 'no data found', 'NO DATA\nFOUND', 'Seen; no records found in chart', 'Patient ID', 'Client ID', 'Totals:', 'Services: 0'));
+  fc.assert(fc.property(fc.constantFrom(...SPECS), fc.array(fc.array(cellArb2, {minLength: 1, maxLength: 5}), {maxLength: 7}), (spec, rows) => {
+    let r; try { r = inspectCsv(enc(csvText(rows)), spec); } catch { return; }
+    assert.ok(!(r.empty && r.records > 0), JSON.stringify(rows));
+  }), {numRuns: 2000});
 });
-test('DEFECT-DATAIN-02 pin | a client row whose comment says "No records found" makes inspectCsv return empty:true with records:1', () => {
-  const r = inspectCsv(enc('Patient ID,Patient Name,Comment\r\n000999,"Sample,Ana",No records found\r\n'));
-  assert.deepEqual([r.empty, r.records], [true, 1]);
+// Pin rewritten: the same file, which store.ingest already refused with this code, status and message, is now refused by
+// inspectCsv itself. A client's own free-text cell that contains the marker phrase is treated the same way (as ingest did).
+test('DEFECT-DATAIN-02 pin (fixed Dec 3 2026) | a client row whose comment says "No records found" is refused by inspectCsv with store.ingest\'s message, code IMPORT_INVALID and status 502', () => {
+  const bytes = enc('Patient ID,Patient Name,Comment\r\n000999,"Sample,Ana",No records found\r\n');
+  assert.throws(() => inspectCsv(bytes), e => e.message === 'Report has contradictory empty-result and client rows.' && e.code === 'IMPORT_INVALID' && e.status === 502
+    && e.row_check.contradictions.map(c => c.check).join() === 'empty_marker_with_records');
+  // Switched off, the verdict finds nothing, which is the behaviour before the fix.
+  const rows = parseCsv('Patient ID,Patient Name,Comment\r\n000999,"Sample,Ana",No records found\r\n');
+  assert.equal(csvRowVerdict(rows, 0, undefined, CSV_ROW_CHECKS.filter(c => c !== 'empty_marker_with_records')).contradicts, false);
+  // A marker with no client record is still an ordinary empty export.
+  assert.deepEqual([inspectCsv(enc('Patient ID,Patient Name,Comment\r\nNo records found\r\n')).empty, inspectCsv(enc('Patient ID,Patient Name,Comment\r\nNo records found\r\n')).records], [true, 0]);
 });
 
 // DEFECT-DATAIN-03: a client row (numeric identifier) whose column count differs from the header is silently left out of
