@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fc, explore, exploreReplay, product } from './prop.mjs';
 import {
-  AutoReconnect, CODES, REFUSAL_CODES, REASON_STOP_CODES, STOP_CODES, PERSON_CODES, WATCH_ONLY_CODES, SOURCES, PROPAGATION_CODE_MAP,
+  AutoReconnect, CODES, REFUSAL_CODES, PERSON_STATUS_MESSAGES, REASON_STOP_CODES, STOP_CODES, PERSON_CODES, WATCH_ONLY_CODES, SOURCES, PROPAGATION_CODE_MAP,
   RECONNECT_DEFAULTS, reconnectConfig, validState, validStateV1, freshState, migrateV1, refusalError, isRefusal, stopCodeFor,
   explicitRequest, pacificDay, nextPacificMidnight, routingAttempt, gateRoute, noteRoutingFailure, routingScope, REFUSED,
 } from './auto-reconnect.mjs';
@@ -128,26 +128,51 @@ test('INV-AUTH-01 INV-AUTH-02 INV-AUTH-03 INV-AUTH-04 INV-AUTH-05 INV-AUTH-06 | 
 // outcome (settle fail). A restart, the clock, a refused reservation or a write failure is not evidence.
 const EVIDENCE = new Set(['ok', 'fail:timeout', 'fail:mfa_required', 'fail:credentials_required', 'home', 'routeOk', 'routeFail']);
 const personInvariant = (o, ctx) => o.viol ?? (o.clearedWithoutEvidence ? `person_needed cleared by ${o.clearedWithoutEvidence}` : true);
-async function performTracked(h, a) { await perform(h, a); const bad = h.personClears.find(x => !EVIDENCE.has(x.action)); if (bad) h.clearedWithoutEvidence ??= `${bad.action} (${bad.from} -> ${bad.to})`; }
-test('INV-AUTH-07 | COUNTEREXAMPLE | a person-needed wait (needs_person) is cleared only by evidence: a verified sign-in or a new attempt\'s own outcome', { todo: 'DEFECT-AUTH-01' }, async () => {
-  const r = await exploreReplay({ make: makeHarness, perform: performTracked, observe: h => ({ ...observe(h), clearedWithoutEvidence: h.clearedWithoutEvidence ?? null }), actions: () => ACTIONS, invariant: personInvariant, maxDepth: DEPTH, maxStates: 400000 });
+// unwritten: a restart that drops a wait the state file never held (every write since the person failure failed) is
+// the part of DEFECT-AUTH-01 that is still open; with allowUnwritten it is set aside so the rest can be proved.
+const trackedPerform = allowUnwritten => async (h, a) => {
+  let diskPerson = null;
+  const memPerson = h.g.state?.person_needed ?? null;
+  if (a === 'restart' && h.fs.files.has(stateFile)) { try { diskPerson = JSON.parse(h.fs.files.get(stateFile)).person_needed ?? null; } catch { diskPerson = null; } }
+  const seen = h.personClears.length;
+  await perform(h, a);
+  const fresh = h.personClears.slice(seen);
+  if (allowUnwritten && a === 'restart' && diskPerson !== memPerson) h.personClears.splice(seen, fresh.length);
+  const bad = h.personClears.find(x => !EVIDENCE.has(x.action));
+  if (bad) h.clearedWithoutEvidence ??= `${bad.action} (${bad.from} -> ${bad.to})`;
+};
+const explorePerson = allowUnwritten => exploreReplay({ make: makeHarness, perform: trackedPerform(allowUnwritten), observe: h => ({ ...observe(h), clearedWithoutEvidence: h.clearedWithoutEvidence ?? null }), actions: () => ACTIONS, invariant: personInvariant, maxDepth: DEPTH, maxStates: 400000 });
+test('INV-AUTH-07 | PROVED-BOUNDED, fixed Dec 3 2026 (DEFECT-AUTH-01) | a person-needed wait (needs_person) is cleared only by evidence: a verified sign-in or a new attempt\'s own outcome; never by the clock, a restart, a refused reservation or a write failure (except a restart after every write since the person failure failed, the part still open below)', async () => {
+  const r = await explorePerson(true);
+  console.log(`[INV-AUTH-07] depth ${DEPTH}: ${r.states} states, ${r.transitions} transitions, complete=${r.complete}`);
+  assert.equal(r.counterexample, null, r.counterexample && `${r.counterexample.reason} after ${JSON.stringify(r.counterexample.path)}`);
+  assert.equal(r.complete, true);
+});
+test('INV-AUTH-07 | COUNTEREXAMPLE (part still open) | a person-needed wait whose state write failed survives a restart', { todo: 'DEFECT-AUTH-01' }, async () => {
+  const r = await explorePerson(false);
   assert.equal(r.counterexample, null, r.counterexample && `${r.counterexample.reason} after ${JSON.stringify(r.counterexample.path)}`);
 });
-// Pins of the current (wrong) behaviour on the two minimal reproductions found by the exploration above.
-test('DEFECT-AUTH-01 pin (a) | a wall clock moved back > 2 minutes turns a watch-only mfa_required wait into an ordinary backoff, and an unattended attempt is allowed again 10 minutes later', async () => {
+// Pin (a) was the wrong behaviour on the first minimal reproduction found by the exploration above; it now asserts the fix.
+test('DEFECT-AUTH-01 pin (a), fixed Dec 3 2026 | a wall clock moved back > 2 minutes records clock_invalid but keeps the watch-only mfa_required wait: no unattended or explicit attempt 10 minutes later, until a verified Home', async () => {
   const fs = memFs(), c = fakeClock(), g = await openGuard({ fs, c });
   await g.settle(await g.reserve('sign_in'), { ok: false, stop_code: 'mfa_required' });
   assert.equal(g.snapshot().needs_person, true);
   assert.equal(g.check('sign_in')?.code, CODES.VERIFICATION, 'watch-only before the clock moves');
   c.t.wall -= 10 * MIN; // NTP correction; no person did anything
-  assert.notEqual(g.check('sign_in')?.code, CODES.VERIFICATION);
-  assert.equal(g.snapshot().person_needed, null, 'CURRENT BEHAVIOUR: the mfa wait is gone; code is now clock_invalid');
+  assert.equal(g.check('sign_in')?.code, CODES.VERIFICATION);
+  assert.equal(g.snapshot().person_needed, 'mfa_required', 'the mfa wait is kept');
+  assert.ok(Date.parse(g.snapshot().person_needed_since) <= c.t.wall, 'its start is re-anchored with every other stored time, never in the future');
   assert.equal(g.snapshot().last_failure_code, 'clock_invalid');
+  assert.equal(g.statusMessage(), PERSON_STATUS_MESSAGES.mfa_required);
   c.advance(10 * MIN);
-  const r = await g.reserve('sign_in'); // a new routing attempt, which can send another verification prompt
-  assert.ok(r);
+  await assert.rejects(g.reserve('sign_in'), e => isRefusal(e) && e.code === CODES.VERIFICATION);
+  await assert.rejects(explicitRequest(() => g.reserve('sign_in')), e => isRefusal(e) && e.code === CODES.VERIFICATION);
+  assert.equal(await g.noteVerifiedHome(), true, 'a verified Home still ends it');
+  assert.equal(g.snapshot().needs_person, false);
+  assert.equal(g.check('sign_in'), null);
 });
-test('DEFECT-AUTH-01 pin (b) | an mfa_required settle whose write fails, then a restart, loads as interrupted with no person-needed wait', async () => {
+// Pin (b) is the part still open: the person failure never reached the state file, so the next process cannot know it.
+test('DEFECT-AUTH-01 pin (b), still open | an mfa_required settle whose write fails, then a restart, loads as interrupted with no person-needed wait', async () => {
   const fs = memFs(), c = fakeClock(), g = await openGuard({ fs, c });
   const r = await g.reserve('sign_in');
   fs.failWrites = true;

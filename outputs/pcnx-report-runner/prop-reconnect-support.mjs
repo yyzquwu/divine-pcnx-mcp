@@ -93,7 +93,7 @@ const BURST_MS = 60000, ALERT_AT = 3;
 // cfg: {max, gap, backoff: [minutes], person, over} (all valid, so reconnectConfig returns them unchanged).
 export class Model {
   constructor(cfg) {
-    Object.assign(this, { cfg, n: 0, step: 0, code: null, lastFailureAt: null, failingSince: null, person: null, personSince: null, alertedFailing: false, alertedPerson: false,
+    Object.assign(this, { cfg, n: 0, step: 0, code: null, lastFailureAt: null, failingSince: null, person: null, personSince: null, alertedFailing: false, alertedPerson: false, personGen: null,
       lastAttemptAt: null, day: null, attempts: 0, gen: 0, lastOutcome: null, lastVerified: null, resetBy: null, res: null, routes: [], alerts: [] });
   }
   get durable() { return this.routes.filter(r => r.durable).length; }
@@ -127,19 +127,25 @@ export class Model {
     if (this.person && WATCH.has(this.person)) return true;
     return !!this.failureRemaining(T);
   }
-  fail(code, source, T) {
+  // tokenGen: the generation of the reservation or route whose outcome this is; null for a failure with none (latch,
+  // restart). Dec 3 2026 (DEFECT-RECONNECT-01): while a person-needed wait holds, a failure whose token was not taken at
+  // or after the generation that began the wait keeps the wait, unless it carries a stronger person code.
+  fail(code, source, T, tokenGen = null) {
     code = FAILURE_CODES.has(code) ? code : 'unknown';
     const prop = source === 'propagation', mapped = prop && code === 'identifier_required';
     if (mapped) code = 'session_expired';
     const person = PERSON.has(code) ? code : null;
     const burst = prop && this.n > 0 && T - this.lastFailureAt >= 0 && T - this.lastFailureAt <= BURST_MS;
     this.step = Math.min(this.n + 1, burst ? Math.max(this.step, 1) : this.step + 1);
-    const keep = mapped && this.person !== null && this.n > 0;
+    const waiting = this.person !== null && this.n > 0, rank = c => !c ? 0 : WATCH.has(c) ? 2 : PERSON.has(c) ? 1 : 0;
+    const fresh = tokenGen !== null && (this.personGen === null || tokenGen >= this.personGen);
+    const keep = (mapped && waiting) || (waiting && !fresh && rank(person) < rank(this.person));
     this.gen++; this.n++; this.failingSince ??= T; this.lastFailureAt = T; this.code = code;
     if (!keep) {
       this.personSince = person ? (this.person === person && this.personSince !== null ? this.personSince : T) : null;
       this.alertedPerson = person ? this.alertedPerson && this.person === person : this.alertedPerson;
       this.person = person;
+      if (person) this.personGen = this.gen;
     }
     if (this.person && !this.alertedPerson) { this.alerts.push(['auto_reconnect_needs_person', this.person, iso(this.personSince)]); this.alertedPerson = true; }
     if (this.n >= ALERT_AT && !this.alertedFailing) { this.alerts.push(['auto_reconnect_failing', this.code, iso(this.failingSince)]); this.alertedFailing = true; }
@@ -164,7 +170,7 @@ export class Model {
     ok = ok && this.gen === res.gen;
     this.lastOutcome = ok ? 'ok' : 'failed';
     if (ok) { this.lastVerified = T; if (this.n > 0 || this.person !== null) this.reset('success', T); return; }
-    this.fail(code, null, T);
+    this.fail(code, null, T, res.gen);
   }
   home(T, by = 'verified_home') {
     if (this.inFlight || this.routes.length) return false;
@@ -191,11 +197,11 @@ export class Model {
     const verified = outcome === 'ok' && this.gen === r.gen;
     this.lastOutcome = verified ? 'ok' : 'failed';
     if (verified) this.lastVerified = T;
-    else this.fail(outcome === 'ok' ? 'not_ready' : outcome, 'propagation', T);
+    else this.fail(outcome === 'ok' ? 'not_ready' : outcome, 'propagation', T, r.gen);
   }
   restart(T) {
     const was = this.inFlight;
-    this.res = null; this.routes = [];
+    this.res = null; this.routes = []; this.personGen = null; // a new process: nothing from before it can be open
     if (was) { this.lastOutcome = 'failed'; this.fail('interrupted', null, T); }
   }
   snapshot(T) {
