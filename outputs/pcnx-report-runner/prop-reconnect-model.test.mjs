@@ -6,7 +6,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fc } from './prop.mjs';
-import { CODES, PROPAGATION_BURST_MS, explicitRequest, isRefusal } from './auto-reconnect.mjs';
+import { CODES, PERSON_STATUS_MESSAGES, PROPAGATION_BURST_MS, explicitRequest, isRefusal } from './auto-reconnect.mjs';
 import { MIN, SEC, H, iso, arbStart, arbConfig, arbAction, arbAdvance, runTrace, harness, step, compareAll, memFs, WATCH } from './prop-reconnect-support.mjs';
 
 const DEFAULT_CFG = { max: 60, gap: 5, backoff: [5, 10, 20, 30], person: 60, over: 60 };
@@ -103,28 +103,39 @@ async function watchOnlyBreach(actions) {
   }
   return -1;
 }
-test('B-DOC-042 | OPEN DEFECT | once a verification (MFA) or unrecognised-identity prompt may be waiting, no unattended or explicit attempt is granted until a verified Home, whatever other failures, restarts or clock steps follow', { todo: 'DEFECT-RECONNECT-01' }, async () => {
+test('B-DOC-042 | TESTED, fixed Dec 3 2026 (DEFECT-RECONNECT-01) | once a verification (MFA) or unrecognised-identity prompt may be waiting, no unattended or explicit attempt is granted until a verified Home, whatever other failures, restarts or clock steps follow', async () => {
   await fc.assert(fc.asyncProperty(fc.array(arbWatchAction, { maxLength: 40, size: 'large' }), async actions => {
     assert.equal(await watchOnlyBreach(actions), -1);
   }));
 });
-// Pins of the current (wrong) behaviour, one per path. Each must flip when DEFECT-RECONNECT-01 is fixed.
+// The four paths that ended the watch-only wait until Dec 3 2026 (these were pins of that behaviour). Each now records
+// its failure (code, streak, generation) but keeps the wait: the reservation 10 minutes later is refused, the status
+// still names the prompt, and a verified Home still ends it.
 const MFA_THEN = rest => [{ t: 'reserve', explicit: false }, ...rest];
-test('DEFECT-RECONNECT-01 pin (a) | a propagation route that acted during the attempt and closes after the MFA failure records not_ready and ends the watch-only wait; an attempt is granted 10 minutes later', async () => {
-  const actions = MFA_THEN([{ t: 'routeOpen' }, { t: 'settle', ok: false, code: 'mfa_required' }, { t: 'routeClose', outcome: 'ok' }, { t: 'adv', ms: 10 * MIN }, { t: 'reserve', explicit: false }]);
-  assert.equal(await watchOnlyBreach(actions), 5);
+async function keptWait(actions, code) {
+  assert.equal(await watchOnlyBreach(actions), -1);
+  const X = await harness({ cfg: DEFAULT_CFG, start: T0 });
+  const results = [];
+  for (const a of actions) results.push(await realStep(X, a));
+  assert.equal(results.at(-1), CODES.VERIFICATION, 'the attempt 10 minutes later is refused: a verification prompt may be waiting');
+  const s = X.g.snapshot();
+  assert.deepEqual([s.needs_person, s.person_needed, s.last_failure_code], [true, 'mfa_required', code]);
+  assert.equal(X.g.statusMessage(), PERSON_STATUS_MESSAGES.mfa_required);
+  for (const r of X.routes.splice(0)) await X.g.closeRoute(r, { issued: false, verified: false });
+  assert.equal(await X.g.noteVerifiedHome(), true, 'a verified Home still ends it');
+  assert.equal(X.g.snapshot().needs_person, false);
+}
+test('DEFECT-RECONNECT-01 pin (a), fixed Dec 3 2026 | a propagation route that acted during the attempt and closes after the MFA failure records not_ready but keeps the watch-only wait; no attempt is granted 10 minutes later', async () => {
+  await keptWait(MFA_THEN([{ t: 'routeOpen' }, { t: 'settle', ok: false, code: 'mfa_required' }, { t: 'routeClose', outcome: 'ok' }, { t: 'adv', ms: 10 * MIN }, { t: 'reserve', explicit: false }]), 'not_ready');
 });
-test('DEFECT-RECONNECT-01 pin (b) | a worker MFA failure during a main attempt, then that attempt\'s late success, records unknown and ends the watch-only wait', async () => {
-  const actions = MFA_THEN([{ t: 'routeOpen' }, { t: 'routeClose', outcome: 'mfa_required' }, { t: 'settle', ok: true }, { t: 'adv', ms: 10 * MIN }, { t: 'reserve', explicit: false }]);
-  assert.equal(await watchOnlyBreach(actions), 5);
+test('DEFECT-RECONNECT-01 pin (b), fixed Dec 3 2026 | a worker MFA failure during a main attempt, then that attempt\'s late success, records unknown but keeps the watch-only wait', async () => {
+  await keptWait(MFA_THEN([{ t: 'routeOpen' }, { t: 'routeClose', outcome: 'mfa_required' }, { t: 'settle', ok: true }, { t: 'adv', ms: 10 * MIN }, { t: 'reserve', explicit: false }]), 'unknown');
 });
-test('DEFECT-RECONNECT-01 pin (c) | the wall clock moving back more than two minutes while MFA may be waiting records clock_invalid and ends the watch-only wait', async () => {
-  const actions = MFA_THEN([{ t: 'settle', ok: false, code: 'mfa_required' }, { t: 'adv', ms: MIN }, { t: 'wallBack', ms: 5 * MIN }, { t: 'adv', ms: 15 * MIN }, { t: 'reserve', explicit: false }]);
-  assert.equal(await watchOnlyBreach(actions), 5);
+test('DEFECT-RECONNECT-01 pin (c), fixed Dec 3 2026 | the wall clock moving back more than two minutes while MFA may be waiting records clock_invalid but keeps the watch-only wait', async () => {
+  await keptWait(MFA_THEN([{ t: 'settle', ok: false, code: 'mfa_required' }, { t: 'adv', ms: MIN }, { t: 'wallBack', ms: 5 * MIN }, { t: 'adv', ms: 15 * MIN }, { t: 'reserve', explicit: false }]), 'clock_invalid');
 });
-test('DEFECT-RECONNECT-01 pin (d) | a restart while a propagation route that started before the MFA failure is still marked in flight records interrupted and ends the watch-only wait', async () => {
-  const actions = MFA_THEN([{ t: 'routeOpen' }, { t: 'settle', ok: false, code: 'mfa_required' }, { t: 'restart' }, { t: 'adv', ms: 10 * MIN }, { t: 'reserve', explicit: false }]);
-  assert.equal(await watchOnlyBreach(actions), 5);
+test('DEFECT-RECONNECT-01 pin (d), fixed Dec 3 2026 | a restart while a propagation route that started before the MFA failure is still marked in flight records interrupted but keeps the watch-only wait', async () => {
+  await keptWait(MFA_THEN([{ t: 'routeOpen' }, { t: 'settle', ok: false, code: 'mfa_required' }, { t: 'restart' }, { t: 'adv', ms: 10 * MIN }, { t: 'reserve', explicit: false }]), 'interrupted');
 });
 
 // B-DOC-048: the wall clock may jump forward at any time; uptime and monotonic advance by the true elapsed time. The
