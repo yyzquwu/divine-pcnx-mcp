@@ -10,7 +10,7 @@ import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { fc, RUNS } from './prop.mjs';
 import { createHash } from 'node:crypto';
 import { deflateRawSync, crc32 } from 'node:zlib';
-import { validate, ReportError, programs, dateText, headerMatches, readExport, workbookVerdict, WORKBOOK_PARTS } from './report.mjs';
+import { validate, ReportError, programs, dateText, headerMatches, readExport, workbookVerdict, WORKBOOK_PARTS, MAX_EXPORT_BYTES } from './report.mjs';
 import { reports, reportById } from './catalog.mjs';
 import { key } from './store.mjs';
 import { isBlankProgramRequest, isBlankProgramBatch } from './program-scope.mjs';
@@ -325,28 +325,46 @@ test('DEFECT-REPORT-08 GUARD | over arbitrary bytes, damaged archives and the B-
   assert.deepEqual(workbookVerdict(Buffer.alloc(0)), { ok: false, reason: 'not_pk' });
 });
 
-// B-HIST-036 (open in base) -> DEFECT-REPORT-09. stat and readFile are replaced through syncBuiltinESMExports (report.mjs imports them
-// as live bindings from node:fs/promises), so a huge download is simulated without writing it. CAP is the property's parameter: any
-// bound would do; base has none.
+// B-HIST-036 -> DEFECT-REPORT-09 (fixed Dec 3 2026). stat and readFile are replaced through syncBuiltinESMExports (report.mjs imports
+// them as live bindings from node:fs/promises), so a huge download is simulated without writing it. CAP is the property's parameter;
+// readExport's cap is MAX_EXPORT_BYTES (512 MiB, far above the largest real download, 41 MiB).
 const CAP = 512 * 1024 * 1024;
-async function withFakeFs(size, fn) {
+async function withFakeFs(size, fn, bytes = Buffer.from('PK [Content_Types].xml xl/workbook.xml')) {
   const fsp = createRequire(import.meta.url)('node:fs/promises'), real = { stat: fsp.stat, readFile: fsp.readFile }, calls = [];
-  fsp.stat = async () => ({ size }); fsp.readFile = async f => { calls.push(f); return Buffer.from('PK [Content_Types].xml xl/workbook.xml'); };
+  fsp.stat = async () => ({ size }); fsp.readFile = async f => { calls.push(f); return bytes; };
   syncBuiltinESMExports();
   try { return await fn(calls); } finally { Object.assign(fsp, real); syncBuiltinESMExports(); }
 }
-test('B-HIST-036 | OPEN DEFECT | a download larger than a size cap is rejected before its bytes are read into memory', { todo: 'DEFECT-REPORT-09' }, async () => {
+const TOO_LARGE = 'PCNX returned a file larger than any report export (over 512 MiB). Nothing was imported.';
+test('B-HIST-036 | TESTED, fixed Dec 3 2026 | a download larger than a size cap is rejected before its bytes are read into memory', async () => {
+  assert.equal(MAX_EXPORT_BYTES, CAP);
   await fc.assert(fc.asyncProperty(fc.integer({ min: CAP + 1, max: 2 ** 40 }), fc.constantFrom('csv', 'xlsx'), async (size, format) => withFakeFs(size, async calls => {
     const r = await readExport('C:/synthetic/huge.' + format, format, csvSpec).then(x => ({ ok: x }), e => ({ err: e }));
     assert.equal(calls.length, 0, 'readFile was called for a file of ' + size + ' bytes');
-    assert.ok(r.err instanceof ReportError && r.err.code === 'INVALID_DOWNLOAD');
-  })), { numRuns: 10, examples: [[5 * 2 ** 30, 'xlsx']] });
+    assert.ok(r.err instanceof ReportError && r.err.code === 'INVALID_DOWNLOAD' && r.err.status === 502 && r.err.message === TOO_LARGE);
+  })), { numRuns: 10, examples: [[5 * 2 ** 30, 'xlsx'], [CAP + 1, 'csv']] });
 });
-test('DEFECT-REPORT-09 pin | readExport reads the whole file whatever its size (a 5 GiB stat still reaches readFile)', async () => {
+test('DEFECT-REPORT-09 pin (fixed Dec 3 2026) | a 5 GiB stat no longer reaches readFile; a file of exactly the cap still does', async () => {
   await withFakeFs(5 * 2 ** 30, async calls => {
-    await readExport('C:/synthetic/huge.xlsx', 'xlsx').catch(() => {});
-    assert.deepEqual(calls, ['C:/synthetic/huge.xlsx']);
+    await assert.rejects(readExport('C:/synthetic/huge.xlsx', 'xlsx'), e => e.code === 'INVALID_DOWNLOAD' && e.message === TOO_LARGE);
+    assert.deepEqual(calls, []);
   });
+  await withFakeFs(CAP, async calls => {
+    await readExport('C:/synthetic/edge.xlsx', 'xlsx').catch(() => {});
+    assert.deepEqual(calls, ['C:/synthetic/edge.xlsx']);
+  });
+});
+// GUARD (DEFECT-REPORT-09): every size from 100 bytes to the cap is read exactly as before: readFile once, and the same result (a
+// workbook's {bytes: the stat size, csv: null, sha256 of the bytes read}, or the same refusal as before for bytes that are not one).
+test('DEFECT-REPORT-09 GUARD | a download of any size up to the cap is read once and answered exactly as before', async () => {
+  const wb = zipBytes(BASE_ENTRIES);
+  await fc.assert(fc.asyncProperty(fc.oneof(fc.integer({ min: 100, max: CAP }), fc.constantFrom(100, 1024 ** 2, 41 * 1024 ** 2, CAP - 1, CAP)), fc.constantFrom('xlsx', 'csv'), async (size, format) => withFakeFs(size, async calls => {
+    const r = await readExport('C:/synthetic/f.' + format, format, csvSpec).then(x => ({ ok: x }), e => ({ err: e }));
+    assert.deepEqual(calls, ['C:/synthetic/f.' + format]);
+    if (format === 'xlsx') assert.deepEqual(r.ok, { bytes: size, csv: null, sha256: sha(wb) });
+    else assert.ok(r.err?.code === 'INVALID_DOWNLOAD' && r.err.message !== TOO_LARGE);
+  }, wb)), { numRuns: 60 });
+  await withFakeFs(99, async calls => { await assert.rejects(readExport('C:/synthetic/small.xlsx', 'xlsx'), e => e.message === 'PCNX returned an empty or incomplete file.'); assert.deepEqual(calls, []); });
 });
 
 // ---------------------------------------------------------------------------------------------------------------------------

@@ -119,9 +119,12 @@ export function workbookVerdict(bytes) {
 // request (optional, DEFECT-DATAIN-09/-11): a CSV whose printed date range or patient selection contradicts it is refused as
 // REPORT_MISMATCH (csv.mjs printedScopeVerdict). sha256 (DEFECT-SURFACE-08): the digest of the exact bytes checked here; the
 // job result records it, so a download of the file after it was replaced is refused (server.mjs sendFile).
+// Dec 3 2026 (DEFECT-REPORT-09): a download larger than this is refused before it is read (the largest saved so far is 41 MiB).
+export const MAX_EXPORT_BYTES = 512 * 1024 * 1024;
 export async function readExport(file, format = 'xlsx', spec, request) {
   const size = (await stat(file)).size;
   if (size < 100) fail('INVALID_DOWNLOAD', 'PCNX returned an empty or incomplete file.', 502);
+  if (size > MAX_EXPORT_BYTES) fail('INVALID_DOWNLOAD', 'PCNX returned a file larger than any report export (over 512 MiB). Nothing was imported.', 502);
   const data = await readFile(file);
   const sha256 = () => createHash('sha256').update(data).digest('hex');
   if (format === 'csv') {
