@@ -242,6 +242,7 @@ export class Store {
     // Default is the latest ALL-sites snapshot, never a later site-only sample.
     const revision=this.dataStamp(),b = v.snapshot_id ? this.batch(v.snapshot_id) : this.latest(report);
     if (!b || b.report !== report) err('NO_SNAPSHOT', 'No matching validated snapshot. Refresh ALL sites or specify a snapshot_id.', 404);
+    const listing = this.continuation('query', report, v, b, offset);
     const w = ['batch=?'], args = [b.id];
     registerReadFunctions(this.db); // DEFECT-DATAIN-08: the fallback normalises whitespace exactly as ingest does
     const siteSql = fallbackSql(report,'site'), statusSql = fallbackSql(report,'status'); // L: derived-columns.mjs read-time fallback for captures stored with an empty column
@@ -255,7 +256,9 @@ export class Store {
     })),{totals,groups}=summary;
     const rows = this.db.prepare(`SELECT d FROM rows WHERE ${where} ORDER BY seq LIMIT ? OFFSET ?`).all(...args,limit,offset).map(r => JSON.parse(r.d));
     const snapshot=this.fresh(b);this.sourceUnchanged(revision);
-    return { snapshot, filters: v, ...totals, groups:structuredClone(groups), rows, offset, limit, next_offset: offset + rows.length < totals.records ? offset + rows.length : null };
+    const next = offset + rows.length < totals.records ? offset + rows.length : null;
+    this.servedPage(listing, v, b, next);
+    return { snapshot, filters: v, ...totals, groups:structuredClone(groups), rows, offset, limit, next_offset: next, ...(next !== null ? {next_query: {...v, snapshot_id: b.id, limit, offset: next}} : {}) };
   }
   history(report,v={}) {
     const med=report==='medication-history', dates=med?['review_date','start_date','end_date']:['diagnosis_date','entry_date','submission_date','resolved_date'];
@@ -269,6 +272,7 @@ export class Store {
     if(v.date_from&&v.date_to&&v.date_from>v.date_to)err('INVALID_QUERY','Date range reversed.');
     const revision=this.dataStamp(),b=v.snapshot_id?this.batch(v.snapshot_id):this.latest(report,true);
     if(!b||b.report!==report||!b.quality)err('NO_SNAPSHOT','Refresh this history report to create a validated snapshot.',404);
+    const listing=this.continuation('history',report,v,b,offset);
     const w=['batch=?'],args=[b.id];
     for(const k of fields.filter(k=>!['snapshot_id','limit','offset','date_field','date_from','date_to'].includes(k))) if(v[k]) {
       if(k==='name'){w.push("(json_extract(d,'$.name')=? COLLATE NOCASE OR json_extract(d,'$.unlisted_name')=? COLLATE NOCASE)");args.push(v[k].trim(),v[k].trim());}
@@ -279,6 +283,50 @@ export class Store {
     const where=w.join(' AND '),counts=this.calculation(JSON.stringify(['history-summary-v1',b.id,b.sha256,where,args]),()=>this.stmt(`SELECT COUNT(*) records,COUNT(DISTINCT patid) unique_clients,COUNT(DISTINCT seq) source_rows FROM history_entries WHERE ${where}`).get(...args));
     const rows=this.db.prepare(`SELECT d FROM history_entries WHERE ${where} ORDER BY seq,slot LIMIT ? OFFSET ?`).all(...args,limit,offset).map(r=>JSON.parse(r.d));
     const snapshot=this.fresh(b);this.sourceUnchanged(revision);
-    return {snapshot,filters:v,...counts,record_unit:med?'recorded medication slot; repeated form history retained':'source diagnosis row; repeated form history retained',rows,limit,offset,next_offset:offset+rows.length<counts.records?offset+rows.length:null,date_filter_note:'Inclusive filter on the selected recorded date. Missing/unreadable dates do not match. This is not an active-during-quarter calculation.'};
+    const next=offset+rows.length<counts.records?offset+rows.length:null;
+    this.servedPage(listing,v,b,next);
+    return {snapshot,filters:v,...counts,record_unit:med?'recorded medication slot; repeated form history retained':'source diagnosis row; repeated form history retained',rows,limit,offset,next_offset:next,date_filter_note:'Inclusive filter on the selected recorded date. Missing/unreadable dates do not match. This is not an active-during-quarter calculation.',...(next!==null?{next_query:{...v,snapshot_id:b.id,limit,offset:next}}:{})};
   }
+  // DEFECT-STORE-01 (fixed Dec 3 2026): a paged read without snapshot_id re-selects the default capture on every call, so a
+  // capture that completed between two pages made the next page come from another capture, silently. Every answer with a next
+  // page now carries next_query pinned to the capture it read. continuation() refuses an unpinned later page only on positive
+  // evidence (continuationVerdict below); servedPage() remembers, per listing (kind, report, filters other than snapshot_id,
+  // limit and offset), which capture this Store answered unpinned and where that page ended. Memory only: a restart forgets
+  // it, and then every call answers as before the fix.
+  continuation(kind,report,v,b,offset) {
+    const listing=JSON.stringify([kind,report,Object.keys(v).filter(k=>!['snapshot_id','limit','offset'].includes(k)).sort().map(k=>[k,v[k]])]);
+    const verdict=continuationVerdict({offset,snapshot_id:v.snapshot_id,current:{id:b.id,sha256:b.sha256,records:b.records},served:this.servedPages?.get(listing)??[],now:Date.now()});
+    if(verdict.refuse)err('SOURCE_READ_FAILED',`Saved ${report} data changed between pages: the earlier page of this listing came from snapshot ${verdict.earlier[0]}, and the newest capture is now ${b.id}. Repeat this call with snapshot_id "${verdict.earlier[0]}" (as in next_query) to continue the same capture, or start again at offset 0 to read the new capture.`,409);
+    return listing;
+  }
+  servedPage(listing,v,b,next) {
+    if(v.snapshot_id)return;
+    const at=Date.now(),pages=this.servedPages??=new Map(),list=(pages.get(listing)??[]).filter(e=>at-e.at>=0&&at-e.at<=CONTINUATION_WINDOW_MS);
+    list.push({snapshot_id:b.id,sha256:b.sha256,records:b.records,next_offset:next,at});
+    pages.delete(listing);pages.set(listing,list.slice(-CONTINUATION_ENTRIES));
+    while(pages.size>CONTINUATION_LISTINGS)pages.delete(pages.keys().next().value);
+  }
+}
+
+// DEFECT-STORE-01 decision, pure (no clock, no store). Switch: CONTINUATION_CHECK=false never refuses (next_query stays).
+// An unpinned call with offset > 0 is refused only when all of these hold:
+//   - inside the window, this Store answered the same listing unpinned from another capture, and that page ended exactly at
+//     this offset (so the caller's earlier page very probably came from it);
+//   - inside the window, it never answered that listing from the current default capture (otherwise this call may continue it);
+//   - none of those earlier captures has the current capture's content (same sha256 and record count: same rows).
+// served entries: {snapshot_id, sha256, records, next_offset, at (ms)}. An entry stamped in the future never counts.
+export const CONTINUATION_CHECK=true;
+export const CONTINUATION_WINDOW_MS=60*60000;
+const CONTINUATION_ENTRIES=16,CONTINUATION_LISTINGS=256;
+export function continuationVerdict({offset,snapshot_id,current,served=[],now,window_ms=CONTINUATION_WINDOW_MS,enabled=CONTINUATION_CHECK}) {
+  if(!enabled)return {refuse:false,reason:'check_off'};
+  if(snapshot_id!==undefined&&snapshot_id!==null)return {refuse:false,reason:'pinned'};
+  if(!(offset>0))return {refuse:false,reason:'first_page'};
+  const recent=served.filter(e=>Number.isFinite(e?.at)&&now-e.at>=0&&now-e.at<=window_ms);
+  if(recent.some(e=>e.snapshot_id===current.id))return {refuse:false,reason:'current_capture_served'};
+  const matches=recent.filter(e=>e.next_offset===offset);
+  if(!matches.length)return {refuse:false,reason:'no_evidence'};
+  const same=e=>/^[a-f0-9]{64}$/.test(e.sha256??'')&&e.sha256===current.sha256&&e.records===current.records;
+  if(matches.some(same))return {refuse:false,reason:'same_content'};
+  return {refuse:true,reason:'capture_replaced',earlier:[...new Set([...matches].sort((a,b)=>b.at-a.at).map(e=>e.snapshot_id))]};
 }

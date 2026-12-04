@@ -195,6 +195,8 @@ export function registerCompact(server, { api, readFile }) {
     if (v.date_field !== undefined && spec.dates && !spec.dates.includes(v.date_field)) throw invalid(`date_field must be one of: ${spec.dates.join(', ')}.`);
     const body = Object.fromEntries(spec.keys.filter(k => v[k] !== undefined).map(k => [k, v[k]]));
     const data = await api(spec.path, { ...body, ...pageOf(v) });
+    // DEFECT-STORE-01: the service's next_query (the next page's request, pinned to the capture just read) as a pcnx_query call.
+    if (data?.next_query && typeof data.next_query === 'object') data.next_query = { tool: 'pcnx_query', arguments: { domain: v.domain, ...data.next_query, ...(v.fields ? { fields: v.fields } : {}) } };
     return project(data, v.fields);
   });
 
