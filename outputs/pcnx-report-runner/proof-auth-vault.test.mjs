@@ -12,10 +12,13 @@ const DEPTH = Math.max(1, Number(process.env.PCNX_PROOF_DEPTH ?? 5) || 5);
 const CANNOT = 'Cannot access encrypted configuration under this Windows account.', TIMED_OUT = 'Encrypted configuration operation timed out.';
 const SECRET = 'S3CR3T-000999';
 
+// The fake helper answers VaultWorker's start-up probe at once, as Vault.ps1 does ({"ok":false}; DEFECT-AUTH-08, 0.19),
+// and does not count it in `writes`, so the explorations below run over a helper that is already started. The start-up
+// itself is covered in prop-auth-vault.test.mjs.
 function fakeChild() {
   const child = new EventEmitter();
   const stream = () => Object.assign(new EventEmitter(), { unref() {}, setEncoding() {}, resume() {}, destroy() { this.destroyed = true; } });
-  child.stdin = Object.assign(stream(), { writes: [], write(d) { this.writes.push(d); } });
+  child.stdin = Object.assign(stream(), { writes: [], write(d) { if (d === '{"mode":"ready"}\n') { child.stdout.emit('data', '{"ok":false}\n'); return; } this.writes.push(d); } });
   child.stdout = stream(); child.stderr = stream();
   child.killed = false; child.kill = () => { child.killed = true; }; child.unref = () => {};
   return child;
