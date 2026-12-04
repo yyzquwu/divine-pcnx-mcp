@@ -7,7 +7,7 @@ import {readFile,writeFile,rm} from 'node:fs/promises';
 import {randomUUID} from 'node:crypto';
 import path from 'node:path';
 import {fc,product,RUNS} from './prop.mjs';
-import {openPrintoutViewer,printout} from './document-printout.mjs';
+import {openPrintoutViewer,printout,PRINTOUT_VIEWER_BINDING} from './document-printout.mjs';
 import {resolveBatch,captureDocumentBatch,closeVerifiedPreview} from './document-batch.mjs';
 import {readDocuments} from './document-store.mjs';
 import {provider,origin,DIALOG_SELECTOR,ReportError} from './report.mjs';
@@ -18,35 +18,60 @@ import {ALPHA,ORIGIN,cats,hash,entry,cellsFor,seedIndex,seedSnapshot,workspace,f
 const codeOf=async p=>{try{await p;return 'ok';}catch(e){return e.code||e.message;}};
 
 // ---------------------------------------------------------------------------------------------------------------
-// B-HIST-025 / DEFECT-DOCS-12: openPrintoutViewer (document-printout.mjs:56-60) registers page.waitForEvent('popup')
-// and then clicks Process; Playwright resolves that wait with the FIRST popup of the page after registration, whoever
-// opened it. Model: popups opened before the call are never delivered ("early"); popups opened after registration
-// and before the owned viewer ("between"); the owned viewer; popups after it ("late").
-function popupPage(early,between,late){
-  const listeners=[],popups=[];let n=0;
-  const open=kind=>{const pg={kind,id:++n,closed:false,close:async()=>{pg.closed=true;}};popups.push(pg);const l=listeners.shift();if(l)l(pg);return pg;};
+// B-HIST-025 / DEFECT-DOCS-12: openPrintoutViewer registers page.waitForEvent('popup') and then clicks Process.
+// Fixed in part Dec 3 2026: the wait carries a predicate that is true only once this printout's Process click has
+// been called (PRINTOUT_VIEWER_BINDING), as REPORT_VIEWER_BINDING does for the report viewer.
+// Model (Playwright's waiter: a popup the predicate rejects is skipped and the wait goes on): popups opened before
+// the call are never delivered ("early"); popups delivered after the wait is registered and before the Process click
+// is called ("pre"); popups delivered after the click is called and before the owned viewer ("between"); the owned
+// viewer; popups after it ("late").
+// In the real function only synchronous code (getByRole) runs between registering the wait and calling the click, so
+// Playwright cannot deliver a "pre" popup there: with a real browser the binding changes nothing observable today.
+// The "between" shapes (a popup that arrives after the click call, before the owned viewer) are still adopted.
+function popupPage(early,between,late,pre=0){
+  const waiters=[],popups=[],log=[];let n=0;
+  const open=kind=>{const pg={kind,id:++n,closed:false,close:async()=>{pg.closed=true;log.push('close');}};popups.push(pg);
+    for(const w of [...waiters])if(!w.predicate||w.predicate(pg)){waiters.splice(waiters.indexOf(w),1);w.resolve(pg);}return pg;};
   for(let i=0;i<early;i++)open('foreign');
   const page={
-    waitForEvent(event,opts){assert.equal(event,'popup');assert.ok(opts.timeout>0);return new Promise(resolve=>listeners.push(resolve));},
-    getByRole(role,o){assert.deepEqual([role,o],['button',{name:'Process',exact:true}]);return {click:async()=>{for(let i=0;i<between;i++)open('foreign');open('owned');for(let i=0;i<late;i++)open('foreign');}};}
+    waitForEvent(event,opts){assert.equal(event,'popup');assert.ok(opts.timeout>0);log.push('wait');return new Promise(resolve=>waiters.push({resolve,predicate:opts.predicate}));},
+    getByRole(role,o){assert.deepEqual([role,o],['button',{name:'Process',exact:true}]);for(let i=0;i<pre;i++)open('foreign');
+      return {click:async()=>{log.push('click');for(let i=0;i<between;i++)open('foreign');open('owned');for(let i=0;i<late;i++)open('foreign');}};}
   };
-  return {page,popups};
+  return {page,popups,log};
 }
-const SHAPES=[...product([0,1,2],[0,1,2],[0,1,2])];// early x between x late, 27 shapes
-test('B-HIST-025 | guard: when no other popup opens between the wait and the owned Process popup, openPrintoutViewer returns the owned viewer and closes nothing',async()=>{
-  for(const [early,between,late] of SHAPES){
-    if(between)continue;
-    const {page,popups}=popupPage(early,between,late),v=await openPrintoutViewer(page);
-    assert.equal(v.kind,'owned',`${early},${between},${late}`);assert.ok(popups.every(p=>!p.closed));
+// Frozen copy of openPrintoutViewer as it was before Dec 3 2026 (the oracle of the guard).
+async function openPrintoutViewerBefore(p,{timeout=120000}={}){
+ const popup=p.waitForEvent('popup',{timeout});popup.catch(()=>{});
+ await p.getByRole('button',{name:'Process',exact:true}).click();
+ return await popup;
+}
+const SHAPES=[...product([0,1,2],[0,1,2],[0,1,2],[0,1,2])];// early x between x late x pre, 81 shapes
+const kindOf=async(fn,shape,opts)=>{const {page,popups,log}=popupPage(...shape),v=await fn(page,opts);return {kind:v.kind,id:v.id,closed:popups.filter(p=>p.closed).length,log:log.join(',')};};
+// GUARD (DEFECT-DOCS-12): for every arrival order in which the code before the fix ended with the owned viewer, the result is the same
+// popup, with the same one wait and one click and nothing closed; with the switch off the function is the old one on every order.
+test('B-HIST-025 | guard: for every arrival order in which openPrintoutViewer took its own viewer before the fix, it takes the same viewer with one wait, one click and nothing closed; with the binding off it equals the old function on every order',async()=>{
+  let owned=0;
+  for(const shape of SHAPES){
+    const before=await kindOf(openPrintoutViewerBefore,shape),now=await kindOf(openPrintoutViewer,shape),off=await kindOf(openPrintoutViewer,shape,{bound:false});
+    assert.deepEqual(off,before,shape.join(','));
+    if(before.kind==='owned'){owned++;assert.deepEqual(now,before,shape.join(','));}
+    assert.equal(now.log,'wait,click',shape.join(','));assert.equal(now.closed,0);
   }
+  assert.equal(owned,9);assert.equal(PRINTOUT_VIEWER_BINDING,true);
 });
-test('B-HIST-025 | OPEN DEFECT | for every order of popup arrivals, openPrintoutViewer adopts only the popup opened by its own Process click, never a popup someone else opened',{todo:'DEFECT-DOCS-12'},async()=>{
-  for(const [early,between,late] of SHAPES){const {page}=popupPage(early,between,late);assert.equal((await openPrintoutViewer(page)).kind,'owned',`${early},${between},${late}`);}
+test('B-HIST-025 | TESTED, fixed in part Dec 3 2026 | a popup delivered after the wait is registered and before this printout\'s Process click is called is never adopted; the printout takes its own viewer',async()=>{
+  for(const shape of SHAPES.filter(([,between])=>between===0))assert.equal((await kindOf(openPrintoutViewer,shape)).kind,'owned',shape.join(','));
 });
-test('B-HIST-025 pin | DEFECT-DOCS-12 current behaviour: a popup opened after the wait is registered and before the owned viewer is adopted; earlier and later ones are not',async()=>{
-  const got=async(e,b,l)=>(await openPrintoutViewer(popupPage(e,b,l).page)).kind;
+test('B-HIST-025 | OPEN DEFECT (rest) | a popup that opens after this printout\'s Process click is called and before its own viewer is never adopted',{todo:'DEFECT-DOCS-12'},async()=>{
+  for(const shape of SHAPES){const {page}=popupPage(...shape);assert.equal((await openPrintoutViewer(page)).kind,'owned',shape.join(','));}
+});
+test('B-HIST-025 pin | DEFECT-DOCS-12 (fixed in part Dec 3 2026): a popup delivered before the Process click is called is skipped; one opened after the click call and before the owned viewer is still adopted; earlier and later ones are not',async()=>{
+  const got=async(...s)=>(await kindOf(openPrintoutViewer,s)).kind;
   assert.equal(await got(0,1,0),'foreign');assert.equal(await got(2,1,2),'foreign');
   assert.equal(await got(1,0,0),'owned');assert.equal(await got(0,0,1),'owned');
+  assert.equal(await got(0,0,0,1),'owned');assert.equal(await got(2,0,2,2),'owned');assert.equal(await got(0,1,0,1),'foreign');
+  assert.equal((await kindOf(openPrintoutViewerBefore,[0,0,0,1])).kind,'foreign');
 });
 
 // ---------------------------------------------------------------------------------------------------------------
