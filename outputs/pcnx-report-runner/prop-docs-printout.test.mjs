@@ -14,7 +14,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {fc} from './prop.mjs';
 import {verifyPrintout,describePrintout,pagePrintoutMetadata,printoutDesignations,PRINTOUT_DESIGNATION_FORMS,PRINTOUT_DESIGNATION_FORMS_ALL,
-  printoutServiceDates,PRINTOUT_DATE_FORMS,PRINTOUT_DATE_FORMS_ALL,printoutNoteField,PRINTOUT_NOTE_FIELD_RULES,PRINTOUT_NOTE_FIELD_RULES_ALL} from './document-printout.mjs';
+  printoutServiceDates,PRINTOUT_DATE_FORMS,PRINTOUT_DATE_FORMS_ALL,printoutNoteField,PRINTOUT_NOTE_FIELD_RULES,PRINTOUT_NOTE_FIELD_RULES_ALL,
+  printoutNoteStarts,PRINTOUT_NOTE_SPLIT_FORMS} from './document-printout.mjs';
 import {provider,ReportError} from './report.mjs';
 import {canon,nameKey} from './documents.mjs';
 
@@ -514,24 +515,50 @@ function checkLayout({texts,expected}){
 test('B-HIST-049 B-DOC-120 B-DOC-119 | guard: when every note starts at the top of a page, there is one document per note with its own pages, service date, signature and status, and every page read lists exactly the notes on that page',()=>{
   fc.assert(fc.property(layoutArb,l=>checkLayout(layout(l,{freshStarts:true}))));
 });
-test('B-HIST-049 B-DOC-119 | OPEN DEFECT | for every layout of 1-5 notes over pages (two notes on one page, a note starting at the foot or middle of a page), there is one document per note with its own pages, service date and signature, and every page read lists every note on that page',{todo:'DEFECT-DOCS-11'},()=>{
-  fc.assert(fc.property(layoutArb,l=>checkLayout(layout(l,{freshStarts:false}))),
+const signedLayoutArb=layoutArb.map(l=>({...l,notes:l.notes.map((n,k)=>({...n,sig:n.sig??1+(n.day+k)%28}))}));
+test('B-HIST-049 B-DOC-119 | TESTED, fixed Dec 3 2026 | for every layout of 1-5 signed notes over pages (two notes on one page, a note starting at the foot or middle of a page), there is one document per note with its own pages, service date and signature, and every page read lists every note on that page',()=>{
+  fc.assert(fc.property(signedLayoutArb,l=>checkLayout(layout(l,{freshStarts:false}))),
     {examples:[[{notes:[{day:5,sig:5,body:[]},{day:7,sig:8,body:[]}],cover:false,cuts:[],split:false}]]});
 });
-test('B-HIST-049 pin | DEFECT-DOCS-11 current behaviour: notes that share a page are merged or credited with the wrong signature',()=>{
+test('B-HIST-049 B-DOC-119 | OPEN DEFECT (rest of DEFECT-DOCS-11) | a note that starts part-way down a page after the last lines of an unsigned note (nothing on the page shows where the earlier note ends) is still split at the top of the page',{todo:'DEFECT-DOCS-11'},()=>{
+  fc.assert(fc.property(layoutArb,l=>checkLayout(layout(l,{freshStarts:false}))),
+    {examples:[[{notes:[{day:5,sig:null,body:['Heart Rate: 72']},{day:7,sig:8,body:[]}],cover:false,cuts:[false,true],split:true}]]});
+});
+test('B-HIST-049 pin | DEFECT-DOCS-11 behaviour since Dec 3 2026: notes that share a page get their own documents, dates and signers, and what is left',()=>{
   const sig=(d,who)=>`Final - Electronically Signed: ${mdy(10,d)}; 09:00 AM Date/Time: ${who}`;
   const run=texts=>describePrintout(asPages(texts),PN,SHA).map(m=>[m.first_page,m.last_page,m.service_date,m.finalized_date,m.finalized_by]);
-  // Two notes on one page: one document, the second note's date and signer are lost.
-  assert.deepEqual(run([`Date of Service: 10/05/2026\n${sig(5,'SIGNER ONE')}\nDate of Service: 10/07/2026\n${sig(8,'SIGNER TWO')}`]),[[1,1,'2026-10-05','2026-10-05','SIGNER ONE']]);
-  // Second note's heading at the foot of page 1: still one document for both pages.
-  assert.deepEqual(run([`Date of Service: 10/05/2026\n${sig(5,'SIGNER ONE')}\nDate of Service: 10/07/2026`,`Service Type: Group\n${sig(8,'SIGNER TWO')}`]),[[1,2,'2026-10-05','2026-10-05','SIGNER ONE']]);
-  // Second note starting mid-page 2: note 1 loses its own signature page; note 2 is credited with note 1's signer.
+  const refs=texts=>describePrintout(asPages(texts),PN,SHA).map(m=>[m.document_ref.slice(SHA.length),m.first_page_note]);
+  // Two notes on one page: two documents, each with its own date and signer, and references that do not repeat.
+  const shared=[`Date of Service: 10/05/2026\n${sig(5,'SIGNER ONE')}\nDate of Service: 10/07/2026\n${sig(8,'SIGNER TWO')}`];
+  assert.deepEqual(run(shared),[[1,1,'2026-10-05','2026-10-05','SIGNER ONE'],[1,1,'2026-10-07','2026-10-08','SIGNER TWO']]);
+  assert.deepEqual(refs(shared),[[':p1-1',undefined],[':p1-1:n2',2]]);
+  // Second note's heading at the foot of page 1: note 2 covers pages 1-2 with its own signer.
+  const foot=[`Date of Service: 10/05/2026\n${sig(5,'SIGNER ONE')}\nDate of Service: 10/07/2026`,`Service Type: Group\n${sig(8,'SIGNER TWO')}`];
+  assert.deepEqual(run(foot),[[1,1,'2026-10-05','2026-10-05','SIGNER ONE'],[1,2,'2026-10-07','2026-10-08','SIGNER TWO']]);
+  // Second note starting mid-page 2 below note 1's signature: note 1 keeps its signature page, note 2 its own signer.
   const mid=[`Date of Service: 10/05/2026\nService Type: Individual`,`Heart Rate: 72\n${sig(5,'SIGNER ONE')}\nDate of Service: 10/07/2026`,sig(8,'SIGNER TWO')];
-  assert.deepEqual(run(mid),[[1,1,'2026-10-05',null,null],[2,3,'2026-10-07','2026-10-05','SIGNER ONE']]);
-  // A page read of page 2 omits note 1 although its signature is on that page.
-  assert.deepEqual(pagePrintoutMetadata({form:PN,pages:asPages(mid),pdf:{sha256:SHA}},{limit:1,offset:1}).documents.map(m=>m.service_date),['2026-10-07']);
-  // Correct neighbour: the same notes each starting on a new page.
+  assert.deepEqual(run(mid),[[1,2,'2026-10-05','2026-10-05','SIGNER ONE'],[2,3,'2026-10-07','2026-10-08','SIGNER TWO']]);
+  assert.deepEqual(refs(mid),[[':p1-2',undefined],[':p2-3:n2',2]]);
+  // A page read of page 2 lists both notes.
+  assert.deepEqual(pagePrintoutMetadata({form:PN,pages:asPages(mid),pdf:{sha256:SHA}},{limit:1,offset:1}).documents.map(m=>m.service_date),['2026-10-05','2026-10-07']);
+  // Correct neighbour, unchanged: the same notes each starting on a new page.
   assert.deepEqual(run([`Date of Service: 10/05/2026\n${sig(5,'SIGNER ONE')}`,`Date of Service: 10/07/2026\n${sig(8,'SIGNER TWO')}`]),[[1,1,'2026-10-05','2026-10-05','SIGNER ONE'],[2,2,'2026-10-07','2026-10-08','SIGNER TWO']]);
+  // A signature above the service date that the previous note already holds does not move the start.
+  assert.deepEqual(run([`Date of Service: 10/05/2026\n${sig(5,'SIGNER ONE')}`,`${sig(5,'SIGNER ONE')}\nDate of Service: 10/07/2026\n${sig(8,'SIGNER TWO')}`]),[[1,1,'2026-10-05','2026-10-05','SIGNER ONE'],[2,2,'2026-10-07','2026-10-05','SIGNER ONE']]);
+  // Left as it was (rest of DEFECT-DOCS-11): after an unsigned note, a start part-way down a page is not recognised.
+  const unsigned=[`Date of Service: 10/05/2026\nService Type: Individual`,`Heart Rate: 72\nDate of Service: 10/07/2026`,sig(8,'SIGNER TWO')];
+  assert.deepEqual(run(unsigned),[[1,1,'2026-10-05',null,null],[2,3,'2026-10-07','2026-10-08','SIGNER TWO']]);
+  // The note starts, and the original rule with no forms switched on.
+  assert.deepEqual(printoutNoteStarts(asPages(mid),PN),[{page:0,at:0,note:1},{page:1,at:mid[1].indexOf('Date of Service'),note:2}]);
+  assert.deepEqual(describePrintout(asPages(shared),PN,SHA,{splitForms:[]}).map(m=>[m.first_page,m.last_page,m.finalized_by]),[[1,1,'SIGNER ONE']]);
+  // Saved metadata: a shared first page is accepted only with first_page_note numbered one after the note before it.
+  const docs=describePrintout(asPages(shared),PN,SHA),code=f=>{try{f();return 'ok';}catch(e){return e.code;}};
+  const read=documents=>code(()=>pagePrintoutMetadata({form:PN,pages:asPages(shared),documents},{}));
+  assert.equal(read(docs),'ok');
+  for(const bad of [{first_page_note:undefined},{first_page_note:3},{first_page_note:1},{first_page_note:'2'}]){
+    const m={...docs[1],...bad};if(bad.first_page_note===undefined)delete m.first_page_note;assert.equal(read([docs[0],m]),'SOURCE_CHANGED',JSON.stringify(bad));}
+  assert.equal(read([docs[0],docs[1],{...docs[1],first_page_note:3}]),'ok');
+  assert.equal(read([docs[0],docs[1],{...docs[1],first_page_note:2}]),'SOURCE_CHANGED');
 });
 
 // ---------------------------------------------------------------------------------------------------------------
