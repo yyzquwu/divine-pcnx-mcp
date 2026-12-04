@@ -119,7 +119,7 @@ Installing, updating, rolling back and pruning releases are covered in the packa
 - Saved reads use `snapshot_id` and paging and recheck path and hash; mixing saved IDs with live selectors is rejected. A chart task whose close cannot be verified, or that shows an edited field the job did not make, is kept for review.
 - PCNX origin `https://lasapcpcnx.netsmartcloud.com`; document viewer and downloads `https://lasapcnx.netsmartcloud.com`.
 
-`pcnx_inquire_month` (`POST /api/eligibility/inquire`, `patid`, `month` YYYY-MM within the past year) runs a fresh read-only historical Medicaid inquiry. Patient, dates and response identity are checked; only a unique Divine agency episode and DMC Medi-Cal guarantor are accepted; no Post Inquiry or chart Submit. A positive response proves coverage for that month only.
+`pcnx_inquire_month` (`POST /api/eligibility/inquire`, `patid`, `month` YYYY-MM within the past year, by Pacific date: a month counts from 00:00 Pacific on its first day) runs a fresh read-only historical Medicaid inquiry. Patient, dates and response identity are checked; only a unique Divine agency episode and DMC Medi-Cal guarantor are accepted; no Post Inquiry or chart Submit. A positive response proves coverage for that month only.
 
 ## Billing exports
 
