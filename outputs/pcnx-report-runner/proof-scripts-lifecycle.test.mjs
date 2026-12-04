@@ -257,9 +257,11 @@ T(`DEFECT-SCRIPTS-04 guard | PROVED-EXHAUSTIVE (full domain with PCNX_PROP_DEEP=
 });
 
 // ---- INV-SCRIPTS-19: Rollback never leaves the two registrations on different releases -------------------------------------
-// Rollback writes Claude Code (Rollback:103-107), then Codex (:108-111), with no restore between them. Counterexample: the Codex
-// write fails (here: the file is read-only; in practice Codex rewriting or locking config.toml during the handover, which
-// waits up to -WaitSeconds after the preflight). The service was already stopped by the handover.
+// Rollback writes Claude Code, then Codex. Until Dec 3 2026 nothing restored Claude Code when the Codex write failed (DEFECT-SCRIPTS-05;
+// here the Codex file is read-only; in practice Codex rewriting or locking config.toml during the handover, which waits up to
+// -WaitSeconds after the preflight). Now the Claude Code file is put back to the exact bytes claude-config.mjs replaced (its own
+// backup) while it still holds what the rollback wrote, otherwise the saved entry is put back by value; the success lines are
+// printed only after both writes, and the error says both clients stay on the source and that the service was not restarted.
 const rollbackCodexFails = once(async () => {
   const dir = await fixture('rollback-split'), releases = path.join(dir, 'pcnx-releases');
   onFileEnd(async () => { await chmod(path.join(dir, 'codex', 'config.toml'), 0o666).catch(() => {}); await cleanup(dir); });
@@ -269,21 +271,119 @@ const rollbackCodexFails = once(async () => {
   const state = path.join(dir, 'state'), claude = path.join(dir, 'claude.json'), codex = path.join(dir, 'codex', 'config.toml');
   await mkdir(path.dirname(codex), {recursive: true});
   await writeFile(claude, claudeJson(cur, {state})); await writeFile(codex, codexToml(cur, {state}));
+  const claudeBefore = await readFile(claude), codexBefore = await readFile(codex);
   await chmod(codex, 0o444);
-  const res = await ps(PWSH, path.join(cur, 'Rollback-PCNX.ps1'), ['-To', '0.15.0-bbbbbbb', '-ReleasesRoot', releases, '-ClaudeConfigPath', claude, '-CodexConfigPath', codex, '-WaitSeconds', '2'], isolatedEnv(dir)).then(r => ({ok: true, r}), e => ({ok: false, e}));
-  return {cur, target, claude, codex, res};
+  const [res] = await psBatch({dir, cases: [{script: path.join(cur, 'Rollback-PCNX.ps1'), args: {To: '0.15.0-bbbbbbb', ReleasesRoot: releases, ClaudeConfigPath: claude, CodexConfigPath: codex, WaitSeconds: 2}}], body: RUN_SCRIPT});
+  return {cur, target, claude, codex, res, claudeBefore, codexBefore};
 });
-T('INV-SCRIPTS-19 | COUNTEREXAMPLE | a rollback that fails part-way leaves Claude Code and Codex on the same release', {todo: 'DEFECT-SCRIPTS-05'}, async t => {
-  if (!isWin) return;
+T('INV-SCRIPTS-19 | TESTED (fixed Dec 3 2026, DEFECT-SCRIPTS-05) | a rollback that fails part-way leaves Claude Code and Codex on the same release', {skip: !isWin, timeout: 600000}, async t => {
   const {claude, codex} = await rollbackCodexFails(t);
   assert.ok(await same((await readSrv(claude)).args[0], await codexMcp(codex)));
 });
-T('DEFECT-SCRIPTS-05 pin | a Codex write failure during rollback leaves Claude Code on the target and Codex on the source', {skip: !isWin, timeout: 600000}, async t => {
-  const {cur, target, claude, codex, res} = await rollbackCodexFails(t);
+T('DEFECT-SCRIPTS-05 pin (fixed Dec 3 2026) | a Codex write failure during rollback puts Claude Code back byte for byte, so both stay on the source; no re-pointed line is printed and the error says so', {skip: !isWin, timeout: 600000}, async t => {
+  const {cur, claude, codex, res, claudeBefore, codexBefore} = await rollbackCodexFails(t);
   assert.equal(res.ok, false);
-  assert.match(res.e.stdout, /Claude Code re-pointed to 0\.15\.0-bbbbbbb/);
-  assert.ok(await same((await readSrv(claude)).args[0], mcpOf(target)));
-  assert.ok(await same(await codexMcp(codex), mcpOf(cur)));
+  assert.deepEqual(res.out, ['Service handover: none.'], 'no re-pointed line may be printed');
+  assert.ok(res.m.startsWith(`Codex registration failed, so Claude Code was put back on ${cur} as it was; neither client was re-pointed to 0.15.0-bbbbbbb. Service handover: none; no service was started. `), res.m);
+  assert.ok((await readFile(claude)).equals(claudeBefore), 'Claude Code file is byte-identical to before');
+  assert.ok((await readFile(codex)).equals(codexBefore), 'Codex file is byte-identical to before');
+  assert.ok(await same((await readSrv(claude)).args[0], mcpOf(cur)));
+});
+
+// When Claude Code cannot be put back either. Fault: the current release's claude-config.mjs is a wrapper that runs the real one and
+// then makes claude.json read-only, so neither the byte restore nor the by-value restore can write it (the Codex file is read-only as
+// above). Expected: the error says which release each client is on, and that is true.
+const ROLLBACK_RESTORE_FAULT = `import {spawnSync} from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+const real = path.join(path.dirname(fileURLToPath(import.meta.url)), 'real', 'claude-config.mjs');
+const r = spawnSync(process.execPath, [real, ...process.argv.slice(2)], {input: fs.readFileSync(0)});
+process.stdout.write(r.stdout); process.stderr.write(r.stderr);
+if (r.status === 0) fs.chmodSync(process.argv[3], 0o444);
+process.exit(r.status ?? 1);
+`;
+T('DEFECT-SCRIPTS-05 | TESTED (fixed Dec 3 2026) | when Claude Code cannot be put back after a failed Codex write, the rollback error names the release each client is on (Claude Code on the target, Codex on the source)', {skip: !isWin, timeout: 600000}, async t => {
+  const dir = await fixture('rollback-norestore'), releases = path.join(dir, 'pcnx-releases');
+  const claude = path.join(dir, 'claude.json'), codex = path.join(dir, 'codex', 'config.toml');
+  t.after(async () => { for (const f of [claude, codex]) await chmod(f, 0o666).catch(() => {}); await cleanup(dir); });
+  const cur = await stageRelease(path.join(releases, '0.15.1-aaaaaaa'), '0.15.1');
+  await mkdir(path.join(appOf(cur), 'real'), {recursive: true});
+  await copyFile(claudeScript, path.join(appOf(cur), 'real', 'claude-config.mjs'));
+  await writeFile(path.join(appOf(cur), 'claude-config.mjs'), ROLLBACK_RESTORE_FAULT);
+  const target = await makeRelease(releases, '0.15.0-bbbbbbb', '0.15.0');
+  await mkdir(path.join(target, 'python', 'Scripts'), {recursive: true}); await writeFile(path.join(target, 'python', 'Scripts', 'python.exe'), 'SYNTHETIC');
+  const state = path.join(dir, 'state');
+  await mkdir(path.dirname(codex), {recursive: true});
+  await writeFile(claude, claudeJson(cur, {state})); await writeFile(codex, codexToml(cur, {state}));
+  await chmod(codex, 0o444);
+  const [r] = await psBatch({dir, cases: [{script: path.join(cur, 'Rollback-PCNX.ps1'), args: {To: '0.15.0-bbbbbbb', ReleasesRoot: releases, ClaudeConfigPath: claude, CodexConfigPath: codex, WaitSeconds: 2}}], body: RUN_SCRIPT});
+  assert.equal(r.ok, false);
+  assert.deepEqual(r.out, ['Service handover: none.'], 'no re-pointed line may be printed');
+  assert.match(r.m, /^Codex registration failed AND Claude Code could not be put back/);
+  assert.ok(await same((await readSrv(claude)).args[0], mcpOf(target)), 'fixture: Claude Code is on the target');
+  assert.ok(await same(await codexMcp(codex), mcpOf(cur)), 'fixture: Codex is on the source');
+  assert.ok(r.m.includes(`Codex is now on ${cur}; Claude Code is now on ${target}.`), r.m);
+  assert.match(r.m, /Service handover: none; no service was started\./);
+});
+
+// ---- Guard: every healthy rollback keeps today's outcome (DEFECT-SCRIPTS-05 fix) -----------------------------------------------
+// Domain: registrations {both, Claude Code only, Codex only, neither} x target {0.15.0, 0.14.9 with -AllowStateSwitch} x {apply,
+// -WhatIf} = 16 rollbacks. The target's Start.ps1 starts a synthetic service (its own server.mjs, the target version, on the state
+// folder Start-PCNXVerified names), so an applied rollback runs to its last line. Oracle: the pre-fix Rollback-PCNX.ps1 on a twin.
+// Each synthetic service is stopped afterwards by the pid it recorded, after checking that its command line names this fixture.
+const GR = [['both', 'Claude Code only', 'Codex only', 'neither'], ['0.15.0', '0.14.9 with -AllowStateSwitch'], ['apply', 'WhatIf']];
+async function rollbackTwin(base, name, [regs, tgt, mode], scripts) {
+  const d = path.join(base, name), releases = path.join(d, 'pcnx-releases');
+  const cur = await stageRelease(path.join(releases, '0.15.1-aaaaaaa'), '0.15.1');
+  if (scripts) await writeFile(path.join(cur, 'Rollback-PCNX.ps1'), scripts['Rollback-PCNX.ps1']);
+  const version = tgt.split(' ')[0], tname = `${version}-bbbbbbb`, target = await makeRelease(releases, tname, version);
+  await mkdir(path.join(target, 'python', 'Scripts'), {recursive: true}); await writeFile(path.join(target, 'python', 'Scripts', 'python.exe'), 'SYNTHETIC');
+  await writeFile(path.join(appOf(target), 'server.mjs'), FAKE_SERVER);
+  await writeFile(path.join(appOf(target), 'Start.ps1'), `param([switch]$NoOpen)\n$env:FAKE_VERSION = '${version}'; $env:FAKE_STATE = $env:PCNX_STATE_DIR\nStart-Process -FilePath $env:PCNX_NODE -ArgumentList ('"' + (Join-Path $PSScriptRoot 'server.mjs') + '"') -WindowStyle Hidden\n`);
+  const state = path.join(d, 'state'), claude = path.join(d, 'claude.json'), codex = path.join(d, 'codex', 'config.toml');
+  await mkdir(path.dirname(codex), {recursive: true});
+  await writeFile(claude, regs === 'both' || regs === 'Claude Code only' ? claudeJson(cur, {state}) : '{}');
+  if (regs === 'both' || regs === 'Codex only') await writeFile(codex, codexToml(cur, {state}));
+  const args = {To: tname, ReleasesRoot: releases, ClaudeConfigPath: claude, CodexConfigPath: codex, WaitSeconds: 20};
+  if (tgt.includes('AllowStateSwitch')) args.AllowStateSwitch = true;
+  if (mode === 'WhatIf') args.WhatIf = true;
+  return {d, script: path.join(cur, 'Rollback-PCNX.ps1'), args, states: [state, path.join(target, 'work', 'pcnx-runner'), path.join(cur, 'work', 'pcnx-runner')]};
+}
+T(`DEFECT-SCRIPTS-05 guard | PROVED-EXHAUSTIVE (full domain with PCNX_PROP_DEEP=1; default run samples 4 of 16) | every healthy rollback (applied to its last line, or -WhatIf) gives exactly the pre-fix outcome: success, printed lines, and every file written with its bytes`, {skip: !isWin, timeout: 1800000}, async t => {
+  const scripts = await oracle();
+  if (!scripts) return t.skip(NO_ORACLE);
+  const dir = await fixture('guard-rollback');
+  const twins = [];
+  t.after(async () => {
+    // Stop the synthetic services the rollbacks started: pid from their connection.json, command line checked to name this fixture.
+    const pids = [];
+    for (const x of twins) for (const side of [x.o, x.n]) for (const s of side.states) {
+      const c = await readFile(path.join(s, 'private', 'connection.json'), 'utf8').then(JSON.parse, () => null);
+      if (c?.token === 'synthetic' && Number.isInteger(c.pid)) pids.push({pid: c.pid, d: side.d});
+    }
+    if (pids.length) await psBatch({dir, cases: pids, body: `$p = Get-CimInstance Win32_Process -Filter "ProcessId=$($c.pid)"; if ($p -and $p.CommandLine -and $p.CommandLine.Contains($c.d)) { Stop-Process -Id $c.pid -Force; @{ stopped = $true } } else { @{ stopped = $false } }`}).catch(() => {});
+    await new Promise(r => setTimeout(r, 500));
+    await cleanup(dir);
+  });
+  await fakeRuntime(dir);
+  for (const [i, s] of sampleOf([...product(...GR)], 4).entries()) {
+    const id = `r${String(i).padStart(2, '0')}`;
+    twins.push({s, id, o: await rollbackTwin(dir, id + 'o', s, scripts), n: await rollbackTwin(dir, id + 'n', s, null)});
+  }
+  // One process per rollback: a rollback sets process environment variables (PCNX_NODE, PCNX_STATE_DIR) that must not leak.
+  const res = await Promise.all(twins.flatMap(x => [x.o, x.n]).map(c => psBatch({dir, cases: [c], body: RUN_SCRIPT}).then(r => r[0])));
+  // The synthetic service's connection.json (random port and pid) and its private folder differ by construction.
+  const skip = rel => isScript(rel) || /[\\/]private[\\/]connection\.json$/.test(rel) || /[\\/]server\.mjs$/.test(rel);
+  let applied = 0;
+  for (const [i, x] of twins.entries()) {
+    const O = path.join(dir, x.id + 'o'), N = path.join(dir, x.id + 'n'), no = normalizer([O, await realpath(O)]), nn = normalizer([N, await realpath(N)]), label = x.s.join(' / ');
+    assert.deepEqual(outcome(res[2 * i + 1], nn), outcome(res[2 * i], no), label);
+    assert.equal(res[2 * i].ok, true, `${label}: the healthy rollback did not succeed: ${res[2 * i].m}`);
+    assert.deepEqual(await twinTree(N, nn, skip), await twinTree(O, no, skip), label);
+    if (x.s[2] === 'apply') applied++;
+  }
+  t.diagnostic(`${domainNote(4, 16)}: ${applied} applied to the last line and ${twins.length - applied} -WhatIf, each exactly as before`);
 });
 
 // ---- INV-SCRIPTS-20: a failed start after re-pointing leaves consistent registrations ---------------------------------------

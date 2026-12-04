@@ -12,7 +12,7 @@ Source candidate: **0.17.15**, based on the installed 0.17.14 release, fixes fal
 
 Installation affects this Windows user. `Install-PCNX.ps1 -NoRegister` prepares dependencies and generates `mcp-config.toml` without changing the Codex configuration. Do not run setup from a temporary Downloads folder that you plan to remove.
 
-The Codex `divine-pcnx` entry must keep the layout setup writes: a `[mcp_servers.divine-pcnx]` table with `command` and `args`, and `env` either inline or in a following `[mcp_servers.divine-pcnx.env]` table. Install, Update, Rollback and Prune check both registrations before they change anything. If the entry is in any other form (quoted or inline-table headers, dotted keys, a comment that mentions `divine-pcnx` outside the entry, or a duplicate), they stop with a message and change nothing. Edit that entry by hand to the layout above, or remove it, and run again.
+The Codex `divine-pcnx` entry must keep the layout setup writes: a `[mcp_servers.divine-pcnx]` table with `command` and `args`, and `env` either inline or in a following `[mcp_servers.divine-pcnx.env]` table. Install, Update, Rollback and Prune check both registrations before they change anything. If the entry is in any other form (quoted or inline-table headers, dotted keys, a comment that mentions `divine-pcnx` outside the entry, or a duplicate), they stop with a message and change nothing. Edit that entry by hand to the layout above, or remove it, and run again. Install and Rollback change the Claude Code and Codex registrations together: if the second write fails, the first file is put back exactly as it was, and if that is not possible the message says which release each client is on.
 
 ## Removing old releases
 

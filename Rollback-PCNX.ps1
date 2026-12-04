@@ -25,6 +25,36 @@ function Same-Path($a, $b) {
 
 # Preflight: an unsupported Claude Code or Codex registration stops here, before any output, shutdown or config write.
 Assert-PCNXRegistrationsSupported -ClaudeConfigPath $ClaudeConfigPath -CodexConfigPath $CodexConfigPath
+
+# Same helpers as in Install-PCNX.ps1 (defined after the preflight): exact config bytes, put back only while the file still holds
+# what this run wrote, and a plain statement of which release each client is on.
+function Get-PCNXBytesKey($Bytes) { if ($null -eq $Bytes) { return '<absent>' } return [Convert]::ToBase64String([byte[]]$Bytes) }
+function Read-PCNXConfigBytesKey([string]$Path) {
+    if (!(Test-Path -LiteralPath $Path -PathType Leaf)) { return '<absent>' }
+    return [Convert]::ToBase64String([IO.File]::ReadAllBytes($Path))
+}
+function Restore-PCNXConfigBytes($Saved, [string]$WrittenKey) {
+    try {
+        $now = Read-PCNXConfigBytesKey $Saved.Path
+        if ($now -ceq (Get-PCNXBytesKey $Saved.Bytes)) { return $null }
+        if ($now -cne $WrittenKey) { return "$($Saved.Path) changed after this run wrote it, so it was not overwritten." }
+        if ($Saved.Existed) {
+            $tmp = "$($Saved.Path).pcnx-restore-$([guid]::NewGuid().ToString('N')).tmp"
+            try { [IO.File]::WriteAllBytes($tmp, [byte[]]$Saved.Bytes); [IO.File]::Replace($tmp, $Saved.Path, [NullString]::Value) }
+            finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force } }
+        } else { [IO.File]::Delete($Saved.Path) }
+        if ((Read-PCNXConfigBytesKey $Saved.Path) -cne (Get-PCNXBytesKey $Saved.Bytes)) { return "$($Saved.Path) did not read back as it was." }
+        return $null
+    } catch { return "$($Saved.Path) could not be put back: $($_.Exception.Message)" }
+}
+function Get-PCNXRegistrationState([string]$CodexConfigPath, [string]$ClaudeConfigPath) {
+    $codexNow = '(no divine-pcnx registration)'
+    try { $e = Get-PCNXCodexEntry -ConfigPath $CodexConfigPath; if ($e -and $e.Mcp) { $codexNow = Get-PCNXReleaseRootFromMcp $e.Mcp } } catch { $codexNow = "(unreadable: $($_.Exception.Message))" }
+    $claudeNow = '(no divine-pcnx registration)'
+    try { $e = Get-PCNXClaudeEntry -ConfigPath $ClaudeConfigPath; if ($e -and $e.args) { $claudeNow = Get-PCNXReleaseRootFromMcp (@($e.args)[0]) } } catch { $claudeNow = "(unreadable: $($_.Exception.Message))" }
+    return "Codex is now on $codexNow; Claude Code is now on $claudeNow."
+}
+
 $releases = Get-PCNXReleases -ReleasesRoot $ReleasesRoot
 $claude = Get-PCNXClaudeEntry -ConfigPath $ClaudeConfigPath
 $codex = Get-PCNXCodexEntry -ConfigPath $CodexConfigPath
@@ -99,16 +129,40 @@ if ($downloadsSwitch) { Write-Warning $downloadsNote }
 $handover = Invoke-PCNXHandover -StateDir $curState -TargetVersion $target.Version -TargetApp $targetApp -SourceApp (Join-Path $currentRoot 'outputs\pcnx-report-runner') -WaitSeconds $WaitSeconds
 Write-Output "Service handover: $handover."
 
-# 2. Re-point registrations that exist. Each write keeps a backup.
+# 2. Re-point registrations that exist. Each write keeps a backup. Both change or neither: if the Codex write fails after Claude Code
+# was re-pointed, the Claude Code file is put back to the exact bytes claude-config.mjs replaced (its backup), or, if Claude Code
+# changed the file since, its saved entry is put back. The lines below are printed only after both writes, in the same order.
+$claudeScript = Join-Path $PSScriptRoot 'outputs\pcnx-report-runner\claude-config.mjs'
 if ($claude) {
     # The running release's claude-config.mjs writes the registration; the older target may not ship one.
-    $res = Set-PCNXClaudeRegistration -ConfigPath $ClaudeConfigPath -NodePath $node.Path -McpPath $mcp -PythonPath $py -StateDir $curState -DownloadsDir $writeDownloads -ScriptPath (Join-Path $PSScriptRoot 'outputs\pcnx-report-runner\claude-config.mjs') -Version $target.Version
-    Write-Output "Claude Code re-pointed to $To. Backup: $($res.backup)"
-} else { Write-Output 'Claude Code: divine-pcnx is not registered; skipped.' }
+    $res = Set-PCNXClaudeRegistration -ConfigPath $ClaudeConfigPath -NodePath $node.Path -McpPath $mcp -PythonPath $py -StateDir $curState -DownloadsDir $writeDownloads -ScriptPath $claudeScript -Version $target.Version
+    # What this run wrote; unreadable here = unknown, so a later restore puts the saved entry back instead of bytes.
+    $claudeWrittenKey = $null
+    try { $claudeWrittenKey = Read-PCNXConfigBytesKey $ClaudeConfigPath } catch {}
+}
 if ($codex) {
-    $null = Set-PCNXCodexRegistration -ConfigPath $CodexConfigPath -NodePath $node.Path -McpPath $mcp -PythonPath $py -StateDir $curState -DownloadsDir $writeDownloads
-    Write-Output "Codex re-pointed to $To. Reopen Codex to load it."
-} else { Write-Output 'Codex: divine-pcnx is not registered; skipped.' }
+    try {
+        $null = Set-PCNXCodexRegistration -ConfigPath $CodexConfigPath -NodePath $node.Path -McpPath $mcp -PythonPath $py -StateDir $curState -DownloadsDir $writeDownloads
+    } catch {
+        $why = $_.Exception.Message
+        if (!$claude) { throw }
+        $service = if ($handover -eq 'stopped') { 'The running PCNX service was stopped for the handover and was not started again.' } else { "Service handover: $handover; no service was started." }
+        $problem = $null
+        try {
+            $bytes = $null
+            if ($res.backup) { $bytes = [IO.File]::ReadAllBytes($res.backup) }
+            $problem = Restore-PCNXConfigBytes ([pscustomobject]@{ Path = $ClaudeConfigPath; Existed = [bool]$res.backup; Bytes = $bytes }) $claudeWrittenKey
+        } catch { $problem = "The Claude Code backup $($res.backup) could not be read: $($_.Exception.Message)" }
+        if ($problem) {
+            $fix = Restore-PCNXRegistrations -CodexConfigPath $CodexConfigPath -ClaudeConfigPath $ClaudeConfigPath -OldCodex $null -OldClaude $claude -ClaudeScriptPath $claudeScript
+            $problem = if ($fix.Ok) { $null } else { "$problem $($fix.Problems -join ' ')" }
+        }
+        if (!$problem) { throw "Codex registration failed, so Claude Code was put back on $claudeRoot as it was; neither client was re-pointed to $To. $service $why" }
+        throw "Codex registration failed AND Claude Code could not be put back ($problem). $(Get-PCNXRegistrationState $CodexConfigPath $ClaudeConfigPath) $service Check $ClaudeConfigPath and $CodexConfigPath. $why"
+    }
+}
+if ($claude) { Write-Output "Claude Code re-pointed to $To. Backup: $($res.backup)" } else { Write-Output 'Claude Code: divine-pcnx is not registered; skipped.' }
+if ($codex) { Write-Output "Codex re-pointed to $To. Reopen Codex to load it." } else { Write-Output 'Codex: divine-pcnx is not registered; skipped.' }
 $env:PCNX_NODE=$node.Path;$env:PCNX_PYTHON=$py;$env:PCNX_DOWNLOADS_DIR=$targetDownloads
 Start-PCNXVerified -App $targetApp -Version $target.Version -StateDir $targetState -WaitSeconds $WaitSeconds
 Write-Output "Done. $To is running with verified release identity and clean billing ownership."
