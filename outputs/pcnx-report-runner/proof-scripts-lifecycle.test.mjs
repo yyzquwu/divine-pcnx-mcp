@@ -4,13 +4,13 @@
 // that this file starts and stops by their own pid. No live service, registration or fixed port is touched.
 import test, {describe, after} from 'node:test';
 import assert from 'node:assert/strict';
-import {writeFile, readFile, mkdir, symlink, chmod, copyFile, readdir, realpath} from 'node:fs/promises';
+import {writeFile, readFile, mkdir, rm, symlink, chmod, copyFile, readdir, realpath} from 'node:fs/promises';
 import {spawn, execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import path from 'node:path';
 import {fc, product} from './prop.mjs';
 import {isWin, fixture, cleanup, ps, psBatch, PWSH, root, common, claudeScript, makeRelease, stageScripts, snapshotTree, isolatedEnv,
-  appOf, mcpOf, exists, tomlStr, sha, fakeRuntime, claudeJson, codexToml, startFakeService, DEEP, runs, sampleOf, domainNote, once, onFileEnd, concurrentSuite, PROCS} from './proof-scripts-support.mjs';
+  appOf, mcpOf, exists, tomlStr, sha, fakeRuntime, claudeJson, codexToml, startFakeService, DEEP, runs, sampleOf, domainNote, once, onFileEnd, concurrentSuite, PROCS, FAKE_SERVER} from './proof-scripts-support.mjs';
 const T = concurrentSuite('proof-scripts-lifecycle', test, describe, after);
 import {REFUSALS} from './proof-scripts-tomlgen.mjs';
 
@@ -25,6 +25,55 @@ async function stageRelease(rel, version) {
   await writeFile(path.join(rel, 'manifest.json'), JSON.stringify({version, repository: 'owner/repo', files: []}));
   return rel;
 }
+
+// ---- Oracle for the healthy-path guards of DEFECT-SCRIPTS-04 to -07 (fixed Dec 3 2026) ------------------------------------------
+// The three scripts exactly as they were before those fixes (commit fd0bcb9), read from git by blob id and checked by SHA-256.
+// Each guard runs the old and today's script on twin fixtures and requires the same outcome: success or refusal, every line the
+// script prints, the error text, and every file (name and bytes) under the twin. Without git (an installed package) the guards
+// are skipped and say so.
+const ORACLE = {
+  'Install-PCNX.ps1': ['ccefec633bf0bf0bc74372572aead79aa168fe92', 'a495b1af1637e70cad303bdebcb9b6bffc671e2be0832c6b53e2e25dd56cc969'],
+  'Rollback-PCNX.ps1': ['16bc69ff2b12f090d703542ea42c8d3f8e37614d', '6b22d90d72b19ca3f726851920e897977ef4b037978408186ed47f2a8b73560b'],
+  'Update-PCNX.ps1': ['06e6ec18d3e9deabfb4acf49a4405a69ee3b6b67', 'f8cb1238d7c6faaa5fc8193e594afb81a0d80c2fbc1c1d1aaa1febcf4ec419c9']
+};
+const oracle = once(async () => {
+  const out = {};
+  for (const [name, [blob, hash]] of Object.entries(ORACLE)) {
+    const {stdout} = await run('git', ['-C', root, 'cat-file', 'blob', blob], {encoding: 'buffer', windowsHide: true, maxBuffer: 16 * 1024 * 1024}).catch(() => ({stdout: null}));
+    if (!stdout) return null;
+    assert.equal(sha(stdout), hash, `oracle copy of ${name}`);
+    out[name] = stdout;
+  }
+  return out;
+});
+const NO_ORACLE = 'git or commit fd0bcb9 is not available, so the pre-fix scripts cannot be read';
+// Twins differ only in one folder name of equal length (...o / ...n). Outcomes are compared after replacing that folder (raw,
+// '/'-separated and JSON/TOML-escaped spellings) and the timestamps and GUIDs in backup and work names.
+function normalizer(dirs) {
+  const forms = [];
+  for (const d of dirs) for (const f of [d, d.replaceAll('\\', '/')]) forms.push(f.replaceAll('\\', '\\\\'), f);
+  return s => {
+    let t = String(s ?? '');
+    for (const f of forms) t = t.split(f).join('<D>');
+    return t.replace(/\.pcnx-\d{8}-\d{9}\.bak/g, '.pcnx-<T>.bak').replace(/\.bak-\d{8}T\d{6,9}Z/g, '.bak-<T>').replace(/update-[0-9a-f]{32}/g, 'update-<G>');
+  };
+}
+// Every entry under a twin, names and contents normalised; `skip` leaves out files that differ by construction.
+async function twinTree(top, norm, skip = () => false, content = (rel, text) => text) {
+  const out = {};
+  for (const e of await readdir(top, {recursive: true, withFileTypes: true})) {
+    const p = path.join(e.parentPath ?? e.path, e.name), rel = path.relative(top, p);
+    if (skip(rel)) continue;
+    out[norm(rel)] = e.isSymbolicLink() ? 'link' : e.isDirectory() ? 'dir' : content(rel, norm((await readFile(p)).toString('latin1')));
+  }
+  return out;
+}
+const isScript = rel => /(^|[\\/])(Install|Update|Rollback)-PCNX\.ps1$/.test(rel);
+// Runs one script in a batch process: every pipeline line, success, and the exception message (no engine formatting).
+const RUN_SCRIPT = `$a = @{}; foreach ($p in $c.args.PSObject.Properties) { $a[$p.Name] = $p.Value }
+$lines = New-Object System.Collections.ArrayList
+try { & $c.script @a | ForEach-Object { $null = $lines.Add([string]$_) }; @{ ok = $true; out = @($lines) } } catch { @{ ok = $false; out = @($lines); m = $_.Exception.Message } }`;
+const outcome = (r, norm) => ({ok: r.ok, out: (r.out ?? []).map(norm), m: norm(r.m)});
 
 // ---- INV-SCRIPTS-17: refusal before any effect -------------------------------------------------------------------------
 // Argument (checked mechanically below on the real ASTs): in Install (Install:1-8), Update (Update:1-11), Rollback
@@ -85,9 +134,11 @@ foreach ($fn in $a.FindAll({ param($n) $n -is [System.Management.Automation.Lang
 });
 
 // ---- INV-SCRIPTS-18: Install changes both registrations or neither ----------------------------------------------------------
-// Install:68 states "Both registrations change together or not at all". Counterexample: with no prior Codex entry, a Claude Code
-// failure leaves the new Codex registration in place (Install:82 restores only when $priorCodex exists) while Claude Code
-// keeps the old release: the two clients now start different releases on the same state folder.
+// Install states "Both registrations change together or not at all". Until Dec 3 2026, with no prior Codex entry, a Claude Code
+// failure left the new Codex registration in place while Claude Code kept the old release (DEFECT-SCRIPTS-04). Now the Codex config
+// file is put back to its exact previous bytes (a file the install created is removed, with the folder it created when empty), only
+// while it still holds what the install wrote; otherwise a prior entry is put back by value, and if nothing can be put back the
+// error names the release each client is on. The success lines are printed only after both writes.
 const installNoPriorCodex = once(async () => {
   const dir = await fixture('install-atomic');
   onFileEnd(() => cleanup(dir));
@@ -97,21 +148,112 @@ const installNoPriorCodex = once(async () => {
   const codex = path.join(dir, 'codex', 'config.toml'), claude = path.join(dir, 'claude.json'), state = path.join(dir, 'state');
   await writeFile(claude, claudeJson(old, {state}));
   const claudeBefore = await readFile(claude, 'utf8');
-  const res = await ps(PWSH, path.join(rel, 'Install-PCNX.ps1'), ['-ConfigPath', codex, '-ClaudeConfigPath', claude, '-SkipDependencies'], isolatedEnv(dir)).then(r => ({ok: true, r}), e => ({ok: false, e}));
+  // Run through psBatch so the exception message is read without the engine's error formatting.
+  const [res] = await psBatch({dir, cases: [{script: path.join(rel, 'Install-PCNX.ps1'), args: {ConfigPath: codex, ClaudeConfigPath: claude, SkipDependencies: true}}], body: RUN_SCRIPT});
   return {dir, old, rel, codex, claude, claudeBefore, res};
 });
-T('INV-SCRIPTS-18 | COUNTEREXAMPLE | an install that fails leaves both registrations as they were (both or neither)', {todo: 'DEFECT-SCRIPTS-04'}, async t => {
-  if (!isWin) return;
+T('INV-SCRIPTS-18 | TESTED (fixed Dec 3 2026, DEFECT-SCRIPTS-04) | an install that fails leaves both registrations as they were (both or neither)', {skip: !isWin, timeout: 600000}, async t => {
   const {codex, res} = await installNoPriorCodex(t);
   assert.equal(res.ok, false);
   assert.equal(await exists(codex), false, 'Codex was registered although Claude Code failed');
 });
-T('DEFECT-SCRIPTS-04 pin | install with no prior Codex entry and a failing Claude Code registration leaves Codex on the new release and Claude Code on the old one', {skip: !isWin, timeout: 600000}, async t => {
-  const {rel, codex, claude, claudeBefore, res} = await installNoPriorCodex(t);
+T('DEFECT-SCRIPTS-04 pin (fixed Dec 3 2026) | install with no prior Codex entry and a failing Claude Code registration removes the Codex file and folder it created, leaves Claude Code byte-identical on the old release, prints no success line and says what happened to Codex', {skip: !isWin, timeout: 600000}, async t => {
+  const {codex, claude, claudeBefore, res} = await installNoPriorCodex(t);
   assert.equal(res.ok, false);
-  assert.match(res.e.stderr + res.e.stdout, /Claude Code registration failed/);
-  assert.ok(await same(await codexMcp(codex), mcpOf(rel)), 'Codex points to the new release');
-  assert.equal(await readFile(claude, 'utf8'), claudeBefore, 'Claude Code still points to the old release');
+  assert.match(res.m, /^Claude Code registration failed, so the Codex registration this install had added was removed again; .* is as it was before\. Claude Code registration failed; .* was not changed\.$/);
+  assert.ok(!res.out.some(l => /registered in (Codex|Claude Code)/.test(l)), `a success line was printed: ${res.out.join(' | ')}`);
+  assert.equal(await exists(codex), false, 'the Codex file the install created is removed');
+  assert.equal(await exists(path.dirname(codex)), false, 'the Codex folder the install created is removed');
+  assert.equal(await readFile(claude, 'utf8'), claudeBefore, 'Claude Code still points to the old release, byte for byte');
+});
+
+// When the Codex file cannot be put back byte for byte. Fault: the fixture's claude-config.mjs (run by Install for the Claude Code
+// write) first changes the Codex file the way a concurrent writer would (a comment appended, or the file made read-only), then
+// fails. Domain: {no prior Codex entry, prior entry} x {changed, read-only}. Expected: a prior entry is put back by value (the
+// change kept); with no prior entry nothing is overwritten, and the error says which release each client is on.
+const INSTALL_RESTORE_FAULT = `import fs from 'node:fs';
+const f = process.env.FAKE_CODEX_CONFIG;
+if (process.env.FAKE_MODE === 'read-only') fs.chmodSync(f, 0o444); else fs.appendFileSync(f, '# synthetic concurrent edit\\n');
+process.exit(7);
+`;
+const installRestoreRuns = once(() => Promise.all([...product([false, true], ['changed', 'read-only'])].map(async ([prior, mode]) => {
+  const dir = await fixture(`install-restore-${+prior}-${mode}`);
+  const codex = path.join(dir, 'codex', 'config.toml');
+  onFileEnd(async () => { await chmod(codex, 0o666).catch(() => {}); await cleanup(dir); });
+  const old = await stageRelease(path.join(dir, 'old'), '0.15.2'), rel = await stageRelease(path.join(dir, 'new'), '0.15.3');
+  await fakeRuntime(dir);
+  await writeFile(path.join(appOf(rel), 'claude-config.mjs'), INSTALL_RESTORE_FAULT);
+  const claude = path.join(dir, 'claude.json'), state = path.join(dir, 'state');
+  await mkdir(path.dirname(codex), {recursive: true});
+  await writeFile(claude, claudeJson(old, {state}));
+  if (prior) await writeFile(codex, codexToml(old, {state}));
+  const claudeBefore = await readFile(claude, 'utf8');
+  const [r] = await psBatch({dir, env: {FAKE_CODEX_CONFIG: codex, FAKE_MODE: mode}, cases: [{script: path.join(rel, 'Install-PCNX.ps1'), args: {ConfigPath: codex, ClaudeConfigPath: claude, SkipDependencies: true}}], body: RUN_SCRIPT});
+  return {prior, mode, old, rel, r, codexNow: await codexMcp(codex).catch(() => null), codexText: await readFile(codex, 'utf8').catch(() => null), claudeSame: (await readFile(claude, 'utf8')) === claudeBefore};
+})));
+T('DEFECT-SCRIPTS-04 | TESTED (fixed Dec 3 2026) | when the Codex file changed after the install wrote it, or cannot be written, a prior Codex entry is put back by value, and otherwise the error names the release Codex and Claude Code are each on (4 cases)', {skip: !isWin, timeout: 900000}, async () => {
+  for (const x of await installRestoreRuns()) {
+    const label = `${x.prior ? 'prior entry' : 'no prior entry'} / ${x.mode}`;
+    assert.equal(x.r.ok, false, label);
+    assert.equal(x.claudeSame, true, `${label}: Claude Code changed`);
+    assert.ok(!x.r.out.some(l => /registered in (Codex|Claude Code)/.test(l)), `${label}: a success line was printed`);
+    if (x.prior && x.mode === 'changed') {
+      assert.match(x.r.m, /^Claude Code registration failed, so the Codex registration was put back as it was\./, label);
+      assert.ok(await same(x.codexNow, mcpOf(x.old)), `${label}: Codex is not back on the old release`);
+      assert.match(x.codexText, /# synthetic concurrent edit/, `${label}: the concurrent change was lost`);
+      continue;
+    }
+    // Nothing could be put back: the message must say where each client is, and that must be true.
+    assert.match(x.r.m, /^Claude Code registration failed AND the Codex registration could not be put back/, label);
+    const codexOn = await codexMcp(path.join(path.dirname(x.rel), 'codex', 'config.toml'));
+    assert.ok(await same(codexOn, mcpOf(x.rel)), `${label}: expected Codex still on the new release`);
+    assert.ok(x.r.m.includes(`Codex is now on ${x.rel}; Claude Code is now on ${x.old}.`), `${label}: ${x.r.m}`);
+  }
+});
+
+// ---- Guard: every healthy install keeps today's outcome (DEFECT-SCRIPTS-04 fix) -------------------------------------------------
+// Domain: Codex config {no folder, no file, other settings, other settings with BOM and CRLF, entry with inline env, entry with an
+// env table} x Claude Code config {no file, {}, another server, entry, entry on another state folder} x {no flag, -SkipClaude,
+// -SkipCodex, -NoRegister, -StateDir} = 150 installs of a new release over an old one (which succeed, or refuse before writing).
+// Oracle: the pre-fix Install-PCNX.ps1 on a twin fixture; outcome, printed lines and every file under the twin must be identical.
+const GI = [['no folder', 'no file', 'other settings', 'other settings, BOM and CRLF', 'entry, inline env', 'entry, env table'],
+  ['no file', 'empty object', 'other server', 'entry', 'entry, other state folder'], ['no flag', 'SkipClaude', 'SkipCodex', 'NoRegister', 'StateDir']];
+async function installTwin(base, name, [cx, cl, flag], scripts) {
+  const d = path.join(base, name), old = await stageRelease(path.join(d, 'old'), '0.15.2'), rel = await stageRelease(path.join(d, 'new'), '0.15.3');
+  if (scripts) await writeFile(path.join(rel, 'Install-PCNX.ps1'), scripts['Install-PCNX.ps1']);
+  const state = path.join(d, 'state'), codex = path.join(d, 'codex', 'config.toml'), claude = path.join(d, 'claude.json');
+  if (cx !== 'no folder') await mkdir(path.dirname(codex), {recursive: true});
+  const cxBody = {'other settings': 'model = "synthetic"\n', 'other settings, BOM and CRLF': '\uFEFFmodel = "synthetic"\r\n\r\n', 'entry, inline env': codexToml(old, {state}),
+    'entry, env table': `[mcp_servers.divine-pcnx]\ncommand = ${tomlStr(process.execPath)}\nargs = [${tomlStr(mcpOf(old))}]\n\n[mcp_servers.divine-pcnx.env]\nPCNX_PYTHON = ${tomlStr(process.execPath)}\nPCNX_STATE_DIR = ${tomlStr(state)}\n`}[cx];
+  if (cxBody) await writeFile(codex, cxBody);
+  const clBody = {'empty object': '{}', 'other server': JSON.stringify({numStartups: 3, mcpServers: {other: {type: 'stdio', command: 'synthetic.exe', args: []}}}, null, 2) + '\n',
+    'entry': claudeJson(old, {state}), 'entry, other state folder': claudeJson(old, {state: path.join(d, 'state2')})}[cl];
+  if (clBody) await writeFile(claude, clBody);
+  const args = {ConfigPath: codex, ClaudeConfigPath: claude, SkipDependencies: true};
+  if (flag === 'StateDir') args.StateDir = path.join(d, 'chosen'); else if (flag !== 'no flag') args[flag] = true;
+  return {script: path.join(rel, 'Install-PCNX.ps1'), args};
+}
+T(`DEFECT-SCRIPTS-04 guard | PROVED-EXHAUSTIVE (full domain with PCNX_PROP_DEEP=1; default run samples 8 of 150) | every install that succeeds or refuses before writing gives exactly the pre-fix outcome: success, printed lines, error text, and every file written with its bytes`, {skip: !isWin, timeout: 1800000}, async t => {
+  const scripts = await oracle();
+  if (!scripts) return t.skip(NO_ORACLE);
+  const dir = await fixture('guard-install');
+  t.after(() => cleanup(dir));
+  await fakeRuntime(dir);
+  const picked = sampleOf([...product(...GI)], 8), twins = [];
+  for (const [i, s] of picked.entries()) {
+    const id = `c${String(i).padStart(3, '0')}`;
+    twins.push({s, id, o: await installTwin(dir, id + 'o', s, scripts), n: await installTwin(dir, id + 'n', s, null)});
+  }
+  const out = await psBatch({dir, procs: PROCS, cases: twins.flatMap(x => [x.o, x.n]), body: RUN_SCRIPT});
+  let ok = 0;
+  for (const [i, x] of twins.entries()) {
+    const O = path.join(dir, x.id + 'o'), N = path.join(dir, x.id + 'n'), no = normalizer([O, await realpath(O)]), nn = normalizer([N, await realpath(N)]), label = x.s.join(' / ');
+    assert.deepEqual(outcome(out[2 * i + 1], nn), outcome(out[2 * i], no), label);
+    assert.deepEqual(await twinTree(N, nn, isScript), await twinTree(O, no, isScript), label);
+    if (out[2 * i].ok) ok++;
+  }
+  assert.ok(ok > 0, 'no install in the sample succeeded');
+  t.diagnostic(`${domainNote(8, 150)}: ${ok} succeeded and ${twins.length - ok} refused, each exactly as before`);
 });
 
 // ---- INV-SCRIPTS-19: Rollback never leaves the two registrations on different releases -------------------------------------

@@ -104,11 +104,12 @@ T('B-HIST-069 | a handover never stops the running source service while it has a
 });
 
 // ---- B-DOC-169: Install changes both registrations or neither, at every failure point ---------------------------------------
-// Domain: Claude Code failure {claude-config.mjs exits non-zero, claude-config.mjs missing} x prior Codex entry {absent, present}
-// x prior Claude Code entry {absent, present} = 8 installs of a new release over an old one.
-const installRuns = once(() => Promise.all(['exit', 'missing'].flatMap(fail => [false, true].flatMap(codexPrior => [false, true].map(async claudePrior => {
+// Domain: Claude Code failure {claude-config.mjs exits non-zero, claude-config.mjs missing} x prior Codex config {no file, a file
+// without a divine-pcnx entry, an entry} x prior Claude Code entry {absent, present} = 12 installs of a new release over an old one.
+// Since the DEFECT-SCRIPTS-04 fix (Dec 3 2026) both config files must also be byte-identical to before.
+const installRuns = once(() => Promise.all(['exit', 'missing'].flatMap(fail => ['no file', 'file without entry', 'entry'].flatMap(codexPrior => [false, true].map(async claudePrior => {
   const label = `${fail}/codex=${codexPrior}/claude=${claudePrior}`;
-  const dir = await fixture(`prop-inst-${fail}-${+codexPrior}${+claudePrior}`);
+  const dir = await fixture(`prop-inst-${fail}-${codexPrior.length}${+claudePrior}`);
   onFileEnd(() => cleanup(dir));
   const old = await makeRelease(dir, 'old', '0.15.2'), rel = await makeRelease(dir, 'new', '0.15.3');
   await stageScripts(rel, ['Install-PCNX.ps1']);
@@ -117,30 +118,34 @@ const installRuns = once(() => Promise.all(['exit', 'missing'].flatMap(fail => [
   if (fail === 'exit') await writeFile(cc, 'process.exit(7);\n'); else await rm(cc);
   const state = path.join(dir, 'state'), codex = path.join(dir, 'codex', 'config.toml'), claude = path.join(dir, 'claude.json');
   await mkdir(path.dirname(codex), {recursive: true});
-  if (codexPrior) await writeFile(codex, codexToml(old, {state}));
+  if (codexPrior === 'entry') await writeFile(codex, codexToml(old, {state}));
+  if (codexPrior === 'file without entry') await writeFile(codex, '# synthetic settings\r\nmodel = "synthetic"\r\n');
   await writeFile(claude, claudePrior ? claudeJson(old, {state}) : '{}');
   const before = {codex: await codexMcp(codex), claude: await claudeMcp(claude)};
+  const bytesBefore = [await readFile(codex).catch(() => null), await readFile(claude)];
   const res = await ps(PWSH, path.join(rel, 'Install-PCNX.ps1'), ['-ConfigPath', codex, '-ClaudeConfigPath', claude, '-SkipDependencies'], isolatedEnv(dir)).then(() => ({ok: true}), e => ({ok: false, out: e.stdout + e.stderr}));
   const afterR = {codex: await codexMcp(codex), claude: await claudeMcp(claude)};
-  const same = (a, b) => low(a) === low(b);
+  const bytesAfter = [await readFile(codex).catch(() => null), await readFile(claude)];
+  const same = (a, b) => low(a) === low(b), sameBytes = (a, b) => (a === null || b === null ? a === b : a.equals(b));
   return {label, codexPrior, res, before, after: afterR, neither: same(afterR.codex, before.codex) && same(afterR.claude, before.claude),
-    both: same(afterR.codex, mcpOf(rel)) && same(afterR.claude, mcpOf(rel))};
+    both: same(afterR.codex, mcpOf(rel)) && same(afterR.claude, mcpOf(rel)), bytesSame: sameBytes(bytesAfter[0], bytesBefore[0]) && sameBytes(bytesAfter[1], bytesBefore[1])};
 })))));
-T('B-DOC-169 | OPEN DEFECT | at every Claude Code failure point an install leaves both registrations as they were or both on the new release (8 failure points)', {todo: 'DEFECT-SCRIPTS-04'}, async () => {
-  if (!isWin) return;
+T('B-DOC-169 | TESTED (fixed Dec 3 2026, DEFECT-SCRIPTS-04) | at every Claude Code failure point an install leaves both registrations as they were or both on the new release (12 failure points)', {skip: !isWin, timeout: 900000}, async () => {
   for (const r of await installRuns()) assert.ok(r.neither || r.both, `${r.label}: codex ${r.after.codex} claude ${r.after.claude}`);
 });
 T('B-DOC-169 | where a Codex entry existed before, a Claude Code failure (non-zero exit or missing claude-config.mjs) puts Codex back, so both registrations stay as they were', {skip: !isWin, timeout: 900000}, async () => {
-  for (const r of (await installRuns()).filter(x => x.codexPrior)) {
+  for (const r of (await installRuns()).filter(x => x.codexPrior === 'entry')) {
     assert.equal(r.res.ok, false, r.label);
     assert.ok(r.neither, `${r.label}: codex ${r.after.codex} (was ${r.before.codex}), claude ${r.after.claude} (was ${r.before.claude})`);
   }
 });
-T('B-DOC-169 pin (DEFECT-SCRIPTS-04) | with no prior Codex entry, every Claude Code failure point leaves Codex registered on the new release', {skip: !isWin, timeout: 900000}, async () => {
-  for (const r of (await installRuns()).filter(x => !x.codexPrior)) {
+T('B-DOC-169 pin (DEFECT-SCRIPTS-04, fixed Dec 3 2026) | with no prior Codex entry (no file, or a file without one), every Claude Code failure point leaves both config files byte-identical to before and says the Codex entry was removed again', {skip: !isWin, timeout: 900000}, async () => {
+  for (const r of await installRuns()) {
     assert.equal(r.res.ok, false, r.label);
-    assert.equal(r.after.codex === null, false, r.label);
-    assert.equal(r.neither || r.both, false, r.label);
+    assert.equal(r.bytesSame, true, `${r.label}: a config file is not byte-identical to before`);
+    if (r.codexPrior === 'entry') continue;
+    assert.equal(r.after.codex, null, r.label);
+    assert.match(r.res.out.replace(/\s+/g, ' '), /removed again/, r.label);
   }
 });
 
