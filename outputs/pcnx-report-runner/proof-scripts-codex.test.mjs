@@ -3,12 +3,13 @@
 // folder; no real registration is read or written. PowerShell runs as one process per batch of generated cases.
 import test, {describe, after} from 'node:test';
 import assert from 'node:assert/strict';
-import {writeFile, readFile, readdir, mkdir} from 'node:fs/promises';
+import {writeFile, readFile, readdir, mkdir, rm} from 'node:fs/promises';
 import path from 'node:path';
 import {fc, product} from './prop.mjs';
 import {isWin, fixture, cleanup, psBatch, PWSH, PS51, tomlOracle, hasTomlOracle, DEEP, runs, sampleOf, domainNote, once, onFileEnd, concurrentSuite, PROCS} from './proof-scripts-support.mjs';
 const T = concurrentSuite('proof-scripts-codex', test, describe, after);
-import {buildDoc, arbSpec, arbValues, REFUSALS} from './proof-scripts-tomlgen.mjs';
+import {buildDoc, arbSpec, arbValues, arbValue, PIECES, REFUSALS} from './proof-scripts-tomlgen.mjs';
+import {FROZEN_PS} from './proof-scripts-frozen.mjs';
 
 const BOM = Buffer.from([0xef, 0xbb, 0xbf]);
 const enc = (text, bom) => Buffer.concat([bom ? BOM : Buffer.alloc(0), Buffer.from(text, 'utf8')]);
@@ -272,29 +273,95 @@ T('DEFECT-SCRIPTS-10 pin | the characters written raw that pass the read-back bu
   assert.deepEqual(r.broken, PINNED_BROKEN);
 });
 
-// INV-SCRIPTS-08. Encoding: a file that is not valid UTF-8 (or is UTF-16) is decoded leniently, so bytes outside the entry change.
-T('INV-SCRIPTS-08 | COUNTEREXAMPLE | an accepted Codex config keeps every byte outside the entry, whatever its encoding', {todo: 'DEFECT-SCRIPTS-01'}, async t => {
-  if (!isWin) return;
+// INV-SCRIPTS-08. Encoding. Former counterexample (DEFECT-SCRIPTS-01, fixed Dec 3 2026): a file that is not valid UTF-8 (or is
+// UTF-16) was decoded leniently, so bytes outside the entry changed. Now Read-PCNXCodexConfigText refuses it in the reader, the
+// writer and the preflight, before anything is written. Domain: the bytes below put into a comment of an otherwise valid file
+// (with and without a divine-pcnx entry), and whole files saved as UTF-16 LE / BE or UTF-32 LE / BE with their byte order marks.
+const SMALL = '\n[mcp_servers.other]\ncommand = "uvx"\n';
+const ENTRY_TEXT = '[mcp_servers.divine-pcnx]\ncommand = "C:\\\\n\\\\node.exe"\nargs = ["C:\\\\r\\\\outputs\\\\pcnx-report-runner\\\\mcp.mjs"]\nenv = { PCNX_STATE_DIR = "C:\\\\s" }\n';
+const BAD_BYTES = {'Latin-1 e acute': [0xe9], 'lone continuation byte': [0x80], 'overlong slash': [0xc0, 0xaf], 'encoded surrogate': [0xed, 0xa0, 0x80], 'truncated euro sign': [0xe2, 0x82], 'byte FF': [0xff], 'code point above U+10FFFF': [0xf4, 0x90, 0x80, 0x80]};
+const ENCODING_ROWS = () => {
+  const rows = [];
+  for (const [name, b] of Object.entries(BAD_BYTES)) for (const [where, tail] of [['comment', SMALL], ['comment before the entry', SMALL + '\n' + ENTRY_TEXT]]) {
+    rows.push({name: `${name} in a ${where}`, bytes: Buffer.concat([Buffer.from('# caf'), Buffer.from(b), Buffer.from(tail)])});
+    rows.push({name: `${name} in a ${where}, after a UTF-8 BOM`, bytes: Buffer.concat([BOM, Buffer.from('# caf'), Buffer.from(b), Buffer.from(tail)])});
+  }
+  rows.push({name: 'invalid byte at the very end', bytes: Buffer.concat([Buffer.from(ENTRY_TEXT + '# x'), Buffer.from([0xe9])])});
+  const whole = ENTRY_TEXT + SMALL;
+  const swap16 = buf => { const o = Buffer.from(buf); o.swap16(); return o; };
+  const utf32le = s => { const cps = [...s].map(ch => ch.codePointAt(0)); const o = Buffer.alloc(cps.length * 4); cps.forEach((cp, i) => o.writeUInt32LE(cp, i * 4)); return o; };
+  const utf32be = s => { const cps = [...s].map(ch => ch.codePointAt(0)); const o = Buffer.alloc(cps.length * 4); cps.forEach((cp, i) => o.writeUInt32BE(cp, i * 4)); return o; };
+  rows.push({name: 'UTF-16 LE with BOM', bytes: Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(whole, 'utf16le')]), utf16: true});
+  rows.push({name: 'UTF-16 BE with BOM', bytes: Buffer.concat([Buffer.from([0xfe, 0xff]), swap16(Buffer.from(whole, 'utf16le'))]), utf16: true});
+  rows.push({name: 'UTF-32 LE with BOM', bytes: Buffer.concat([Buffer.from([0xff, 0xfe, 0, 0]), utf32le(whole)]), utf16: true});
+  rows.push({name: 'UTF-32 BE with BOM', bytes: Buffer.concat([Buffer.from([0, 0, 0xfe, 0xff]), utf32be(whole)]), utf16: true});
+  rows.push({name: 'UTF-16 LE with BOM, no entry', bytes: Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(SMALL, 'utf16le')]), utf16: true});
+  return rows;
+};
+// Still accepted (positive controls): valid UTF-8 with and without a BOM, with non-ASCII text in comments and values.
+const GOOD_ROWS = () => [
+  {name: 'plain ASCII', bytes: Buffer.from('# cafe' + SMALL), prefix: true},
+  {name: 'UTF-8 e acute, CJK and an emoji in a comment', bytes: Buffer.from('# caf\u00e9 \u4e2d \u{1F600}' + SMALL + '\n' + ENTRY_TEXT)},
+  {name: 'UTF-8 BOM', bytes: Buffer.concat([BOM, Buffer.from('# caf\u00e9' + SMALL)]), bom: true, prefix: true},
+  {name: 'UTF-8 BOM and an entry', bytes: Buffer.concat([BOM, Buffer.from(ENTRY_TEXT + SMALL)]), bom: true},
+  {name: 'two UTF-8 BOMs', bytes: Buffer.concat([BOM, BOM, Buffer.from('# x' + SMALL)]), bom: true},
+  {name: 'empty file', bytes: Buffer.alloc(0)}
+];
+const ENC_BODY = `$r = @{}
+try { $null = Get-PCNXCodexEntry -ConfigPath $c.file; $r.read = 'accepted' } catch { $r.read = 'refused'; $r.msg = $_.Exception.Message }
+try { Assert-PCNXRegistrationsSupported -ClaudeConfigPath $c.absent -CodexConfigPath $c.file; $r.pre = 'accepted' } catch { $r.pre = 'refused'; $r.premsg = $_.Exception.Message }
+try { $null = Set-PCNXCodexRegistration -ConfigPath $c.file -NodePath 'C:\\n\\node.exe' -McpPath 'C:\\r\\outputs\\pcnx-report-runner\\mcp.mjs' -PythonPath '' -StateDir 'C:\\s' -DownloadsDir ''; $r.set = 'wrote' } catch { $r.set = 'refused'; $r.setmsg = $_.Exception.Message }
+$r`;
+const encodingRun = once(async () => {
   const dir = await fixture('codex-enc');
-  t.after(() => cleanup(dir));
-  const file = path.join(dir, 'config.toml');
-  const orig = Buffer.concat([Buffer.from('# caf'), Buffer.from([0xe9]), Buffer.from('\n[mcp_servers.other]\ncommand = "uvx"\n')]);
-  await writeFile(file, orig);
-  await psBatch({dir, cases: [{file}], body: `$null = Set-PCNXCodexRegistration -ConfigPath $c.file -NodePath 'C:\\n\\node.exe' -McpPath 'C:\\r\\outputs\\pcnx-report-runner\\mcp.mjs' -PythonPath '' -StateDir 'C:\\s' -DownloadsDir ''; @{}`});
-  const after = await readFile(file);
-  assert.ok(after.subarray(0, orig.length).equals(orig), 'the comment byte 0xE9 was replaced');
+  onFileEnd(() => cleanup(dir));
+  const rows = [...ENCODING_ROWS().map(r => ({...r, want: 'refused'})), ...GOOD_ROWS().map(r => ({...r, want: 'accepted'}))];
+  const cases = [];
+  for (const [i, r] of rows.entries()) { const d = path.join(dir, `e${i}`); await mkdir(d); const file = path.join(d, 'config.toml'); await writeFile(file, r.bytes); cases.push({file, absent: path.join(dir, 'absent.json')}); }
+  const out = [];
+  for (const engine of [PWSH, PS51]) {
+    const res = await psBatch({dir, engine, cases, body: ENC_BODY});
+    for (const [i, r] of rows.entries()) {
+      out.push({engine, row: r, res: res[i], after: await readFile(cases[i].file), names: await readdir(path.dirname(cases[i].file))});
+      if (r.want === 'refused') continue;
+      await writeFile(cases[i].file, r.bytes);
+      for (const nm of await readdir(path.dirname(cases[i].file))) if (nm !== 'config.toml') await rm(path.join(path.dirname(cases[i].file), nm));
+    }
+  }
+  return out;
 });
-T('DEFECT-SCRIPTS-01 pin | a Latin-1 byte in a comment is accepted and rewritten as U+FFFD; a UTF-16 file is accepted and rewritten as UTF-8', {skip: !isWin, timeout: 300000}, async t => {
+T('INV-SCRIPTS-08 | PROVED-EXHAUSTIVE (fixed Dec 3 2026; 34 refused and 6 accepted files, both engines) | a Codex config that is not valid UTF-8 is refused by the reader, the writer and the preflight with a message that says why, and left byte for byte unchanged; valid UTF-8 (BOM or not) is accepted and keeps its BOM (DEFECT-SCRIPTS-01)', {skip: !isWin, timeout: 600000}, async () => {
+  for (const {engine, row, res, after, names} of await encodingRun()) {
+    const ctx = `${engine}: ${row.name}`;
+    assert.ok(!res.threw, `${ctx}: ${res.threw}`);
+    assert.equal(res.read, row.want, `${ctx}: reader ${res.msg ?? ''}`);
+    assert.equal(res.pre, row.want, `${ctx}: preflight ${res.premsg ?? ''}`);
+    assert.equal(res.set, row.want === 'refused' ? 'refused' : 'wrote', `${ctx}: writer ${res.setmsg ?? ''}`);
+    if (row.want === 'refused') {
+      for (const m of [res.msg, res.premsg, res.setmsg]) assert.match(m, row.utf16 ? /is saved as UTF-16 or UTF-32, not UTF-8; .*Nothing was changed/ : /is not valid UTF-8 .*Nothing was changed/, ctx);
+      assert.ok(after.equals(row.bytes), `${ctx}: a refused file was changed`);
+      assert.deepEqual(names, ['config.toml'], `${ctx}: a refusal left a backup`);
+    } else {
+      assert.equal(after.subarray(0, 3).equals(BOM), !!row.bom, `${ctx}: the BOM was not kept`);
+      const body = row.bom ? row.bytes.subarray(3) : row.bytes;
+      if (row.prefix) assert.ok(after.subarray(row.bom ? 3 : 0).subarray(0, body.length).equals(body), `${ctx}: bytes before the appended entry changed`);
+    }
+  }
+});
+T('DEFECT-SCRIPTS-01 pin (fixed Dec 3 2026) | a Latin-1 byte in a comment and a UTF-16 file are refused before anything is written; both files keep every byte', {skip: !isWin, timeout: 300000}, async t => {
   const dir = await fixture('codex-enc-pin');
   t.after(() => cleanup(dir));
   const latin = path.join(dir, 'latin.toml'), utf16 = path.join(dir, 'utf16.toml');
-  await writeFile(latin, Buffer.concat([Buffer.from('# caf'), Buffer.from([0xe9]), Buffer.from('\n[mcp_servers.other]\ncommand = "uvx"\n')]));
-  await writeFile(utf16, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('[mcp_servers.other]\ncommand = "uvx"\n', 'utf16le')]));
+  const latinBytes = Buffer.concat([Buffer.from('# caf'), Buffer.from([0xe9]), Buffer.from('\n[mcp_servers.other]\ncommand = "uvx"\n')]);
+  const utf16Bytes = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('[mcp_servers.other]\ncommand = "uvx"\n', 'utf16le')]);
+  await writeFile(latin, latinBytes);
+  await writeFile(utf16, utf16Bytes);
   const out = await psBatch({dir, cases: [{file: latin}, {file: utf16}], body: `$null = Set-PCNXCodexRegistration -ConfigPath $c.file -NodePath 'C:\\n\\node.exe' -McpPath 'C:\\r\\outputs\\pcnx-report-runner\\mcp.mjs' -PythonPath '' -StateDir 'C:\\s' -DownloadsDir ''; @{ ok = $true }`});
-  assert.deepEqual(out, [{ok: true}, {ok: true}]);
-  assert.ok((await readFile(latin)).subarray(0, 8).equals(Buffer.from('# caf\uFFFD', 'utf8')));
-  const u = await readFile(utf16);
-  assert.ok(u.subarray(0, 19).equals(Buffer.from('[mcp_servers.other]')), 'UTF-16 became UTF-8 without a byte order mark');
+  assert.match(out[0].threw, /latin\.toml is not valid UTF-8/);
+  assert.match(out[1].threw, /utf16\.toml is saved as UTF-16 or UTF-32, not UTF-8/);
+  assert.ok((await readFile(latin)).equals(latinBytes));
+  assert.ok((await readFile(utf16)).equals(utf16Bytes));
+  assert.deepEqual((await readdir(dir)).filter(n => n.endsWith('.bak')), []);
 });
 
 // INV-SCRIPTS-10. Idempotence of the rewrite, minimal reproduction: an entry with an env sub-table.
@@ -335,6 +402,108 @@ T('INV-SCRIPTS-09 | PROVED-BY-ARGUMENT | a rewrite keeps every other key of the 
   assert.match(text, /startup_timeout_sec = 30/);
   assert.match(text, /PCNX_TOOLSET = "compact"/);
   assert.doesNotMatch(text, /--extra/);
+});
+
+// Guard for the scripts-common fixes (DEFECT-SCRIPTS-01, -02, -10). Oracle: today's module (fd0bcb9) = the current PCNX-Common.ps1
+// followed by the frozen text of the functions the fixes changed (proof-scripts-frozen.mjs), in its own PowerShell process; the
+// current module in another; the same files. Per file: the reader (values, layout and removal spans, or the same error message),
+// the preflight verdict and message, the rewrite to new values and to the entry's own values (exact text), the bytes
+// Set-PCNXCodexRegistration writes (exact), its error message, the block Install writes to mcp-config.toml, and
+// ConvertTo-PCNXTomlString on a list of strings. Domain: the INV-SCRIPTS-01 layout product (320; default 24), random documents
+// and values (INV-SCRIPTS-02 generator), files shaped like the measured live config (LF, no BOM, three server tables, the entry
+// unquoted with inline env or none, runs of three or more blank lines, comments, other tables; 72, default 12), files without an
+// entry (append) including an empty and an absent file, and the refusal domain of INV-SCRIPTS-03 (444; default 13).
+// Expected differences, and nothing else: none so far.
+const GUARD_PRELUDE = tag => `${SUM}\n$tag = '${tag}'`;
+const GUARD_BODY = `
+function Try-It([scriptblock]$f) { try { $v = & $f; ConvertTo-Json -InputObject $v -Depth 6 -Compress } catch { 'ERR ' + $_.Exception.Message.Replace($copy, 'COPY') } }
+$n = $c.n; $file = $c.file
+$copy = Join-Path (Join-Path $c.work $tag) 'config.toml'
+$text = if (Test-Path -LiteralPath $file) { [IO.File]::ReadAllText($file) } else { '' }
+$e = $null; try { $e = Get-PCNXCodexEntry -ConfigPath $file } catch {}
+@{
+  read = Try-It { $x = Get-PCNXCodexEntry -ConfigPath $file; if ($x) { @{ s = (Sum $x); rm = @($x.Layout.Removals | ForEach-Object { "$($_.Start)-$($_.End)" }) } } else { 'none' } }
+  pre = Try-It { Assert-PCNXRegistrationsSupported -ClaudeConfigPath $c.absent -CodexConfigPath $file; 'ok' }
+  rw = Try-It { Get-PCNXCodexRewrite -Text $text -ConfigPath $file -NodePath $n.command -McpPath $n.mcp -PythonPath $n.python -StateDir $n.state -DownloadsDir $n.downloads }
+  same = Try-It { if ($e) { Get-PCNXCodexRewrite -Text $text -ConfigPath $file -NodePath $e.Command -McpPath $e.Mcp -PythonPath $e.Python -StateDir $e.StateDir -DownloadsDir $e.DownloadsDir } else { 'none' } }
+  set = Try-It { [bool](Set-PCNXCodexRegistration -ConfigPath $copy -NodePath $n.command -McpPath $n.mcp -PythonPath $n.python -StateDir $n.state -DownloadsDir $n.downloads) }
+  setb = if (Test-Path -LiteralPath $copy) { [Convert]::ToBase64String([IO.File]::ReadAllBytes($copy)) } else { '' }
+  block = New-PCNXCodexBlock -NodePath $n.command -McpPath $n.mcp -PythonPath $n.python -StateDir $n.state -DownloadsDir $n.downloads
+  toml = @($c.strings | ForEach-Object { ConvertTo-PCNXTomlString $_ })
+}`;
+// Files shaped like the measured live config.toml (booleans and counts only were measured; every value here is synthetic).
+function liveLike({pos, blanks, env, extras, eofNewline}) {
+  const gap = '\n\n\n\n';
+  const entry = '[mcp_servers.divine-pcnx]\ncommand = "C:\\\\Users\\\\synthetic\\\\DivineTools\\\\runtime\\\\node\\\\bin\\\\node.exe"\nargs = ["C:\\\\Users\\\\synthetic\\\\Documents\\\\pcnx\\\\0.18.52-abcdef0\\\\outputs\\\\pcnx-report-runner\\\\mcp.mjs"]\n' +
+    (env ? 'env = { PCNX_PYTHON = "C:\\\\Users\\\\synthetic\\\\pcnx\\\\python\\\\Scripts\\\\python.exe", PCNX_STATE_DIR = "C:\\\\Users\\\\synthetic\\\\pcnx\\\\work\\\\pcnx-runner" }\n' : '');
+  const others = ['[mcp_servers.synthetic-a]\ncommand = "npx"\nargs = ["-y", "synthetic-a"]\n', '[mcp_servers.synthetic-b]\nurl = "https://example.invalid/mcp"\nstartup_timeout_sec = 20\n'];
+  const servers = [...others]; servers.splice(pos, 0, entry);
+  const head = 'model = "synthetic-model"\nmodel_reasoning_effort = "high"\n' + (extras ? '# synthetic comment\n\n[features]\nsynthetic_flag = true\n' : '');
+  let text = head + (blanks === 'before' ? gap : '\n') + servers.join(blanks === 'between' ? gap : '\n') + (extras ? '\n[projects.\'C:\\\\synthetic\']\ntrust_level = "trusted"\n' : '') + (blanks === 'end' ? gap : '');
+  if (!eofNewline) text = text.replace(/\n+$/, '');
+  return text;
+}
+const guardRun = once(async () => {
+  const dir = await fixture('codex-guard');
+  onFileEnd(() => cleanup(dir));
+  const rows = [];
+  const layouts = [];
+  for (const [envStyle, eol, bom, trail, pos, eofNewline] of product(['none', 'inline', 'table', 'table-before', 'table-later'], ['\n', '\r\n'], [false, true], [false, true], ['only', 'first', 'middle', 'last'], [true, false])) {
+    const values = envStyle === 'none' ? {...FIXED, python: '', state: '', downloads: ''} : FIXED;
+    layouts.push({spec: {eol, bom, trail, headerComment: trail ? 'divine-pcnx entry' : null, envStyle, pos, eofNewline, values, valueQuote: trail ? 'literal' : 'basic', keyQuote: trail ? 'basic' : 'bare',
+      topExtras: ['startup_timeout_sec = 30', "note = 'x # y'"], envExtras: envStyle === 'none' ? [] : [['EXTRA_FLAG', '"1"']], argsExtra: [], internalBlank: bom, tailComment: !eofNewline, otherCount: 2, order: pos.length}, n: NEW});
+  }
+  for (const {spec, n} of [...sampleOf(layouts, 24), ...fc.sample(fc.record({spec: arbSpec, n: arbValues}), {numRuns: runs(16, 300)})]) {
+    const doc = buildDoc(spec);
+    rows.push({kind: 'layout', bytes: enc(doc.text, doc.bom), n, style: doc.style, envStyle: spec.envStyle, eol: spec.eol});
+  }
+  const live = [];
+  for (const [pos, blanks, env, extras, eofNewline] of product([0, 1, 2], ['before', 'between', 'end'], [true, false], [true, false], [true, false])) live.push(liveLike({pos, blanks, env, extras, eofNewline}));
+  for (const text of sampleOf(live, 12)) rows.push({kind: 'live', bytes: Buffer.from(text), n: NEW, style: /env = /.test(text) ? 'inline' : 'none'});
+  for (const {spec, n} of fc.sample(fc.record({spec: arbSpec, n: arbValues}), {numRuns: runs(6, 60)})) {
+    const doc = buildDoc(spec), text = doc.before + doc.between + doc.after;
+    if (!/divine-pcnx/i.test(text)) rows.push({kind: 'append', bytes: enc(text, spec.bom), n, style: 'none'});
+  }
+  rows.push({kind: 'append', bytes: Buffer.alloc(0), n: NEW, style: 'none'}, {kind: 'absent', bytes: null, n: NEW, style: 'none'});
+  // Positive control that the oracle is today's module: a Latin-1 byte is accepted by it and refused by the current one (DEFECT-SCRIPTS-01).
+  rows.push({kind: 'control', bytes: Buffer.concat([Buffer.from('# caf'), Buffer.from([0xe9]), Buffer.from(SMALL)]), n: NEW, style: 'none'});
+  for (const [bi, b] of bases().entries()) {
+    const kinds = Object.entries(REFUSALS).filter((_, k) => DEEP || k % 36 === bi * 3);
+    for (const [, f] of kinds) rows.push({kind: 'refusal', bytes: enc(f(b.doc.text, b.eol), b.bom), n: NEW, style: b.envStyle});
+  }
+  const strings = [...PIECES, ...fc.sample(arbValue, runs(40, 400)), ...fc.sample(fc.string({unit: 'grapheme', maxLength: 12}), runs(60, 600)).filter(s => !/[\x00-\x1f\x7f]/.test(s)), 'C:\\Users\\synthetic\\Documents\\pcnx\\0.18.52-abcdef0\\outputs\\pcnx-report-runner\\mcp.mjs', '', '\t'];
+  const cases = [];
+  for (const [i, r] of rows.entries()) {
+    const work = path.join(dir, `g${i}`), file = path.join(work, 'config.toml');
+    await mkdir(path.join(work, 'now'), {recursive: true}); await mkdir(path.join(work, 'before'), {recursive: true});
+    if (r.bytes) { await writeFile(file, r.bytes); await writeFile(path.join(work, 'now', 'config.toml'), r.bytes); await writeFile(path.join(work, 'before', 'config.toml'), r.bytes); }
+    cases.push({file, work, absent: path.join(dir, 'absent-claude.json'), n: r.n, strings: i === 0 ? strings : []});
+  }
+  const [now, before] = await Promise.all([
+    psBatch({dir, procs: PROCS, cases, body: GUARD_BODY, prelude: GUARD_PRELUDE('now')}),
+    psBatch({dir, procs: PROCS, cases, body: GUARD_BODY, prelude: GUARD_PRELUDE('before') + '\n' + FROZEN_PS})
+  ]);
+  return {rows, now, before, strings};
+});
+// Today's output, changed only where a fix says so (see the list above the guard).
+const expectedNow = (key, before) => before;
+T(`scripts-common guard | PROVED-EXHAUSTIVE over the layout, live-shaped and refusal samples, TESTED over random files (full domains with PCNX_PROP_DEEP=1) | for every accepted or refused Codex config the reader, the preflight, the rewrite, the written bytes, the Install block and the TOML string writer answer exactly as before the fixes, except the recorded differences`, {skip: !isWin, timeout: 1800000}, async () => {
+  const {rows, now, before} = await guardRun();
+  const kinds = {};
+  for (const [i, r] of rows.entries()) {
+    const a = now[i], b = before[i], ctx = `row ${i} (${r.kind}, ${r.style})\n--- input ---\n${r.bytes?.toString('utf8') ?? '(absent)'}`;
+    assert.ok(!a.threw && !b.threw, `${ctx}\n${a.threw ?? b.threw}`);
+    kinds[r.kind] = (kinds[r.kind] ?? 0) + 1;
+    if (r.kind === 'control') { assert.equal(b.read, '"none"', ctx); assert.match(a.read, /^ERR .*is not valid UTF-8/, ctx); continue; }
+    const js = v => (typeof v === 'string' && !v.startsWith('ERR ') ? JSON.parse(v) : v);   // PowerShell hashtables have no key order
+    for (const key of ['read', 'pre', 'set']) assert.deepEqual(js(a[key]), js(expectedNow(key, b[key], r)), `${key}\n${ctx}`);
+    for (const key of ['block', 'toml']) assert.deepEqual(a[key], expectedNow(key, b[key], r), `${key}\n${ctx}`);
+    for (const key of ['rw', 'same']) assert.equal(a[key], expectedNow(key, b[key], r), `${key}\n${ctx}\n--- now ---\n${a[key]}\n--- before ---\n${b[key]}`);
+    assert.equal(a.setb, expectedNow('setb', b.setb, r), `written bytes\n${ctx}\n--- now ---\n${Buffer.from(a.setb, 'base64')}\n--- before ---\n${Buffer.from(b.setb, 'base64')}`);
+    if (r.kind === 'refusal') assert.match(b.read, /^"?ERR /, `positive control: a refusal-domain file is refused\n${ctx}`);
+    if (r.kind === 'live') assert.equal(b.pre, '"ok"', `positive control: a live-shaped file is accepted\n${ctx}`);
+  }
+  assert.ok(kinds.layout >= 30 && kinds.live >= 12 && kinds.append >= 3 && kinds.refusal >= 12, JSON.stringify(kinds));
 });
 
 T.flush();

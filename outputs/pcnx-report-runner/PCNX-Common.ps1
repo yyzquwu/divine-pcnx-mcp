@@ -301,7 +301,7 @@ function Set-PCNXCodexRegistration {
     $exists = Test-Path -LiteralPath $ConfigPath
     $bytes = if ($exists) { [IO.File]::ReadAllBytes($ConfigPath) } else { [byte[]]@() }
     $bom = $bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF
-    $text = if ($exists) { [IO.File]::ReadAllText($ConfigPath) } else { '' }
+    $text = if ($exists) { Read-PCNXCodexConfigText $ConfigPath } else { '' }
     $new = Get-PCNXCodexRewrite -Text $text -ConfigPath $ConfigPath -NodePath $NodePath -McpPath $McpPath -PythonPath $PythonPath -StateDir $StateDir -DownloadsDir $DownloadsDir
     $backup = $null
     if ($exists) {
@@ -595,7 +595,29 @@ function Get-PCNXTomlEnvString($Values, [string]$Name, [string]$ConfigPath) {
 # Reads the divine-pcnx entry of the Codex config file. Null when the file is absent or has no divine-pcnx entry.
 function Get-PCNXCodexEntry([string]$ConfigPath) {
     if (!(Test-Path -LiteralPath $ConfigPath)) { return $null }
-    return Get-PCNXCodexEntryFromText -Text ([IO.File]::ReadAllText($ConfigPath)) -ConfigPath $ConfigPath
+    return Get-PCNXCodexEntryFromText -Text (Read-PCNXCodexConfigText $ConfigPath) -ConfigPath $ConfigPath
+}
+
+# Text of the Codex config file. Codex reads config.toml only as UTF-8, so a file that is not valid UTF-8 is refused here, before
+# any caller rewrites it: a byte order mark of UTF-16 or UTF-32, or any byte sequence that UTF-8 does not allow (for example a
+# character saved in another code page). Reading it leniently would turn such bytes into U+FFFD and the rewrite would change them.
+# A UTF-8 byte order mark is accepted and left out of the text, as [IO.File]::ReadAllText did (Set-PCNXCodexRegistration writes it
+# back). For a valid UTF-8 file the text is exactly what ReadAllText returned.
+function Read-PCNXCodexConfigText([string]$ConfigPath) {
+    $bytes = [IO.File]::ReadAllBytes($ConfigPath)
+    $n = $bytes.Length
+    if ($n -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { $start = 3 }
+    else {
+        $start = 0
+        if (($n -ge 2 -and (($bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) -or ($bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF))) -or
+            ($n -ge 4 -and $bytes[0] -eq 0 -and $bytes[1] -eq 0 -and $bytes[2] -eq 0xFE -and $bytes[3] -eq 0xFF)) {
+            throw "Codex config ${ConfigPath} is saved as UTF-16 or UTF-32, not UTF-8; Codex reads config.toml only as UTF-8. Nothing was changed. Save the file as UTF-8 and run this again."
+        }
+    }
+    try { return [Text.UTF8Encoding]::new($false, $true).GetString($bytes, $start, $n - $start) }
+    catch {
+        throw "Codex config ${ConfigPath} is not valid UTF-8 (it holds a byte sequence UTF-8 does not allow, such as a character saved in another code page); Codex reads config.toml only as UTF-8. Nothing was changed. Save the file as UTF-8 and run this again."
+    }
 }
 
 function Test-PCNXPathEq($Path, [string[]]$Other) {
@@ -975,7 +997,7 @@ function Get-PCNXLinkedRegistration($Registration) {
 function Assert-PCNXRegistrationsSupported([string]$ClaudeConfigPath, [string]$CodexConfigPath) {
     $null = Get-PCNXAllRegistrations -ClaudeConfigPath $ClaudeConfigPath -CodexConfigPath $CodexConfigPath
     if (!(Test-Path -LiteralPath $CodexConfigPath)) { return }
-    $text = [IO.File]::ReadAllText($CodexConfigPath)
+    $text = Read-PCNXCodexConfigText $CodexConfigPath
     $entry = Get-PCNXCodexEntryFromText -Text $text -ConfigPath $CodexConfigPath
     if (!$entry) { return }
     $rewritten = Get-PCNXCodexRewrite -Text $text -ConfigPath $CodexConfigPath -NodePath $entry.Command -McpPath $entry.Mcp -PythonPath $entry.Python -StateDir $entry.StateDir -DownloadsDir $entry.DownloadsDir
