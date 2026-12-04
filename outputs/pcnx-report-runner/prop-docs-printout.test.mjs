@@ -449,8 +449,21 @@ test('B-HIST-048 pin | DEFECT-DOCS-10 behaviour since Dec 3 2026: which field la
   assert.equal(one('NOTE TYPE: Individual').note_type,'Individual');
   assert.equal(one('Note type: Individual').note_type,'Individual');
   assert.equal(one('Prior Program: Beta Outpatient\nProgram: Alpha Outpatient').site,'Alpha Outpatient'); // whole label only
-  assert.equal(one('Prior Program: Beta Outpatient').site,null);
-  // The shape measured in 61 saved notes: a blank Note Type with Service Type printed after it on the same line.
+  // A note with only the longer label falls back to the original reading (original_fallback): today's value.
+  assert.equal(one('Prior Program: Beta Outpatient').site,'Beta Outpatient');
+  assert.equal(one('Prior Program: Beta Outpatient',{fieldRules:PRINTOUT_NOTE_FIELD_RULES.filter(r=>r!=='original_fallback')}).site,null);
+  // The two-column layout measured in 61 saved notes: Service Type after another field and a single space is a whole
+  // label (label_after_field); the note type runs into the next column's unknown label, as before (still open).
+  const cols=one('Session Format: In Person Group Service Type: Counseling\nNote Type: Individual Counseling Session Note Contact Type: Face To Face');
+  assert.equal(cols.service_type,'Counseling');assert.equal(cols.note_type,'Individual Counseling Session Note Contact Type: Face To Face');
+  assert.equal(one('Session Format: In Person Group Service Type: Counseling',{fieldRules:PRINTOUT_NOTE_FIELD_RULES.filter(r=>r!=='label_after_field'&&r!=='original_fallback')}).service_type,null);
+  // The column after another field is preferred to a longer label earlier in the note; without it, the fallback
+  // would read the longer label first.
+  assert.equal(one('Prior Service Type: Assessment\nSession Format: In Person Group Service Type: Counseling').service_type,'Counseling');
+  assert.equal(one('Prior Service Type: Assessment\nSession Format: In Person Group Service Type: Counseling',{fieldRules:PRINTOUT_NOTE_FIELD_RULES.filter(r=>r!=='label_after_field')}).service_type,'Assessment');
+  // Text before the label without a colon is not another field: a single space after it is still a longer label.
+  assert.equal(one('Prior Program: Beta\nClient Program: Gamma\nProgram: Alpha').site,'Alpha');
+  // A blank field followed on its line by a known label (not seen in saved printouts): no value.
   for(const sep of [' ','  ','\t']){const m=one(`Note Type:${sep}Service Type: Counseling`);assert.equal(m.note_type,null);assert.equal(m.service_type,'Counseling');}
   // The exact label is preferred: another case is looked for only when the note has no exact label.
   assert.equal(one('NOTE TYPE: Group\nNote Type: Individual').note_type,'Individual');
@@ -620,11 +633,22 @@ const ordinaryNoteArb=form=>fc.record({day:fc.integer({min:1,max:28}),head:fc.in
     const items=[...n.fields.map(f=>f.next&&!/^[A-Za-z][A-Za-z ()#\/-]*:/.test(f.value)?`${f.label}:\n${f.value}`:`${f.label}:${f.sep||' '}${f.value}`),...n.body,...n.sigs.map(s=>SIGS[s])];
     return fc.shuffledSubarray(items.map((_,i)=>i),{minLength:items.length,maxLength:items.length}).map(order=>({...n,items:order.map(i=>items[i])}));
   });
+// The layout measured in 61 saved notes: two form columns extracted onto one line. A field whose label this code does
+// not know (5 or 6 words with a colon) is followed after one space by "Service Type: <value>", and the next line is
+// "Note Type: <words> <Unknown Label>: <letters and spaces>". Invented labels and values only.
+const OTHER_FIELDS=['Session Format: In Person Group','Location Of Service: Main Office','Billable Service: Yes Billable Visit','Group Name: Relapse Prevention Skills Group'];
+const OTHER_TAILS=['Contact Type: Face To Face','Level Of Care: Outpatient Services','Attendance: Present','Session Length: Full Session Attended'];
+const NOTE_TYPE_WORDS=['Individual Counseling Session Note','Group Counseling Session Progress Note','Case Management Contact Note'];
+function twoColumns(items,n){
+  const st=items.find(l=>l.startsWith('Service Type:')),nt=items.find(l=>l.startsWith('Note Type:'));if(!st||!nt)return items;
+  const value=st.replace(/^Service Type:\s*/,''),line1=`${OTHER_FIELDS[n.day%4]} Service Type: ${value}`,line2=`Note Type: ${NOTE_TYPE_WORDS[n.day%3]} ${OTHER_TAILS[n.head%4]}`;
+  return items.filter(l=>l!==nt).flatMap(l=>l===st?[line1,line2]:[l]);
+}
 // Pages of one note: page 1 = header, optional lines, the service-date line, items; later pages = optional header, items.
-function notePages(form,n,{shape61=false}={}){
+// twoColumns: 'note' applies the measured two-column layout to the notes that drew it, 'all' to every note.
+function notePages(form,n,{twoColumn=null}={}){
   let items=n.items;
-  if(shape61){const st=items.find(l=>l.startsWith('Service Type:'));
-    items=items.filter(l=>l!==st).map(l=>l.startsWith('Note Type:')?`Note Type:${n.fields[2].sep}${st.replace('\n',' ')}`:l);}
+  if(twoColumn==='all'||twoColumn==='note'&&n.shape61)items=twoColumns(items,n);
   const cuts=[...new Set(n.cuts.slice(0,n.pages-1).map(c=>c%(items.length+1)))].sort((a,b)=>a-b),pages=[];
   let from=0;
   for(const [k,c] of [...cuts,items.length].entries()){
@@ -638,7 +662,7 @@ const ordinaryPages=({form,cover,notes},opts)=>asPages([...(cover?[`${form.toUpp
 test('B-HIST-048 B-HIST-049 B-DOC-119 | guard: on ordinary printouts (every note on its own page, every field label once at the start of a line) describePrintout returns exactly what it returned before the fixes, every key and value, and so do derived page reads',t=>{
   const seen={printouts:0,notes:0,pages:0,multiPage:0,nextLine:0,final:0};
   fc.assert(fc.property(ordinaryPrintoutArb,fc.integer({min:1,max:100}),fc.nat({max:30}),(p,limit,offset)=>{
-    const pages=ordinaryPages(p),before=describePrintoutBefore(pages,p.form,SHA);
+    const pages=ordinaryPages(p,{twoColumn:'note'}),before=describePrintoutBefore(pages,p.form,SHA);
     Object.assign(seen,{printouts:seen.printouts+1,notes:seen.notes+before.length,pages:seen.pages+pages.length,multiPage:seen.multiPage+before.filter(m=>m.last_page>m.first_page).length,
       nextLine:seen.nextLine+p.notes.flatMap(n=>n.items).filter(l=>/^[^\n]*:\n/.test(l)).length,final:seen.final+before.filter(m=>m.status==='Final').length});
     assert.deepStrictEqual(describePrintout(pages,p.form,SHA),before);
@@ -647,12 +671,17 @@ test('B-HIST-048 B-HIST-049 B-DOC-119 | guard: on ordinary printouts (every note
   }),{numRuns:2000});
   t.diagnostic(`${seen.printouts} printouts, ${seen.notes} notes (${seen.multiPage} over 2+ pages, ${seen.final} Final), ${seen.pages} pages, ${seen.nextLine} values on the next line`);
 });
-test('B-HIST-048 B-DOC-119 | guard: the shape measured in 61 saved notes (a blank Note Type with "Service Type: <value>" after it on the same line) changes note_type to null and nothing else',()=>{
+test('B-HIST-048 B-DOC-119 | guard: the two-column layout measured in 61 saved notes ("<Other Label>: <words> Service Type: <value>", then "Note Type: <words> <Other Label>: <words>") reads every field exactly as before, service type and note type included',()=>{
   fc.assert(fc.property(ordinaryPrintoutArb,p=>{
-    const pages=ordinaryPages(p,{shape61:true}),now=describePrintout(pages,p.form,SHA),before=describePrintoutBefore(pages,p.form,SHA);
-    assert.equal(now.length,before.length);
-    for(const [k,m] of before.entries()){assert.match(m.note_type,/^Service Type:/);assert.deepStrictEqual(now[k],{...m,note_type:null});}
+    const pages=ordinaryPages(p,{twoColumn:'all'}),before=describePrintoutBefore(pages,p.form,SHA);
+    for(const m of before){assert.notEqual(m.service_type,null);assert.ok(NOTE_TYPE_WORDS.some(w=>m.note_type.startsWith(w+' '))&&m.note_type.includes(': '),m.note_type);}
+    assert.deepStrictEqual(describePrintout(pages,p.form,SHA),before);
   }),{numRuns:1000});
+});
+test('B-HIST-048 B-DOC-119 | OPEN DEFECT (rest of DEFECT-DOCS-10) | in the two-column layout the note type stops where the next column\'s label begins ("Note Type: <words> <Other Label>: <words>" gives <words>); left as before, because the other labels are not known and a note type value may itself hold a colon',{todo:'DEFECT-DOCS-10'},()=>{
+  for(const [k,words] of NOTE_TYPE_WORDS.entries()){const tail=OTHER_TAILS[k];
+    const m=describePrintout([{page:1,text:`Date of Service: 10/05/2026\n${OTHER_FIELDS[k]} Service Type: Counseling\nNote Type: ${words} ${tail}`}],PN,SHA)[0];
+    assert.equal(m.note_type,words);}
 });
 // Saved documents arrays written by older versions (every key optional, ranges possibly invalid or overlapping,
 // extra keys; never first_page_note, which no older version wrote): page reads answer exactly as before.

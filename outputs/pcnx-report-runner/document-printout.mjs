@@ -158,6 +158,11 @@ export function verifyPrintout(pages,v,identity,{forms=PRINTOUT_DESIGNATION_FORM
 export const PRINTOUT_NOTE_FIELD_RULES=Object.freeze([
  'whole_label',         // the label counts only where a label is printed: at the start of a line, or after a colon, a
                         //   tab, two or more spaces or "|" on its line; never inside a longer label ("Prior Program:")
+ 'label_after_field',   // also after a single space when the text before it on its line holds a colon, i.e. another
+                        //   field: "<Other Label>: <value> Service Type: <value>" (measured in 61 saved notes, where
+                        //   two form columns were extracted onto one line)
+ 'original_fallback',   // a note with no whole label (in any recognised case) reads the field as the original reader
+                        //   did, from the first exact label anywhere; "Prior Program: Beta" alone still gives "Beta"
  'value_not_label',     // a value on the label's own line that begins with another known label is no value: null
                         //   ("Note Type: Service Type: Counseling" -> note type null, service type Counseling)
  'next_line_not_label', // a value taken from the next line is no value when that line begins like a label ("Service
@@ -170,14 +175,15 @@ export const PRINTOUT_NOTE_FIELD_RULES_ALL=Object.freeze([...PRINTOUT_NOTE_FIELD
 const NOTE_LABELS=['Program Completing Form','Program','Service Type','Note Type','Service Start Time','Service End Time','Provider Name','Date of Service','Medication Review Date','Final - Electronically Signed','Draft - Electronically Signed'];
 const KNOWN_LABEL=new RegExp(String.raw`^(?:${NOTE_LABELS.join('|')})[ \t]*:`,'i'),LABEL_LIKE=/^[A-Za-z][A-Za-z ()#\/-]*:/;
 // Pure: the value of one note field in a note's text, or null. The exact label is preferred; another letter case is
-// looked for only when no exact label is found (label_any_case). The value is the rest of the label's line, trimmed;
-// when that is empty, the next non-blank line, trimmed.
+// looked for only when no exact label is found (label_any_case); with neither, the original reader (original_fallback).
+// The value is the rest of the label's line, trimmed; when that is empty, the next non-blank line, trimmed.
 export function printoutNoteField(text,label,rules=PRINTOUT_NOTE_FIELD_RULES){
  const on=new Set(rules),s=String(text??'');
- const whole=i=>!on.has('whole_label')||/(?:^|\t| {2}|\||:)[ \t]*$/.test(s.slice(s.lastIndexOf('\n',i-1)+1,i));
+ const whole=i=>{if(!on.has('whole_label'))return true;const before=s.slice(s.lastIndexOf('\n',i-1)+1,i);
+  return /(?:^|\t| {2}|\||:)[ \t]*$/.test(before)||on.has('label_after_field')&&/:.*[^ \t] $/.test(before);};
  const find=(flags,ok)=>{for(const m of s.matchAll(new RegExp(`${label}:`,flags)))if(ok(m[0])&&whole(m.index))return m;return null;};
  const m=find('g',()=>true)??(on.has('label_any_case')?find('gi',w=>w!==`${label}:`&&(/^[A-Z]/.test(w)||on.has('label_lowercase'))):null);
- if(!m)return null;
+ if(!m)return on.has('whole_label')&&on.has('original_fallback')?s.match(new RegExp(`${label}:\\s*([^\\n]+)`))?.[1]?.trim()||null:null;
  const at=m.index+m[0].length,eol=s.indexOf('\n',at),same=s.slice(at,eol<0?s.length:eol).trim();
  if(same)return on.has('value_not_label')&&KNOWN_LABEL.test(same)?null:same;
  for(let p=eol;p>=0;){const q=s.indexOf('\n',p+1),line=s.slice(p+1,q<0?s.length:q).trim();
