@@ -905,7 +905,8 @@ function Find-PCNXClaudeEntries($Node, [System.Collections.ArrayList]$Found) {
     }
 }
 
-# Every registration that prune must respect: each Claude Code entry (see Find-PCNXClaudeEntries) and the Codex entry.
+# Every registration that prune must respect: each Claude Code entry (see Find-PCNXClaudeEntries) and the Codex entry, plus, for an
+# entry whose mcp.mjs is a link into another folder, that folder as well (Get-PCNXLinkedRegistration).
 # Throws when any of them cannot be read with certainty.
 function Get-PCNXAllRegistrations([string]$ClaudeConfigPath, [string]$CodexConfigPath) {
     $list = New-Object System.Collections.ArrayList
@@ -914,7 +915,35 @@ function Get-PCNXAllRegistrations([string]$ClaudeConfigPath, [string]$CodexConfi
     foreach ($e in $entries) { $null = $list.Add((ConvertTo-PCNXClaudeRegistration $e)) }
     $codex = Get-PCNXCodexEntry -ConfigPath $CodexConfigPath
     if ($codex) { $null = $list.Add((New-PCNXRegistration 'Codex config' $codex.Command $codex.Mcp $codex.Python $codex.StateDir $codex.DownloadsDir)) }
+    foreach ($r in @($list.ToArray())) {
+        $real = Get-PCNXLinkedRegistration $r
+        if ($real) { $null = $list.Add($real) }
+    }
     return $list.ToArray()
+}
+
+# Node runs the real file behind the mcp.mjs path it is given (it resolves links in the main module's path), and that file's
+# imports come from the folder it really lives in. So a registered mcp.mjs that is a file link into another release runs that
+# release's code. Returns a copy of the registration rooted where mcp.mjs really lives (the release, or the folder itself when the
+# real file is not at outputs\pcnx-report-runner\mcp.mjs), so prune keeps that release too; $null when mcp.mjs really lives in
+# the registered release (no link, or a link that resolves back into it). Without a link the list of registrations is unchanged.
+function Get-PCNXLinkedRegistration($Registration) {
+    try {
+        $real = Get-PCNXCanonicalPath $Registration.Mcp
+        $root = if ($real -match '\\outputs\\pcnx-report-runner\\mcp\.mjs$') {
+            [IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName($real)))
+        } else { [IO.Path]::GetDirectoryName($real) }
+        if (!$root) { return $null }
+        $registered = (Get-PCNXCanonicalPath $Registration.Root).TrimEnd('\')
+        if ([string]::Equals((Get-PCNXCanonicalPath $root).TrimEnd('\'), $registered, [StringComparison]::OrdinalIgnoreCase)) { return $null }
+        return [pscustomobject]@{
+            Source = "$($Registration.Source) (mcp.mjs is a link)"
+            Root = $root
+            Mcp = $real
+            StateDir = $Registration.StateDir
+            DownloadsDir = $Registration.DownloadsDir
+        }
+    } catch { return $null }
 }
 
 # Preflight for every command that changes or deletes releases or registrations (Install, Update, Rollback, Prune). Reads and
