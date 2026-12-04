@@ -199,10 +199,10 @@ test('DEFECT-DATAIN-09 pin (fixed Dec 3 2026) | a Progress Note Status file prin
   assert.equal(inspectCsv(bytes, PNS).records, 1);
 });
 
-// ---- B-HIST-041 (open): rows silently dropped, and a second table imported as records ---------------------------------------
+// ---- B-HIST-041: rows silently dropped (DEFECT-DATAIN-03), and a second table imported as records (DEFECT-DATAIN-10) ---------
 // Record-like = a row after the header with at least one non-blank cell that is not a Totals/page line.
 const anomaly = fc.constantFrom('short', 'long', 'blankId', 'shifted');
-test('B-HIST-041 | OPEN DEFECT | for every export with one record-like row that is not a well-formed record (short, long, blank ID, or shifted so its ID column holds text), the ingest pipeline either refuses the file or saves that row; it never disappears silently', {todo: 'DEFECT-DATAIN-03'}, async () => {
+test('B-HIST-041 | TESTED, fixed Dec 3 2026 | for every export with one record-like row that is not a well-formed record (short, long, blank ID, or shifted so its ID column holds text), the ingest pipeline either refuses the file or saves that row; it never disappears silently', async () => {
   await fc.assert(fc.asyncProperty(fc.array(idText, {minLength: 1, maxLength: 3}), anomaly, async (ids, kind) => {
     const good = ids.map(id => [id, 'Sample', '01/02/2026', 'Final']);
     const odd = {short: ['000124', 'Sample', '01/03/2026'], long: ['000124', 'Sample', '01/03/2026', 'Final', 'x'], blankId: ['', 'Sample', '01/03/2026', 'Final'], shifted: ['Sample', '01/03/2026', 'Final', '000124']}[kind];
@@ -210,13 +210,47 @@ test('B-HIST-041 | OPEN DEFECT | for every export with one record-like row that 
     try { const b = await run; assert.equal(b.records, good.length + 1, `${kind}: row dropped silently`); } catch (e) { if (e instanceof assert.AssertionError) throw e; }
   }), {numRuns: 40});
 });
-test('DEFECT-DATAIN-03 pin (pipeline) | a blank-ID row and a shifted row pass both inspectCsv and ingest and are not saved', async () => {
-  for (const odd of [['', 'Sample', '01/03/2026', 'Final'], ['Sample', '01/03/2026', 'Final', '000124']]) {
-    const b = await P.ingest('progress-note-status', csvBytes([...preamble(), PNS_HEAD, ['000123', 'Sample', '01/02/2026', 'Final'], odd]));
-    assert.equal(b.records, 1);
+// FIXED PROPERTY, wider than the record: on every report whose layout was measured, one damaged client row (a cell missing or
+// added with its ID kept; the ID blanked; the ID replaced by text; the row shifted one cell so its ID column holds text) placed
+// anywhere among 1 to 4 records is refused by inspectCsv itself, so the job never reports a valid export for the file.
+const DAMAGE = ['short', 'long', 'blankId', 'textId', 'shifted'];
+function damage(row, kind, idx) {
+  const r = [...row];
+  if (kind === 'short') r.splice(r.length - 1 === idx ? 0 : r.length - 1, 1);
+  if (kind === 'long') r.push('extra');
+  if (kind === 'blankId') r[idx] = '';
+  if (kind === 'textId') r[idx] = 'Sample, Ana';
+  if (kind === 'shifted') { r.splice(idx, 1); r.push(row[idx]); if (r[idx] === row[idx]) r[idx] = 'Final'; }
+  return r;
+}
+test('DEFECT-DATAIN-03 | TESTED, fixed Dec 3 2026 | on every measured report layout, one damaged client row anywhere among the records makes inspectCsv refuse the file (IMPORT_INVALID, 502) and readExport refuse the download', async () => {
+  await fc.assert(fc.asyncProperty(fc.constantFrom(...CSV_ROW_LAYOUT_REPORTS), fc.array(idText, {minLength: 1, maxLength: 4}), fc.constantFrom(...DAMAGE), fc.nat(), async (report, ids, kind, at) => {
+    const t = TEMPLATES[report], spec = reportById(report), idx = t.head.findIndex(c => /^(patient id|member id|client id|patid-ep|client)$/i.test(c));
+    const recs = ids.map(id => t.row(id, 'Sample')), i = at % recs.length;
+    recs[i] = damage(recs[i], kind, idx);
+    const bytes = csvBytes([...t.title, t.head, ...recs]);
+    assert.throws(() => inspectCsv(bytes, spec), e => rowsRefused(e) || /Financial eligibility audit row/.test(e.message), `${report} ${kind}`);
+    await assert.rejects(full(report, bytes), e => e.code === 'INVALID_DOWNLOAD' && e.status === 502);
+  }), {numRuns: 200});
+});
+// Still open (split from DEFECT-DATAIN-03): the two reports with no saved real export, whose layout is not checked, and a row
+// that lost a cell AND its ID at the end of the file, which looks exactly like the measured footer row (narrower, no ID).
+test('DEFECT-DATAIN-03 | OPEN DEFECT (Problem List Reminder, Documents in Draft, and a narrow ID-less row at the end, still open) | a damaged client row is never dropped silently', {todo: 'DEFECT-DATAIN-03'}, () => {
+  for (const [report, kind] of [['problem-list-reminder', 'blankId'], ['documents-in-draft', 'shifted'], ['progress-note-status', 'lostId']]) {
+    const t = TEMPLATES[report], recs = [t.row('000123', 'Sample'), t.row('000124', 'Sample')];
+    recs[1] = kind === 'lostId' ? recs[1].slice(1) : damage(recs[1], kind, 0);
+    assert.throws(() => inspectCsv(csvBytes([...t.title, t.head, ...recs]), reportById(report)), report);
   }
-  // Short and long rows with a numeric ID are refused at ingest (the job result still drops them: see DEFECT-DATAIN-03).
-  await assert.rejects(P.ingest('progress-note-status', csvBytes([...preamble(), PNS_HEAD, ['000123', 'Sample', '01/02/2026', 'Final'], ['000124', 'Sample']])));
+});
+// Pin rewritten: the same files are now refused by inspectCsv (so also by the pipeline), and nothing is saved.
+test('DEFECT-DATAIN-03 pin (pipeline, fixed Dec 3 2026) | a blank-ID row and a shifted row are refused by inspectCsv; a short row with a numeric ID is refused with store.ingest\'s own message', async () => {
+  for (const odd of [['', 'Sample', '01/03/2026', 'Final'], ['Sample', '01/03/2026', 'Final', '000124']]) {
+    const bytes = csvBytes([...preamble(), PNS_HEAD, ['000123', 'Sample', '01/02/2026', 'Final'], odd]), before = batchCount();
+    assert.throws(() => inspectCsv(bytes, PNS), e => rowsRefused(e) && e.message === 'A row shaped like a client record has no valid client identifier.');
+    await assert.rejects(P.ingest('progress-note-status', bytes), rowsRefused);
+    assert.equal(batchCount(), before);
+  }
+  await assert.rejects(P.ingest('progress-note-status', csvBytes([...preamble(), PNS_HEAD, ['000123', 'Sample', '01/02/2026', 'Final'], ['000124', 'Sample']])), e => rowsRefused(e) && e.message === 'A client record has an unexpected column count.');
 });
 test('B-HIST-041 | OPEN DEFECT | for every export followed by a second table (blank line, its own header, numeric first cells), no row of the second table is saved as a record of the report; the file is refused or those rows are left out', {todo: 'DEFECT-DATAIN-10'}, async () => {
   await fc.assert(fc.asyncProperty(fc.array(idText, {minLength: 1, maxLength: 3}), fc.array(fc.integer({min: 1, max: 99999}), {minLength: 1, maxLength: 3}), fc.boolean(), async (ids, refs, sameWidth) => {
@@ -225,12 +259,17 @@ test('B-HIST-041 | OPEN DEFECT | for every export followed by a second table (bl
     try { const b = await run; assert.equal(b.records, ids.length, 'second-table rows imported as client records'); } catch (e) { if (e instanceof assert.AssertionError) throw e; }
   }), {numRuns: 40});
 });
-test('DEFECT-DATAIN-10 pin | the reproduction from the history review: a same-width second table row "555,Declined,01/04/2026" is saved as client 555', async () => {
+test('DEFECT-DATAIN-10 pin (DEFECT-DATAIN-03 rows) | the reproduction from the history review is refused by inspectCsv through its blank-ID and short rows; the second table row "555" itself is not yet recognised', async () => {
   const head = ['Patient ID', 'Name', 'Date of Service'];
-  const csv = inspectCsv(Buffer.from('Progress Note Status\nPatient ID,Name,Date of Service\n000123,A,01/02/2026\n,A,01/03/2026\n000124,B\nReferral No,Reason,Status\n555,Declined,01/04/2026\n'), {id: 'progress-note-status', form: 'Progress Note Status'});
-  assert.deepEqual(csv.dataRows.map(r => r.join(',')), ['000123,A,01/02/2026', '555,Declined,01/04/2026']);
-  const b = await P.ingest('progress-note-status', csvBytes([...preamble(), [...head, 'Form Status'], ['000123', 'A', '01/02/2026', 'Final'], [''], ['Referral No', 'Reason', 'Status', 'Date'], ['555', 'Declined', 'Closed', '01/04/2026']]));
-  assert.deepEqual(P.patids(b.id), ['000123', '555']);
+  const spec = {id: 'progress-note-status', form: 'Progress Note Status'};
+  assert.throws(() => inspectCsv(Buffer.from('Progress Note Status\nPatient ID,Name,Date of Service\n000123,A,01/02/2026\n,A,01/03/2026\n000124,B\nReferral No,Reason,Status\n555,Declined,01/04/2026\n'), spec), e => {
+    assert.ok(rowsRefused(e));
+    assert.deepEqual(e.row_check.contradictions, [{check: 'other_width_record', first_row: 4, rows: 1}, {check: 'header_width_non_record', first_row: 3, rows: 2}]);
+    return true;
+  });
+  // A second table whose heading is narrower than the report header and whose rows have its width is still read as records.
+  const csv = inspectCsv(csvBytes([...preamble(), [...head, 'Form Status'], ['000123', 'A', '01/02/2026', 'Final'], ['Referral No', 'Reason'], ['555', 'Declined', 'Closed', '01/04/2026']]), PNS);
+  assert.deepEqual(csv.dataRows.map(r => r[0]), ['000123', '555']);
 });
 
 // ---- B-HIST-042 (open): an all-patient County and Aid Code file narrowed to one patient -------------------------------------

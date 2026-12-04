@@ -175,19 +175,23 @@ test('DEFECT-DATAIN-02 pin (fixed Dec 3 2026) | a client row whose comment says 
   assert.deepEqual([inspectCsv(enc('Patient ID,Patient Name,Comment\r\nNo records found\r\n')).empty, inspectCsv(enc('Patient ID,Patient Name,Comment\r\nNo records found\r\n')).records], [true, 0]);
 });
 
-// DEFECT-DATAIN-03: a client row (numeric identifier) whose column count differs from the header is silently left out of
-// dataRows (csv.mjs:48), so a file whose only client rows have an extra or missing cell is returned as a valid EMPTY export
-// (empty:true, records:0) with no error. store.mjs ingest has its own width check and refuses such a file, but report.mjs
-// returns the export result (empty, records) and its date_scope (dateScope never sees the row) before ingest runs.
-test('INV-DATAIN-12 | COUNTEREXAMPLE | a row with a valid client identifier is either counted as a data row or makes inspectCsv refuse the file; it never disappears silently', {todo: 'DEFECT-DATAIN-03'}, () => {
-  const text = 'Patient ID,Patient Name,Program\r\n000999,"Sample,Ana",Site A,extra\r\n';
-  let r; try { r = inspectCsv(enc(text)); } catch { return; }
-  assert.equal(r.records, 1);
+// DEFECT-DATAIN-03 (fixed Dec 3 2026). Before: a client row (valid identifier) whose column count differs from the header was
+// silently left out of dataRows, so a file whose only client rows had an extra or missing cell was returned as a valid EMPTY
+// export; only store.mjs ingest refused it. Argument: every row below the header with a valid identifier in its ID cell is
+// either of the header's width (a record, counted in dataRows) or of another width (csvRowVerdict other_width_record, which
+// refuses for every report and no spec). Cross-check: random rows of IDs and text of any width.
+test('INV-DATAIN-12 | PROVED-BY-ARGUMENT, fixed Dec 3 2026 | a row with a valid client identifier is either counted as a data row or makes inspectCsv refuse the file; it never disappears silently', () => {
+  assert.throws(() => inspectCsv(enc('Patient ID,Patient Name,Program\r\n000999,"Sample,Ana",Site A,extra\r\n')), /unexpected column count/);
+  const header = ['Patient ID', 'Patient Name', 'Program', 'Date of Service'];
+  fc.assert(fc.property(fc.array(fc.array(fc.oneof(textCell, idArb), {minLength: 1, maxLength: 6}), {maxLength: 6}), body => {
+    let r; try { r = inspectCsv(enc(csvText([header, ...body]))); } catch { return; }
+    const withId = body.filter(x => /^\d+$/.test((x[0] || '').trim()));
+    assert.equal(r.records, withId.length, JSON.stringify(body));
+  }), {numRuns: 2000});
 });
-test('DEFECT-DATAIN-03 pin | a one-client file with an extra cell on the client row is returned as an empty export', () => {
-  const r = inspectCsv(enc('Patient ID,Patient Name,Program\r\n000999,"Sample,Ana",Site A,extra\r\n'));
-  assert.deepEqual([r.empty, r.records, r.header], [true, 0, 0]);
-  assert.deepEqual(dateScope(r, 'Program', {start_date: '2026-01-01', end_date: '2026-01-31'}), {field: 'Program', in_range: 0, before_start: 0, after_end: 0, missing_or_unreadable: 0});
+test('DEFECT-DATAIN-03 pin (fixed Dec 3 2026) | a one-client file with an extra cell on the client row is refused by inspectCsv with store.ingest\'s message, code IMPORT_INVALID and status 502', () => {
+  assert.throws(() => inspectCsv(enc('Patient ID,Patient Name,Program\r\n000999,"Sample,Ana",Site A,extra\r\n')),
+    e => e.message === 'A client record has an unexpected column count.' && e.code === 'IMPORT_INVALID' && e.status === 502 && e.row_check.kinds.other_width_record === 1);
 });
 
 // Domain: every non-history catalog report (10 specs). Argument (csv.mjs:33-34): when the spec names a form (and is not
