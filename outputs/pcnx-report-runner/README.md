@@ -78,7 +78,7 @@ Installing, updating, rolling back and pruning releases are covered in the packa
 
 ### Scope rules
 
-- `programs` defaults to `["ALL"]`, the sites available at run time. Named sites must match exactly; an unavailable site fails instead of broadening.
+- `programs` defaults to `["ALL"]`, the sites available at run time. Named sites must match exactly; an unavailable site fails instead of broadening. A census (like the history reports) requested for named sites is refused `IMPORT_INVALID` when a row's Program names another site.
 - `programs: ["BLANK"]` (authorization-status only) selects the provider and leaves Program empty; the Sage guide says provider authorizations (PAuths) appear only then. A BLANK capture never reuses or replaces an ALL capture; saved-data defaults keep reading ALL. `POST /api/data/authorization-scope` compares the newest BLANK and ALL captures of the same window and basis, counts only.
 - Agency-wide reports (`county-aid-code`, `financial-eligibility-change`, `diagnosis-history`) take `ALL`. Medication history ALL leaves Program blank, as the SAPC guide specifies.
 - Requested dates are parameters, not proof of coverage. Census can return earlier admissions; all records are kept and `date_scope`/`warnings` flag out-of-range dates (header `X-PCNX-Date-Scope-Review: required`).
@@ -97,7 +97,8 @@ Installing, updating, rolling back and pruning releases are covered in the packa
 ### Files and validation
 
 - Source CSVs are kept byte-for-byte. Structure, required columns, counts and ID widths are checked before the snapshot and rows commit in one transaction with the file's SHA-256.
-- Each download has a `.json` sidecar: filters, actual programs, basis, generation time, `header_row`, `records` (report records, not clients), encoding, empty status, `date_scope`.
+- A CSV whose parameter lines above the column headings print a date range (`Provider Site Admission Dates:`, `Date Range:` or `From:`, M/D/YYYY to M/D/YYYY) other than the requested one, or a `PATID:` or `Patient:` value with a digit (one patient; `N/A`, `All Patients` or nothing means all), is refused as `REPORT_MISMATCH` (`report_failure.mismatch` names a differing date) and nothing is imported. A report that prints none of these is accepted as before; printed provider, program and `Client ID:` lines are not compared.
+- Each download has a `.json` sidecar: filters, actual programs, basis, generation time, `header_row`, `records` (report records, not clients), encoding, empty status, `date_scope`, and `sha256` of the saved file (also in the job result).
 - Use a real CSV parser (metadata above the header, quoted line breaks) and keep IDs as text. XLSX is an original export only, never imported.
 - Progress Note Status and Discharge Reason store `status` from "Form Status"; Provider Services stores `status` from "Status" and `site` from "Contracting Provider Program".
 
@@ -229,7 +230,7 @@ The service listens on `http://127.0.0.1:4127` (loopback only) and checks Host, 
 | POST/GET | `/api/jobs/read`; `/api/jobs/{id}`, `/data`, `/download`, `/export` | Jobs |
 | POST | `/api/usage`, `/api/service/stop`, `/admin/shutdown` | Usage; graceful stop |
 
-Data reads answer 200 complete, 202 pending, 409 sign-in or conflict, 502 failed. A disconnected caller does not cancel a job. A download whose job recorded a SHA-256 for the file is hashed before sending; if the file changed it answers 409 `SOURCE_CHANGED` and sends none of it. Files without a recorded SHA-256 are served as they are. The MCP client retries a dropped connection once, and only for read-only routes; submissions are never replayed.
+Data reads answer 200 complete, 202 pending, 409 sign-in or conflict, 502 failed. A disconnected caller does not cancel a job. A download whose job recorded a SHA-256 for the file is hashed before sending; if the file changed it answers 409 `SOURCE_CHANGED` and sends none of it. Catalog report and billing exports record one; files of older jobs without a recorded SHA-256 are served as they are. The MCP client retries a dropped connection once, and only for read-only routes; submissions are never replayed.
 
 `/api/service/stop` and `/admin/shutdown` refuse 409 `BUSY` (with `reason`) while a job or connect runs, a hold is active, or the window is not verified at Home. After a person has looked at the window, `{"force_after_review": true}` stops past a hold or unverified surface (never during a running export or connect).
 

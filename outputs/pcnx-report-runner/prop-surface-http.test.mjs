@@ -6,7 +6,7 @@ import test, {after} from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import {createHash, randomUUID} from 'node:crypto';
-import {mkdtemp, mkdir, writeFile, rm, readFile} from 'node:fs/promises';
+import {mkdtemp, mkdir, writeFile, rm, readFile, readdir} from 'node:fs/promises';
 import {readFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
@@ -15,7 +15,8 @@ import {createTestServer as createServer} from './test-vault.mjs';
 import {closeVaultWorkers} from './vault.mjs';
 import {BillingKernel} from './billing-kernel.mjs';
 import {currentAutoReconnect} from './auto-reconnect.mjs';
-import {provider, programs} from './report.mjs';
+import {provider, programs, Runner, origin, dateText, readExport} from './report.mjs';
+import {reportById} from './catalog.mjs';
 
 const version = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
 const roots = [];
@@ -322,6 +323,102 @@ test('DEFECT-SURFACE-08 pinned (fixed Dec 3 2026): a same-length replacement of 
   assert.deepEqual(json(r), {code: 'SOURCE_CHANGED', message: 'The saved file no longer matches this job.'});
   assert.equal(r.headers['content-type'], 'application/json');
   assert.ok(!r.bytes.includes(changed.subarray(0, 16)), 'changed bytes were sent');
+});
+
+// DEFECT-SURFACE-08, the half fixed second (Dec 3 2026): a catalog export records the SHA-256 of the exact bytes it saved
+// (report.mjs readExport, kept in the job result and its .json sidecar), so its download is checked too.
+// A real Runner.run over a fake report page (the success path of the prop-report-run.test.mjs harness): validate, the date
+// entry, the header check, the export options, the download, readExport and the result assembly all run as shipped. The
+// download writes `bytes` into this server's downloads folder.
+function catalogRunner(request, bytes) {
+  const spec = reportById(request.report), all = request.programs[0] === 'ALL', noop = async () => {};
+  const values = new Map(), listeners = new Map(), emit = (ev, x) => { for (const fn of [...(listeners.get(ev) || [])]) fn(x); };
+  const header = `Date Range: ${dateText(request.start_date)} - ${dateText(request.end_date)} ${spec.date_bases ? spec.date_bases[request.date_basis] : ''}`;
+  let formatOpen = false, popupResolve;
+  const popup = new Promise(r => { popupResolve = r; });
+  const frame = {
+    getByRole: (role, o = {}) => ({waitFor: noop, check: noop, uncheck: noop, nth: () => ({selectOption: noop}),
+      click: async () => { if (o.name === 'Export') formatOpen = true; if (o.name === 'Ok') setTimeout(() => emit('download', {failure: async () => null, saveAs: f => writeFile(f, bytes)}), 1); }}),
+    locator: sel => ({waitFor: async () => { if (sel === '#FormatOptions' && !formatOpen) throw Object.assign(new Error('synthetic timeout'), {name: 'TimeoutError'}); }, selectOption: noop, fill: noop}),
+    frameLocator: () => ({getByText: q => typeof q === 'string' ? {count: async () => 0} : {first: () => ({waitFor: noop, innerText: async () => header, locator: () => ({innerText: async () => header})})}})
+  };
+  const viewer = {on: (ev, fn) => { if (!listeners.has(ev)) listeners.set(ev, new Set()); listeners.get(ev).add(fn); }, off: (ev, fn) => listeners.get(ev)?.delete(fn), isClosed: () => false, close: noop,
+    url: () => 'https://lasapcnx.netsmartcloud.com/AvatarNX-ReportViewer/View.aspx?x=1', waitForURL: noop, frameLocator: () => frame, locator: () => ({count: async () => 0})};
+  const live = programs.map(name => ({name, selected: spec.program && all ? true : !all && request.programs.includes(name)}));
+  const combos = new Map([...(spec.choices || []), ...(spec.reporting_criteria ? [['Report Criteria', spec.reporting_criteria]] : []), ...(spec.date_bases ? [[spec.basis_label ?? 'Date Selector', spec.date_bases[request.date_basis]]] : [])]);
+  const p = {
+    on() {}, off() {}, isClosed: () => false, url: () => `${origin}/#/form/report`, waitForTimeout: noop, waitForURL: noop,
+    locator: sel => {
+      if (sel === `[id="nxSubmitButton_${spec.form_id}"]`) return {isVisible: async () => true, waitFor: noop, click: async () => { setTimeout(() => popupResolve(viewer), 5); }};
+      if (sel === '.p-dropdown') return {filter: ({has}) => ({getByRole: () => ({click: noop}), locator: () => ({innerText: async () => combos.get(has.combo) ?? '', elementHandle: async () => ({})})})};
+      if (sel === '[id^="nxSubmitButton_"]:visible' || sel === `[id="nxSubmitButton_${spec.form_id}"]:visible`) return {count: async () => 1};
+      if (sel === '[role="dialog"]:visible,[role="alertdialog"]:visible') return {count: async () => 0, evaluateAll: async () => false};
+      throw new Error('fake page: unexpected selector ' + sel);
+    },
+    getByRole: (role, o = {}) => {
+      if (role === 'textbox') return {fill: async v => { values.set(o.name, v); }, click: noop, press: noop, count: async () => 1, isVisible: async () => true, pressSequentially: async v => { values.set(o.name, v); }, inputValue: async () => values.get(o.name) ?? ''};
+      if (role === 'combobox') return {combo: o.name};
+      if (role === 'option' && !o.name) return {evaluateAll: async () => [{name: provider, selected: true}, ...(spec.program ? live : [])]};
+      return {click: noop, waitFor: noop};
+    },
+    waitForEvent: () => popup
+  };
+  const r = new Runner(main.downloads);
+  Object.assign(r, {ctx: {on() {}, off() {}, pages: () => [p]}, page: p, status: async () => ({state: 'ready'}), guardReportForm: noop,
+    acquireReportPage: async () => ({page: p, ownedPopupCount: () => 0, release: noop})});
+  return r;
+}
+const PNS_CSV = Buffer.from('"Progress Note Status Report"\r\n"Print Date: 12/01/2026"\r\n"Patient ID","Patient Name","Date of Service","Form Status"\r\n"000999","Sample, Ana","10/15/2026","Final"\r\n"000998","Example, Bo","10/16/2026","Final"\r\n');
+const XLSX_BYTES = Buffer.concat([Buffer.from('PK\x03\x04[Content_Types].xml xl/workbook.xml '), Buffer.alloc(200, 0x20)]);
+test('DEFECT-SURFACE-08 end to end | TESTED, fixed Dec 3 2026 | a catalog export (CSV and XLSX) records the SHA-256 of the file it saved; its download serves those bytes, refuses them once replaced (409 SOURCE_CHANGED), and an older job of the same kind without the field is served as before', async () => {
+  for (const format of ['csv', 'xlsx']) {
+    const v = {report: 'progress-note-status', start_date: '2026-10-01', end_date: '2026-10-31', programs: ['ALL'], format}, bytes = format === 'csv' ? PNS_CSV : XLSX_BYTES, id = randomUUID();
+    const result = await catalogRunner(v, bytes).run(v, id, () => {});
+    assert.equal(result.sha256, sha(bytes), format);
+    assert.deepEqual(await readFile(path.join(main.downloads, result.name)), bytes, format);
+    assert.equal(JSON.parse(await readFile(path.join(main.downloads, result.name + '.json'), 'utf8')).sha256, result.sha256, format);
+    const job = {id, filters: {...v}, state: 'running', result, created_at: new Date().toISOString()};
+    if (format === 'csv') { const b = await app.store.ingest(job, main.downloads); assert.equal(b.sha256, result.sha256); } // the queue's path for a CSV
+    else app.store.save({...job, state: 'complete'});
+    assert.equal(app.store.job(id).state, 'complete');
+    const ok = await raw({url: `/api/jobs/${id}/download`});
+    assert.equal(ok.status, 200, format); assert.deepEqual(ok.bytes, bytes);
+    const changed = Buffer.from(bytes); changed[changed.length - 3] ^= 0x01;
+    await writeFile(path.join(main.downloads, result.name), changed);
+    const refused = await raw({url: `/api/jobs/${id}/download`});
+    assert.equal(refused.status, 409, format);
+    assert.deepEqual(json(refused), {code: 'SOURCE_CHANGED', message: 'The saved file no longer matches this job.'});
+    // An older job of the same kind (saved before the field existed): served as it is, even after its file changed.
+    const oldId = randomUUID(), oldName = `${oldId}.${format}`, {sha256: _drop, ...older} = result;
+    await writeFile(path.join(main.downloads, oldName), changed);
+    app.store.save({id: oldId, filters: {...v}, state: 'complete', result: {...older, name: oldName}, created_at: new Date().toISOString()});
+    const served = await raw({url: `/api/jobs/${oldId}/download`});
+    assert.equal(served.status, 200, format); assert.deepEqual(served.bytes, changed);
+  }
+});
+// DEFECT-DATAIN-09 wiring: Runner.run hands its validated request to readExport, so a CSV printing another range fails the job
+// as REPORT_MISMATCH at validate_report, with no result and no .json sidecar.
+test('DEFECT-DATAIN-09 end to end | TESTED, fixed Dec 3 2026 | Runner.run refuses a CSV whose printed date range differs from the request (REPORT_MISMATCH) and writes no sidecar', async () => {
+  const v = {report: 'progress-note-status', start_date: '2026-10-01', end_date: '2026-10-31', programs: ['ALL'], format: 'csv'}, id = randomUUID();
+  const bytes = Buffer.from(PNS_CSV.toString('utf8').replace('"Print Date: 12/01/2026"', '"Date Range: 10/1/2025 to 10/31/2025"'));
+  await assert.rejects(catalogRunner(v, bytes).run(v, id, () => {}), e => {
+    assert.equal(e.code, 'REPORT_MISMATCH'); assert.equal(e.report_failure?.primary_stage, 'validate_report');
+    assert.deepEqual(e.report_failure?.mismatch, {field: 'start_date', expected: '10/01/2026', observed: '10/01/2025'});
+    return true;
+  });
+  const left = (await readdir(main.downloads)).filter(f => f.includes(id));
+  assert.ok(left.every(f => !f.endsWith('.json')), left.join(' '));
+});
+test('DEFECT-SURFACE-08 | TESTED, fixed Dec 3 2026 | readExport returns the SHA-256 of exactly the bytes it accepted, for every accepted CSV and XLSX', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'pcnx-prop-surface-digest-')); roots.push(dir);
+  const pns = reportById('progress-note-status');
+  await fc.assert(fc.asyncProperty(fc.constantFrom('csv', 'xlsx'), fc.uint8Array({maxLength: 400}), fc.string({maxLength: 40}), async (format, pad, note) => {
+    const bytes = format === 'xlsx' ? Buffer.concat([XLSX_BYTES, Buffer.from(pad)]) : Buffer.from(PNS_CSV.toString('utf8').replace('Sample, Ana', JSON.stringify(note).slice(1, -1).replace(/"/g, "'")));
+    const file = path.join(dir, `${randomUUID()}.${format}`); await writeFile(file, bytes);
+    const r = await readExport(file, format, pns, {report: 'progress-note-status', start_date: '2026-10-01', end_date: '2026-10-31', programs: ['ALL'], format}).catch(e => ({error: e.code}));
+    if (r.error) return;
+    assert.equal(r.sha256, sha(bytes)); assert.equal(r.bytes, bytes.length);
+  }), {numRuns: RUNS(80)});
 });
 
 // ---------------------------------------------------------------------------------------------------------------------------
