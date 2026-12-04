@@ -20,7 +20,7 @@ The Codex `divine-pcnx` entry must keep the layout setup writes: a `[mcp_servers
 
 ## Updates
 
-Install GitHub CLI from https://cli.github.com and run `gh auth login` once on the other machine. Double-click **Update PCNX.cmd** to fetch the latest release, verify its SHA-256, and replace only manifest-listed software files. The updater refuses to run while the local service or MCP is running. Close Codex and stop the local PCNX service while idle, then update and reopen Codex.
+Install GitHub CLI from https://cli.github.com and run `gh auth login` once on the other machine. Double-click **Update PCNX.cmd** to fetch the latest release, verify its SHA-256, and replace only manifest-listed software files. Each manifest path must be a plain relative path inside the release, and the local `config.json` is never replaced. Every file is backed up before any is replaced; if a file cannot be replaced or setup then fails, the previous files are put back, and every outcome names the backup folder. The updater refuses to run while the local service or MCP is running. Close Codex and stop the local PCNX service while idle, then update and reopen Codex.
 
 Saved data stays under `work\pcnx-runner\private`; exports stay under `outputs\pcnx-report-runner\downloads`. Updates preserve both. GitHub contains software only: no patient database, exports, documents, passwords, browser profiles, sign-in sessions, or connection tokens. You must sign in separately on each machine. GitHub distributes this Windows application; the MCP and PCNX browser still run locally.
 

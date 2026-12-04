@@ -70,16 +70,54 @@ foreach ($f in $new.files) {
 $backup = Join-Path $tmp 'previous-software'
 New-Item -ItemType Directory -Force -Path $backup | Out-Null
 $paths = @($new.files.path) + 'manifest.json'
-foreach ($rel in $paths) {
-    $dst = Join-Path $PSScriptRoot $rel
-    if (Test-Path -LiteralPath $dst) {
+# 1. Back up every file that will be replaced before replacing any, so a failure here leaves the release unchanged. A destination
+# named twice (another spelling of the same file) is backed up and copied once: copying it again would only repeat the same bytes.
+$plan = New-Object System.Collections.ArrayList
+$planned = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+try {
+    foreach ($rel in $paths) {
+        $dst = Join-Path $PSScriptRoot $rel
+        if (!$planned.Add([IO.Path]::GetFullPath($dst))) { continue }
+        $had = Test-Path -LiteralPath $dst
         $bak = Join-Path $backup $rel
-        New-Item -ItemType Directory -Force -Path (Split-Path $bak) | Out-Null
-        Copy-Item -LiteralPath $dst -Destination $bak
+        if ($had) {
+            New-Item -ItemType Directory -Force -Path (Split-Path $bak) | Out-Null
+            Copy-Item -LiteralPath $dst -Destination $bak
+        }
+        $keep = $had -and [string]::Equals([IO.Path]::GetFullPath($dst), $localConfig, [StringComparison]::OrdinalIgnoreCase)
+        $null = $plan.Add([pscustomobject]@{ Rel = $rel; Dst = $dst; Bak = $bak; Had = $had; Keep = $keep })
     }
-    if ([string]::Equals([IO.Path]::GetFullPath($dst), $localConfig, [StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $dst)) { continue }
-    New-Item -ItemType Directory -Force -Path (Split-Path $dst) | Out-Null
-    Copy-Item -LiteralPath (Join-Path $pkg $rel) -Destination $dst -Force
+} catch { throw "Update stopped before any software file was replaced: $($_.Exception.Message) This release is unchanged. Backup folder (partial): $backup" }
+# 2. Replace the files, then run the packaged Install. On any failure the replaced files are put back from the backup (files the
+# update added are removed, with folders it created when empty) and the message says where the backup is.
+$touched = New-Object System.Collections.ArrayList
+$createdDirs = New-Object System.Collections.ArrayList
+try {
+    foreach ($p in $plan) {
+        if ($p.Keep) { continue }
+        $null = $touched.Add($p)
+        $missing = @(); $d = Split-Path $p.Dst
+        while ($d -and !(Test-Path -LiteralPath $d)) { $missing = @($d) + $missing; $d = Split-Path $d }
+        foreach ($m in $missing) { $null = $createdDirs.Add($m) }
+        New-Item -ItemType Directory -Force -Path (Split-Path $p.Dst) | Out-Null
+        Copy-Item -LiteralPath (Join-Path $pkg $p.Rel) -Destination $p.Dst -Force
+    }
+    & (Join-Path $PSScriptRoot 'Install-PCNX.ps1') -ConfigPath $ConfigPath -ClaudeConfigPath $ClaudeConfigPath -StateDir $StateDir -DownloadsDir $DownloadsDir -SkipDependencies:$SkipDependencies
+} catch {
+    $why = $_.Exception.Message
+    $problems = New-Object System.Collections.ArrayList
+    foreach ($p in $touched) {
+        try {
+            if ($p.Had) {
+                if (!(Test-Path -LiteralPath $p.Dst) -or (Get-FileHash -LiteralPath $p.Dst -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $p.Bak -Algorithm SHA256).Hash) { Copy-Item -LiteralPath $p.Bak -Destination $p.Dst -Force }
+            } elseif (Test-Path -LiteralPath $p.Dst) { Remove-Item -LiteralPath $p.Dst -Force }
+        } catch { $null = $problems.Add("$($p.Rel): $($_.Exception.Message)") }
+    }
+    for ($i = $createdDirs.Count - 1; $i -ge 0; $i--) {
+        $d = $createdDirs[$i]
+        if ((Test-Path -LiteralPath $d) -and !(Get-ChildItem -LiteralPath $d -Force | Select-Object -First 1)) { try { Remove-Item -LiteralPath $d } catch {} }
+    }
+    if (!$problems.Count) { throw "Update to PCNX MCP $($new.version) failed, so the previous software files were put back. Previous software is saved at $backup. $why" }
+    throw "Update to PCNX MCP $($new.version) failed AND these files could not be put back: $($problems -join '; '). Copy them from $backup. $why"
 }
-& (Join-Path $PSScriptRoot 'Install-PCNX.ps1') -ConfigPath $ConfigPath -ClaudeConfigPath $ClaudeConfigPath -StateDir $StateDir -DownloadsDir $DownloadsDir -SkipDependencies:$SkipDependencies
 Write-Output "Updated to PCNX MCP $($new.version). Previous software is saved at $backup."

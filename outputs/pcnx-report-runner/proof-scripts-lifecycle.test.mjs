@@ -521,13 +521,13 @@ T(`INV-SCRIPTS-24 | PROVED-EXHAUSTIVE (full domain with PCNX_PROP_DEEP=1; defaul
 
 // ---- Update: package stand-in ------------------------------------------------------------------------------------------------
 // files: [{path: manifest path, entry: zip entry name (default path), content}]; the real Install-PCNX.ps1, PCNX-Common.ps1 and
-// claude-config.mjs are always included (Update runs the packaged Install).
-async function ghPackage(dir, tag, version, files) {
+// claude-config.mjs are always included (Update runs the packaged Install); `install` / `claudeConfig` replace their contents.
+async function ghPackage(dir, tag, version, files, {install, claudeConfig} = {}) {
   const pkg = path.join(dir, `pkg-${tag}`), bin = path.join(dir, `ghbin-${tag}`);
   await mkdir(pkg, {recursive: true}); await mkdir(bin, {recursive: true});
-  const all = [{path: 'Install-PCNX.ps1', content: await readFile(path.join(root, 'Install-PCNX.ps1'))},
+  const all = [{path: 'Install-PCNX.ps1', content: install ?? await readFile(path.join(root, 'Install-PCNX.ps1'))},
     {path: 'outputs/pcnx-report-runner/PCNX-Common.ps1', content: await readFile(common)},
-    {path: 'outputs/pcnx-report-runner/claude-config.mjs', content: await readFile(claudeScript)}, ...files];
+    {path: 'outputs/pcnx-report-runner/claude-config.mjs', content: claudeConfig ?? await readFile(claudeScript)}, ...files];
   const spec = [];
   for (const [i, f] of all.entries()) { const src = path.join(pkg, `blob-${i}`); await writeFile(src, f.content); spec.push({name: f.entry ?? f.path, src}); }
   const manifestSrc = path.join(pkg, 'manifest.json');
@@ -683,7 +683,10 @@ T('DEFECT-SCRIPTS-06 | PROVED-BOUNDED | Test-PCNXUpdatePath accepts every path t
 });
 
 // ---- INV-SCRIPTS-27: an update that fails part-way leaves a runnable release ----------------------------------------------------
-// Update copies files one by one over the running release (Update:51-61) and keeps a backup, but nothing restores it on failure.
+// Until Dec 3 2026 Update copied files one by one over the release, kept a backup, restored nothing on failure and did not say where
+// the backup was (DEFECT-SCRIPTS-07). Now every file is backed up before any is replaced (a failure there changes nothing), any
+// failure after the first replacement (a copy, or the packaged Install) puts the replaced files back, removes added files and the
+// folders the update created, and every outcome names the backup folder.
 const updateLocked = once(async () => {
   const dir = await fixture('update-partial');
   onFileEnd(() => cleanup(dir));
@@ -694,19 +697,89 @@ const updateLocked = once(async () => {
   const read = n => readFile(path.join(appOf(rel), n), 'utf8');
   return {r, a: await read('a.mjs'), b: await read('b.mjs'), manifestSame: (await readFile(path.join(rel, 'manifest.json'), 'utf8')) === manifestBefore, backups: (await readdir(path.join(rel, 'work'))).filter(n => n.startsWith('update-')), regs: await exists(path.join(dir, 'config.toml'))};
 });
-T('INV-SCRIPTS-27 | COUNTEREXAMPLE | an update that fails part-way leaves the release all old or all new', {todo: 'DEFECT-SCRIPTS-07'}, async t => {
-  if (!isWin) return;
+T('INV-SCRIPTS-27 | TESTED (fixed Dec 3 2026, DEFECT-SCRIPTS-07) | an update that fails part-way leaves the release all old or all new', {skip: !isWin, timeout: 600000}, async t => {
   const {a, b} = await updateLocked(t);
   assert.equal(a.startsWith('// NEW'), b.startsWith('// NEW'), `mixed release: a=${a.trim()} b=${b.trim()}`);
 });
-T('DEFECT-SCRIPTS-07 pin | a locked file part-way through an update leaves new and old software files mixed, the old manifest, and no restore', {skip: !isWin, timeout: 600000}, async t => {
+T('DEFECT-SCRIPTS-07 pin (fixed Dec 3 2026) | a file locked part-way through an update stops it before any software file is replaced: all files old, the old manifest, Install not run, and the message names the backup folder', {skip: !isWin, timeout: 600000}, async t => {
   const {r, a, b, manifestSame, backups, regs} = await updateLocked(t);
   assert.equal(r.ok, false);
-  assert.equal(a, '// NEW a.mjs\n');
+  assert.equal(a, '// OLD a.mjs\n');
   assert.equal(b, '// OLD b.mjs\n');
   assert.equal(manifestSame, true);
   assert.equal(backups.length, 1);
   assert.equal(regs, false, 'Install never ran');
+  assert.match(r.m, /^Update stopped before any software file was replaced: .* This release is unchanged\. Backup folder \(partial\): .*[\\/]work[\\/]update-[0-9a-f]{32}[\\/]previous-software$/s);
+});
+
+// A failure after files were replaced. Domain: {b.mjs readable but not writable (a, Install, Common and claude-config are replaced
+// first), the packaged Install fails after every file was copied (its claude-config.mjs exits 7)}; the package also adds a module and
+// a module in a new folder. Expected: the release is byte-identical to before (the Install case keeps the mcp-config.toml Install
+// writes before registering), no registration exists, and the message names the backup folder.
+const updateRestoreRuns = once(() => Promise.all(['write-locked file', 'Install fails'].map(async kind => {
+  const dir = await fixture(kind === 'Install fails' ? 'update-restore-install' : 'update-restore-lock');
+  onFileEnd(() => cleanup(dir));
+  const rel = await updatableRelease(dir);
+  const files = ['a.mjs', 'new-module.mjs', 'b.mjs', 'c.mjs', 'lib/added.mjs'].map(n => ({path: `outputs/pcnx-report-runner/${n}`, content: Buffer.from(`// NEW ${n}\n`)}));
+  const gh = await ghPackage(dir, 'r', '0.15.1', files, kind === 'Install fails' ? {claudeConfig: Buffer.from('process.exit(7);\n')} : {});
+  const before = await snapshotTree(rel);
+  const [r] = await psBatch({dir, env: {PCNX_GH: gh}, cases: [{rel, b: path.join(appOf(rel), 'b.mjs'), lock: kind === 'write-locked file'}], body: `$lock = if ($c.lock) { [IO.File]::Open($c.b, 'Open', 'Read', 'Read') } else { $null }
+$lines = New-Object System.Collections.ArrayList
+try { & (Join-Path $c.rel 'Update-PCNX.ps1') -Repo 'owner/repo' -ConfigPath '${path.join(dir, 'config.toml')}' -ClaudeConfigPath '${path.join(dir, 'claude.json')}' -SkipDependencies | ForEach-Object { $null = $lines.Add([string]$_) }; @{ ok = $true; out = @($lines) } } catch { @{ ok = $false; out = @($lines); m = $_.Exception.Message } } finally { if ($lock) { $lock.Dispose() } }`});
+  return {kind, r, before, after: await snapshotTree(rel), codex: await exists(path.join(dir, 'config.toml')), claude: await exists(path.join(dir, 'claude.json'))};
+})));
+T('DEFECT-SCRIPTS-07 | TESTED (fixed Dec 3 2026) | when a file cannot be written part-way, or the packaged Install fails after every file was copied, the update puts the previous files back (added files and folders removed), keeps the old manifest, leaves no registration and names the backup folder', {skip: !isWin, timeout: 900000}, async () => {
+  for (const x of await updateRestoreRuns()) {
+    assert.equal(x.r.ok, false, x.kind);
+    assert.match(x.r.m, /^Update to PCNX MCP 0\.15\.1 failed, so the previous software files were put back\. Previous software is saved at .*[\\/]work[\\/]update-[0-9a-f]{32}[\\/]previous-software\. /s, x.kind);
+    const strip = s => Object.fromEntries(Object.entries(notUpdateWork(s)).filter(([k]) => !(x.kind === 'Install fails' && k === 'mcp-config.toml')));
+    assert.deepEqual(strip(x.after), strip(x.before), `${x.kind}: the release is not as it was`);
+    assert.equal(x.codex, false, `${x.kind}: Codex registered`);
+    assert.equal(x.claude, false, `${x.kind}: Claude Code registered`);
+    if (x.kind === 'Install fails') assert.match(x.r.m, /Claude Code registration failed, so the Codex registration this install had added was removed again/);
+  }
+});
+
+// ---- Guard: healthy updates keep today's outcome (DEFECT-SCRIPTS-06 and -07 fixes) ---------------------------------------------
+// A package listing every path today's manifest.json lists (synthetic contents; the real PCNX-Common.ps1 and claude-config.mjs, and
+// the Install-PCNX.ps1 of the side under test), applied by the pre-fix and by today's Update-PCNX.ps1 on twin releases, in two
+// variants: {customised local config.json, no registrations} and {no local config.json, both clients registered on the release with
+// an external state folder}. Oracle: the pre-fix pair. Success, printed lines, and every file under the twin must be identical.
+async function updateTwin(base, name, variant, scripts, names) {
+  const d = path.join(base, name), rel = await updatableRelease(d);
+  if (scripts) await writeFile(path.join(rel, 'Update-PCNX.ps1'), scripts['Update-PCNX.ps1']);
+  const codex = path.join(d, 'config.toml'), claude = path.join(d, 'claude.json');
+  if (variant === 'no local config, registered') {
+    await rm(path.join(appOf(rel), 'config.json'));
+    const state = path.join(d, 'external-state');
+    await writeFile(claude, claudeJson(rel, {state})); await writeFile(codex, codexToml(rel, {state}));
+  }
+  const gh = await ghPackage(base, name, '0.15.1', names.map(p => ({path: p, content: Buffer.from(`// SYNTHETIC ${p}\n`)})), {install: scripts?.['Install-PCNX.ps1']});
+  return {gh, c: {script: path.join(rel, 'Update-PCNX.ps1'), args: {Repo: 'owner/repo', ConfigPath: codex, ClaudeConfigPath: claude, SkipDependencies: true}}};
+}
+T('DEFECT-SCRIPTS-06 and -07 guard | TESTED (both variants with PCNX_PROP_DEEP=1; default run: the registered one) | an update whose package lists every path today\'s manifest.json lists gives exactly the pre-fix outcome, with a customised local config and no registrations, and with no local config and both clients registered', {skip: !isWin, timeout: 1800000}, async t => {
+  const scripts = await oracle();
+  if (!scripts) return t.skip(NO_ORACLE);
+  const dir = await fixture('guard-update');
+  t.after(() => cleanup(dir));
+  await fakeRuntime(dir);
+  const always = new Set(['Install-PCNX.ps1', 'outputs/pcnx-report-runner/PCNX-Common.ps1', 'outputs/pcnx-report-runner/claude-config.mjs']);
+  const names = JSON.parse(await readFile(path.join(root, 'manifest.json'), 'utf8')).files.map(f => f.path).filter(p => !always.has(p));
+  const installShas = [sha(scripts['Install-PCNX.ps1']), sha(await readFile(path.join(root, 'Install-PCNX.ps1')))];
+  const variants = sampleOf(['no local config, registered', 'customised config, no registrations'], 1);
+  const twins = [];
+  for (const [i, v] of variants.entries()) twins.push({v, id: `u${i}`, o: await updateTwin(dir, `u${i}o`, v, scripts, names), n: await updateTwin(dir, `u${i}n`, v, null, names)});
+  const res = await Promise.all(twins.flatMap(x => [x.o, x.n]).map(s => psBatch({dir, env: {PCNX_GH: s.gh}, cases: [s.c], body: RUN_SCRIPT}).then(r => r[0])));
+  // The downloaded zip and its checksum differ by the packaged Install; manifests differ only by its hash.
+  const skip = rel => isScript(rel) || /[\\/](pcnx-mcp-windows\.zip|SHA256SUMS\.txt)$/.test(rel);
+  const content = (rel, text) => /manifest\.json$/.test(rel) ? installShas.reduce((s, h) => s.split(h).join('<INSTALL-SHA256>'), text) : text;
+  for (const [i, x] of twins.entries()) {
+    const O = path.join(dir, x.id + 'o'), N = path.join(dir, x.id + 'n'), no = normalizer([O, await realpath(O)]), nn = normalizer([N, await realpath(N)]);
+    assert.equal(res[2 * i].ok, true, `${x.v}: the healthy update did not succeed: ${res[2 * i].m}`);
+    assert.deepEqual(outcome(res[2 * i + 1], nn), outcome(res[2 * i], no), x.v);
+    assert.deepEqual(await twinTree(N, nn, skip, content), await twinTree(O, no, skip, content), x.v);
+  }
+  t.diagnostic(`${names.length + always.size} manifest paths, ${variants.length} variants, identical outcome and files`);
 });
 
 T.flush();
