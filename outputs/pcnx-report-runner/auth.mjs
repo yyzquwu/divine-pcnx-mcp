@@ -456,7 +456,7 @@ async function captureChannel(page){
 // A new tab may need PCNX's Enterprise/DIVI routing even when its context's
 // session is valid. This deliberately has no vault or credential interface.
 // Private: only the gated bootstrapTaskSession below may reach it, and it cannot act without a capability from the gate.
-async function routeTaskSession(page,ready,{timeout=45000,identifierHash='',canContinue=()=>true,capability,allowedPages=[],deliveryProofMs=6000}={}) {
+async function routeTaskSession(page,ready,{timeout=45000,identifierHash='',canContinue=()=>true,capability,allowedPages=[],deliveryProofMs=6000,signinHosts=EXTRA_SIGNIN_HOSTS}={}) {
   const owned=new Set([page]),listeners=new Map(),clicked=new Set(),chosen=new Set(),expanded=new Set(),enterpriseAt=new Map();
   const continued=new Set();
   const navRetries=new Map();
@@ -712,7 +712,7 @@ async function routeTaskSession(page,ready,{timeout=45000,identifierHash='',canC
     // sign-in origin showing nothing this router recognizes (Nov 12 11:15Z). That page may be a verification step in wording
     // not matched above; another pass would reach Next again and could send another prompt. It is a person-only,
     // watch-only state, not an ordinary timeout.
-    if(result.reason==='timeout'&&(result.diagnostics.identifier_continuations||0)>0&&[...owned].some(q=>q!==page&&!q.isClosed()&&IDP_ORIGINS.includes(sessionOrigin(q.url()))))result.reason='identity_unresolved';
+    if(result.reason==='timeout'&&(result.diagnostics.identifier_continuations||0)>0&&[...owned].some(q=>q!==page&&!q.isClosed()&&signinOriginFor(q.url(),'identity_unresolved',signinHosts)))result.reason='identity_unresolved';
   }catch(e){result.reason='bootstrap_unavailable';if(!result.diagnostics.unavailable)unavailable(e===deliveryError?'delivery_error':'exception',e===deliveryError?lastKind:null);result.diagnostics.failure=/Timeout/i.test(e?.name)?'timeout':/strict mode/i.test(e?.message)?'ambiguous_control':/closed/i.test(e?.message)?'closed':/Execution context|Cannot find context|Frame was detached/i.test(e?.message)?'navigation':'other';
     if(e===deliveryError&&capability.fenced&&capability.actions>0&&await provenAfterDeliveryError()){result.ready=true;result.reason='authenticated';result.clean=true;result.diagnostics.delivery_error_recovered=true;}
   }
@@ -738,9 +738,30 @@ bootstrapTaskSession.__routesWithCapability=true;
 // open in the dedicated context, (3) is on the Netsmart or Microsoft sign-in origin or blank, and (4) shows no prompt:
 // no verification text, no password, email, one-time-code or Netsmart ID box, no account picker. A prompt is left
 // alone for a person. Closing is not a click inside PCNX and enters nothing. Returns the number closed.
-// Sign-in origins an own popup may be left on. 0.18.45 (h2): the other Microsoft sign-in hosts are added; the prompt check
-// below applies on every one of them.
-const IDP_ORIGINS=['https://auth.netsmartcloud.com','https://login.microsoftonline.com','https://login.microsoft.com','https://login.live.com','https://autologon.microsoftazuread-sso.com','https://device.login.microsoftonline.com'];
+// Sign-in origins an own popup may be left on. 0.18.45 (h2) also listed four other Microsoft sign-in hosts here, but every
+// use compares sessionOrigin(), which knows only these two, so those hosts never had an effect (DEFECT-AUTH-03). They are
+// now in EXTRA_SIGNIN_HOSTS below, switched off.
+const IDP_ORIGINS=['https://auth.netsmartcloud.com','https://login.microsoftonline.com'];
+// 0.19 (DEFECT-AUTH-03): the other Microsoft sign-in hosts, one entry each, with one switch per effect, all off, so the
+// connector acts on them exactly as before. Nothing records yet whether this agency's sign-in ever shows these hosts, or
+// for how long (autologon is usually a brief automatic hop); turn an effect on for a host only when a count of sign-in
+// pages per host shows it is needed.
+//   popup_cleanup: closeStaleSignInPopups may close an own popup there that shows no person prompt (a new close).
+//   identity_unresolved: after Next on the pinned ID, a pass that runs out of time with an own popup there ends as
+//     identity_unresolved (watch-only: waits for a person or a verified Home) instead of a retryable timeout.
+export const EXTRA_SIGNIN_HOSTS=Object.freeze({
+  'https://login.microsoft.com':Object.freeze({popup_cleanup:false,identity_unresolved:false}),
+  'https://login.live.com':Object.freeze({popup_cleanup:false,identity_unresolved:false}),
+  'https://autologon.microsoftazuread-sso.com':Object.freeze({popup_cleanup:false,identity_unresolved:false}),
+  'https://device.login.microsoftonline.com':Object.freeze({popup_cleanup:false,identity_unresolved:false}),
+});
+// Pure. True when `url` is on a sign-in origin for `effect` ('popup_cleanup' or 'identity_unresolved'): always on the
+// Netsmart and login.microsoftonline.com origins; on an extra host only when its switch for that effect is on.
+export function signinOriginFor(url,effect,hosts=EXTRA_SIGNIN_HOSTS){
+  if(IDP_ORIGINS.includes(sessionOrigin(url)))return true;
+  let origin;try{origin=new URL(url).origin;}catch{return false;}
+  return !!hosts&&Object.hasOwn(hosts,origin)&&hosts[origin]?.[effect]===true;
+}
 // 0.18.45 (h2): true when the popup shows something only a person may answer: a verification prompt, a password, email
 // or one-time-code box, an account picker or "Stay signed in?", a rejection, or a Netsmart ID box that is empty or holds
 // anything but the pinned identifier. The pinned, already-filled Netsmart ID page (routing's own Next step) is not a
@@ -769,13 +790,13 @@ export function staleSignInPopups(runner){
 }
 // Closes the connector's own stale sign-in popups that show no person prompt. Returns {closed, left}: left counts own
 // popups kept open because they show a person prompt, are on another origin, or cannot be read.
-export async function closeStaleSignInPopups(runner,{detail=false}={}){
+export async function closeStaleSignInPopups(runner,{detail=false,signinHosts=EXTRA_SIGNIN_HOSTS}={}){
   const out={closed:0,left:0};
   if(!runner||runner.busy||runner.authPending||runner.passwordSubmission)return detail?{...out,left:staleSignInPopups(runner).length}:0;
   const hash=runner.auth?.cfg?.session_identifier_sha256||'';
   for(const p of staleSignInPopups(runner)){
     let url;try{url=p.url();}catch{out.left++;continue;}
-    if(url!=='about:blank'&&!IDP_ORIGINS.includes(sessionOrigin(url))){out.left++;continue;}
+    if(url!=='about:blank'&&!signinOriginFor(url,'popup_cleanup',signinHosts)){out.left++;continue;}
     try{if(url!=='about:blank'&&await idpPrompt(p,hash)){out.left++;continue;}}catch{out.left++;continue;} // unreadable is left alone
     try{await p.close();if(p.isClosed())out.closed++;else out.left++;}catch{out.left++;/* left open; the next retry refuses again */}
   }
@@ -914,7 +935,7 @@ async function signInRouted(runner,options) {
   const auth = runner.auth;
 
   if(auth?.cfg?.session_identifier_sha256){
-    const result=await gateRoute(runner,{instrumented:true},capability=>routeTaskSession(runner.page,()=>runner.isAuthenticated(),{timeout,identifierHash:auth.cfg.session_identifier_sha256,capability}));
+    const result=await gateRoute(runner,{instrumented:true},capability=>routeTaskSession(runner.page,()=>runner.isAuthenticated(),{timeout,identifierHash:auth.cfg.session_identifier_sha256,capability,signinHosts:options.signinHosts}));
     runner.taskAuthDiagnostics=result.diagnostics;
     // 0.18.45 (H): the sign-in popups this pass opened itself, so a later retry can tell them from anything else.
     runner.signInPopups=result.ready?[]:result.popups.filter(p=>!p.isClosed());

@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { fc, product } from './prop.mjs';
-import { restartOwnSignIn, closeStaleSignInPopups, staleSignInPopups, settleOpeningOverlay, dialogShapeRecord, credentialOrigin, autoSignIn, SIGNIN_RESET_GAP_MS, LOGIN_TRANSITION_STUCK_MS } from './auth.mjs';
+import { restartOwnSignIn, closeStaleSignInPopups, staleSignInPopups, EXTRA_SIGNIN_HOSTS, signinOriginFor, settleOpeningOverlay, dialogShapeRecord, credentialOrigin, autoSignIn, SIGNIN_RESET_GAP_MS, LOGIN_TRANSITION_STUCK_MS } from './auth.mjs';
 import { CODES, isRefusal, PERSON_CODES, stopCodeFor } from './auto-reconnect.mjs';
 import { DIALOG_SELECTOR, ReportError } from './report.mjs';
 import { ENTERPRISE } from './billing-auth.mjs';
@@ -113,7 +113,7 @@ function popupFor(origin, body, fields, ctxRef, log) {
 // Domain (10,800 single-popup cases + every runner ownership flag): origin (6) x body (5) x fields (9) x the popup is
 // listed as the connector's own x it is still in the context x runner flag {none, busy, authPending, passwordSubmission}
 // x a pinned hash configured or not (the pinned value is compared case- and space-insensitively).
-async function popupCases(check) {
+async function popupCases(check, options = {}) {
   let n = 0;
   for (const c of product(Object.keys(ORIGINS), BODIES, FIELDS, [true, false], [true, false], ['none', 'busy', 'authPending', 'passwordSubmission'], [true, false])) {
     const [origin, body, fields, owned, inCtx, own, pinned] = c;
@@ -121,7 +121,7 @@ async function popupCases(check) {
     const popup = popupFor(origin, body, fields, ref, log);
     ref.ctx = { pages: () => inCtx ? [main, popup] : [main] };
     const runner = { page: main, ctx: ref.ctx, signInPopups: owned ? [popup] : [], busy: own === 'busy', authPending: own === 'authPending', passwordSubmission: own === 'passwordSubmission' ? {} : null, auth: { cfg: { session_identifier_sha256: pinned ? HASH : undefined } }, authStats: {} };
-    const out = await closeStaleSignInPopups(runner, { detail: true });
+    const out = await closeStaleSignInPopups(runner, { detail: true, ...options });
     const promptFree = ['', 'Redirecting'].includes(body) && (fields === 'none' || (fields === 'idPinned' && pinned));
     const want = own === 'none' && owned && inCtx && (origin === 'blank' || (IDP.has(origin) && promptFree));
     check({ c, want, closed: popup.isClosed(), out, log });
@@ -138,19 +138,113 @@ test('INV-AUTH-25 | PROVED-EXHAUSTIVE | closeStaleSignInPopups closes a popup on
     assert.ok(!log.some(([k]) => ACTION_KINDS_THAT_ENTER_OR_PRESS.has(k) || k === 'reload'));
   });
 });
-test('INV-AUTH-26 | COUNTEREXAMPLE | every prompt-free own popup on a listed sign-in origin (IDP_ORIGINS) is closed, including the pinned prefilled Netsmart ID step (Nov 12 regression)', { todo: 'DEFECT-AUTH-03' }, async () => {
+// DEFECT-AUTH-03 (Dec 3 2026): the extra Microsoft hosts are now EXTRA_SIGNIN_HOSTS entries, each effect switched off by
+// default, because there is no evidence yet that this agency's sign-in ever shows them. With the shipped switches the
+// login.live.com case below still fails, so this stays pending; the next test shows the effect with popup_cleanup on.
+test('INV-AUTH-26 | COUNTEREXAMPLE (default switches) | every prompt-free own popup on a listed sign-in origin (IDP_ORIGINS) is closed, including the pinned prefilled Netsmart ID step (Nov 12 regression)', { todo: 'DEFECT-AUTH-03' }, async () => {
   await popupCases(({ c, want, closed }) => assert.equal(closed, want, JSON.stringify(c)));
+});
+const switched = (effects, only = null) => Object.freeze(Object.fromEntries(Object.keys(EXTRA_SIGNIN_HOSTS).map(o => [o, Object.freeze({ popup_cleanup: (only === null || only === o) && effects.includes('popup_cleanup'), identity_unresolved: (only === null || only === o) && effects.includes('identity_unresolved') })])));
+test('INV-AUTH-26 DEFECT-AUTH-03 | PROVED-EXHAUSTIVE with popup_cleanup switched on (off by default) | every prompt-free own popup on a listed sign-in origin, login.live.com included, is closed, and nothing else changes (INV-AUTH-25 holds over the same domain)', async () => {
+  await popupCases(({ c, want, closed, out, log }) => {
+    assert.equal(closed, want, JSON.stringify(c));
+    assert.equal(out.closed, closed ? 1 : 0);
+    assert.ok(!log.some(([k]) => ACTION_KINDS_THAT_ENTER_OR_PRESS.has(k) || k === 'reload'));
+  }, { signinHosts: switched(['popup_cleanup']) });
+});
+test('DEFECT-AUTH-03 | PROVED-EXHAUSTIVE | each switch acts on its own host and its own effect only: with exactly one extra host\'s popup_cleanup on, a prompt-free own popup on that host is closed and one on every other extra host is left; identity_unresolved alone closes nothing; EXTRA_SIGNIN_HOSTS ships with every switch off', async () => {
+  for (const o of Object.keys(EXTRA_SIGNIN_HOSTS)) assert.deepEqual(EXTRA_SIGNIN_HOSTS[o], { popup_cleanup: false, identity_unresolved: false });
+  assert.deepEqual(Object.keys(EXTRA_SIGNIN_HOSTS), EXTRA_HOSTS);
+  assert.ok(Object.isFrozen(EXTRA_SIGNIN_HOSTS) && Object.values(EXTRA_SIGNIN_HOSTS).every(Object.isFrozen));
+  for (const [on, effects] of product([null, ...EXTRA_HOSTS], [['popup_cleanup'], ['identity_unresolved'], ['popup_cleanup', 'identity_unresolved'], []])) {
+    const hosts = switched(effects, on);
+    for (const host of EXTRA_HOSTS) {
+      const r = await guardCleanup(closeStaleSignInPopups, [host + '/x', '', 'none', true, true, 'none', false], { detail: true, signinHosts: hosts });
+      const want = effects.includes('popup_cleanup') && (on === null || on === host);
+      assert.deepEqual([r.closed, r.out], [want, { closed: want ? 1 : 0, left: want ? 0 : 1 }], JSON.stringify({ on, effects, host }));
+    }
+  }
 });
 test('INV-AUTH-26b | PROVED-EXHAUSTIVE | the Nov 12 regression stays fixed: an own popup on auth.netsmartcloud.com showing only the pinned prefilled Netsmart ID (any case/space variant) is closed, and with a different, empty or unpinned ID it is left', async () => {
   await popupCases(({ c, want, closed }) => { if (c[0] === 'netsmart' || c[0] === 'microsoft' || c[0] === 'blank' || c[0] === 'pcnx' || c[0] === 'other') assert.equal(closed, want, JSON.stringify(c)); });
 });
-test('DEFECT-AUTH-03 pin | an own, prompt-free sign-in popup on https://login.live.com (listed in IDP_ORIGINS) is never closed, because sessionOrigin() maps that origin to null', async () => {
+test('DEFECT-AUTH-03 pin | with the shipped switches (EXTRA_SIGNIN_HOSTS popup_cleanup off), an own, prompt-free sign-in popup on https://login.live.com is not closed, as before', async () => {
   const ref = {}, main = fakePage({ url: () => HOME, context: () => ref.ctx, loc: () => ({}), role: () => ({}) });
   const popup = popupFor('live', '', 'none', ref, []);
   ref.ctx = { pages: () => [main, popup] };
   const out = await closeStaleSignInPopups({ page: main, ctx: ref.ctx, signInPopups: [popup], auth: { cfg: {} }, authStats: {} }, { detail: true });
   assert.deepEqual(out, { closed: 0, left: 1 });
   assert.equal(popup.isClosed(), false);
+});
+// ---- DEFECT-AUTH-03 guard: today's popup cleanup as the oracle ---------------------------------------------------
+// closeStaleSignInPopupsToday is closeStaleSignInPopups at 92c33ea with its private helpers (sessionOrigin, IDP_ORIGINS,
+// MFA_TEXT, idpPrompt, visible), verbatim; staleSignInPopups is imported (unchanged). Domain: the INV-AUTH-25 domain with
+// the origin widened to every listed host, each extra Microsoft host in three spellings (path, upper case with :443,
+// query), plain-http and look-alike hosts. Claim: with EXTRA_SIGNIN_HOSTS as shipped (every switch off), the result, the
+// popup's state, every page action and the counters equal today's.
+const sessionOriginToday = url => { try { const origin = new URL(url).origin; return ['https://lasapcpcnx.netsmartcloud.com', 'https://auth.netsmartcloud.com', 'https://login.microsoftonline.com'].includes(origin) ? origin : null; } catch { return null; } };
+const IDP_ORIGINS_TODAY = ['https://auth.netsmartcloud.com', 'https://login.microsoftonline.com', 'https://login.microsoft.com', 'https://login.live.com', 'https://autologon.microsoftazuread-sso.com', 'https://device.login.microsoftonline.com'];
+const MFA_TEXT_TODAY = /Approve sign.in request|Verify your identity|Enter (the )?code|Check your.*app|Open your Authenticator|Okta Verify|push notification|Send push|Push sent|verify it.?s you|Verify with |security question|one.time (pass)?code/i;
+const visibleToday = loc => loc.isVisible().catch(() => false);
+async function idpPromptToday(p,identifierHash=''){
+  const body=await p.locator('body').innerText({timeout:1000});
+  if(MFA_TEXT_TODAY.test(body)||/Pick an account|Choose an account|Stay signed in\?|password is incorrect|incorrect password|account.*locked|too many.*attempts/i.test(body))return true;
+  if(await p.locator('input[type="password"]:visible,input[type="email"]:visible,input[autocomplete="one-time-code"]:visible').count())return true;
+  const ids=p.locator('#idp-discovery-username:visible'),n=await ids.count();
+  if(n>1)return true;
+  if(n===1){
+    const value=(await ids.inputValue({timeout:1000})).trim().toLowerCase();
+    return !(/^[a-f0-9]{64}$/.test(identifierHash)&&value&&createHash('sha256').update(value).digest('hex')===identifierHash);
+  }
+  if(await visibleToday(p.getByRole('textbox',{name:'Netsmart ID',exact:false})))return true;
+  return (await p.locator('input:visible,button:visible,select:visible,textarea:visible,[role="button"]:visible,[contenteditable="true"]:visible,iframe:visible').count())>0;
+}
+async function closeStaleSignInPopupsToday(runner,{detail=false}={}){
+  const out={closed:0,left:0};
+  if(!runner||runner.busy||runner.authPending||runner.passwordSubmission)return detail?{...out,left:staleSignInPopups(runner).length}:0;
+  const hash=runner.auth?.cfg?.session_identifier_sha256||'';
+  for(const p of staleSignInPopups(runner)){
+    let url;try{url=p.url();}catch{out.left++;continue;}
+    if(url!=='about:blank'&&!IDP_ORIGINS_TODAY.includes(sessionOriginToday(url))){out.left++;continue;}
+    try{if(url!=='about:blank'&&await idpPromptToday(p,hash)){out.left++;continue;}}catch{out.left++;continue;}
+    try{await p.close();if(p.isClosed())out.closed++;else out.left++;}catch{out.left++;}
+  }
+  runner.signInPopups=(runner.signInPopups||[]).filter(p=>!p.isClosed());
+  if(out.closed&&runner.authStats)runner.authStats.stale_signin_popups_closed=(runner.authStats.stale_signin_popups_closed||0)+out.closed;
+  return detail?out:out.closed;
+}
+const EXTRA_HOSTS = ['https://login.microsoft.com', 'https://login.live.com', 'https://autologon.microsoftazuread-sso.com', 'https://device.login.microsoftonline.com'];
+const GUARD_URLS = ['about:blank', HOME, 'https://auth.netsmartcloud.com/signin', 'https://login.microsoftonline.com/common', 'HTTPS://LOGIN.MICROSOFTONLINE.COM:443/x',
+  ...EXTRA_HOSTS.flatMap(o => [o + '/x', o.toUpperCase() + ':443/common/oauth2', o + '/?client=000999']),
+  'http://login.live.com/x', 'https://login.live.com.example.test/x', 'https://login.microsoftonline.com.example.test/x', 'https://evil.example.test/login.live.com', 'https://login.live.com:8443/x', 'not a url', ''];
+function guardPopup(url, body, fields, ctxRef, log) {
+  const sel = s => {
+    if (s === 'body') return { text: body };
+    if (s.startsWith('input[type="password"]:visible,input[type="email"]:visible')) return { count: ['password', 'email', 'otp'].includes(fields) ? 1 : 0 };
+    if (s === '#idp-discovery-username:visible') return fields.startsWith('id') ? { count: 1, value: fields === 'idPinned' ? '  User000999@Example.TEST ' : fields === 'idOther' ? 'someone000998@example.test' : '' } : { count: 0 };
+    if (s.startsWith('input:visible,button:visible')) return { count: fields === 'none' ? 0 : 1 };
+    return { count: 0 };
+  };
+  return fakePage({ url: () => url, context: () => ctxRef.ctx, loc: sel, role: (r, name) => ({ visible: r === 'textbox' && name === 'Netsmart ID' && (fields === 'netsmartTextbox' || fields.startsWith('id')) }) }, log);
+}
+async function guardCleanup(fn, [url, body, fields, owned, inCtx, own, pinned], options) {
+  const log = [], ref = {}, main = fakePage({ url: () => HOME, context: () => ref.ctx, loc: () => ({}), role: () => ({}) }, log);
+  const popup = guardPopup(url, body, fields, ref, log);
+  ref.ctx = { pages: () => inCtx ? [main, popup] : [main] };
+  const runner = { page: main, ctx: ref.ctx, signInPopups: owned ? [popup] : [], busy: own === 'busy', authPending: own === 'authPending', passwordSubmission: own === 'passwordSubmission' ? {} : null, auth: { cfg: { session_identifier_sha256: pinned ? HASH : undefined } }, authStats: {} };
+  const out = await fn(runner, options);
+  return { out, closed: popup.isClosed(), log, stats: runner.authStats, kept: runner.signInPopups.length };
+}
+const guardDomain = () => product(GUARD_URLS, BODIES, FIELDS, [true, false], [true, false], ['none', 'busy', 'authPending', 'passwordSubmission'], [true, false]);
+test('DEFECT-AUTH-03 guard | with EXTRA_SIGNIN_HOSTS as shipped (every switch off), closeStaleSignInPopups decides exactly as today\'s (frozen copy) for every popup origin, spelling, body, field, ownership, context, runner flag and pin, with or without detail', async () => {
+  let n = 0;
+  for (const c of guardDomain()) {
+    for (const detail of [true, false]) {
+      assert.deepEqual(await guardCleanup(closeStaleSignInPopups, c, { detail }), await guardCleanup(closeStaleSignInPopupsToday, c, { detail }), JSON.stringify({ c, detail }));
+      n++;
+    }
+  }
+  assert.equal(n, GUARD_URLS.length * 5 * 9 * 2 * 2 * 4 * 2 * 2);
 });
 // staleSignInPopups (auth.mjs:766-769) filters p !== runner.page.
 test('INV-AUTH-26c | PROVED-BY-ARGUMENT | the main page is never treated as a stale sign-in popup, even when listed', () => {
@@ -333,4 +427,30 @@ test('INV-AUTH-36 | PROVED-BY-ARGUMENT | no status message, log line or thrown m
   }
   // Error messages thrown by the legacy loop are fixed too.
   for (const m of body('signInRouted').matchAll(/new Error\(([^)]*)\)/g)) assert.ok(/^'[^'${}]*'$/.test(m[1]) || m[1] === 'runner.authMessage', m[0]);
+});
+
+// ---- DEFECT-AUTH-03 guard: the origin rule itself ------------------------------------------------------------------
+// signinOriginFor is the one rule behind popup cleanup and identity_unresolved. With the shipped switches it must equal
+// today's test, IDP_ORIGINS_TODAY.includes(sessionOriginToday(url)), for every string; with every switch on it adds
+// exactly the four extra hosts (any spelling the URL parser maps to those origins) and nothing else.
+const urlArb = fc.oneof(
+  fc.webUrl({ withQueryParameters: true, withFragments: true }),
+  fc.string(),
+  fc.tuple(fc.constantFrom(...EXTRA_HOSTS, ...IDP_ORIGINS_TODAY, 'https://lasapcpcnx.netsmartcloud.com', 'http://login.live.com', 'https://login.live.com.example.test', 'https://xlogin.live.com', 'https://login.live.co'),
+    fc.constantFrom('', '/', '/x', ':443/x', ':8443/x', '/?a=1#b', '.', '@evil.example.test/x'), fc.boolean())
+    .map(([o, tail, upper]) => (upper ? o.toUpperCase() : o) + tail),
+  fc.constantFrom('about:blank', '', 'https://user:pw@login.live.com/x', 'https://login.live.com./x', 'https://LOGIN.live.com', 'https://xn--login-live.com/x'));
+test('DEFECT-AUTH-03 guard | PROVED-BOUNDED | signinOriginFor with the shipped switches equals today\'s origin test for any string, for both effects; with all switches on it differs exactly on the four extra hosts', () => {
+  const ALL_ON = Object.fromEntries(EXTRA_HOSTS.map(o => [o, { popup_cleanup: true, identity_unresolved: true }]));
+  fc.assert(fc.property(urlArb, url => {
+    const today = IDP_ORIGINS_TODAY.includes(sessionOriginToday(url));
+    for (const effect of ['popup_cleanup', 'identity_unresolved']) {
+      assert.equal(signinOriginFor(url, effect), today, JSON.stringify({ url, effect }));
+      let origin = null; try { origin = new URL(url).origin; } catch {}
+      const extra = EXTRA_HOSTS.includes(origin);
+      assert.equal(signinOriginFor(url, effect, ALL_ON), today || extra, JSON.stringify({ url, effect }));
+      if (extra) assert.equal(today, false, 'today none of the extra hosts counted: ' + url);
+    }
+  }), { numRuns: 20000 });
+  for (const url of GUARD_URLS) for (const effect of ['popup_cleanup', 'identity_unresolved']) assert.equal(signinOriginFor(url, effect), IDP_ORIGINS_TODAY.includes(sessionOriginToday(url)), url);
 });
