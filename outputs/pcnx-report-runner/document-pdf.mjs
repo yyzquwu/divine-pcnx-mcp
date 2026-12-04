@@ -9,6 +9,7 @@ import os from 'node:os';
 import {ReportError} from './report.mjs';
 import {isWebnow,captureWebnow} from './document-webnow.mjs';
 import {envPath} from './paths.mjs';
+import {readPdfInspection,pdfPageForms} from './pdf-inspection.mjs';
 
 const hash=b=>createHash('sha256').update(b).digest('hex'),max=20*1024*1024;
 const fail=(code,message)=>{throw new ReportError(code,message,422);};
@@ -72,13 +73,15 @@ export async function captureEmbeddedPdf({content,verify,dir,id}){
   if(hash(await binding.bytes())!==sha)fail('DOCUMENT_SOURCE_CHANGED','Embedded PDF bytes changed during capture.');
   await mkdir(dir,{recursive:true});const file=path.resolve(dir,`${id}.preview.pdf`);await writeFile(file,b,{flag:'wx'});
   const py=pdfPython();
-  let pages;
-  try{const {stdout}=await promisify(execFile)(py,[fileURLToPath(new URL('./pdf_text.py',import.meta.url)),file],{windowsHide:true,timeout:30000,maxBuffer:24*1024*1024});pages=JSON.parse(stdout.split('\n').find(s=>s.startsWith('PCNX_PDF_JSON='))?.slice(14)||'null');}
+  let pages,facts=null;
+  try{const {stdout}=await promisify(execFile)(py,[fileURLToPath(new URL('./pdf_text.py',import.meta.url)),file,'--inspect'],{windowsHide:true,timeout:30000,maxBuffer:24*1024*1024});pages=JSON.parse(stdout.split('\n').find(s=>s.startsWith('PCNX_PDF_JSON='))?.slice(14)||'null');facts=readPdfInspection(stdout);}
   catch{fail('DOCUMENT_PDF_TEXT_UNAVAILABLE','The private preview PDF was retained, but its page structure could not be verified.');}
   if(!Array.isArray(pages)||!pages.length||pages.length>200||pages.some((p,i)=>p?.page!==i+1||typeof p.text!=='string')||pages.reduce((n,p)=>n+Buffer.byteLength(p.text),0)>2000000)fail('DOCUMENT_PDF_INVALID','The preview PDF page structure or text size is unsupported.');
   await verify();await binding.check();if(hash(await binding.bytes())!==sha)fail('DOCUMENT_SOURCE_CHANGED','Embedded PDF changed before acceptance.');
+  // DEFECT-DATAIN-14: pages with paint outside their text layer are listed, additively; nothing is refused here.
+  const page_inspection=pdfPageForms(facts,pages.length);
   const lines=[],meta=pages.map(p=>{const rows=p.text.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);for(const text of rows)lines.push({line:lines.length+1,page:p.page,text});return {page:p.page,text_sha256:hash(p.text),line_count:rows.length,text_available:rows.length>0};});
-  return {lines,fields:[],text_sha256:hash(JSON.stringify(lines)),preview_pdf:{source_file:file,sha256:sha,bytes:b.length,pages:pages.length,capture_method:binding.kind},source_extraction:{method:'verified_embedded_pdf',page_count:pages.length,page_metadata:meta,all_pdf_pages_processed:true,pdf_text_pages:meta.filter(p=>p.text_available).length,original_document_verified:false},coverage:{preview_only:true,full_document_completeness:false,longitudinal_completeness:false,embedded_pdf:true,text_available:lines.length>0,all_pdf_pages_have_text:meta.every(p=>p.text_available),original_document_verified:false,limitations:['Saved PDF is the exact selected preview; it is not independent proof of original-chart completeness.','Pages without extractable text require visual review of the saved PDF; empty text never means an empty document.']}};
+  return {lines,fields:[],text_sha256:hash(JSON.stringify(lines)),preview_pdf:{source_file:file,sha256:sha,bytes:b.length,pages:pages.length,capture_method:binding.kind},source_extraction:{method:'verified_embedded_pdf',page_count:pages.length,page_metadata:meta,all_pdf_pages_processed:true,pdf_text_pages:meta.filter(p=>p.text_available).length,original_document_verified:false,page_inspection},coverage:{preview_only:true,full_document_completeness:false,longitudinal_completeness:false,embedded_pdf:true,text_available:lines.length>0,all_pdf_pages_have_text:meta.every(p=>p.text_available),original_document_verified:false,limitations:['Saved PDF is the exact selected preview; it is not independent proof of original-chart completeness.','Pages without extractable text require visual review of the saved PDF; empty text never means an empty document.',...(page_inspection.pages_recognised?['Pages listed in source_extraction.page_inspection.recognised_pages carry content outside their text layer (an image, or text that is not visible); their text is incomplete or not what the page shows and requires visual review.']:[])]}};
  }finally{await binding.dispose();}
 }
 

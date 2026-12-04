@@ -8,9 +8,10 @@ import {randomUUID} from 'node:crypto';
 import path from 'node:path';
 import {fc,product,RUNS} from './prop.mjs';
 import {openPrintoutViewer,printout} from './document-printout.mjs';
-import {resolveBatch,captureDocumentBatch} from './document-batch.mjs';
+import {resolveBatch,captureDocumentBatch,closeVerifiedPreview} from './document-batch.mjs';
 import {readDocuments} from './document-store.mjs';
-import {provider,origin,DIALOG_SELECTOR} from './report.mjs';
+import {provider,origin,DIALOG_SELECTOR,ReportError} from './report.mjs';
+import {canon,nameKey} from './documents.mjs';
 import {reportCode,reportSurface} from './report-diagnostics.mjs';
 import {ALPHA,ORIGIN,cats,hash,entry,cellsFor,seedIndex,seedSnapshot,workspace,fakePage,roles} from './proof-docs-support.mjs';
 
@@ -102,16 +103,134 @@ async function finalOnlyBatch(w,kind){
   return {data,pageCalls};
 }
 const KINDS=['text','pdf','embedded','webnow','images'];
-test('B-HIST-059 | OPEN DEFECT | every batch item, including the last, has its live preview re-verified before the batch finishes; a final preview that can no longer be read is not reported as cleanly finished',{todo:'DEFECT-DOCS-13'},async t=>{
-  const w=await workspace(t);
-  for(const kind of KINDS){const {data,pageCalls}=await finalOnlyBatch(w,kind);assert.ok(pageCalls>0,kind);assert.notEqual(data.items[0].cleanup_state,'not_needed_final_item',kind);}
-});
-test('B-HIST-059 pin | DEFECT-DOCS-13 current behaviour: the final item of every preview kind is finished without one read of the live page',async t=>{
+// Fixed Dec 3 2026: the final item gets the read-only part of closeVerifiedPreview (no Close All lookup, no click); a
+// failure keeps the published child and is reported like an earlier cleanup failure.
+// The saved read applies only to the text kind: the other synthetic captures lack the evidence their readers recheck.
+const childPublished=async(w,item,read=true)=>{const j=w.store.job(item.snapshot_id);assert.equal(j.state,'complete');assert.equal(hash(await readFile(j.result.source_file)),item.sha256);if(read)assert.equal((await readDocuments(w.store,w.dir,{snapshot_id:item.snapshot_id,expected_action:'document'})).rows.length,1);};
+test('B-HIST-059 | TESTED fixed Dec 3 2026 | every batch item, including the last, has its live preview re-verified before the batch finishes; a final preview that can no longer be read is not reported as cleanly finished, and its published child is kept',async t=>{
   const w=await workspace(t);
   for(const kind of KINDS){
-    const {data,pageCalls}=await finalOnlyBatch(w,kind);
-    assert.equal(pageCalls,0,kind);assert.equal(data.batch_status,'complete',kind);
-    assert.deepEqual([data.items[0].state,data.items[0].cleanup_state],['preview_captured','not_needed_final_item'],kind);
+    const {data,pageCalls}=await finalOnlyBatch(w,kind),item=data.items[0];
+    assert.ok(pageCalls>0,kind);assert.notEqual(item.cleanup_state,'not_needed_final_item',kind);
+    assert.deepEqual([data.batch_status,item.state,item.cleanup_state,item.final_preview_verified,data.stop_error?.phase],['partial','preview_captured','failed',false,'cleanup'],kind);
+    await childPublished(w,item,kind==='text');
+  }
+});
+test('B-HIST-059 pin | DEFECT-DOCS-13 behaviour since Dec 3 2026: on a page that can no longer be read, the final item of every preview kind is read (the read fails), kept as captured and published, marked cleanup failed with its code, and the batch is partial with a cleanup stop error; nothing is clicked',async t=>{
+  const w=await workspace(t);
+  for(const kind of KINDS){
+    const {data,pageCalls}=await finalOnlyBatch(w,kind),item=data.items[0];
+    assert.equal(pageCalls,1,kind);assert.equal(data.batch_status,'partial',kind);
+    assert.deepEqual([item.state,item.cleanup_state,item.cleanup_failure_code],['preview_captured','failed','DOCUMENT_BATCH_FAILED'],kind);
+    assert.deepEqual(data.counts,{requested:1,captured:1,failed:0,not_attempted:0},kind);
+    assert.deepEqual({phase:data.stop_error.phase,code:data.stop_error.code,document_id:data.stop_error.document_id},{phase:'cleanup',code:'DOCUMENT_BATCH_FAILED',document_id:item.document_id},kind);
+  }
+});
+
+// A scripted page answering every call closeVerifiedPreview makes for a plain text preview (as proof-docs-batch's
+// batchPage), with a log of every call so clicks and other changes can be counted.
+function loggedBatchPage(S){
+  return fakePage((chain,method,args)=>{
+    const rs=roles(chain),first=rs[0],last=rs.at(-1),n=chain.length;S.calls.push(`${rs.join('>')}.${method}`);
+    if(n===0&&method==='url')return ORIGIN+'/#/home';
+    if(first==='link:Client Name'&&n===1){if(method==='count')return 1;if(method==='innerText')return S.header;}
+    if(first==='combobox:Header Episode'){if(n===1&&method==='count')return 1;if(n===2&&method==='allTextContents')return [S.episode];}
+    if(first==='button:Discard'&&method==='isVisible')return false;
+    if(first==='button:Console Widget Viewer Undock Widget'){
+      if(n===1&&method==='count')return 1;
+      if(n===2&&method==='count')return 1;
+      if(n===3&&last==='tabpanel::hidden'&&method==='count')return S.open?1:0;
+      if(n>=3&&last==='tabpanel:/re/'){
+        const re=chain[2].args[1].name,mine=!!S.open&&re.test(S.open.document_type);
+        if(n===3&&method==='count')return mine?1:0;
+        if(n===3&&method==='isVisible')return mine;
+        if(n===3&&method==='evaluate')return false;
+        if(n===3&&method==='waitFor'){if(S.open)throw new Error('still open');return;}
+        if(n===4&&method==='evaluateAll')return {unsafe:false};
+      }
+      if(n===3&&last==='button:Close All'){
+        if(method==='count')return S.closeOk?1:0;if(method==='isEnabled')return true;
+        if(method==='click'){S.clicks.push(S.open?.document_id);S.open=null;return;}
+      }
+    }
+    if(first?.startsWith('tabpanel:')&&cats.includes(first.slice(9))){
+      if(n===1&&method==='count')return 1;
+      if(n===2&&method==='evaluateAll')return S.open&&S.open.category===first.slice(9)?[{aria:'true',highlight:false,cells:S.open.source.cells}]:[];
+    }
+    S.unexpected.push(`${rs.join('>')}.${method}`);throw new Error('unexpected fake call');
+  });
+}
+// captureDocumentBatch as it was at 2df5613 (before the fix), the oracle. It calls the shipped closeVerifiedPreview, whose
+// close path the fix leaves as it was (document-batch.test.mjs, proof-docs-batch.test.mjs INV-DOCS-40).
+const sameBefore=(a,b)=>typeof a?.patid==='string'&&/^\d{1,12}$/.test(a.patid)&&typeof b?.patid==='string'&&/^\d{1,12}$/.test(b.patid)&&canon(a.patid)===canon(b.patid)&&typeof a.name==='string'&&!!a.name.trim()&&typeof b.name==='string'&&nameKey(a.name)===nameKey(b.name);
+const safeErrorBefore=e=>({code:e instanceof ReportError&&/^[A-Z][A-Z0-9_]{1,63}$/.test(e.code||'')?e.code:'DOCUMENT_BATCH_FAILED',message:'Document batch stopped at this item. Review the failure code; previous verified captures remain available.'});
+async function captureDocumentBatchBefore(store,dir,parentId,p,identity,resolved,update,capture){
+ const source=resolved.source,items=resolved.entries.map(e=>({document_id:e.document_id,category:e.category,document_type:e.document_type,state:'not_attempted',snapshot_id:null,failure_code:null,message:null,cleanup_state:'not_attempted'}));let stop_error=null;
+ for(const [index,entry] of resolved.entries.entries()){
+  const id=randomUUID(),started=new Date().toISOString(),item=items[index],filters={report:'patient-documents',action:'document',index_snapshot_id:source.snapshot_id,document_id:entry.document_id,programs:['ALL'],format:'json'};
+  update(`Reading document ${index+1} of ${items.length}`);let captured;
+  try{
+   captured=await capture(p,identity,entry,update,{image_dir:dir,image_id:id});
+   if(captured?.source_selection_verified!==true||captured.preview_identity_context_verified!==true||!sameBefore(captured.identity,identity)||captured.document?.document_id!==entry.document_id||captured.document?.metadata_fingerprint!==entry.metadata_fingerprint||!Array.isArray(captured.lines))throw new ReportError('DOCUMENT_CAPTURE_UNVERIFIED','The child capture did not preserve its verified document reference.',409);
+   const records=captured.rendered_images?.length??captured.lines.length,record_unit=captured.rendered_images?'rendered preview images':'visible document text lines',generated_at=new Date().toISOString(),data={action:'document',identity,identity_verified:true,document:captured,index_snapshot_id:source.snapshot_id,document_id:entry.document_id,parent_sha256:source.sha256,parent_snapshot_id:parentId,generated_at,changed_clinical_records:false},source_file=path.resolve(dir,id+'.json'),b=JSON.stringify(data,null,2),result={snapshot_id:id,action:'document',source_file,sha256:hash(b),identity,identity_verified:true,index_snapshot_id:source.snapshot_id,document_id:entry.document_id,parent_sha256:source.sha256,parent_snapshot_id:parentId,generated_at,records,record_unit,coverage:captured.coverage};
+   await writeFile(source_file,b,{flag:'wx'});store.save({id,parent_snapshot_id:parentId,filters,state:'complete',created_at:started,finished_at:generated_at,attempts:1,message:'Verified read-only preview captured by document batch.',result});
+   Object.assign(item,{state:'preview_captured',snapshot_id:id,generated_at,records,record_unit,sha256:result.sha256,cleanup_state:index===items.length-1?'not_needed_final_item':'pending'});
+  }catch(e){
+   const error=safeErrorBefore(e),finished_at=new Date().toISOString();store.save({id,parent_snapshot_id:parentId,filters,state:'failed',code:error.code,message:error.message,created_at:started,finished_at,attempts:1});Object.assign(item,{state:'failed',snapshot_id:id,failure_code:error.code,message:error.message});stop_error={...error,phase:'capture',document_id:entry.document_id};break;
+  }
+  if(index<items.length-1)try{await closeVerifiedPreview(p,identity,entry,captured);item.cleanup_state='closed';}catch(e){const error=safeErrorBefore(e);item.cleanup_state='failed';item.cleanup_failure_code=error.code;stop_error={...error,phase:'cleanup',document_id:entry.document_id};break;}
+ }
+ const counts={requested:items.length,captured:items.filter(i=>i.state==='preview_captured').length,failed:items.filter(i=>i.state==='failed').length,not_attempted:items.filter(i=>i.state==='not_attempted').length};
+ return {action:'documents',identity,identity_verified:true,index_snapshot_id:source.snapshot_id,parent_sha256:source.sha256,items,batch_status:stop_error?'partial':'complete',counts,records:items.length,stop_error,coverage:{single_browser_session:true,stop_on_first_failure:true,automatic_resume:false,parent_job_completion_means:'The bounded batch attempt finished; inspect batch_status and every item. It does not mean every document was captured.',completed_children_published_individually:true,preview_only:true,full_document_completeness:false,longitudinal_completeness:false,limitations:['Each preview retains its own source hash and capture time.','Failed and unattempted rows are not absent documents. Request exact remaining IDs to retry.','Metadata duplicates remain ambiguous; DOM references are not stable source record identifiers.','A captured preview is not a verified original document or a complete chart.']},generated_at:new Date().toISOString(),changed_clinical_records:false};
+}
+// Per-item outcomes while the page stays readable: captured; capture throws; capture returns another patient; the
+// preview has no Close All control (S.closeOk false while it is open). Items run in order; the batch stops at a failure.
+const OUTCOMES=['ok','throw','unverified','no_close'];
+async function guardRun(w,x,outcomes,run){
+  const ids=outcomes.map((_,i)=>`${x.id}:${i+1}`),resolved=await resolveBatch(w.store,w.dir,{index_snapshot_id:x.id,document_ids:ids});
+  const S={header:'DOE, JOHN (000999)',episode:'All Episodes',open:null,closeOk:true,clicks:[],calls:[],unexpected:[]},p=loggedBatchPage(S);
+  const capture=async(page,identity,e)=>{
+    const o=outcomes[ids.indexOf(e.document_id)];S.closeOk=o!=='no_close';
+    if(o==='throw')throw new ReportError('DOCUMENT_PREVIEW_EMPTY','synthetic',422);
+    S.open=e;return capturedFor(o==='unverified'?{...ALPHA,patid:'555',name:'ROE, JANE'}:identity,e,'text');
+  };
+  const data=await run(w.store,w.dir,randomUUID(),p,{...ALPHA},resolved,()=>{},capture);
+  return {data,S};
+}
+const strip=d=>({...d,generated_at:null,items:d.items.map(({snapshot_id,generated_at,sha256,final_preview_verified,...i})=>({...i,snapshot:snapshot_id!==null}))});
+const CHANGES=/\.(click|dblclick|fill|press|type|check|uncheck|selectOption|setInputFiles|dispatchEvent|tap|hover|focus|clear|setChecked|close)$/;
+test('B-HIST-059 DEFECT-DOCS-13 | PROVED-BOUNDED | guard: for every vector of item outcomes over {captured, capture throws, another patient, no Close All control} in batches of 1 to 3 on a page that stays readable (84 batches), the batch ends exactly as before the fix (frozen 2df5613 oracle: items, states, cleanup states, counts, stop error, coverage) apart from final_preview_verified true on a captured last item, with the same clicks and no other changing call; the final check only reads',async t=>{
+  const w=await workspace(t),idx=randomUUID(),x=await seedIndex(w,{id:idx,entries:[0,1,2].map(i=>entry(idx,i+1,cats[i+3],cellsFor('Form '+i,i)))});let n=0,finals=0;
+  for(let size=1;size<=3;size++)for(const outcomes of product(...Array(size).fill(OUTCOMES))){
+    n++;const label=outcomes.join(',');
+    const before=await guardRun(w,x,outcomes,captureDocumentBatchBefore),now=await guardRun(w,x,outcomes,captureDocumentBatch);
+    assert.deepEqual(before.S.unexpected,[],label);assert.deepEqual(now.S.unexpected,[],label);
+    assert.deepEqual(strip(now.data),strip(before.data),label);
+    assert.deepEqual(now.S.clicks,before.S.clicks,label);
+    assert.deepEqual(now.S.calls.filter(c=>CHANGES.test(c)),before.S.calls.filter(c=>CHANGES.test(c)),label);
+    const last=now.data.items.at(-1),checked=last.state==='preview_captured';
+    for(const i of now.data.items.slice(0,-1))assert.equal(i.final_preview_verified,undefined,label);
+    assert.equal(last.final_preview_verified,checked?true:undefined,label);
+    if(checked){finals++;assert.ok(now.S.calls.length>before.S.calls.length,label);assert.equal(now.data.batch_status,before.data.batch_status,label);}
+    else assert.deepEqual(now.S.calls,before.S.calls,label);
+  }
+  assert.equal(n,84);t.diagnostic(`${n} batches, ${finals} with a checked final item`);
+});
+// The final preview changes after its capture while the page stays readable: another patient in the header, another
+// episode, the preview gone, the source row no longer selected. Each is now a cleanup failure on the final item.
+test('B-HIST-059 DEFECT-DOCS-13 | TESTED | a final preview that changed after capture (header patient, episode, preview closed, source row unselected) makes the batch partial with a cleanup failure on the last item, keeps every published child, and clicks only the earlier items\' Close All',async t=>{
+  const w=await workspace(t),idx=randomUUID(),x=await seedIndex(w,{id:idx,entries:[0,1].map(i=>entry(idx,i+1,cats[i+3],cellsFor('Form '+i,i)))});
+  const want={header:'IDENTITY_MISMATCH',episode:'SCOPE_MISMATCH',closed:'DOCUMENT_CLEANUP_UNVERIFIED',row:'DOCUMENT_CLEANUP_UNVERIFIED'};
+  for(const [change,code] of Object.entries(want)){
+    const ids=[`${x.id}:1`,`${x.id}:2`],resolved=await resolveBatch(w.store,w.dir,{index_snapshot_id:x.id,document_ids:ids});
+    const S={header:'DOE, JOHN (000999)',episode:'All Episodes',open:null,closeOk:true,clicks:[],calls:[],unexpected:[]},p=loggedBatchPage(S);
+    const capture=async(page,identity,e)=>{S.open=e;const d=capturedFor(identity,e,'text');if(e.document_id===ids[1]){if(change==='header')S.header='ROE, JANE (000555)';if(change==='episode')S.episode='Episode 2';if(change==='closed')S.open=null;if(change==='row')S.open={...e,category:cats[0]};}return d;};
+    const data=await captureDocumentBatch(w.store,w.dir,randomUUID(),p,{...ALPHA},resolved,()=>{},capture),[a,b]=data.items;
+    assert.deepEqual(S.unexpected,[],change);assert.deepEqual(S.clicks,[ids[0]],change);
+    assert.deepEqual([data.batch_status,a.cleanup_state,b.state,b.cleanup_state,b.cleanup_failure_code,b.final_preview_verified],['partial','closed','preview_captured','failed',code,false],change);
+    assert.deepEqual([data.stop_error.phase,data.stop_error.code,data.stop_error.document_id],['cleanup',code,ids[1]],change);
+    assert.deepEqual(data.counts,{requested:2,captured:2,failed:0,not_attempted:0},change);
+    await childPublished(w,a);await childPublished(w,b);
   }
 });
 

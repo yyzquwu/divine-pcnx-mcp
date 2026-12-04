@@ -108,6 +108,21 @@ test('cleanup refuses extra panels, new editable fields, identity changes and ep
  });
 });
 
+test('DEFECT-DOCS-13: a final PDF or image preview is re-read before the batch finishes with no extra click or close, and a final preview changed after capture is a cleanup failure that keeps its child',async t=>{
+ const browser=await browserLease({channel:'chrome',headless:true,chromiumSandbox:true});t.after(()=>browser.close());
+ for(const [label,cfg] of [['pdf',{pdfAt:1}],['images',{imageAt:1,imageCount:2}]])for(const change of [false,true])await t.test(`${label} ${change?'changed':'unchanged'}`,async()=>{
+  const f=await saved(),p=await fixture(browser,f.data.entries,cfg);try{
+   const query={...f.query,document_ids:f.query.document_ids.slice(0,2)},resolved=await resolveBatch(f.store,f.dir,query);
+   const capture=async(...args)=>{const d=await fast(...args);if(change&&args[2].document_id===query.document_ids[1])await p.evaluate(kind=>{const root=document.getElementById('host').shadowRoot;if(kind==='pdf')root.getElementById('page-document').textContent='Changed final source page.';else root.querySelector('img').remove();},label);return d;};
+   const d=await captureDocumentBatch(f.store,f.dir,randomUUID(),p,identity,resolved,()=>{},capture),last=d.items[1];
+   assert.deepEqual(await p.evaluate(()=>clicks),[0,1]);assert.equal(await p.evaluate(()=>closes),1);assert.equal(await p.evaluate(()=>forbidden),0);if(label==='pdf')assert.equal(await p.evaluate(()=>pdfPageClicks),1);
+   assert.equal(d.items[0].cleanup_state,'closed');assert.equal(last.state,'preview_captured');assert.equal(f.store.job(last.snapshot_id).state,'complete');assert.deepEqual(d.counts,{requested:2,captured:2,failed:0,not_attempted:0});
+   if(!change){assert.equal(d.batch_status,'complete',JSON.stringify(d.stop_error));assert.equal(last.cleanup_state,'not_needed_final_item');assert.equal(last.final_preview_verified,true);}
+   else{assert.equal(d.batch_status,'partial');assert.equal(d.stop_error.phase,'cleanup');assert.equal(d.stop_error.document_id,last.document_id);assert.equal(last.cleanup_state,'failed');assert.equal(last.final_preview_verified,false);assert.ok((await readDocuments(f.store,f.dir,{snapshot_id:last.snapshot_id,expected_action:'document'})).records>0);}
+  }finally{f.store.close();await p.close();}
+ });
+});
+
 test('in-session sign-in failure returns partial and a failed child without queue-managed waiting children',async t=>{
  const f=await saved();t.after(()=>f.store.close());const r=await resolveBatch(f.store,f.dir,f.query),capture=async()=>{throw new ReportError('SIGN_IN_REQUIRED','PRIVATE_AUTH_SENTINEL',409);};
  const d=await captureDocumentBatch(f.store,f.dir,randomUUID(),{},identity,r,()=>{},capture);assert.equal(d.batch_status,'partial');assert.equal(d.items[0].failure_code,'SIGN_IN_REQUIRED');assert.equal(d.counts.not_attempted,2);assert.equal(d.counts.captured+d.counts.failed+d.counts.not_attempted,d.counts.requested);assert.equal(f.store.jobs().length,2);assert.doesNotMatch(JSON.stringify(d),/PRIVATE_AUTH_SENTINEL/);assert.deepEqual(f.store.jobs(['queued','running','waiting_sign_in']),[]);
