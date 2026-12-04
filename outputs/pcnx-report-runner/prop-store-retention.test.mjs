@@ -5,6 +5,8 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {mkdir, writeFile, readFile, symlink, readdir, access} from 'node:fs/promises';
+import {spawnSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
 import {Store, key} from './store.mjs';
 import {runRetention, parseArgs, checkCliPaths, defaultDownloads} from './retention.mjs';
 import {isFullyQualifiedWindows, isFullyQualified, envPath} from './paths.mjs';
@@ -88,15 +90,74 @@ function reference(argv) {
 }
 const outcome = fn => { try { return fn(); } catch { return 'refused'; } };
 const argvArb = fc.array(fc.constantFrom(...tokens), {maxLength: 8}).map(a => ['--state', `C:${B}s`, ...a]);
-test('B-DOC-230 | OPEN DEFECT | parseArgs accepts a numeric flag only when its value is a plain decimal integer in range (an empty or spaced --keep-backups value is refused, never read as 0)', {todo: 'DEFECT-STORE-05'}, () => {
-  fc.assert(fc.property(argvArb, argv => { assert.deepStrictEqual(outcome(() => parseArgs(argv)), outcome(() => reference(argv))); }), {examples: [[['--state', `C:${B}s`, '--keep-backups', '']]]});
+// Frozen copy of parseArgs as it was before Dec 3 2026 (retention.mjs): the oracle of the DEFECT-STORE-05 guard.
+const USAGE_TEXT = 'Usage: node retention.mjs --state <stateDir> [--downloads <dir>] [--days 30] [--keep-backups 2] [--apply] [--vacuum]';
+function oldParseArgs(argv) {
+  const o = {stateDir: null, days: 30, keepBackups: 2, apply: false, vacuum: false};
+  const intArg = (name, value, min) => { const n = Number(value); if (!Number.isSafeInteger(n) || n < min) throw new Error(`${name} must be an integer >= ${min}.`); return n; };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    const next = () => { if (i + 1 >= argv.length) throw new Error(`${a} needs a value.\n${USAGE_TEXT}`); return argv[++i]; };
+    if (a === '--state') o.stateDir = next();
+    else if (a === '--downloads') o.downloads = next();
+    else if (a === '--days') o.days = intArg(a, next(), 1);
+    else if (a === '--keep-backups') o.keepBackups = intArg(a, next(), 0);
+    else if (a === '--apply') o.apply = true;
+    else if (a === '--vacuum') o.vacuum = true;
+    else throw new Error(`Unknown argument ${a}.\n${USAGE_TEXT}`);
+  }
+  if (!o.stateDir) throw new Error(`--state is required.\n${USAGE_TEXT}`);
+  return o;
+}
+const result = fn => { try { return {ok: fn()}; } catch (e) { return {error: e.message}; } };
+const NUMERIC_FLAGS = ['--days', '--keep-backups'];
+// The values the parser reads for the numeric flags (a flag's value is the next token, whatever it looks like).
+const numericArgs = argv => { const out = []; for (let i = 0; i < argv.length; i++) if (['--state', '--downloads', ...NUMERIC_FLAGS].includes(argv[i]) && i + 1 < argv.length) { if (NUMERIC_FLAGS.includes(argv[i])) out.push(argv[i + 1]); i++; } return out; };
+const plainDigits = argv => numericArgs(argv).every(v => /^[0-9]+$/.test(v));
+// Wide value domain for the numeric flags: blanks and padding of every common kind, signs, exponents, hex/octal/binary,
+// decimals, leading zeros, the safe-integer edge, non-ASCII digits, plus arbitrary short strings.
+const numericValues = ['', ' ', '\t', ' 7', '7 ', '\t7', '7\n', '+7', '-7', '-0', '+0', '1e3', '1E3', '0x10', '0X10', '0b1', '0o7', '1.0', '1.5', '.5', '5.', '007', '0', '1', '2', '30', '365',
+  '9007199254740991', '9007199254740992', '1_000', 'Infinity', 'NaN', '٧', '７', '7 ', '​7'];
+const wideArgvArb = fc.array(fc.oneof(
+  {weight: 3, arbitrary: fc.constantFrom(...tokens)},
+  {weight: 2, arbitrary: fc.tuple(fc.constantFrom(...NUMERIC_FLAGS), fc.oneof(fc.constantFrom(...numericValues), fc.string({maxLength: 6}), fc.nat({max: 100000}).map(String))).map(([f, v]) => [f, v])}),
+  {maxLength: 6}).map(a => ['--state', `C:${B}s`, ...a.flat()]);
+// GUARD for DEFECT-STORE-05 (passes before and after the fix): every argument list whose numeric values are plain decimal
+// digits, and every argument list refused before Dec 3 2026, gets exactly today's answer (same values, same message).
+test('B-DOC-230 guard | TESTED | parseArgs keeps the old answer (values or message) for every argument list with plain-digit numeric values, and every list the old parser refused stays refused', () => {
+  let plain = 0, refused = 0;
+  fc.assert(fc.property(wideArgvArb, argv => {
+    const before = result(() => oldParseArgs(argv)), now = result(() => parseArgs(argv));
+    if (plainDigits(argv)) { plain++; assert.deepStrictEqual(now, before); }
+    else if (before.error) {
+      // Still refused. The message is today's too unless the list also holds a value that is newly refused (non-plain text
+      // the old parser read as a number), which can now be reported first.
+      refused++; assert.ok(now.error);
+      if (!numericArgs(argv).some(v => !/^[0-9]+$/.test(v) && Number.isSafeInteger(Number(v)))) assert.deepStrictEqual(now, before);
+    }
+    // Otherwise: a non-plain value the old parser accepted. That is the defect; the fixed test below decides it.
+  }), {numRuns: 4000, examples: [[['--state', `C:${B}s`, '--days', '7', '--keep-backups', '0', '--apply']], [['--state', `C:${B}s`, '--keep-backups', '007']]]});
+  assert.ok(plain > 500 && refused > 200, `plain ${plain} refused ${refused}`);
 });
-test('B-DOC-230 pin | today parseArgs reads --keep-backups "" and " " as 0 (keep no backups) and --days "1e3" / "0x10" / " 7" as numbers', () => {
-  assert.equal(parseArgs(['--state', 'S', '--keep-backups', '']).keepBackups, 0);
-  assert.equal(parseArgs(['--state', 'S', '--keep-backups', ' ']).keepBackups, 0);
-  assert.equal(parseArgs(['--state', 'S', '--days', '1e3']).days, 1000);
-  assert.equal(parseArgs(['--state', 'S', '--days', '0x10']).days, 16);
-  assert.equal(parseArgs(['--state', 'S', '--days', ' 7']).days, 7);
+test('B-DOC-230 | TESTED | parseArgs accepts a numeric flag only when its value is a plain decimal integer in range (an empty or spaced --keep-backups value is refused, never read as 0) (DEFECT-STORE-05, fixed Dec 3 2026)', () => {
+  fc.assert(fc.property(argvArb, argv => { assert.deepStrictEqual(outcome(() => parseArgs(argv)), outcome(() => reference(argv))); }), {examples: [[['--state', `C:${B}s`, '--keep-backups', '']]]});
+  fc.assert(fc.property(wideArgvArb, argv => { assert.deepStrictEqual(outcome(() => parseArgs(argv)), outcome(() => reference(argv))); }), {numRuns: 4000});
+});
+test('B-DOC-230 | TESTED | the retention command refuses --apply with a blank, padded, signed or exponent --keep-backups value before touching anything (DEFECT-STORE-05, fixed Dec 3 2026)', async t => {
+  const state = await tempDir(t, 'pcnx-prop-retention-cli-'), backups = path.join(state, 'private', 'update-backups');
+  for (const n of ['0.18.50-a', '0.18.51-b', '0.18.52-c']) { await mkdir(path.join(backups, n), {recursive: true}); await writeFile(path.join(backups, n, 'package.json'), '{"synthetic":true}'); }
+  const before = (await readdir(backups)).sort(), cli = path.join(path.dirname(fileURLToPath(import.meta.url)), 'retention.mjs');
+  for (const value of ['', ' ', '+1', '1e0']) {
+    const run = spawnSync(process.execPath, [cli, '--state', state, '--keep-backups', value, '--apply'], {encoding: 'utf8', timeout: 60000});
+    assert.equal(run.status, 1, JSON.stringify(value));
+    assert.equal(run.stdout, '');
+    assert.ok(run.stderr.includes(`--keep-backups must be written as plain decimal digits`) && run.stderr.includes(USAGE_TEXT), run.stderr);
+    assert.deepEqual((await readdir(backups)).sort(), before);
+  }
+});
+test('B-DOC-230 pin | DEFECT-STORE-05 fixed Dec 3 2026: --keep-backups "" and " " and --days "1e3" / "0x10" / " 7" are refused with the usage line', () => {
+  for (const [flag, value] of [['--keep-backups', ''], ['--keep-backups', ' '], ['--days', '1e3'], ['--days', '0x10'], ['--days', ' 7']])
+    assert.throws(() => parseArgs(['--state', 'S', flag, value]), e => e.message === `${flag} must be written as plain decimal digits (no sign, spaces, exponent, decimal point or hex); got ${JSON.stringify(value)}.\n${USAGE_TEXT}`);
 });
 test('B-DOC-230 | parseArgs agrees with the reference on every argument vector whose numeric values are plain decimal text; numeric fields are always integers in range; checkCliPaths and defaultDownloads never resolve against the cwd', () => {
   const plain = argv => argv.every((a, i) => !['--days', '--keep-backups'].includes(argv[i - 1]) || /^-?[0-9.]+$/.test(a));
