@@ -90,6 +90,10 @@ export const WATCH_ONLY_CODES = new Set(['mfa_required', 'identity_unresolved'])
 export const personWaitRank = code => !code ? 0 : WATCH_ONLY_CODES.has(code) ? 2 : PERSON_CODES.has(code) ? 1 : 0;
 export const SOURCES = new Set(['sign_in', 'session_reuse', 'session_reuse_cold', 'verification', 'auto_sign_in', 'unscoped', 'propagation']);
 export const FUTURE_TOLERANCE_MS = 120000;
+// Dec 3 2026 (DEFECT-RECONNECT-02): beside the state file, the system uptime at the last failure, so a restarted connector
+// measures the failure wait in real elapsed time like the attempt wait (last_attempt_uptime_s). A separate file, so the
+// state file keeps exactly its keys and an older release still reads it; an older release ignores this file.
+export const FAILURE_ANCHOR_FILE = 'auto-reconnect-anchor.json';
 export const ATTENDED_MAX_MS = 600000;
 export const FAILURE_ALERT_AT = 3;
 const SKEW_MS = 120000;
@@ -244,6 +248,10 @@ export class AutoReconnect {
     this.journalFile = path.join(dir, 'auto-reconnect.jsonl');
     // DEFECT-RECONNECT-01: the failure generation at which the current person-needed wait began (null: it was loaded).
     this.personGeneration = null;
+    // DEFECT-RECONNECT-02: the failure anchor (see FAILURE_ANCHOR_FILE). Best effort: missing, stale, unreadable or from
+    // an earlier boot (uptime below it) means the wall clock alone, as before.
+    this.anchorFile = path.join(dir, FAILURE_ANCHOR_FILE);
+    this.failureAnchor = null; this.anchorWritten = null; this.loadedFailureUptime = null;
     this.config = reconnectConfig(config);
     this.state = null; this.loaded = false;
     this.inFlight = 0; this.attemptSeq = 0;
@@ -263,10 +271,25 @@ export class AutoReconnect {
   }
   #alert(payload) { try { this.alert({ ...payload, report: null }); } catch { /* alert delivery never throws */ } }
   #persist() {
-    const run = async () => { this.state.updated_at = iso(this.clock()); await writeAtomic(this.fs, this.file, JSON.stringify(this.state, null, 2) + '\n'); };
+    const run = async () => { this.state.updated_at = iso(this.clock()); await writeAtomic(this.fs, this.file, JSON.stringify(this.state, null, 2) + '\n'); await this.#writeAnchor(); };
     const p = this.writes.then(run, run);
     this.writes = p.catch(() => {});
     return p;
+  }
+  // After a state write: the anchor of the failure that state records, once. Never throws, never journals.
+  async #writeAnchor() {
+    const a = this.failureAnchor, s = this.state;
+    if (!a || a === this.anchorWritten || !s.consecutive_failures || s.last_failure_at !== a.last_failure_at || s.failure_generation !== a.failure_generation) return;
+    try { await this.fs.writeFile(this.anchorFile, JSON.stringify(a) + '\n', { mode: 0o600 }); this.anchorWritten = a; } catch { /* best effort */ }
+  }
+  // At load: adopt the anchor only when it belongs to the loaded state's last failure.
+  async #readAnchor() {
+    const s = this.state;
+    if (!s?.consecutive_failures) return;
+    try {
+      const a = JSON.parse(await this.fs.readFile(this.anchorFile, 'utf8'));
+      if (a && a.version === 1 && a.last_failure_at === s.last_failure_at && a.failure_generation === s.failure_generation && typeof a.uptime_s === 'number' && Number.isFinite(a.uptime_s) && a.uptime_s >= 0) this.loadedFailureUptime = a.uptime_s;
+    } catch { /* missing or unreadable: the wall clock alone */ }
   }
   // Records one failure in memory: a new failure generation (revoking every open route and scope action), the streak
   // count, the code and, for a person-only prompt, the person-needed wait. Synchronous, so a dispatched action that has
@@ -302,6 +325,7 @@ export class AutoReconnect {
       ...(keep ? {} : { person_needed: person, person_needed_since: person ? (s.person_needed === person && s.person_needed_since ? s.person_needed_since : now) : null, alerted_person: person ? s.alerted_person && s.person_needed === person : s.alerted_person }) };
     if (!keep && person) this.personGeneration = this.state.failure_generation;
     this.lastFailureMono = this.monotonic();
+    this.failureAnchor = { version: 1, last_failure_at: now, failure_generation: this.state.failure_generation, uptime_s: this.uptime() };
     for (const fn of this.revokers) { try { fn(); } catch { /* one page's revocation never blocks the others */ } }
     return code;
   }
@@ -367,6 +391,7 @@ export class AutoReconnect {
       return this.#failOnLoad('state_invalid');
     }
     this.state = parsed;
+    await this.#readAnchor();
     if (parsed.in_flight) {
       this.state = { ...parsed, in_flight: false, in_flight_since: null, in_flight_source: null, last_outcome: 'failed' };
       return this.#failOnLoad('interrupted');
@@ -453,6 +478,9 @@ export class AutoReconnect {
     if (s.last_failure_at) {
       sinceFailure = Math.max(0, now - Date.parse(s.last_failure_at));
       if (this.lastFailureMono !== null && this.lastFailureMono !== undefined) sinceFailure = Math.min(sinceFailure, Math.max(0, this.monotonic() - this.lastFailureMono));
+      // DEFECT-RECONNECT-02: after a restart in the same boot, the uptime since the anchored failure (never longer than
+      // the wall clock says, so a backward wall step behaves as before; the wait stays at most the configured one).
+      else if (this.loadedFailureUptime !== null) { const u = this.uptime(); if (u >= this.loadedFailureUptime) sinceFailure = Math.min(sinceFailure, (u - this.loadedFailureUptime) * 1000); }
     }
     const remaining = f - Math.min(sinceAttempt, sinceFailure);
     return remaining > 0 ? { remaining, reason: s.person_needed ? 'person_needed' : 'backoff' } : null;

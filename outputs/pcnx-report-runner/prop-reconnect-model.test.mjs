@@ -178,14 +178,25 @@ test('B-DOC-048 | in one process, a forward wall-clock jump never shortens the m
     examples: [[[{ t: 'reserve', explicit: false }, { t: 'settle', ok: false, code: 'timeout' }, { t: 'jump', ms: 24 * H }, { t: 'reserve', explicit: false }]]],
   });
 });
-test('B-DOC-048 | OPEN DEFECT | after a restart in the same boot, a forward wall-clock jump never shortens a failure backoff or person wait (only the documented reboot limit may)', { todo: 'DEFECT-RECONNECT-02' }, async () => {
-  await fc.assert(fc.asyncProperty(arbJumpActions(true), async actions => { assert.equal(await earlyGrant(actions), null); }));
+test('B-DOC-048 | TESTED, fixed Dec 3 2026 (DEFECT-RECONNECT-02) | after a restart in the same boot, a forward wall-clock jump never shortens a failure backoff or person wait (only the documented reboot limit may)', async () => {
+  await fc.assert(fc.asyncProperty(arbJumpActions(true), async actions => { assert.equal(await earlyGrant(actions), null); }), {
+    examples: [[[{ t: 'latch', code: 'timeout' }, { t: 'jump', ms: 5 * MIN }, { t: 'restart' }, { t: 'reserve', explicit: false }]]],
+  });
 });
-test('DEFECT-RECONNECT-02 pin | a propagation failure, a 5-minute forward wall jump and a restart: the 5-minute backoff is skipped, because after a restart the failure time is read from the wall clock only', async () => {
+// The pin of the old behaviour (until Dec 3 2026 the 5-minute backoff was skipped here), now asserting the fix: the
+// restarted connector reads the failure's uptime anchor and waits the 5 minutes in real elapsed time, no longer.
+test('DEFECT-RECONNECT-02 pin, fixed Dec 3 2026 | a propagation failure, a 5-minute forward wall jump and a restart: the 5-minute backoff is kept in real elapsed time (refused at once and one second before, granted at 5 minutes)', async () => {
   const actions = [{ t: 'latch', code: 'timeout' }, { t: 'jump', ms: 5 * MIN }, { t: 'restart' }, { t: 'reserve', explicit: false }];
-  const r = await earlyGrant(actions);
-  assert.equal(r?.at, 3);
-  assert.equal(r.model.reason, 'backoff');
+  assert.equal(await earlyGrant(actions), null);
+  const X = await harness({ cfg: DEFAULT_CFG, start: T0 });
+  await X.g.latch('timeout', 'propagation');
+  X.h.jumpWall(5 * MIN); await X.reopen();
+  await assert.rejects(X.g.reserve('sign_in'), e => isRefusal(e) && e.code === CODES.COOLDOWN && e.auto_reconnect_reason === 'backoff');
+  assert.equal(X.g.snapshot().next_allowed_at, iso(X.h.now + 5 * MIN), 'the wait is the configured 5 minutes from the failure, measured in real time');
+  X.h.advance(5 * MIN - SEC);
+  assert.ok(X.g.check('sign_in'), 'still waiting one second before');
+  X.h.advance(SEC);
+  assert.equal(X.g.check('sign_in'), null, 'allowed at 5 real minutes');
 });
 
 // B-DOC-046: the wall clock moves back by d after some history. A last attempt more than FUTURE_TOLERANCE_MS ahead of

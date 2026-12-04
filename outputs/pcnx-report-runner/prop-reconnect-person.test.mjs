@@ -14,7 +14,7 @@ import assert from 'node:assert/strict';
 import { fc } from './prop.mjs';
 import * as fixed from './auto-reconnect.mjs';
 import * as frozen from './prop-reconnect-frozen-fixture.mjs';
-import { MIN, SEC, H, memFs, clocks, toConfigJson, arbAdvance, arbConfig, arbStart, SOURCES_GEN, STATE_FILE, JOURNAL_FILE, PERSON, WATCH } from './prop-reconnect-support.mjs';
+import { MIN, SEC, H, memFs, clocks, toConfigJson, arbAdvance, arbConfig, arbStart, SOURCES_GEN, STATE_FILE, JOURNAL_FILE, PERSON, WATCH, Model } from './prop-reconnect-support.mjs';
 
 const DIR = 'mem-ar', T0 = Date.parse('2026-11-07T18:00:00Z');
 const DEFAULT_CFG = { max: 60, gap: 5, backoff: [5, 10, 20, 30], person: 60, over: 60 };
@@ -285,4 +285,84 @@ test('DEFECT-RECONNECT-01 | TESTED | a state file written by the fixed class loa
     assert.equal(loaded.fixed.state.consecutive_failures, written.consecutive_failures, 'loading adds no failure (no state_invalid)');
     assert.equal(loaded.fixed.state.person_needed, written.person_needed, 'the person-needed wait in the file is kept by both');
   }));
+});
+
+// ---- 4. DEFECT-RECONNECT-02: forward wall steps and restarts ------------------------------------------------------------
+// With no person code, the fixed class equals the frozen class step for step until the first step where they differ; at
+// that step the only difference allowed is the fix itself: the fixed class still waits (COOLDOWN backoff) where the
+// frozen class does not, the true-elapsed-time model also says to wait, and the fixed class's wait ends no later than
+// the model's. At every step the fixed class's next_allowed_at is at most the longest configured wait ahead.
+const arbJumpRestart = fc.array(fc.oneof(
+  { weight: 5, arbitrary: arbAdvance.map(ms => ({ t: 'adv', ms })) },
+  { weight: 3, arbitrary: fc.oneof(fc.constantFrom(1, 5, 30, 60, 600, 1440).map(m => m * MIN), fc.integer({ min: 1, max: 48 * 60 }).map(m => m * MIN)).map(ms => ({ t: 'wall', ms })) },
+  { weight: 6, arbitrary: fc.record({ t: fc.constant('reserve'), src: fc.constant('sign_in'), explicit: fc.boolean() }) },
+  { weight: 6, arbitrary: fc.record({ t: fc.constant('settle'), ok: fc.boolean(), code: arbNonPersonCode }) },
+  { weight: 2, arbitrary: fc.record({ t: fc.constant('latch'), code: arbNonPersonCode, source: fc.constantFrom('propagation', 'sign_in') }) },
+  { weight: 3, arbitrary: fc.constant({ t: 'restart' }) },
+), { maxLength: 40, size: 'large' });
+async function jumpGuard(cfg, start, actions) {
+  const P = await pair({ cfg: { ...cfg, max: 144 }, start }), m = new Model({ ...cfg, max: Infinity });
+  const T = () => P.h.c.start + P.h.c.T, longest = Math.max(...cfg.backoff, cfg.gap, cfg.person, cfg.over) * MIN;
+  const remainingOf = next => (next ? Date.parse(next) - P.h.now : 0);
+  // The wait the fixed class's own backoff step and the gap leave in real elapsed time (the model's event times are the
+  // true times of the same events). The model's step can be lower after a restart (it sees a burst in true time where
+  // both classes measure the burst on the wall clock, a pre-existing difference in the conservative direction that this
+  // fix does not change), so the bound uses the class's own step.
+  const realRemaining = () => {
+    const st = P.a.g.state, b = cfg.backoff, f = st.consecutive_failures && st.backoff_step ? b[Math.min(st.backoff_step, b.length) - 1] * MIN : 0;
+    const since = Math.min(m.since(T()), m.lastFailureAt === null ? Infinity : T() - m.lastFailureAt);
+    return Math.max(cfg.gap * MIN - m.since(T()), f - since);
+  };
+  const justify = (label, fixedNext, frozenNext) => {
+    const real = realRemaining();
+    assert.ok(real > 0, `${label}: the fixed class waits longer than the frozen class only while its own wait has not passed in real elapsed time`);
+    // (Equal waits happen when the gap and the now-longer backoff end together: the refusal then names backoff, not gap.)
+    assert.ok(remainingOf(fixedNext) >= remainingOf(frozenNext), `${label}: the fixed class waits longer, never shorter`);
+    assert.ok(remainingOf(fixedNext) <= Math.max(1000, real) + 1000, `${label}: the fixed wait ends no later than real elapsed time says (${remainingOf(fixedNext)} vs ${real})`);
+    return 'diverged';
+  };
+  for (const [i, a] of actions.entries()) {
+    const label = `step ${i} ${a.t}`;
+    const probe = P.a.g.snapshot(); P.b.g.snapshot(); // both sides alike: a snapshot can journal clock_skew
+    assert.ok(remainingOf(probe.next_allowed_at) <= longest + 1000, `${label}: next_allowed_at at most the longest configured wait ahead`);
+    if (a.t === 'adv') { P.h.advance(a.ms); continue; }
+    if (a.t === 'wall') { P.h.jumpWall(a.ms); continue; }
+    const hadRes = !!P.a.res, Tm = T();
+    if (a.t === 'restart') P.h.newProcess();
+    const ra = await act(P.a, a, P.h); await quiesce(P.a);
+    const rb = await act(P.b, a, P.h); await quiesce(P.b);
+    if (a.t === 'reserve' && JSON.stringify(ra) !== JSON.stringify(rb)) {
+      assert.notEqual(ra, 'granted', `${label}: only the fixed class may wait longer`);
+      assert.equal(ra.code, fixed.CODES.COOLDOWN); assert.equal(ra.reason, 'backoff');
+      if (rb !== 'granted') assert.equal(rb.code, ra.code);
+      return justify(label, ra.next, rb === 'granted' ? null : rb.next);
+    }
+    assert.deepEqual(ra, rb, label);
+    switch (a.t) {
+      // (That a grant never comes before the model allows is the defect property itself: B-DOC-048 in
+      // prop-reconnect-model.test.mjs. Here the model only follows the same events in real time.)
+      case 'reserve': if (ra === 'granted') { m.lastAttemptAt = Tm; m.res = { gen: m.gen }; } break;
+      case 'settle': if (hadRes) m.settle(Tm, a.ok, a.ok ? 'unknown' : a.code); break;
+      case 'latch': m.fail(a.code, a.source, Tm); break;
+      case 'restart': m.restart(Tm); break;
+    }
+    try { await sameOutputs(P, label); }
+    catch (e) {
+      const sa = P.a.g.snapshot(), sb = P.b.g.snapshot();
+      if (JSON.stringify({ ...sa, next_allowed_at: null }) !== JSON.stringify({ ...sb, next_allowed_at: null }) || sa.next_allowed_at === sb.next_allowed_at) throw e;
+      return justify(label, sa.next_allowed_at, sb.next_allowed_at);
+    }
+  }
+  return 'same';
+}
+test('DEFECT-RECONNECT-02 guard | TESTED, fixed Dec 3 2026 | for every sequence of reserves, settles, latches, restarts, forward wall steps and time steps with no person code, the fixed class is identical to the frozen class of 57a54f1 until the first step where they differ, where the fixed class only still waits (backoff) while the true-elapsed-time model also waits and ends its wait no later than the model; next_allowed_at is never more than the longest configured wait ahead', async () => {
+  let diverged = 0, runs = 0;
+  // Non-decreasing schedules only: with a decreasing one (accepted today, DEFECT-AUTH-02) the burst rule, which after a
+  // restart reads the wall clock in both classes, can miss a burst after a forward step and pick a later, shorter step.
+  const rising = arbConfig.filter(c => c.backoff.every((v, i, b) => i === 0 || v >= b[i - 1]));
+  await fc.assert(fc.asyncProperty(rising, arbStart, arbJumpRestart, async (cfg, start, actions) => { runs++; if (await jumpGuard(cfg, start, actions) === 'diverged') diverged++; }), {
+    examples: [[DEFAULT_CFG, T0, [{ t: 'latch', code: 'timeout', source: 'propagation' }, { t: 'wall', ms: 5 * MIN }, { t: 'restart' }, { t: 'reserve', src: 'sign_in', explicit: false }]]],
+  });
+  // Before the fix no sequence reaches that step (the classes are equal); after it about 8% do (200 runs: about 16).
+  console.log(`[DEFECT-RECONNECT-02 guard] ${runs} sequences, ${diverged} reached a step where the fix waits longer`);
 });

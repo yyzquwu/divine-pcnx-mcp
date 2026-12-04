@@ -159,6 +159,7 @@ Automatic reconnect is always on and gates all unattended routing (state `privat
 - The hold's recovery waits 60 s, then follows the backoff, at most 6 attempts an hour, and checks for clean Home every 15 s. It needs `auto_sign_in` with a saved login, or a saved session (else `no_saved_login`).
 - Status: `auto_reconnect` (`retrying`, `consecutive_failures`, `last_failure_code`, `needs_person`, `next_allowed_at`), `hold.auto_recovery`, `auth_session` (`last_outcome`, `mfa_pending`, `credential_outcome_unknown`, `last_task`, `last_restart`). Alerts: `auto_reconnect_failing` (third failure), `auto_reconnect_needs_person`, `auto_reconnect_recovered`.
 - Back up `private\auto-reconnect.json` before activating another release; an older release may reject it (one `state_invalid` failure).
+- `private\auto-reconnect-anchor.json` holds the system uptime at the last failure, so after a restart in the same boot the backoff is measured in real elapsed time even if the wall clock jumped forward. Older releases ignore it; without it the wall clock is used.
 
 **Keep-alive** (`keep_alive_minutes` 1 to 30; absent = off) moves the pointer inside the dedicated page while the queue is idle and that page is the only owned page, at clean authenticated Home. It never clicks, types, scrolls, reloads, navigates or signs in; anything else skips (`keep_alive.skip_counts`).
 
