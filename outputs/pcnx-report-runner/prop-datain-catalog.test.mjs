@@ -43,8 +43,8 @@ const layouts = {
 const words = ['final', 'Draft', 'CLOSED', 'in progress', 'Routed for Approval', 'Pending'];
 const flipCase = (s, mask) => [...s].map((c, i) => (mask >> (i % 30)) & 1 ? c.toUpperCase() : c.toLowerCase()).join('');
 const pad = fc.constantFrom('', ' ', '  ');
-// Covered domain: values whose internal whitespace is single spaces (leading/trailing spaces allowed). The wider domain is the
-// open DEFECT-DATAIN-08 below.
+// Covered domain: values whose internal whitespace is single spaces (leading/trailing spaces allowed). The wider domain (tabs,
+// line breaks, double spaces) is DEFECT-DATAIN-08, fixed Dec 3 2026 (derived-columns.mjs fallbackSql calls the ingest norm).
 const spaced = fc.tuple(fc.constantFrom(...words), fc.nat(), pad, pad).map(([w, m, l, r]) => l + flipCase(w, m) + r);
 const messy = fc.tuple(fc.constantFrom(...words), fc.nat(), fc.constantFrom('', ' ', '\t', '\n', ' \t'), fc.constantFrom('', '\t', '\n', '\r\n'), fc.boolean())
   .map(([w, m, l, r, dbl]) => l + (dbl ? flipCase(w, m).replace(/ /g, '  ').replace(/^(\w+)$/, '$1\t') : flipCase(w, m)) + r);
@@ -70,13 +70,14 @@ test('B-DOC-101 | for every Progress Note Status, Discharge Reason and Provider 
     await filtersAgree(report, cells, bySite && layouts[report].site ? 'site' : 'status', pick, fcase);
   }), {examples: [[['progress-note-status', [['Final', programs[0]], ['Draft', programs[1]]], 0, 0, false]]]});
 });
-test('B-DOC-101 | OPEN DEFECT | the same holds for status values with tabs, line breaks or double spaces (old captures filter like new ones)', {todo: 'DEFECT-DATAIN-08'}, async () => {
+test('B-DOC-101 | TESTED | fixed Dec 3 2026 (DEFECT-DATAIN-08) | the same holds for status values with tabs, line breaks or double spaces (old captures filter like new ones)', async () => {
   await fc.assert(fc.asyncProperty(capture(messy), async ([report, cells, pick, fcase]) => { await filtersAgree(report, cells, 'status', pick, fcase); }), {numRuns: 60});
 });
-test('DEFECT-DATAIN-08 pin (query) | an old Discharge Reason capture whose Form Status is "Closed\\t" is missed by status=Closed; the new capture finds it', async () => {
+test('DEFECT-DATAIN-08 pin (query) | fixed Dec 3 2026: an old Discharge Reason capture whose Form Status is "Closed\\t" is found by status=Closed, as the new capture is, and groups under "Closed"', async () => {
   const L = layouts['discharge-reason'], bytes = csvBytes([...L.pre, L.head, L.row('000999', 'Closed\t')]);
   const fresh = await P.ingest('discharge-reason', bytes), old = await P.ingest('discharge-reason', bytes);
   P.store.db.prepare("UPDATE rows SET status='' WHERE batch=?").run(old.id);
   assert.equal(P.store.query('discharge-reason', {snapshot_id: fresh.id, status: 'Closed'}).records, 1);
-  assert.equal(P.store.query('discharge-reason', {snapshot_id: old.id, status: 'Closed'}).records, 0);
+  assert.equal(P.store.query('discharge-reason', {snapshot_id: old.id, status: 'Closed'}).records, 1);
+  assert.deepEqual(P.store.query('discharge-reason', {snapshot_id: old.id}).groups.map(g => g.status), ['Closed']);
 });

@@ -8,7 +8,7 @@ import { rowColumns, requiredColumns, endDateReports } from './catalog-plans-dra
 import { ReportError, provider, headerMatches } from './report.mjs';
 import { histId, histPid, entries, quality } from './history.mjs';
 import {chartRequestId} from './document-preflight.mjs';
-import {derivedValue, fallbackSql} from './derived-columns.mjs';
+import {derivedValue, fallbackSql, registerReadFunctions} from './derived-columns.mjs';
 
 export const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
 export const key = f => JSON.stringify(Object.fromEntries(Object.keys(f).sort().map(k=>[k,k==='programs'?[...f[k]].sort():f[k]])));
@@ -243,6 +243,7 @@ export class Store {
     const revision=this.dataStamp(),b = v.snapshot_id ? this.batch(v.snapshot_id) : this.latest(report);
     if (!b || b.report !== report) err('NO_SNAPSHOT', 'No matching validated snapshot. Refresh ALL sites or specify a snapshot_id.', 404);
     const w = ['batch=?'], args = [b.id];
+    registerReadFunctions(this.db); // DEFECT-DATAIN-08: the fallback normalises whitespace exactly as ingest does
     const siteSql = fallbackSql(report,'site'), statusSql = fallbackSql(report,'status'); // L: derived-columns.mjs read-time fallback for captures stored with an empty column
     for (const [k,c] of [['patid','patid'],['site',siteSql],['status',statusSql],['level_of_care','loc']]) if (v[k]) { w.push(`${c}=? COLLATE NOCASE`); args.push(v[k].trim()); }
     if (v.end_from) { w.push('end_date>=?'); args.push(v.end_from); }
