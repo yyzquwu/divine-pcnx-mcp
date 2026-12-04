@@ -7,8 +7,10 @@ import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
-import { fc } from './prop.mjs';
-import { validate, ReportError, programs, dateText, headerMatches, readExport } from './report.mjs';
+import { fc, RUNS } from './prop.mjs';
+import { createHash } from 'node:crypto';
+import { deflateRawSync, crc32 } from 'node:zlib';
+import { validate, ReportError, programs, dateText, headerMatches, readExport, workbookVerdict, WORKBOOK_PARTS } from './report.mjs';
 import { reports, reportById } from './catalog.mjs';
 import { key } from './store.mjs';
 import { isBlankProgramRequest, isBlankProgramBatch } from './program-scope.mjs';
@@ -171,9 +173,10 @@ test('B-DOC-193 | a filter-mismatch diagnostic carries only start_date/end_date 
 });
 
 // ---------------------------------------------------------------------------------------------------------------------------
-// B-DOC-212 (and the safe half of B-HIST-037). A downloaded file is accepted as XLSX only if it is at least 100 bytes, starts with
-// "PK" and contains both OOXML part names; as CSV only if inspectCsv accepts it. Every HTML login or error page is rejected in both
-// formats with INVALID_DOWNLOAD (502), whatever its BOM, leading whitespace or embedded part names.
+// B-DOC-212 (and B-HIST-037, fixed Dec 3 2026). A downloaded file is accepted as XLSX only if it is at least 100 bytes, starts with
+// "PK" and is a ZIP whose central directory lists both OOXML parts (before Dec 3: contains both part names anywhere); as CSV only if
+// inspectCsv accepts it. Every HTML login or error page is rejected in both formats with INVALID_DOWNLOAD (502), whatever its BOM,
+// leading whitespace or embedded part names.
 let dir;
 test.before(async () => { dir = await mkdtemp(path.join(tmpdir(), 'prop-report-pure-')); });
 test.after(async () => { await rm(dir, { recursive: true, force: true }); });
@@ -185,12 +188,13 @@ const htmlArb = fc.record({ bom: fc.boolean(), ws: fc.constantFrom('', ' ', '\r\
 const bytesArb = fc.oneof(
   { weight: 3, arbitrary: htmlArb.map(b => ({ b, html: true })) },
   { weight: 2, arbitrary: fc.record({ pk: fc.boolean(), ct: fc.boolean(), wb: fc.boolean(), pad: fc.integer({ min: 0, max: 200 }) }).map(r => ({ b: Buffer.concat([Buffer.from(r.pk ? 'PK\x03\x04' : 'ZZ\x03\x04'), Buffer.from(r.ct ? '[Content_Types].xml' : '[Content_Typez].xml'), Buffer.alloc(r.pad), Buffer.from(r.wb ? 'xl/workbook.xml' : 'xl/workbook.xmI')]), html: false })) },
-  { weight: 1, arbitrary: fc.uint8Array({ maxLength: 300 }).map(a => ({ b: Buffer.from(a), html: false })) });
+  { weight: 1, arbitrary: fc.uint8Array({ maxLength: 300 }).map(a => ({ b: Buffer.from(a), html: false })) },
+  { weight: 2, arbitrary: fc.tuple(fc.subarray([0, 1, 2, 3], { minLength: 1 }), fc.boolean()).map(([keep, deflate]) => ({ b: zipBytes(keep.map(i => BASE_ENTRIES[i]), { deflate }), html: false })) });
 const csvSpec = reportById('progress-note-status');
-test('B-DOC-212 | readExport accepts XLSX only for a 100+ byte PK file naming both OOXML parts, and rejects every HTML page as INVALID_DOWNLOAD in both formats', async () => {
+test('B-DOC-212 | readExport accepts XLSX only for a 100+ byte PK file whose ZIP directory lists both OOXML parts, and rejects every HTML page as INVALID_DOWNLOAD in both formats', async () => {
   await fc.assert(fc.asyncProperty(bytesArb, async ({ b, html }) => {
-    const x = await tryRead(b, 'xlsx');
-    const want = b.length >= 100 && b[0] === 0x50 && b[1] === 0x4b && b.includes(Buffer.from('[Content_Types].xml')) && b.includes(Buffer.from('xl/workbook.xml'));
+    const x = await tryRead(b, 'xlsx'), names = zipNames(b);
+    const want = acceptedBefore(b) && !!names && names.includes('[Content_Types].xml') && names.includes('xl/workbook.xml');
     if (want) assert.equal(x.ok?.bytes, b.length); else assert.ok(x.err instanceof ReportError && x.err.code === 'INVALID_DOWNLOAD' && x.err.status === 502);
     if (html) {
       assert.ok(x.err?.code === 'INVALID_DOWNLOAD');
@@ -199,8 +203,8 @@ test('B-DOC-212 | readExport accepts XLSX only for a 100+ byte PK file naming bo
   }), { examples: [[{ b: Buffer.from('<html><body>Sign in [Content_Types].xml xl/workbook.xml PK' + 'x'.repeat(120) + '</body></html>'), html: true }]] });
 });
 
-// B-HIST-037 (open in base) -> DEFECT-REPORT-08. An independent structural reader: a ZIP's end-of-central-directory record must be
-// present and its central directory must list both OOXML parts. Base readExport only looks for the two byte strings after "PK".
+// B-HIST-037 -> DEFECT-REPORT-08 (fixed Dec 3 2026). An independent structural reader: a ZIP's end-of-central-directory record must be
+// present and its central directory must list both OOXML parts. Before the fix readExport only looked for the two byte strings after "PK".
 function zipNames(b) {
   const eocd = b.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
   if (eocd < 0 || eocd + 22 > b.length) return null;
@@ -214,16 +218,111 @@ function zipNames(b) {
   }
   return names;
 }
+// A real ZIP writer (stored or deflated entries, data descriptors with or without their signature, ZIP64 end records and extra
+// fields, an archive comment, extra fields, bytes before the first local header with offsets adjusted or not, bytes after the end
+// record). Its archives were checked with Python's zipfile (testzip, CRC) on Dec 3 2026: 48 option combinations, all readable.
+function zipBytes(entries, o = {}) {
+  const { deflate = false, descriptor = false, descriptorSig = true, zip64 = false, comment = '', extra = 0, prefix = Buffer.alloc(0), adjusted = true, trailing = Buffer.alloc(0) } = o;
+  const u16 = v => { const b = Buffer.alloc(2); b.writeUInt16LE(v); return b; }, u32 = v => { const b = Buffer.alloc(4); b.writeUInt32LE(v >>> 0); return b; };
+  const u64 = v => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(v)); return b; };
+  const base = adjusted ? prefix.length : 0, locals = [], cens = [];
+  let pos = prefix.length;
+  for (const [name, text] of entries) {
+    const nm = Buffer.from(name, 'utf8'), raw = Buffer.from(text, 'utf8'), data = deflate ? deflateRawSync(raw) : raw, crc = crc32(raw);
+    const ex = extra ? Buffer.concat([u16(0x7875), u16(extra), Buffer.alloc(extra, 1)]) : Buffer.alloc(0);
+    const flags = (descriptor ? 8 : 0) | 0x800, method = deflate ? 8 : 0, offset = pos - prefix.length + base;
+    const lh = Buffer.concat([u32(0x04034b50), u16(zip64 ? 45 : 20), u16(flags), u16(method), u16(0), u16(0x21),
+      u32(descriptor ? 0 : crc), u32(descriptor ? 0 : data.length), u32(descriptor ? 0 : raw.length), u16(nm.length), u16(ex.length), nm, ex]);
+    const dd = descriptor ? Buffer.concat([descriptorSig ? u32(0x08074b50) : Buffer.alloc(0), u32(crc), u32(data.length), u32(raw.length)]) : Buffer.alloc(0);
+    locals.push(lh, data, dd);
+    const cx = Buffer.concat([zip64 ? Buffer.concat([u16(1), u16(24), u64(raw.length), u64(data.length), u64(offset)]) : Buffer.alloc(0), ex]);
+    cens.push(Buffer.concat([u32(0x02014b50), u16(zip64 ? 45 : 20), u16(zip64 ? 45 : 20), u16(flags), u16(method), u16(0), u16(0x21), u32(crc),
+      u32(zip64 ? 0xffffffff : data.length), u32(zip64 ? 0xffffffff : raw.length), u16(nm.length), u16(cx.length), u16(0), u16(0), u16(0), u32(0),
+      u32(zip64 ? 0xffffffff : offset), nm, cx]));
+    pos += lh.length + data.length + dd.length;
+  }
+  const cd = Buffer.concat(cens), cdOff = pos - prefix.length + base, n = entries.length, cm = Buffer.from(comment, 'latin1'), tail = [];
+  if (zip64) {
+    tail.push(Buffer.concat([u32(0x06064b50), u64(44), u16(45), u16(45), u32(0), u32(0), u64(n), u64(n), u64(cd.length), u64(cdOff)]));
+    tail.push(Buffer.concat([u32(0x07064b50), u32(0), u64(cdOff + cd.length), u32(1)]));
+  }
+  tail.push(Buffer.concat([u32(0x06054b50), u16(0), u16(0), u16(zip64 ? 0xffff : n), u16(zip64 ? 0xffff : n), u32(zip64 ? 0xffffffff : cd.length),
+    u32(zip64 ? 0xffffffff : cdOff), u16(cm.length), cm]));
+  return Buffer.concat([prefix, ...locals, cd, ...tail, trailing]);
+}
+const CT = '[Content_Types].xml', WB = 'xl/workbook.xml';
+const xml = s => `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>${s}`;
+const BASE_ENTRIES = [[CT, xml('<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/></Types>')],
+  ['_rels/.rels', xml('<Relationships/>')], [WB, xml('<workbook><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>')],
+  ['xl/worksheets/sheet1.xml', xml('<worksheet><sheetData/></worksheet>')]];
+// Frozen copy of the XLSX test readExport applied before Dec 3 2026 (after its 100-byte minimum): the guard's oracle.
+const acceptedBefore = b => b.length >= 100 && b[0] === 0x50 && b[1] === 0x4b && b.includes(Buffer.from(CT)) && b.includes(Buffer.from(WB));
+const OTHER_PARTS = ['xl/styles.xml', 'xl/sharedStrings.xml', 'xl/theme/theme1.xml', 'docProps/core.xml', 'docProps/app.xml', 'xl/_rels/workbook.xml.rels',
+  'xl/worksheets/sheet2.xml', 'xl/worksheets/_rels/sheet1.xml.rels', 'xl/drawings/drawing1.xml', 'xl/media/image1.png', 'xl/printerSettings/printerSettings1.bin', 'customXml/item1.xml'];
+const CELL_TEXT = ['SMITH, JOHN LCSW (12345)', 'Synthetic (1) note: call 555-0100', '405 W Manchester Blvd, Ste A+4', 'Seeking Safety group', 'Buprenorphine 8 mg SL daily',
+  'Date Range: 11/01/2026 - 11/30/2026', 'PK\x05\x06', 'PK\x01\x02 [Content_Types].xml', 'xl/workbook.xml', 'Ñandú – 50%', '<c r="A1" t="s"><v>0</v></c>'];
+const workbookArb = fc.record({
+  others: fc.subarray(OTHER_PARTS), text: fc.array(fc.oneof(fc.constantFrom(...CELL_TEXT), fc.string({ maxLength: 60 }), fc.string({ unit: 'binary', maxLength: 20 })), { maxLength: 6 }),
+  order: fc.array(fc.nat(), { minLength: 20, maxLength: 20 }), deflate: fc.boolean(), descriptor: fc.boolean(), descriptorSig: fc.boolean(), zip64: fc.boolean(),
+  comment: fc.oneof(fc.constant(''), fc.string({ maxLength: 120 }), fc.constantFrom('Synthetic workbook comment', 'PK\x05\x06 inside a comment')), extra: fc.constantFrom(0, 4, 9),
+  prefix: fc.constantFrom('', 'PK00', 'PK\x07\x08'), adjusted: fc.boolean(), trailing: fc.uint8Array({ maxLength: 200 }) })
+  .map(r => {
+    const entries = [...BASE_ENTRIES, ...r.others.map((p, i) => [p, xml(`<x>${r.text[i % (r.text.length || 1)] ?? ''}</x>`)])]
+      .map((e, i) => [e, r.order[i] ?? i]).sort((a, b) => a[1] - b[1]).map(([e]) => e);
+    return zipBytes(entries, { ...r, prefix: Buffer.from(r.prefix, 'latin1'), trailing: Buffer.from(r.trailing) });
+  });
+const NOT_WORKBOOK = 'The download is not an Excel workbook. It may be an error or login page.';
+const refusedAsNotWorkbook = x => x.err instanceof ReportError && x.err.code === 'INVALID_DOWNLOAD' && x.err.status === 502 && x.err.message === NOT_WORKBOOK;
 const fakeWorkbook = pad => Buffer.from('PK' + ' [Content_Types].xml xl/workbook.xml ' + 'x'.repeat(pad));
-test('B-HIST-037 | OPEN DEFECT | readExport accepts an XLSX only if it is a ZIP whose central directory lists [Content_Types].xml and xl/workbook.xml', { todo: 'DEFECT-REPORT-08' }, async () => {
-  await fc.assert(fc.asyncProperty(fc.integer({ min: 61, max: 400 }), async pad => {
-    const b = fakeWorkbook(pad), r = await tryRead(b, 'xlsx'), names = zipNames(b);
-    if (r.ok) assert.ok(names && names.includes('[Content_Types].xml') && names.includes('xl/workbook.xml'), 'accepted a non-ZIP');
-  }), { numRuns: 20, examples: [[61]] });
+const sha = b => createHash('sha256').update(b).digest('hex');
+// Byte shapes that are not workbooks although they start with "PK" and carry both names: the recorded counterexample, a real archive
+// cut short (by up to 64 bytes, so its end record is lost), a real archive whose directory lists only one part (with the other's
+// name in the data or the comment), and the two names followed by a forged end record that points nowhere.
+const notWorkbookArb = fc.oneof(
+  fc.integer({ min: 61, max: 400 }).map(pad => ({ b: fakeWorkbook(pad), reason: 'no_end_record' })),
+  fc.tuple(workbookArb, fc.integer({ min: 1, max: 64 })).map(([b, cut]) => ({ b: b.subarray(0, Math.max(0, b.length - cut - 22 - 120 - 200 - 20)), reason: null })),
+  fc.tuple(fc.constantFrom(CT, WB), fc.boolean(), fc.boolean()).map(([drop, inComment, deflate]) => {
+    const kept = BASE_ENTRIES.filter(([n]) => n !== drop);
+    return { b: zipBytes(inComment ? kept : [...kept, ['notes.txt', drop]], { deflate, comment: inComment ? drop : '' }), reason: 'parts_missing' };
+  }),
+  fc.integer({ min: 0, max: 0xffff }).map(off => ({ b: Buffer.concat([fakeWorkbook(61), Buffer.from([0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 1, 0, 1, 0, 46, 0, 0, 0]), Buffer.from([off & 0xff, off >> 8, 0, 0, 0, 0])]), reason: 'no_directory' })));
+test('B-HIST-037 | TESTED, fixed Dec 3 2026 | readExport accepts an XLSX only if it is a ZIP whose central directory lists [Content_Types].xml and xl/workbook.xml', async () => {
+  await fc.assert(fc.asyncProperty(notWorkbookArb, async ({ b, reason }) => {
+    const v = workbookVerdict(b), names = zipNames(b);
+    assert.equal(v.ok, false);
+    if (reason) assert.equal(v.reason, reason);
+    assert.ok(!(names && names.includes(CT) && names.includes(WB)), 'the independent reader finds both parts');
+    if (b.length >= 100) assert.ok(refusedAsNotWorkbook(await tryRead(b, 'xlsx')));
+  }), { numRuns: 120, examples: [[{ b: fakeWorkbook(61), reason: 'no_end_record' }]] });
 });
-test('DEFECT-REPORT-08 pin | "PK" followed by the two part names and padding to 100 bytes is accepted as an Excel workbook', async () => {
-  const b = fakeWorkbook(61); assert.equal(b.length, 100); assert.equal(zipNames(b), null);
-  assert.deepEqual(await readExport(await put(b), 'xlsx'), { bytes: 100, csv: null, sha256: (await import('node:crypto')).createHash('sha256').update(b).digest('hex') }); // sha256: DEFECT-SURFACE-08
+test('DEFECT-REPORT-08 pin (fixed Dec 3 2026) | "PK" followed by the two part names and padding to 100 bytes is refused as not an Excel workbook; a real workbook archive is accepted with the same result as before', async () => {
+  const b = fakeWorkbook(61); assert.equal(b.length, 100); assert.equal(zipNames(b), null); assert.equal(acceptedBefore(b), true);
+  assert.deepEqual(workbookVerdict(b), { ok: false, reason: 'no_end_record' });
+  assert.ok(refusedAsNotWorkbook(await tryRead(b, 'xlsx')));
+  const real = zipBytes(BASE_ENTRIES);
+  assert.deepEqual(workbookVerdict(real), { ok: true, reason: 'workbook' });
+  assert.deepEqual(await readExport(await put(real), 'xlsx'), { bytes: real.length, csv: null, sha256: sha(real) }); // sha256: DEFECT-SURFACE-08
+});
+// GUARD (DEFECT-REPORT-08). Real workbook archives, written widely (see workbookArb), were all accepted before the fix; each must be
+// accepted now with the identical result ({bytes, csv: null, sha256}). Over any bytes, nothing is accepted now that was refused before.
+test('DEFECT-REPORT-08 GUARD | every real workbook archive (any part order, extra parts, stored or deflated, data descriptors, ZIP64, comment, bytes before or after) is accepted exactly as before', async () => {
+  await fc.assert(fc.asyncProperty(workbookArb, async b => {
+    assert.equal(acceptedBefore(b), true);
+    assert.deepEqual(workbookVerdict(b), { ok: true, reason: 'workbook' });
+    assert.deepEqual((await tryRead(b, 'xlsx')).ok, { bytes: b.length, csv: null, sha256: sha(b) });
+  }), { numRuns: RUNS > 300 ? RUNS : 300 });
+  fc.assert(fc.property(workbookArb, b => { assert.equal(workbookVerdict(b).ok, true); }), { numRuns: RUNS > 3000 ? RUNS : 3000 });
+  assert.deepEqual(WORKBOOK_PARTS, [CT, WB]);
+});
+test('DEFECT-REPORT-08 GUARD | over arbitrary bytes, damaged archives and the B-DOC-212 shapes, workbookVerdict accepts nothing the old check refused (it starts with "PK" and carries both names; the 100-byte minimum stays in readExport)', () => {
+  const damaged = fc.tuple(workbookArb, fc.nat(), fc.integer({ min: 0, max: 255 }), fc.nat()).map(([b, i, v, cut]) => { const c = Buffer.from(b); c[i % c.length] = v; return c.subarray(0, c.length - cut % 40); });
+  fc.assert(fc.property(fc.oneof(damaged, bytesArb.map(x => x.b), fc.uint8Array({ maxLength: 400 }).map(a => Buffer.concat([Buffer.from('PK'), Buffer.from(a)]))), b => {
+    const v = workbookVerdict(b);
+    assert.ok(['workbook', 'not_pk', 'no_end_record', 'no_directory', 'parts_missing'].includes(v.reason));
+    if (v.ok) { assert.ok(b[0] === 0x50 && b[1] === 0x4b && b.includes(Buffer.from(CT)) && b.includes(Buffer.from(WB))); }
+  }), { numRuns: RUNS > 2000 ? RUNS : 2000 });
+  assert.deepEqual(workbookVerdict(new Uint8Array(zipBytes(BASE_ENTRIES))), { ok: true, reason: 'workbook' });
+  assert.deepEqual(workbookVerdict(Buffer.alloc(0)), { ok: false, reason: 'not_pk' });
 });
 
 // B-HIST-036 (open in base) -> DEFECT-REPORT-09. stat and readFile are replaced through syncBuiltinESMExports (report.mjs imports them

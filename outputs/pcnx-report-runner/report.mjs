@@ -75,6 +75,47 @@ export function headerMatches(header, v) {
 export function selectedMatches(actual, expected) {
   return actual.length === expected.length && expected.every(p => actual.includes(p));
 }
+// Dec 3 2026 (DEFECT-REPORT-08): an XLSX download is a workbook only when it is a real ZIP whose central directory lists both parts.
+// Pure: bytes in, { ok, reason } out; reason is 'workbook', 'not_pk' (does not start with "PK", as before), 'no_end_record' (no
+// end-of-central-directory record in the last 64 KiB + 22 bytes), 'no_directory' (no end record leads to a readable directory)
+// or 'parts_missing' (a directory was read and lacks a part). Every end record found is tried, last first. ZIP64 end records, an
+// archive comment, bytes before the first local header or after the end record, and data descriptors are accepted; local headers
+// and part contents are not read.
+export const WORKBOOK_PARTS = Object.freeze(['[Content_Types].xml', 'xl/workbook.xml']);
+function zipDirectoryNames(b, eocd) {
+  let size = b.readUInt32LE(eocd + 12), offset = b.readUInt32LE(eocd + 16), end = eocd;
+  const loc = eocd - 20;
+  if (loc >= 0 && b.readUInt32LE(loc) === 0x07064b50) { // ZIP64 end-of-central-directory locator
+    const declared = Number(b.readBigUInt64LE(loc + 8));
+    const at = [loc - 56, declared].find(i => Number.isSafeInteger(i) && i >= 0 && i + 56 <= loc && b.readUInt32LE(i) === 0x06064b50);
+    if (at !== undefined) { size = Number(b.readBigUInt64LE(at + 40)); offset = Number(b.readBigUInt64LE(at + 48)); end = at; }
+  }
+  // The directory ends where the end record starts; its stated offset is off by any bytes placed before the archive.
+  for (const start of [end - size, offset]) {
+    if (!Number.isSafeInteger(start) || start < 0 || start + 46 > end || b.readUInt32LE(start) !== 0x02014b50) continue;
+    const names = new Set();
+    for (let at = start; at + 46 <= end && b.readUInt32LE(at) === 0x02014b50;) {
+      const n = b.readUInt16LE(at + 28), next = at + 46 + n + b.readUInt16LE(at + 30) + b.readUInt16LE(at + 32);
+      if (next > end) break;
+      names.add(b.toString('latin1', at + 46, at + 46 + n)); at = next;
+    }
+    if (names.size) return names;
+  }
+  return null;
+}
+export function workbookVerdict(bytes) {
+  const b = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (b.length < 2 || b[0] !== 0x50 || b[1] !== 0x4b) return { ok: false, reason: 'not_pk' };
+  let reason = 'no_end_record';
+  for (let i = b.length - 22; i >= Math.max(0, b.length - 22 - 0xffff); i--) {
+    if (b.readUInt32LE(i) !== 0x06054b50) continue;
+    const names = zipDirectoryNames(b, i);
+    if (!names) { if (reason === 'no_end_record') reason = 'no_directory'; continue; }
+    if (WORKBOOK_PARTS.every(p => names.has(p))) return { ok: true, reason: 'workbook' };
+    reason = 'parts_missing';
+  }
+  return { ok: false, reason };
+}
 // request (optional, DEFECT-DATAIN-09/-11): a CSV whose printed date range or patient selection contradicts it is refused as
 // REPORT_MISMATCH (csv.mjs printedScopeVerdict). sha256 (DEFECT-SURFACE-08): the digest of the exact bytes checked here; the
 // job result records it, so a download of the file after it was replaced is refused (server.mjs sendFile).
@@ -89,7 +130,7 @@ export async function readExport(file, format = 'xlsx', spec, request) {
       fail('INVALID_DOWNLOAD', spec?.history ? e.message : 'PCNX did not return a recognizable CSV report.', 502);
     }
   }
-  if (data[0] !== 0x50 || data[1] !== 0x4b || !data.includes(Buffer.from('[Content_Types].xml')) || !data.includes(Buffer.from('xl/workbook.xml')))
+  if (!workbookVerdict(data).ok)
     fail('INVALID_DOWNLOAD', 'The download is not an Excel workbook. It may be an error or login page.', 502);
   return {bytes:size,csv:null,sha256:sha256()};
 }
