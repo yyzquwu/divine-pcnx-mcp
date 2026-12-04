@@ -777,7 +777,21 @@ function Read-PCNXClaudeConfig([string]$ConfigPath) {
 # prune also reads the entries Claude Code keeps per project (Find-PCNXClaudeEntries).
 function Get-PCNXClaudeEntry([string]$ConfigPath) {
     $cfg = Read-PCNXClaudeConfig $ConfigPath
-    if ($cfg -and $cfg.mcpServers -and $cfg.mcpServers.PSObject.Properties['divine-pcnx']) { return $cfg.mcpServers.'divine-pcnx' }
+    if ($cfg -and $cfg.mcpServers) {
+        $srv = Get-PCNXClaudeServerProperty $cfg.mcpServers
+        if ($srv) { return $srv.Value }
+    }
+    return $null
+}
+
+# The divine-pcnx server property of one mcpServers object, or $null. Claude Code's server names are case-sensitive JSON keys,
+# so only the exact name counts (ordinal): to Claude Code a server named Divine-PCNX is another server, not this registration.
+# (PowerShell's own property lookup, PSObject.Properties['divine-pcnx'], ignores case.) -AnyCase also takes a name that differs
+# only in letter case; prune uses it, because Claude Code still runs that server, so the release it names is in use.
+function Get-PCNXClaudeServerProperty($Servers, [switch]$AnyCase) {
+    if ($null -eq $Servers) { return $null }
+    $how = if ($AnyCase) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+    foreach ($p in $Servers.PSObject.Properties) { if ([string]::Equals($p.Name, 'divine-pcnx', $how)) { return $p } }
     return $null
 }
 
@@ -892,26 +906,34 @@ function ConvertTo-PCNXClaudeRegistration($Entry) {
 }
 
 # Every divine-pcnx entry under any mcpServers object: the top-level one and any per project (Claude Code keeps project-scoped
-# servers under "projects"). Entries are collected as found; ConvertTo-PCNXClaudeRegistration validates them.
+# servers under "projects"). Entries are collected as found; ConvertTo-PCNXClaudeRegistration validates them. The name must be
+# exactly divine-pcnx (Get-PCNXClaudeServerProperty).
 function Find-PCNXClaudeEntries($Node, [System.Collections.ArrayList]$Found) {
-    if ($Node -is [array]) { foreach ($item in $Node) { Find-PCNXClaudeEntries $item $Found }; return }
+    Find-PCNXClaudeServerEntries $Node $Found
+}
+
+# Find-PCNXClaudeEntries, with -AnyCase also collecting servers whose name differs from divine-pcnx only in letter case (prune).
+function Find-PCNXClaudeServerEntries($Node, [System.Collections.ArrayList]$Found, [switch]$AnyCase) {
+    if ($Node -is [array]) { foreach ($item in $Node) { Find-PCNXClaudeServerEntries $item $Found -AnyCase:$AnyCase }; return }
     if ($Node -isnot [pscustomobject]) { return }
     foreach ($prop in $Node.PSObject.Properties) {
         if ($prop.Name -ceq 'mcpServers' -and $prop.Value -is [pscustomobject]) {
-            $srv = $prop.Value.PSObject.Properties['divine-pcnx']
+            $srv = Get-PCNXClaudeServerProperty $prop.Value -AnyCase:$AnyCase
             if ($srv) { $null = $Found.Add($srv.Value) }
         }
-        Find-PCNXClaudeEntries $prop.Value $Found
+        Find-PCNXClaudeServerEntries $prop.Value $Found -AnyCase:$AnyCase
     }
 }
 
 # Every registration that prune must respect: each Claude Code entry (see Find-PCNXClaudeEntries) and the Codex entry, plus, for an
-# entry whose mcp.mjs is a link into another folder, that folder as well (Get-PCNXLinkedRegistration).
+# entry whose mcp.mjs is a link into another folder, that folder as well (Get-PCNXLinkedRegistration). A Claude Code server whose
+# name differs from divine-pcnx only in letter case is included as well: Claude Code runs it as a server of its own, so prune keeps
+# the release it names (and, as before, refuses when that entry cannot be read with certainty).
 # Throws when any of them cannot be read with certainty.
 function Get-PCNXAllRegistrations([string]$ClaudeConfigPath, [string]$CodexConfigPath) {
     $list = New-Object System.Collections.ArrayList
     $entries = New-Object System.Collections.ArrayList
-    Find-PCNXClaudeEntries (Read-PCNXClaudeConfig $ClaudeConfigPath) $entries
+    Find-PCNXClaudeServerEntries (Read-PCNXClaudeConfig $ClaudeConfigPath) $entries -AnyCase
     foreach ($e in $entries) { $null = $list.Add((ConvertTo-PCNXClaudeRegistration $e)) }
     $codex = Get-PCNXCodexEntry -ConfigPath $CodexConfigPath
     if ($codex) { $null = $list.Add((New-PCNXRegistration 'Codex config' $codex.Command $codex.Mcp $codex.Python $codex.StateDir $codex.DownloadsDir)) }
