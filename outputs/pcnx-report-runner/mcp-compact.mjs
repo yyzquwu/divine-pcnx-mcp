@@ -284,7 +284,7 @@ export function registerCompact(server, { api, readFile }) {
 
   // ---- Printouts (rename of pcnx_document) ----
   const printoutForms = { 'progress-note': 'Progress Note Printout', medications: 'Patient Medications Printout' };
-  add('pcnx_printout', 'Queue a patient-specific Progress Note or Patient Medications PDF printout, or page its saved text by snapshot_id. Poll pcnx_job. Confirms identity; keeps original PDF/hash and page references. Clinical decisions must come from the document, not service metadata. Progress-note ranges ≤31 days.', {
+  add('pcnx_printout', 'Queue a patient-specific Progress Note or Patient Medications PDF printout, or page its saved text by snapshot_id. Poll pcnx_job. Confirms identity; keeps original PDF/hash and page references. Clinical decisions must come from the document, not service metadata. Ranges ≤366 inclusive days.', {
     snapshot_id: uuid.optional(),
     patid: patid12.optional(),
     expected_name: txt.optional(),
