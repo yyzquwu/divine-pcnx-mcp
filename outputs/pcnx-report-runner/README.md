@@ -10,7 +10,7 @@ Installing, updating, rolling back and pruning releases are covered in the packa
 - It never answers a verification (MFA) prompt and never types a password during unattended routing. It never answers Yes/No, OK/Cancel or native browser prompts, except the two exact report-date warnings under "Report forms".
 - It never clicks Submit, Save, Sign, Finalize, New Record, Open Record, Post Inquiry or a clinical Submit. The only form it may discard is one it opened and verified in the same run.
 - It never closes, clicks or edits a window, tab, form or dialog it did not open. Such a surface is held for a person.
-- It never replays a job that may have clicked a report's Process button.
+- It never replays a billing job that may have clicked Process. A read-only report job runs again only under the two rules in "Queue": once after a restart, and once after `PCNX_TIMEOUT` or `PCNX_ERROR` when it ran outside the parallel browser workers, which can be after its Process click.
 - A missing row in saved data means unknown, never absent. No tool decides clinical status, enrollment, discharge, housing, eligibility or billing.
 
 ## Start and sign-in
@@ -34,6 +34,7 @@ Installing, updating, rolling back and pruning releases are covered in the packa
 - Read jobs (catalog exports, patient searches, chart captures, document previews and batches, printouts) run in parallel browser workers, each in its own browser context. `PCNX_BROWSER_WORKERS` is 1 to 4 (default 4; 1 is serial). Billing, the billing auth probe, report discovery, eligibility inquiries, Admission Client Search, connection recovery and shutdown run exclusively; later reads cannot pass a queued exclusive job.
 - Each job records `requested_by`: the `X-PCNX-Requested-By` header, a body `requested_by`, the tool argument `requested_by`, `PCNX_REQUESTED_BY`, or the MCP client name, else `unknown`. It is a label only.
 - Each job's `performance` holds step times in whole milliseconds (numbers only, never page text or patient data), for example `report_connect_ms`, `report_filters_ms` (itself split into `report_search_ms` for the catalog search, `report_form_ms` for opening the form and `report_entry_ms` for filling the filters), `report_render_ms`, `report_download_ms`, `task_page_ms` and `local_ingest_ms`. A job run in a parallel browser worker also records `worker_acquire_ms` (new browser context, Home load, session restore and Home proof) and `worker_release_ms` (closing it).
+- Automatic retry after a failure: a job that is not billing and does not run in a parallel browser worker (an exclusive job, or every job when `PCNX_BROWSER_WORKERS` is 1) runs once more after `PCNX_TIMEOUT` or `PCNX_ERROR`, before or after Process, and after a `FILTER_MISMATCH` raised while its form is still being filtered (before Process). A `PCNX_TIMEOUT` on `medication-history` or `diagnosis-history` is not repeated. That is two runs at most; a wait for the main PCNX window does not count as a run. A read in a parallel browser worker and a billing job are never repeated after a failure.
 - After a restart, a job that was running is re-queued once only if it is a catalog export or report discovery. Everything else, and any job already re-queued, ends `INTERRUPTED`; previous data is kept. A billing job ends `INTERRUPTED` under a review hold and is never replayed.
 
 ### Saved versus live
