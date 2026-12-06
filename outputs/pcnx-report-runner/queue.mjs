@@ -8,7 +8,7 @@ import {reportFailure} from './report-diagnostics.mjs';
 import {billingReportIds} from './billing-expected.mjs';
 import {lifetimeError} from './billing-lifetime.mjs';
 import {parallelRead} from './browser-workers.mjs';
-import {holdPolicy,settleWorkerHold,MAX_SURFACE_REQUEUES} from './hold-policy.mjs';
+import {holdPolicy,settleWorkerHold,noteOuts,MAX_SURFACE_REQUEUES} from './hold-policy.mjs';
 import {savedSnapshot} from './freshness.mjs';
 import {callerSlug,currentCaller} from './caller.mjs';
 import {noteReuse,noteJoin,withCallers} from './usage.mjs';
@@ -53,6 +53,7 @@ export class Queue {
     this.active=new Map();this.workers=workers;
     // 0.18.45 (hold-policy.mjs): bounded waits, worker-local holds and the owner's harmless-window allow-list.
     this.policy=policy??holdPolicy();this.workerHoldGlobal=false;this.holdAutoRelease=false;
+    this.outBreaks=[]; // DEFECT-QUEUE-01: memory-only stretches with no retained window (hold-policy.mjs noteOuts)
     this.holdStats={expired:0,last_expired_at:null,surface_requeues:0,auto_closed:0,auto_released:0,last_auto_release_at:null,returned_to_pool:0};
     Object.assign(this, { store, runner, dir, inquiry, alerts, busy: false, paused: false, closing: false });
     for (const j of store.jobs(['running'])) {
@@ -123,6 +124,7 @@ export class Queue {
   }
   unstarted(filters){const k=key(filters);return this.store.jobs(['queued']).find(j=>key(j.filters)===k&&!j.started_at&&!(j.attempts>0));}
   async pump() {
+    noteOuts(this); // DEFECT-QUEUE-01: observe the retained windows (memory only; nothing in this queue reads it but escalateStarved)
     if (this._exclusive || this.paused || this.closing) return;
     if(this.runner.billingLifetime?.unresolved()){this.startHold('report_review',{code:'BILLING_SESSION_CLOSE_FAILED',job:{filters:{report:'eob-summary'}}});return;}
     // Aged work wins FIFO after five minutes, bounding starvation while a new
