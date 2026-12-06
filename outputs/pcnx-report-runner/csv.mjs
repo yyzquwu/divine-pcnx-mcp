@@ -34,8 +34,11 @@ export function parseCsv(text) {
   if (value || closed || row.length) { row.push(value); rows.push(row); }
   return rows;
 }
+// Dec 3 2026 (DEFECT-DATAIN-01): the UTF-16LE branch is strict like the UTF-8 one. An odd byte count after the byte order mark
+// (a download cut inside a code unit) or an unpaired surrogate throws the same TypeError (ERR_ENCODING_INVALID_ENCODED_DATA);
+// every well-formed UTF-16LE body decodes exactly as Buffer.toString('utf16le') did (ignoreBOM keeps a second FEFF as text).
 export function decodeCsv(data) {
-  if (data[0] === 0xff && data[1] === 0xfe) return data.subarray(2).toString('utf16le');
+  if (data[0] === 0xff && data[1] === 0xfe) return new TextDecoder('utf-16le', { fatal: true, ignoreBOM: true }).decode(data.subarray(2));
   return new TextDecoder('utf-8', { fatal: true }).decode(data);
 }
 // DEFECT-DATAIN-09 and DEFECT-DATAIN-11 (fixed Dec 3 2026): the scope a report prints above its column header is compared with
