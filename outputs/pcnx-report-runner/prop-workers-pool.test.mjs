@@ -9,6 +9,7 @@ import {product} from './prop.mjs';
 import {Runner,origin} from './report.mjs';
 import {BrowserWorkers,parallelRead,CAREFUL_CANCEL,KEEP_PERSON_TABS,connectorOwnsAll} from './browser-workers.mjs';
 import {classifyWorker} from './harmless-close.mjs';
+import {validateDocuments} from './documents.mjs';
 import {World} from './proof-workers-support.mjs';
 import {FrozenBrowserWorkers} from './proof-workers-frozen.mjs';
 import {reports} from './catalog.mjs';
@@ -358,12 +359,25 @@ const filters=fc.oneof(
   fc.record({report:fc.oneof(fc.constantFrom(...CATALOG,'check-eft','report-discovery','historical-eligibility'),fc.string()),action:fc.anything()},{requiredKeys:['report']})
 );
 const allowed=f=>CATALOG.includes(f.report)&&f.report!=='patient-documents'||f.report==='patient-documents'&&WORKER_DOC_ACTIONS.includes(f.action);
-test('B-HIST-012 | OPEN DEFECT | parallelRead admits a request to the worker pool only for a catalog report or a patient-documents request with a supported worker action',{todo:'DEFECT-WORKERS-05'},()=>{
+// Dec 3 2026 (worker-pool fix round, section E rule): left OPEN on purpose. documents() (documents.mjs) does not re-check
+// the action when a queued job runs; an unknown or missing action is not refused there but runs a discover-like read
+// (task page, a patient search when patid is set, a page snapshot). Making such a job exclusive would move that read from
+// a worker window into the main PCNX window, a change on a path reachable from jobs saved by older versions. The safe fix
+// is to refuse such a job before it is dispatched (queue.mjs or a run-time validateDocuments in documents.mjs), outside
+// this round's files. The two tests below pin the facts that fix needs.
+test('B-HIST-012 | OPEN DEFECT | parallelRead admits a request to the worker pool only for a catalog report or a patient-documents request with a supported worker action',{todo:'DEFECT-WORKERS-05 (left open: see the note above; a fix belongs at dispatch, not in parallelRead)'},()=>{
   fc.assert(fc.property(filters,f=>{assert.equal(parallelRead(f),allowed(f),JSON.stringify(f));}),{examples:[[{report:'patient-documents',action:'bogus'}]]});
 });
 test('DEFECT-WORKERS-05 pin | current behaviour: an unknown or retired patient-documents action is routed to a worker window',()=>{
   for(const action of ['bogus','retired_action','Lookup','',null])assert.equal(parallelRead({report:'patient-documents',action}),true,String(action));
   assert.equal(parallelRead({report:'patient-documents',action:'sage_lookup'}),false);
+});
+test('DEFECT-WORKERS-05 facts | the actions documents.mjs accepts are exactly WORKER_DOC_ACTIONS plus sage_lookup; each of them is routed today as a fix must keep it; a validated request always carries its action',()=>{
+  const unsupported=a=>{try{validateDocuments({action:a});return false;}catch(e){return e.message==='Use a supported document action.';}};
+  for(const a of [...WORKER_DOC_ACTIONS,'sage_lookup'])assert.equal(unsupported(a),false,a);
+  for(const a of ['bogus','retired_action','Lookup',' lookup','',null,undefined,0])assert.equal(unsupported(a),true,String(a));
+  for(const a of WORKER_DOC_ACTIONS)assert.equal(parallelRead({report:'patient-documents',action:a}),true,a);
+  const ok=validateDocuments({action:'lookup',query:'Synthetic Person'});assert.equal(ok.action,'lookup');assert.equal(ok.report,'patient-documents');
 });
 
 // ---- B-HIST-014: a page the connector did not open passes teardown (OPEN) --------------------------------------------------
