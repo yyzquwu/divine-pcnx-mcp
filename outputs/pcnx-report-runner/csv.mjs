@@ -196,7 +196,10 @@ export function inspectCsv(data, spec, request) {
   if (fe && !empty && !['client','audit value','date of change','episode number','guarantor','guarantor plan','plan level start date','plan level end date','coverage effective date','coverage expiration date'].every(c => rows[header].some(x => norm(x) === c))) throw new Error('Financial eligibility audit columns missing.');
   if (fe && !empty) {
     const action = rows[header].findIndex(x => norm(x) === 'audit value');
-    if (rows.slice(header + 1).some(r => /^(add|edit|delete|review)$/i.test(norm(r[action])) && (r.length !== rows[header].length || !/\(\d+\)$/.test(norm(r[id]))))) throw new Error('Financial eligibility audit row has an invalid client identifier or width.');
+    // FINDING-DATAIN-01 (Dec 5 2026): a row narrower than the "Audit Value" column has no action cell; it used to end in a
+    // TypeError (normCell(undefined)). It is refused with the message a row of the wrong width already got. Every other row
+    // is checked exactly as before, in the same order.
+    if (rows.slice(header + 1).some(r => r.length <= action || /^(add|edit|delete|review)$/i.test(norm(r[action])) && (r.length !== rows[header].length || !/\(\d+\)$/.test(norm(r[id]))))) throw new Error('Financial eligibility audit row has an invalid client identifier or width.');
   }
   if (spec?.id === 'county-aid-code' && !empty && (!flat.includes('parameters selected') || !['patid-ep','eligibility period','271 posted date'].every(c => rows[header].some(x => norm(x) === c)) || !rows[header].some(x => /^eligibil[i]?ty info$/.test(norm(x))))) throw new Error('Eligibility report columns or parameter header missing.');
   refuseScope(rows, header, request, spec);
