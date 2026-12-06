@@ -60,24 +60,24 @@ test('reuse within policy beats a smaller caller age and says so plainly',atNoon
   try{configureLiveReuse({live_reuse:'off'});assert.match(q.submit(f(),60).reuse.message,/census freshness policy \(360 min, same Pacific day\)\. For fresh data use mode live, or max_age_minutes 0\.$/);}finally{configureLiveReuse({});}
 })));
 
-test('max_age_minutes 0 and live force a fresh export; policy 0 restores the old rule',withStore(s=>{
+test('max_age_minutes 0 and live force a fresh export; policy 0 restores the old rule',atNoon(withStore(s=>{
   saved(s,'cap',census,{mins:2});const q=queue(s);
   const a=q.submit(f(),0);assert.notEqual(a.id,'cap');assert.equal(a.reused,undefined);
   const b=q.submit(f(),0);assert.equal(b.id,a.id,'an identical pending job is still shared');
   const c=q.submit(f(),0,{coalesce:false});assert.notEqual(c.id,a.id,'live never reuses');
   s.save({...s.job(a.id),state:'failed',code:'X'});s.save({...s.job(c.id),state:'failed',code:'X'}); // later failures block reuse (existing rule)
   assert.equal(savedSnapshot(s,f(),60),null);
-}));
+})));
 
-test('policy 0 for a report restores the previous max_age rule for it',withStore(s=>{
+test('policy 0 for a report restores the previous max_age rule for it',atNoon(withStore(s=>{
   saved(s,'cap',census,{mins:120});
   configureFreshness({freshness_policy:{reports:{census:0}}});
   try{assert.equal(savedSnapshot(s,f(),60),null);assert.equal(savedSnapshot(s,f(),180).reuse.allowed_by,'requested_max_age');}finally{configureFreshness({});}
   configureFreshness({freshness_policy:{enabled:false}});
   try{assert.equal(savedSnapshot(s,f(),60),null);assert.equal(policyFor('census').source,'disabled');}finally{configureFreshness({});}
-}));
+})));
 
-test('never reuses across window, programs, date basis or format, nor an unvalidated history capture',withStore(s=>{
+test('never reuses across window, programs, date basis or format, nor an unvalidated history capture',atNoon(withStore(s=>{
   saved(s,'cap',census,{mins:30});
   for(const r of [{...census,start_date:'2001-01-01'},{...census,end_date:'2026-11-10'},{...census,programs:[programs[0]]}])assert.equal(savedSnapshot(s,f(r),1),null);
   assert.equal(savedSnapshot(s,{...f(),format:'xlsx'},1),null);
@@ -86,7 +86,7 @@ test('never reuses across window, programs, date basis or format, nor an unvalid
   const med={report:'medication-history',start_date:'2026-01-01',end_date:'2026-11-11',programs:['ALL']};
   saved(s,'med',med,{mins:30});assert.equal(savedSnapshot(s,f(med),1),null,'history without saved quality');
   saved(s,'med2',med,{mins:20,extra:{quality:{source_rows:1,entries:1}}});assert.equal(savedSnapshot(s,f(med),1).job.id,'med2');
-}));
+})));
 
 test('same Pacific day boundary at midnight (and daylight-saving bounds)',withStore(s=>{
   // 23:50 PST on Nov 10 2026 is 07:50Z on Nov 11.
