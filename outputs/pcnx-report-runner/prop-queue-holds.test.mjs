@@ -404,3 +404,24 @@ test('B-HIST-075 | OPEN DEFECT | hold counters (expired waits, surface requeues,
 test('DEFECT-QUEUE-03 pin | current behaviour: a restart resets every hold counter to zero (one expiry before, zero after)', async () => {
   assert.deepEqual(await countersAcrossRestart(), {expired: 1, before: 1, after: 0});
 });
+// Partial fix Dec 5 2026 (section E): nothing is persisted; the counters now say since when they count. The five
+// counters and the two last_* times keep their names, order and values; counters_since is added last, as the time this
+// Queue (this start of the service) was constructed, and is what the status shows beside them under hold_policy.
+test('DEFECT-QUEUE-03 since | TESTED | partial fix Dec 5 2026 | the hold counters state since when they count: the construction time of this Queue, renewed (with the counters at zero) by a restart', async () => {
+  const file = path.join(dir, `since-${process.hrtime.bigint()}.sqlite`);
+  const t0 = Date.now();
+  let store = new Store(file), q = new Queue(store, {status: async () => ({state: 'ready'})}, dir, async () => {});
+  const first = q.holdStats.counters_since, t1 = Date.now();
+  assert.deepEqual(Object.keys(q.holdStats), ['expired', 'last_expired_at', 'surface_requeues', 'auto_closed', 'auto_released', 'last_auto_release_at', 'returned_to_pool', 'counters_since']);
+  assert.equal(first, new Date(Date.parse(first)).toISOString());
+  assert.ok(Date.parse(first) >= t0 && Date.parse(first) <= t1);
+  const watch = startHoldWatch({queue: q, runner: {}, workers: null, resume: async () => {}, pollMs: 3600000});
+  assert.equal({...q.policy, ...watch.state}.counters_since, first, 'the status object (server.mjs hold_policy) carries it');
+  watch.stop(); q.closing = true; store.close();
+  await new Promise(r => setTimeout(r, 2));
+  store = new Store(file); q = new Queue(store, {status: async () => ({state: 'ready'})}, dir, async () => {});
+  assert.ok(Date.parse(q.holdStats.counters_since) > Date.parse(first), 'a restart starts a new counting period');
+  assert.equal(q.holdStats.expired, 0);
+  q.closing = true; store.close();
+  for (const s of ['', '-wal', '-shm']) rmSync(file + s, {force: true});
+});
