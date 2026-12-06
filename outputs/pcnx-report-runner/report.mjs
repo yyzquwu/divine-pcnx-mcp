@@ -372,8 +372,15 @@ export class Runner {
       finally{p.off('popup',track);for(const page of popups)page.off('popup',track);}
     }};
   }
-  async acquireTaskPage({readOnly=false}={}){
-    try{await this.background();}catch(e){throw this.preserveTaskReview?e:mainSurface(e);} // 0.18.45: main window not clean before this task opened anything
+  async acquireTaskPage({readOnly=false,reuseOnly=false}={}){
+    if(reuseOnly){
+      const held=await this.modalError();
+      if(held)throw mainSurface(held);
+      if(!this.ctx||!await this.isAuthenticated())fail('SIGN_IN_REQUIRED','PCNX sign-in is required before opening a task page.',409);
+      if(!await this.reportReviewResolved())throw mainSurface(new ReportError('UNEXPECTED_OPEN_FORM','Return the dedicated PCNX page to clean Home before starting this task.',409));
+    }else{
+      try{await this.background();}catch(e){throw this.preserveTaskReview?e:mainSurface(e);} // 0.18.45: main window not clean before this task opened anything
+    }
     const context=this.ctx,anchor=this.page;
     if(!context||!await this.isAuthenticated(anchor))fail('SIGN_IN_REQUIRED','PCNX sign-in is required before opening a task page.',409);
     const baseline={...this.auth?.session?.session_storage,...await sessionStorage(context,anchor,{pages:[]})},seed=this.mergeTaskSeed(baseline,anchor,context),page=await context.newPage();let released=false,acquired=false,preserved=false,popups=[];
@@ -393,12 +400,12 @@ export class Runner {
         try{safe=page.url()===`${origin}/#/home`&&await this.isAuthenticated(page)&&await page.getByRole('textbox',{name:'What can I help you find?',exact:true}).isVisible()&&!await page.locator(DIALOG_SELECTOR).count()&&!await page.getByRole('button',{name:'Discard',exact:true}).isVisible()&&!await page.locator('[id^="nxSubmitButton_"]:visible').count()&&context.pages().every(p=>p===anchor||p===page||p.isClosed());}catch{/* An unreadable owned surface must be retained for review. */}
         if(!safe){const e=new ReportError('WORKER_REVIEW_REQUIRED','The owned read-only task did not return to clean Home; its original window was preserved.',409);e.worker_review_required=true;return e;}
       }
-      if(!this.preserveTaskReview&&!readOnly)return null;
+      if(!this.preserveTaskReview&&!readOnly&&!reuseOnly)return null;
       const modal=await this.modalError(page),authenticated=await this.isAuthenticated(page);
       const submits=await page.locator('[id^="nxSubmitButton_"]:visible').evaluateAll(es=>es.map(e=>e.id)),ownedForm=finish&&ownedSubmitId&&submits.length===1&&submits[0]===ownedSubmitId;
-      if(finish&&acquired&&new URL(page.url()).origin!==origin||modal&&modal.code!=='SIGN_IN_REQUIRED'||!ownedForm&&(await page.getByRole('button',{name:'Discard',exact:true}).isVisible()||submits.length)||!finish&&authenticated&&page.url()!==`${origin}/#/home`||context.pages().some(p=>p!==anchor&&p!==page&&!p.isClosed())||
+      if((reuseOnly||finish&&acquired)&&new URL(page.url()).origin!==origin||modal&&modal.code!=='SIGN_IN_REQUIRED'||!ownedForm&&(await page.getByRole('button',{name:'Discard',exact:true}).isVisible()||submits.length)||!finish&&authenticated&&page.url()!==`${origin}/#/home`||context.pages().some(p=>p!==anchor&&p!==page&&!p.isClosed())||
         finish&&readOnly&&await editedTaskField(page,ownedSearch)){
-        const e=modal&&modal.code!=='SIGN_IN_REQUIRED'?modal:new ReportError('WORKER_REVIEW_REQUIRED','The document task opened an unexpected form or popup. Review its original window before continuing.',409);e.worker_review_required=true;return annotate(e,finish);
+        const e=!reuseOnly&&modal&&modal.code!=='SIGN_IN_REQUIRED'?modal:new ReportError('WORKER_REVIEW_REQUIRED',reuseOnly?'The owned task opened an unexpected form or popup. Review its original window before continuing.':'The document task opened an unexpected form or popup. Review its original window before continuing.',409);e.worker_review_required=true;return annotate(e,finish);
       }
       return null;
     };
@@ -441,12 +448,22 @@ export class Runner {
       await installSessionStorage(page,seed,{replace:true});this.page=page;
       await page.goto(`${origin}/#/home`,{waitUntil:'domcontentloaded'});
       // Propagation: the anchor was verified authenticated above; this routes a new owned tab of the same context.
-      const result=await this.bootstrapTaskSession(page,()=>this.isAuthenticated(page),{propagate:true,allowedPages:[anchor]});popups=result.popups;this.taskAuthDiagnostics=result.diagnostics;
+      // 0.18.56: reuse-only tasks (inquiries) propagate the verified session to their new tab exactly like document
+      // tasks. A new PCNX tab is not authenticated without this step (Dec 4 live: "could not reuse the verified PCNX
+      // session"). Propagation is not the main runner's sign-in routing and is not subject to the sign-in gap.
+      const result=await this.bootstrapTaskSession(page,()=>this.isAuthenticated(page),{propagate:true,allowedPages:[anchor]});
+      popups=result.popups;this.taskAuthDiagnostics=result.diagnostics;
+      // Reuse-only tasks require no other page: close the propagation's own popups once the tab is authenticated.
+      if(reuseOnly&&result.ready){for(const popup of popups)await popup.close().catch(()=>{});popups=[];}
       const settled=readOnly&&!result.ready&&result.reason==='timeout'&&await settleOpeningOverlay(this,
         new ReportError('WORKER_REVIEW_REQUIRED','The owned sign-in transition did not finish.',409),
         {restoredPopups:popups,allowedPages:[anchor]})===null;
       const review=await reviewError();if(review){preserved=true;throw review;}
       if(!result.ready&&!settled){this.noteAuth('task_session_failed');this.taskAuthInvalid={context,anchor};this.authMessage='The task could not reuse the PCNX session. Check pcnx_status for retry timing or a verification prompt.';const error=new ReportError('SIGN_IN_REQUIRED','The owned task page could not reuse the verified PCNX session.',409);error.auth_diagnostics=result.diagnostics;throw await annotate(error,false);}
+      if(reuseOnly&&!await this.reportReviewResolved({allowedPages:[anchor,page]})){
+        preserved=true;
+        fail('WORKER_REVIEW_REQUIRED','The owned task page did not reach clean Home. Its original window was preserved.',409);
+      }
       acquired=true;this.noteAuth('task_session_restored');
       return {page,release};
     }catch(e){const review=await reviewError().catch(()=>null);if(review){preserved=true;e=review;}await release();throw e;}

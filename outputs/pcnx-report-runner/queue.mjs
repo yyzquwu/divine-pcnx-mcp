@@ -170,7 +170,7 @@ export class Queue {
           }
           const runner=worker||this.runner;
           // Billing makes the same check (and background Connect) itself in sharedPage, like Runner.run, before any owned page opens.
-          if (!BILLING_REPORTS.has(j.filters.report) && (await runner.status()).state !== 'ready' && !(await (runner.canConnect?.() ?? runner.canAutoSignIn?.()))) throw new ReportError('SIGN_IN_REQUIRED','PCNX sign-in is required.',409);
+          if (j.filters.report !== 'historical-eligibility' && !BILLING_REPORTS.has(j.filters.report) && (await runner.status()).state !== 'ready' && !(await (runner.canConnect?.() ?? runner.canAutoSignIn?.()))) throw new ReportError('SIGN_IN_REQUIRED','PCNX sign-in is required.',409);
           if (j.filters.report === 'report-discovery') {
             j.result = await (await import('./discovery.mjs')).discover(this.runner,j.filters.target,j.filters.title,{diagnoseLabels:j.filters.diagnose_labels===true});
             checkInterrupt();
@@ -199,7 +199,7 @@ export class Queue {
           }
           if (j.filters.report === 'historical-eligibility') {
             j.message = 'Checking historical coverage without posting to the chart'; this.store.save(j);
-            await this.runner.close(); j.result = await this.inquiry(j.filters,j.id);
+            j.result = await this.inquiry(j.filters,j.id,this.runner);
             checkInterrupt();
             Object.assign(j,{state:'complete',message:'Historical coverage response verified. Enrollment and billing qualification remain separate.',finished_at:new Date().toISOString()}); this.store.save(j); break;
           }

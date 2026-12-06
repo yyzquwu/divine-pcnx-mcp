@@ -56,9 +56,8 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   const archive = await openArchive(store,privateDir);
   const workflows = workflowBridge ?? await openWorkflows(privateDir);
   const comparisons = new ComparisonWorker(path.join(privateDir,'reports.sqlite'));
-  const runInquiry = inquiry || (async (f,id) => {
-    const dir=path.join(privateDir,'inquiries',id),r=await inquire({PATID:f.patid,month:f.month},undefined,dir);
-    if (r.error?.includes('sign-in')) throw new ReportError('SIGN_IN_REQUIRED','PCNX sign-in is required.',409);
+  const runInquiry = inquiry || (async (f,id,mainRunner) => {
+    const dir=path.join(privateDir,'inquiries',id),r=await inquire({PATID:f.patid,month:f.month},mainRunner,dir);
     if (!r.request_scope_verified || !r.identity_verified || !['Active Medicaid','Inactive Medicaid'].includes(r.coverage)) throw new ReportError('INQUIRY_REVIEW_REQUIRED','Historical inquiry could not be verified. Private evidence is retained; no count or chart change was made.',422);
     const file=path.join(dir,`${f.month}_${f.patid}.json`);
     return {patid:f.patid,month:f.month,coverage:r.coverage,other_payer:r.other_payer,county_code:r.county_code,aid_code:r.aid_code,agency_episode_covers_month_end:r.agency_episode_covers_month_end,request_scope_verified:true,identity_verified:true,posted:false,source_file:file,sha256:createHash('sha256').update(await readFile(file)).digest('hex'),completed_at:r.completed_at};
