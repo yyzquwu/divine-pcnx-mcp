@@ -8,7 +8,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { fc, product, RUNS } from './prop.mjs';
-import { autoSignIn, bootstrapTaskSession, ENTERPRISE_SETTLE_MS } from './auth.mjs';
+import { autoSignIn, bootstrapTaskSession, ENTERPRISE_SETTLE_MS, EXTRA_SIGNIN_HOSTS } from './auth.mjs';
 import { REASON_STOP_CODES, noteRoutingFailure, CODES } from './auto-reconnect.mjs';
 import { memFs, fakeClock, openGuard } from './proof-auth-support.mjs';
 import { h, FakeContext, FakePage, HOME, NETSMART_URL, MICROSOFT_URL, matOverlay, loginButton, chooser, homeBody, netsmartIdBody, withVirtualTime, runs } from './prop-auth-support.mjs';
@@ -279,11 +279,11 @@ test('B-DOC-022 | whatever a page script does to the capture protocol before the
 
 // ---- B-DOC-013: Next sent, then nothing recognisable ----------------------------------------------------------------
 const UNKNOWN_PAGES = [() => [h('div', {}, 'More information required')], () => [h('div', {}, 'Please continue'), h('button', {}, 'Continue')], () => [h('div', {}, 'Working on it')], () => [h('p', {}, 'Your organisation needs more information'), h('input', { type: 'text', 'aria-label': 'Phone' })]];
-async function nextThenUnknown(url, page) {
+async function nextThenUnknown(url, page, options = {}) {
   const w = world(), fs = memFs(), c = fakeClock(), g = await openGuard({ fs, c });
   const { main } = flowN(w, { after: { url, body: UNKNOWN_PAGES[page] } });
   const runner = { page: main, ctx: w.ctx, autoReconnect: g, auth: { cfg: { session_identifier_sha256: HASH }, vault: new Proxy({}, { get() { throw new Error('vault touched'); } }) }, isAuthenticated: w.ready };
-  await autoSignIn(runner, { timeout: 3000 });
+  await autoSignIn(runner, { timeout: 3000, ...options });
   const reopened = await openGuard({ fs, c });
   return { w, runner, g, reopened };
 }
@@ -304,16 +304,61 @@ test('B-DOC-013 | when Next was sent on the pinned ID and the owned popup then s
 // The same rule on the other Microsoft sign-in hosts that IDP_ORIGINS lists: DEFECT-AUTH-03 (c), which the invariant
 // report could only argue, reproduced here. sessionOrigin() maps these hosts to null, so the pass ends as an ordinary
 // retryable timeout and a later retry can reach Next again and send another prompt.
+// DEFECT-AUTH-03 (Dec 3 2026): these hosts are EXTRA_SIGNIN_HOSTS entries whose identity_unresolved switch is off by
+// default, because there is no evidence yet that this agency's sign-in shows them, and on a brief automatic hop
+// (autologon) a watch-only stop would turn a retry into a wait for a person. With the shipped switches this stays pending.
 const OTHER_HOSTS = ['https://login.live.com/verify', 'https://login.microsoft.com/verify', 'https://device.login.microsoftonline.com/x', 'https://autologon.microsoftazuread-sso.com/x'];
-test('B-DOC-013 | OPEN DEFECT | after Next, an unrecognised page on any listed Microsoft sign-in host (IDP_ORIGINS) also ends as identity_unresolved', { todo: 'DEFECT-AUTH-03' }, async () => {
+const HOST_ORIGIN = url => new URL(url).origin;
+const switchedHosts = (effects, only = null) => Object.freeze(Object.fromEntries(Object.keys(EXTRA_SIGNIN_HOSTS).map(o => [o, Object.freeze({ popup_cleanup: (only === null || only === o) && effects.includes('popup_cleanup'), identity_unresolved: (only === null || only === o) && effects.includes('identity_unresolved') })])));
+const UNRESOLVED = 'Saved-session routing stopped (identity_unresolved). No password was entered.', TIMED_OUT = 'Saved-session routing stopped (timeout). No password was entered.';
+test('B-DOC-013 | OPEN DEFECT (default switches) | after Next, an unrecognised page on any listed Microsoft sign-in host (IDP_ORIGINS) also ends as identity_unresolved', { todo: 'DEFECT-AUTH-03' }, async () => {
   await withVirtualTime(async () => {
     for (const url of OTHER_HOSTS) {
       const { runner } = await nextThenUnknown(url, 0);
-      assert.equal(runner.authMessage, 'Saved-session routing stopped (identity_unresolved). No password was entered.', url);
+      assert.equal(runner.authMessage, UNRESOLVED, url);
     }
   });
 });
-test('DEFECT-AUTH-03 pin (c) | after Next, an unrecognised page on login.live.com ends as a retryable timeout, not identity_unresolved; the guard is not watch-only', async () => {
+test('B-DOC-013 DEFECT-AUTH-03 | TESTED with identity_unresolved switched on (off by default) | after Next, an unrecognised page on each extra Microsoft host ends as identity_unresolved: watch-only, authPending, still watch-only after a restart, nothing typed; with only one host switched on, only that host does; popup_cleanup alone changes nothing here', async () => {
+  await withVirtualTime(async () => {
+    for (const [url, page] of product(OTHER_HOSTS, [0, 1, 2, 3])) {
+      const { w, runner, g, reopened } = await nextThenUnknown(url, page, { signinHosts: switchedHosts(['identity_unresolved']) });
+      const facts = JSON.stringify({ url, page, msg: runner.authMessage });
+      assert.equal(deliveredNamed(w, 'Next').length, 1, facts);
+      assert.equal(runner.authMessage, UNRESOLVED, facts);
+      assert.equal(runner.authPending, true, facts);
+      assert.equal(g.snapshot().person_needed, 'identity_unresolved', facts);
+      assert.equal(reopened.check('sign_in', { explicit: false })?.code, CODES.VERIFICATION, facts);
+      assert.ok(!w.delivered.some(d => /fill|type/.test(d.name)), facts);
+    }
+    for (const [url, on] of product(OTHER_HOSTS, OTHER_HOSTS.map(HOST_ORIGIN))) {
+      const { runner } = await nextThenUnknown(url, 0, { signinHosts: switchedHosts(['identity_unresolved'], on) });
+      assert.equal(runner.authMessage, HOST_ORIGIN(url) === on ? UNRESOLVED : TIMED_OUT, JSON.stringify({ url, on }));
+    }
+    for (const url of OTHER_HOSTS) {
+      const { runner } = await nextThenUnknown(url, 0, { signinHosts: switchedHosts(['popup_cleanup']) });
+      assert.equal(runner.authMessage, TIMED_OUT, url);
+    }
+  });
+});
+// Guard: with the shipped switches every extra host keeps today's outcome (a retryable timeout, nothing pending), and no
+// switch setting changes the outcome on the Netsmart and login.microsoftonline.com sign-in pages.
+test('DEFECT-AUTH-03 guard | with the shipped switches, every unrecognised page on every extra Microsoft host ends exactly as before (retryable timeout, not pending, no person needed); on the Netsmart and login.microsoftonline.com pages every switch setting keeps identity_unresolved', async () => {
+  await withVirtualTime(async () => {
+    for (const [url, page] of product(OTHER_HOSTS, [0, 1, 2, 3])) {
+      const { runner, g } = await nextThenUnknown(url, page);
+      const facts = JSON.stringify({ url, page, msg: runner.authMessage });
+      assert.equal(runner.authMessage, TIMED_OUT, facts);
+      assert.equal(runner.authPending, false, facts);
+      assert.equal(g.snapshot().person_needed, null, facts);
+    }
+    for (const [url, effects] of product([NETSMART_URL.replace('/oauth2/x', '/signin/verify'), MICROSOFT_URL], [[], ['popup_cleanup'], ['identity_unresolved'], ['popup_cleanup', 'identity_unresolved']])) {
+      const { runner } = await nextThenUnknown(url, 0, { signinHosts: switchedHosts(effects) });
+      assert.equal(runner.authMessage, UNRESOLVED, JSON.stringify({ url, effects }));
+    }
+  });
+});
+test('DEFECT-AUTH-03 pin (c) | with the shipped switches (identity_unresolved off for the extra hosts), after Next, an unrecognised page on login.live.com ends as a retryable timeout, not identity_unresolved; the guard is not watch-only, as before', async () => {
   await withVirtualTime(async () => {
     const { runner, g } = await nextThenUnknown(OTHER_HOSTS[0], 0);
     assert.equal(runner.authMessage, 'Saved-session routing stopped (timeout). No password was entered.');

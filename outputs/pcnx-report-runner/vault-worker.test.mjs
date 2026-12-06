@@ -9,10 +9,12 @@ import path from 'node:path';
 import {Vault,closeVaultWorkers} from './vault.mjs';
 import {VaultWorker} from './vault-worker.mjs';
 
-function fake(t,respond,timeout=1000){
+// The fake answers the start-up probe as Vault.ps1 does ({"ok":false}, an unknown mode; 0.19, DEFECT-AUTH-08) unless the
+// test supplies onReady; every other line goes to respond.
+function fake(t,respond,timeout=1000,{startupTimeout=1000,onReady=p=>p.stdout.write('{"ok":false}\n')}={}){
   const p=new EventEmitter();Object.assign(p,{stdin:new PassThrough(),stdout:new PassThrough(),stderr:new PassThrough(),unref(){},kill(){this.emit('exit');}});
-  p.stdin.on('data',input=>respond(p,JSON.parse(String(input))));
-  const w=new VaultWorker('fixture.ps1','fixture',{timeout,launch:(_exe,args,opts)=>{assert.equal(opts.windowsHide,true);assert(!args.includes('synthetic-secret'));return p;}});
+  p.stdin.on('data',input=>{const request=JSON.parse(String(input));if(request.mode==='ready')onReady(p);else respond(p,request);});
+  const w=new VaultWorker('fixture.ps1','fixture',{timeout,startupTimeout,launch:(_exe,args,opts)=>{assert.equal(opts.windowsHide,true);assert(!args.includes('synthetic-secret'));return p;}});
   t.after(()=>w.close());return w;
 }
 const input=JSON.stringify({mode:'load',name:'test',raw:''});
@@ -29,7 +31,18 @@ test('vault worker rejects pending and queued operations after a process crash',
   const results=await Promise.allSettled([w.request(input),w.request(input)]);assert(results.every(r=>r.status==='rejected'));assert.equal(w.closed,true);
 });
 test('vault worker timeout terminates the helper and returns a bounded error',async t=>{
-  const w=fake(t,()=>{},20);await assert.rejects(w.request(input),/timed out/);assert.equal(w.closed,true);
+  const w=fake(t,()=>{},20);await assert.rejects(w.request(input),/operation timed out/);assert.equal(w.closed,true);
+});
+test('cold startup can exceed an operation deadline and is shared by queued reads (DEFECT-AUTH-08)',async t=>{
+  let starts=0;
+  const w=fake(t,p=>p.stdout.write('{"ok":true,"raw":"42"}\n'),20,{onReady(p){starts++;setTimeout(()=>p.stdout.write('{"ok":false}\n'),45);}});
+  assert.deepEqual(await Promise.all([w.request(input),w.request(input)]),[42,42]);
+  assert.equal(starts,1);
+});
+test('a startup timeout closes the worker before sending vault operations (DEFECT-AUTH-08)',async t=>{
+  const w=fake(t,()=>assert.fail('operation before the helper answered the start-up probe'),1000,{startupTimeout:20,onReady(){}});
+  await assert.rejects(w.request(input),/worker startup timed out/);
+  assert.equal(w.closed,true);
 });
 test('vault worker rejects malformed or unsolicited protocol output without hanging',async t=>{
   for(const reply of ['invalid\n','{"ok":true,"raw":"{}"}\nextra\n']){
