@@ -84,8 +84,8 @@ test('0.18.45 on one instance: status fields, reuse + caller tag, worker-local h
     // 1. Status carries every workstream's new fields.
     const st = (await x.call('/api/status')).data;
     assert.equal(st.version, version);
-    assert.deepEqual({ ...st.hold_policy, expired: undefined, last_expired_at: undefined, surface_requeues: undefined, auto_closed: undefined, auto_released: undefined, last_auto_release_at: undefined, returned_to_pool: undefined },
-      { hold_wait_max_hours: 12, worker_hold_window_minutes: 30, auto_close_harmless_windows: true, isolate_worker_holds: true, expired: undefined, last_expired_at: undefined, surface_requeues: undefined, auto_closed: undefined, auto_released: undefined, last_auto_release_at: undefined, returned_to_pool: undefined });
+    assert.deepEqual({ ...st.hold_policy, expired: undefined, last_expired_at: undefined, surface_requeues: undefined, auto_closed: undefined, auto_released: undefined, last_auto_release_at: undefined, returned_to_pool: undefined, counters_since: undefined },
+      { hold_wait_max_hours: 12, worker_hold_window_minutes: 30, auto_close_harmless_windows: true, isolate_worker_holds: true, expired: undefined, last_expired_at: undefined, surface_requeues: undefined, auto_closed: undefined, auto_released: undefined, last_auto_release_at: undefined, returned_to_pool: undefined, counters_since: undefined });
     assert.equal(st.hold_policy.expired, 0); assert.ok(st.lock_repair && typeof st.lock_repair === 'object');
     assert.ok(Array.isArray(st.freshness.reports)); assert.deepEqual(st.freshness.policy_errors, []); assert.deepEqual(st.active_job_callers, {});
     assert.equal(st.hold, null);

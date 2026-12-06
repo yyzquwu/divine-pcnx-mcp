@@ -54,7 +54,9 @@ export class Queue {
     // 0.18.45 (hold-policy.mjs): bounded waits, worker-local holds and the owner's harmless-window allow-list.
     this.policy=policy??holdPolicy();this.workerHoldGlobal=false;this.holdAutoRelease=false;
     this.outBreaks=[]; // DEFECT-QUEUE-01: memory-only stretches with no retained window (hold-policy.mjs noteOuts)
-    this.holdStats={expired:0,last_expired_at:null,surface_requeues:0,auto_closed:0,auto_released:0,last_auto_release_at:null,returned_to_pool:0};
+    // DEFECT-QUEUE-03 (partial, Dec 5 2026): the counters are memory only and start at zero with each Queue (each start of
+    // the service); counters_since states since when they count. Status shows them under hold_policy (server.mjs).
+    this.holdStats={expired:0,last_expired_at:null,surface_requeues:0,auto_closed:0,auto_released:0,last_auto_release_at:null,returned_to_pool:0,counters_since:new Date().toISOString()};
     Object.assign(this, { store, runner, dir, inquiry, alerts, busy: false, paused: false, closing: false });
     for (const j of store.jobs(['running'])) {
       if(BILLING_REPORTS.has(j.filters?.report)){
