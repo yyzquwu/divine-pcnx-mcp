@@ -234,6 +234,11 @@ test('switch evidence | person tabs | TESTED | what is recorded: pages in the wi
   // Only the connector's own pages (its anchor and a popup it opened): nothing to keep.
   assert.deepEqual(await facts(['acq:a:ok','rel:a:preserve','home:a','popup:a','review']),{last:false,facts:[[1,{site:'review',pages:2,person_pages:0,provable:true,would_keep:false}]]});
   assert.deepEqual(await facts(['acq:a:ok','rel:a:preserve','shut:a','resolveClosed']),{last:1,facts:[[1,{site:'resolve_closed',pages:0,person_pages:0,provable:true,would_keep:false}]]});
+  // Off: no opener lookup and no record (out-resolution itself never asks for an opener).
+  const off=await runHistory(['acq:a:ok','rel:a:preserve','home:a','tab:a','out:a','resolveOuts','review'],false);
+  assert.equal(off.calls.filter(([,c])=>c==='opener').length,0);assert.deepEqual(off.journal,[]);
+  const on=await runHistory(['acq:a:ok','rel:a:preserve','home:a','tab:a','out:a','resolveOuts','review'],true);
+  assert.ok(on.calls.some(([,c])=>c==='opener'));
 });
 // Inventories as in prop-workers-pool's DEFECT-WORKERS-06 property: pages owned or not, opener none / throws / another page,
 // closed or not, ownership record present or missing.
