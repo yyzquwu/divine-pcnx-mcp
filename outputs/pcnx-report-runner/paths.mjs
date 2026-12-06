@@ -3,7 +3,9 @@ import path from 'node:path';
 // Windows forms that name their location without the current drive or directory: X:\ or X:/ (drive-absolute),
 // \\server\share (UNC) and \\?\ (device). Same rule as Test-PCNXFullyQualifiedPath in PCNX-Common.ps1.
 // path.win32.isAbsolute is not enough: it also accepts \foo and /foo, which resolve against the current drive.
-const DRIVE = /^[A-Za-z]:[\\/]/, UNC = /^\\\\[^\\/]+[\\/]+[^\\/]+/, DEVICE = /^\\\\\?\\/;
+// Dec 3 2026 (DEFECT-STORE-04 = DEFECT-SURFACE-02): a device path must name something after the prefix. The bare prefix \\?\,
+// or the prefix followed only by \ and /, resolves against the current drive (C:\? on C:, D:\? on D:), so it is refused.
+const DRIVE = /^[A-Za-z]:[\\/]/, UNC = /^\\\\[^\\/]+[\\/]+[^\\/]+/, DEVICE = /^\\\\\?\\(?![\\/]*$)/;
 
 export function isFullyQualifiedWindows(p) {
   return typeof p === 'string' && (DRIVE.test(p) || UNC.test(p) || DEVICE.test(p));

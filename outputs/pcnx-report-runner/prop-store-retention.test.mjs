@@ -191,12 +191,13 @@ const pathStr = fc.oneof(
 // DEFECT-STORE-04 class: the device prefix followed only by separators (two backslashes, '?', then only \ or /).
 const bareDevice = p => p.startsWith(`${B}${B}?${B}`) && /^[\\/]*$/.test(p.slice(4));
 const cwdFree = p => path.win32.resolve(`C:${B}work${B}here`, p) === path.win32.resolve(`D:${B}other`, p);
-test('B-HIST-063 | OPEN DEFECT | every path isFullyQualifiedWindows accepts resolves the same from any working folder on any drive', {todo: 'DEFECT-STORE-04'}, () => {
+test('B-HIST-063 | TESTED | every path isFullyQualifiedWindows accepts resolves the same from any working folder on any drive | DEFECT-STORE-04 fixed Dec 3 2026', () => {
   fc.assert(fc.property(pathStr, p => { if (isFullyQualifiedWindows(p)) assert.ok(cwdFree(p), JSON.stringify(p)); }), {examples: [[`${B}${B}?${B}`]]});
 });
-test('B-HIST-063 pin | today the bare device prefix \\\\?\\ is accepted and resolves against the current drive', () => {
-  assert.equal(isFullyQualifiedWindows(`${B}${B}?${B}`), true);
-  for (const p of [`${B}${B}?${B}`, `${B}${B}?${B}${B}`, `${B}${B}?${B}/`]) { assert.equal(isFullyQualifiedWindows(p), true, p); assert.notEqual(path.win32.resolve(`C:${B}a`, p), path.win32.resolve(`D:${B}a`, p), p); }
+test('B-HIST-063 pin | the bare device prefix \\\\?\\ (plus separators only) is refused; it would resolve against the current drive', () => {
+  assert.equal(isFullyQualifiedWindows(`${B}${B}?${B}`), false);
+  for (const p of [`${B}${B}?${B}`, `${B}${B}?${B}${B}`, `${B}${B}?${B}/`]) { assert.equal(isFullyQualifiedWindows(p), false, p); assert.notEqual(path.win32.resolve(`C:${B}a`, p), path.win32.resolve(`D:${B}a`, p), p); }
+  assert.equal(isFullyQualifiedWindows(`${B}${B}?${B}C:${B}x`), true);
 });
 test('B-HIST-063 | drive-relative and root-relative paths (\\foo, /foo, C:foo) are never accepted, and every accepted path other than a bare device prefix (\\?\ plus separators only) resolves the same from any working folder', () => {
   fc.assert(fc.property(pathStr, p => {
