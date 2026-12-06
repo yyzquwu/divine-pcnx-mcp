@@ -6,7 +6,7 @@ import './test-routing-exemption.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fc, product } from './prop.mjs';
-import { Runner, ReportError, origin, DIALOG_SELECTOR, dateText, provider, openExportDialog, returnReportPage, finishExport, findReport } from './report.mjs';
+import { Runner, ReportError, origin, DIALOG_SELECTOR, dateText, provider, openExportDialog, returnReportPage, finishExport, findReport, HOME_BLOCKER_FORMS, HOME_BLOCKER_SWITCHES, homeFormCounts } from './report.mjs';
 import { reports, reportById } from './catalog.mjs';
 import { reportDateConfirmation, waitReportPopup } from './report-date-confirmation.mjs';
 import { checkRejectedReportDates } from './report-dates.mjs';
@@ -392,4 +392,120 @@ test('DEFECT-REPORT-06 pin | pageKind says home_clean with an edited field or a 
   assert.equal(await kindOf({ dialogs: 1 }), 'unknown');
   const p = surface(), r = runnerOn(p); assert.equal(await r.reportReviewResolved(), true);
   assert.ok(!p.s.reads.some(x => /input|textarea|contenteditable|Save|Submit/i.test(x)), p.s.reads.join(' '));
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------
+// Dec 3 2026 (DEFECT-REPORT-06): the stricter clean Home is built behind HOME_BLOCKER_SWITCHES (report.mjs), all off.
+// GUARD: frozen copies of the 571c1b8 Home proof (homeProof, liveAuthenticated, and the two Runner entry points that call it) are
+// the oracle. With every switch off, Runner.workerTeardownHome gives the frozen verdict, the same homeCheck state and budget, and
+// makes the same reads in the same order; Runner.reportReviewResolved does so with the switches on as well (the main session never
+// uses them). Generated: route, dialogs, Process controls, Discard, Logout, banner, sign-in controls, closed page, extra pages,
+// allowedPages and timeoutMs shapes, replaced r.page / r.ctx, and Home content the fake answers if it is ever asked (it must not be).
+async function frozenLiveAuthenticated(page){
+  return !!page&&!page.isClosed()&&new URL(page.url()).origin===origin&&await page.locator('#app-login-niam-unlock-button:visible,#app-login-niam-login-button:visible').count()===0&&await page.getByRole('button',{name:'Logout',exact:true}).isVisible()&&/AVPM\s*\|\s*DIVI\s*\|/.test(await page.locator('body').innerText());
+}
+async function frozenHomeProof(r,{timeoutMs=3000,allowedPages}={},auth,clearAuth=async()=>true){
+    const p=r.page,ctx=r.ctx;
+    const budget=Number.isSafeInteger(timeoutMs)&&timeoutMs>=50&&timeoutMs<=3000?timeoutMs:3000,started=performance.now();
+    const pages=allowedPages===undefined?[p]:Array.isArray(allowedPages)?[...allowedPages]:allowedPages;
+    const owned=()=>!!p&&!!ctx&&!p.isClosed()&&r.page===p&&r.ctx===ctx&&p.url()===`${origin}/#/home`&&Array.isArray(pages)&&pages.includes(p)&&new Set(pages).size===pages.length&&ctx.pages().every(q=>pages.includes(q))&&pages.every(q=>q.isClosed()||ctx.pages().includes(q));
+    const clear=async()=>await p.locator(`${DIALOG_SELECTOR},[id^="nxSubmitButton_"]:visible`).count()===0&&!await p.getByRole('button',{name:'Discard',exact:true}).isVisible()&&await clearAuth(p);
+    let timer,result;
+    try{result=await Promise.race([(async()=>{
+      if(!owned())return 'ownership_or_route';
+      if(!await clear())return 'dialog_or_form';
+      if(!await auth(p))return 'authentication';
+      if(!owned()||!await clear()||!owned())return 'surface_changed';
+      return 'verified';
+    })(),new Promise(resolve=>{timer=setTimeout(()=>resolve('timed_out'),budget);})]);}
+    catch{result='unavailable';}finally{clearTimeout(timer);}
+    const elapsed=Math.max(0,performance.now()-started);
+    if(result==='verified'&&elapsed>=budget)result='timed_out';
+    r.homeCheck={state:result,duration_ms:Math.min(60000,Math.round(elapsed)),budget_ms:budget};
+    return result==='verified';
+}
+const frozenWorkerTeardownHome=(r,o)=>frozenHomeProof(r,o,frozenLiveAuthenticated,async p=>!await p.getByRole('button',{name:'Login with Enterprise Credentials',exact:true}).isVisible());
+const frozenReportReviewResolved=(r,o)=>frozenHomeProof(r,o,p=>r.isAuthenticated(p));
+const NO_FORMS = { typed_text: 0, save_control: 0, frame: 0 };
+const anyHomeState = fc.record({
+  url: fc.constantFrom(HOME, HOME, HOME, `${HOME}?tab=1`, `${origin}/#/form/report`, 'https://example.test/#/home'),
+  dialogs: fc.constantFrom(0, 0, 0, 1), submits: fc.constantFrom([], [], [], ['USER_Report133']), discard: fc.constantFrom(false, false, true),
+  logout: fc.constantFrom(true, true, false), banner: fc.constantFrom(true, true, false), unlock: fc.constantFrom(0, 0, 1), enterprise: fc.constantFrom(false, false, true),
+  closed: fc.constantFrom(false, false, false, true),
+  forms: fc.constantFrom(NO_FORMS, { typed_text: 1, save_control: 0, frame: 0 }, { typed_text: 0, save_control: 2, frame: 1 }, 'none'),
+  extra: fc.constantFrom('none', 'none', 'listed', 'unlisted'), allowed: fc.constantFrom('default', 'default', 'page', 'both', 'string', 'twice'),
+  timeoutMs: fc.constantFrom(undefined, 3000, 50, 49, 3001, 1.5, 'x'), swap: fc.constantFrom('none', 'none', 'none', 'page', 'ctx')
+});
+// Half the cases are a clean, owned, authenticated Home (only the forms, page shapes and budgets vary), so verified cases are common.
+const homeState = fc.oneof(anyHomeState, anyHomeState.map(st => ({ ...st, url: HOME, dialogs: 0, submits: [], discard: false, logout: true, banner: true, unlock: 0, enterprise: false, closed: false, swap: 'none', extra: st.extra === 'unlisted' ? 'none' : st.extra, allowed: st.extra === 'listed' && ['default', 'page'].includes(st.allowed) ? 'both' : st.allowed })));
+function homeCase(st) {
+  const p = surface({ url: st.url, dialogs: st.dialogs, submits: st.submits, discard: st.discard, logout: st.logout, banner: st.banner, unlock: st.unlock, enterprise: st.enterprise, closed: st.closed });
+  p.evaluate = async fn => { p.s.reads.push(`evaluate:${fn.name}`); return st.forms; };
+  const extra = st.extra === 'none' ? [] : [surface()];
+  const r = runnerOn(p, { extra });
+  const allowedPages = { default: undefined, page: [p], both: [p, ...extra], string: 'x', twice: [p, p] }[st.allowed];
+  if (st.swap === 'page') r.page = surface();
+  if (st.swap === 'ctx') r.ctx = { pages: () => [p] };
+  const opts = st.allowed === 'default' && st.timeoutMs === undefined ? undefined : { ...(st.allowed === 'default' ? {} : { allowedPages }), ...(st.timeoutMs === undefined ? {} : { timeoutMs: st.timeoutMs }) };
+  return { p, r, opts };
+}
+const proofOutcome = async (f, st) => { const c = homeCase(st); const v = await f(c.r, c.opts); return { v, state: c.r.homeCheck?.state, budget: c.r.homeCheck?.budget_ms, reads: c.p.s.reads, actions: c.p.s.actions }; };
+async function withHomeSwitches(on, f) {
+  const saved = { ...HOME_BLOCKER_SWITCHES };
+  try { for (const k of HOME_BLOCKER_FORMS) HOME_BLOCKER_SWITCHES[k] = on.includes(k); return await f(); }
+  finally { Object.assign(HOME_BLOCKER_SWITCHES, saved); }
+}
+test('DEFECT-REPORT-06 guard | PROVED-BOUNDED | with every switch off, workerTeardownHome equals the frozen 571c1b8 Home proof (verdict, state, budget, reads in order, no action) on every generated surface; reportReviewResolved equals it with the switches on too', async () => {
+  assert.deepEqual({ ...HOME_BLOCKER_SWITCHES }, { typed_text: false, save_control: false, frame: false });
+  let verified = 0, runs = 0;
+  await fc.assert(fc.asyncProperty(homeState, async st => {
+    const want = await proofOutcome(frozenWorkerTeardownHome, st);
+    const got = await proofOutcome((r, o) => r.workerTeardownHome(o), st);
+    assert.deepEqual(got, want);
+    assert.ok(!got.reads.some(x => x.startsWith('evaluate')), got.reads.join(' '));
+    assert.deepEqual(got.actions, []);
+    runs++; if (want.v) verified++;
+    const review = await proofOutcome(frozenReportReviewResolved, st);
+    assert.deepEqual(await proofOutcome((r, o) => r.reportReviewResolved(o), st), review);
+    assert.deepEqual(await withHomeSwitches([...HOME_BLOCKER_FORMS], () => proofOutcome((r, o) => r.reportReviewResolved(o), st)), review);
+  }), { numRuns: 2000 });
+  assert.equal(runs, 2000); assert.ok(verified > 300, `verified cases generated: ${verified}`); console.log(`[guard] Home proof runs ${runs}, verified ${verified}`);
+});
+// Switched on (not the default): the retained-window proof reads the Home content once before and once after authentication, and
+// refuses (state home_content) exactly when a switched-on form is counted, or the count cannot be read.
+test('DEFECT-REPORT-06 switched on | PROVED-BOUNDED | workerTeardownHome refuses a clean Home surface exactly when a switched-on form is counted on it (all 8 switch sets x generated counts); every other verdict is the frozen one', async () => {
+  const counts = fc.oneof({ arbitrary: fc.record({ typed_text: fc.nat(2), save_control: fc.nat(2), frame: fc.nat(2) }), weight: 5 }, { arbitrary: fc.constantFrom('none', null, { typed_text: 1 }), weight: 1 });
+  let refused = 0, kept = 0;
+  await fc.assert(fc.asyncProperty(fc.subarray([...HOME_BLOCKER_FORMS]), counts, homeState, async (on, forms, st0) => {
+    const st = { ...st0, forms };
+    const want = await proofOutcome(frozenWorkerTeardownHome, st);
+    const got = await withHomeSwitches(on, () => proofOutcome((r, o) => r.workerTeardownHome(o), st));
+    const c = homeFormCounts(forms), blocks = on.length > 0 && (!c || on.some(f => c[f] > 0));
+    if (!on.length) { assert.deepEqual(got, want); return; }
+    // Reads before the content check are the frozen ones; a refused surface stops at home_content.
+    if (want.state === 'ownership_or_route' || want.state === 'dialog_or_form') { assert.deepEqual(got, want); return; }
+    if (blocks) { assert.equal(got.v, false); assert.equal(got.state, 'home_content'); if (want.v) refused++; }
+    else { if (want.v) kept++; assert.equal(got.v, want.v); assert.equal(got.state, want.state); assert.deepEqual(got.reads.filter(x => !x.startsWith('evaluate')), want.reads); }
+    assert.deepEqual(got.actions, []);
+  }), { numRuns: 2000 });
+  assert.ok(refused > 100 && kept > 50, `refused ${refused}, still verified ${kept}`); console.log(`[switched on] Home proof: verified today but refused ${refused}, still verified ${kept}`);
+});
+test('DEFECT-REPORT-06 switched on | TESTED | the recorded case: an edited field or a Save-type control on Home is not clean Home to pageKind or to the retained-window proof; an ordinary Home page still is', async () => {
+  const formsKind = (forms, switches) => pageKind({ isClosed: () => false, url: () => HOME, evaluate: async fn => fn.name === 'homeFormsInPage' ? forms : probeObs({}) }, { anchor: true, switches });
+  assert.equal(await formsKind({ ...NO_FORMS, typed_text: 1 }, { typed_text: true }), 'unknown');
+  assert.equal(await formsKind({ ...NO_FORMS, save_control: 1 }, { save_control: true }), 'unknown');
+  assert.equal(await formsKind({ ...NO_FORMS, typed_text: 1 }, { save_control: true, frame: true }), 'home_clean');
+  assert.equal(await formsKind(NO_FORMS, { typed_text: true, save_control: true, frame: true }), 'home_clean');
+  for (const [form, forms] of [['typed_text', { ...NO_FORMS, typed_text: 1 }], ['save_control', { ...NO_FORMS, save_control: 1 }]]) {
+    const p = surface(); p.evaluate = async fn => { p.s.reads.push(`evaluate:${fn.name}`); return forms; };
+    const r = runnerOn(p);
+    assert.equal(await withHomeSwitches([form], () => r.workerTeardownHome()), false, form);
+    assert.equal(r.homeCheck.state, 'home_content');
+    assert.equal(await withHomeSwitches([form], () => r.reportReviewResolved()), true, form);
+  }
+  const p = surface(); p.evaluate = async fn => { p.s.reads.push(`evaluate:${fn.name}`); return NO_FORMS; };
+  const r = runnerOn(p);
+  assert.equal(await withHomeSwitches([...HOME_BLOCKER_FORMS], () => r.workerTeardownHome()), true);
+  assert.equal(p.s.reads.filter(x => x === 'evaluate:homeFormsInPage').length, 2);
+  assert.deepEqual(p.s.actions, []);
 });
