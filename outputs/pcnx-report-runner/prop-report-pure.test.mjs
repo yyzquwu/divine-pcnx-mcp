@@ -371,7 +371,7 @@ test('DEFECT-REPORT-09 GUARD | a download of any size up to the cap is read once
 // B-HIST-020. Every ReportError code that can reach run()'s catch (report.mjs:908) or acquireTaskPage's annotate (report.mjs:290)
 // keeps its code in report_failure.primary_code / cleanup_code. The codes are read from the source of the functions on those paths;
 // codes raised only by validate, the BUSY guard and session reuse never reach reportCode and are excluded by construction.
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 const src = readFileSync(new URL('./report.mjs', import.meta.url), 'utf8');
 const body = (start, end) => src.slice(src.indexOf(start), src.indexOf(end, src.indexOf(start)));
 const PATHS = [body('export async function returnReportPage', 'export async function findReport'), body('export async function findReport', 'async function liveAuthenticated'),
@@ -385,13 +385,34 @@ test('B-HIST-020 | every ReportError code raised on the export and task paths of
 });
 // The auto-reconnect guard's refusals (auto-reconnect.mjs CODES) are thrown by the gated bootstrapTaskSession that findReport's
 // recovery (report.mjs:131) and acquireTaskPage (report.mjs:349) call, propagation mode (auto-reconnect.mjs:739-749), so they reach
-// run()'s catch as ReportErrors. -> DEFECT-REPORT-07.
-test('B-HIST-020 | OPEN DEFECT | an auto-reconnect refusal that interrupts a report keeps its code in report_failure', { todo: 'DEFECT-REPORT-07' }, () => {
+// run()'s catch as ReportErrors. -> DEFECT-REPORT-07, fixed Dec 3 2026: report-diagnostics.mjs keeps them like WORKER_*.
+test('B-HIST-020 | TESTED | an auto-reconnect refusal that interrupts a report keeps its code in report_failure | DEFECT-REPORT-07 fixed Dec 3 2026', () => {
   for (const c of REFUSAL_CODES) assert.equal(reportFailure({ primary_code: reportCode(c), primary_stage: 'report_search' }).primary_code, c, c);
+  for (const c of REFUSAL_CODES) assert.equal(reportFailure({ cleanup_code: reportCode(c) }).cleanup_code, c, c);
 });
-test('DEFECT-REPORT-07 pin | every auto-reconnect refusal code is stored as OTHER_REPORT_ERROR', () => {
-  assert.ok(REFUSAL_CODES.size >= 4);
-  for (const c of REFUSAL_CODES) assert.equal(reportCode(c), 'OTHER_REPORT_ERROR', c);
+test('DEFECT-REPORT-07 pin | every auto-reconnect refusal code is kept by reportCode (it was stored as OTHER_REPORT_ERROR before the fix)', () => {
+  assert.equal(REFUSAL_CODES.size, 5);
+  for (const c of REFUSAL_CODES) assert.equal(reportCode(c), c, c);
+  for (const c of ['AUTO_RECONNECT', 'AUTO_RECONNECT_', 'auto_reconnect_cooldown', 'AUTO_RECONNECT_COOLDOWN ', 'AUTO_RECONNECT_OTHER']) assert.equal(reportCode(c), 'OTHER_REPORT_ERROR', c);
+});
+// Guard for DEFECT-REPORT-07. Oracle: the kept-code list exactly as at commit 9ec381a, frozen here. For every input other than
+// the five refusal codes, reportCode returns what it returned before, and reportFailure keeps primary_code / cleanup_code
+// exactly when it did before (fields other than the two codes are not affected: they never read the list).
+const OLD_KEPT = new Set(['PCNX_TIMEOUT','PCNX_ERROR','SIGN_IN_REQUIRED','FILTER_MISMATCH','FORM_OPEN','INVALID_DOWNLOAD','REPORT_MISMATCH','EXPORT_DIALOG_UNAVAILABLE','DOWNLOAD_FAILED','UNEXPECTED_OPEN_FORM','WORKER_REVIEW_REQUIRED','WORKER_CLEANUP_FAILED','REPORT_CLEANUP_FAILED','REPORT_RETURN_MISMATCH','REPORT_DATE_REVIEW_REQUIRED','BILLING_FORM_MISMATCH','BILLING_FORMAT_UNAVAILABLE','CHECK_LIST_TOO_LARGE','CHECK_LIST_INCOMPLETE','CHECK_LIST_CHANGED','JOB_TIME_BUDGET','BILLING_HOME_REVIEW_REQUIRED','BILLING_SESSION_FAILED','BILLING_SESSION_CLOSE_FAILED','EMPTY_CHECK_REPORT']);
+const oldReportCode = code => OLD_KEPT.has(code) ? code : 'OTHER_REPORT_ERROR';
+test('DEFECT-REPORT-07 guard | PROVED-EXHAUSTIVE over every code literal in the sources, TESTED over random values | reportCode and reportFailure codes are unchanged for every input except the five refusal codes', () => {
+  const sources = readdirSync(new URL('.', import.meta.url)).filter(f => f.endsWith('.mjs') && !f.includes('.test.')).map(f => readFileSync(new URL('./' + f, import.meta.url), 'utf8')).join('\n');
+  const literals = [...new Set([...sources.matchAll(/'([A-Z][A-Z0-9_]{2,60})'/g)].map(m => m[1]))];
+  assert.ok(literals.length > 200 && [...REFUSAL_CODES].every(c => literals.includes(c)), String(literals.length));
+  const check = c => {
+    if (REFUSAL_CODES.has(c)) { assert.equal(reportCode(c), c); return; }
+    assert.equal(reportCode(c), oldReportCode(c), String(c));
+    const kept = v => OLD_KEPT.has(v) || v === 'OTHER_REPORT_ERROR';
+    const r = reportFailure({ primary_code: c, cleanup_code: c, primary_stage: 'report_search' });
+    assert.equal('primary_code' in r, kept(c), String(c)); assert.equal('cleanup_code' in r, kept(c), String(c));
+  };
+  for (const c of [...literals, ...OLD_KEPT, 'OTHER_REPORT_ERROR', '', null, undefined, 0, 'BUSY', 'TIMEOUT']) check(c);
+  fc.assert(fc.property(fc.oneof(fc.string(), fc.stringMatching(/^[A-Z_]{1,30}$/), fc.constantFrom(...literals), fc.jsonValue({ maxDepth: 1 })), check), { numRuns: 4000 });
 });
 
 // ---------------------------------------------------------------------------------------------------------------------------
