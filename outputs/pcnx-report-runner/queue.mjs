@@ -13,9 +13,11 @@ import {savedSnapshot} from './freshness.mjs';
 import {callerSlug,currentCaller} from './caller.mjs';
 import {noteReuse,noteJoin,withCallers} from './usage.mjs';
 import {key} from './store.mjs';
+import {DOCUMENT_ACTIONS} from './documents.mjs';
 
 const BILLING_REPORTS = new Set([...billingReportIds,'billing-auth-probe']);
-export const signInWaitMessage = 'This request is waiting for PCNX Home. Check pcnx_status for the automatic retry time or any sign-in step that needs you. The same request resumes once Home is verified.';
+export const unsupportedDocumentAction='This saved document request uses an action this version does not support. Nothing was opened in PCNX. Submit a new request.';
+export const signInWaitMessage ='This request is waiting for PCNX Home. Check pcnx_status for the automatic retry time or any sign-in step that needs you. The same request resumes once Home is verified.';
 // 0.18.0: billing exports and the probe run on the shared session (billing-export.mjs); the isolated stack is not on this path.
 const defaultBilling = async (...args) => {const m=await import('./billing-export.mjs');return args[1].report==='billing-auth-probe'?m.probeBillingAuth(...args):m.exportBilling(...args);};
 // Process may have been clicked: such a billing attempt is never replayed, after a restart or a sign-in interruption.
@@ -160,6 +162,9 @@ export class Queue {
         delete j.report_failure;
         const at=new Date().toISOString();Object.assign(j, { state: 'running', message: 'Connecting to PCNX', attempts: j.attempts + 1,started_at:j.started_at||at,last_started_at:at,performance:{attempt:j.attempts+1} }); this.store.save(j);
         try {
+          // DEFECT-WORKERS-05 (Dec 5 2026): a saved patient-documents job whose action this version does not run is refused
+          // here, before any browser work, with the submit route's code (documents.mjs DOCUMENT_ACTIONS, validateDocuments).
+          if(j.filters?.report==='patient-documents'&&!DOCUMENT_ACTIONS.includes(j.filters.action))throw new ReportError('INVALID_REQUEST',unsupportedDocumentAction);
           if(parallel&&!worker){
             await this.preflight?.(j.filters);
             checkInterrupt();
