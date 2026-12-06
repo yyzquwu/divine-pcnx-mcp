@@ -45,6 +45,28 @@ function cancelEvidence(r){
   }catch{/* evidence never reaches the shutdown */}
 }
 
+// Dec 5 2026 (switch evidence, DEFECT-WORKERS-06): what KEEP_PERSON_TABS would decide for a retained window being examined.
+// connectorOwnsAll's provenance rule on a COPY of the ownership record (connectorOwnsAll itself adds proven popups to
+// r.ownedPages, which would change later classifications), run in the background and never awaited. No page is read: the
+// only calls are Page.opener(), which Playwright answers from its own records. Never throws.
+export async function personTabFacts(r,pages,site){
+    let facts;
+    try{
+      const list=Array.isArray(pages)?[...pages]:[],owned=r?.ownedPages;
+      if(!(owned instanceof Set))facts={site,pages:list.length,person_pages:list.length,provable:false,would_keep:true};
+      else{
+        const mine=new Set(owned);
+        for(let depth=0;depth<8;depth++){let added=false;for(const q of list){if(mine.has(q)||q.isClosed())continue;const parent=await Promise.resolve().then(()=>q.opener()).catch(()=>null);if(parent&&mine.has(parent)){mine.add(q);added=true;}}if(!added)break;}
+        const person=list.filter(p=>!mine.has(p)).length;
+        facts={site,pages:list.length,person_pages:person,provable:true,would_keep:person>0};
+      }
+    }catch{facts={site,provable:false,would_keep:true};}
+    return facts;
+}
+function personTabEvidence(r,pages,site){
+  try{personTabFacts(r,pages,site).then(facts=>recordSwitchEvidence('keep_person_tabs',facts),()=>{});}catch{/* evidence never reaches the review */}
+}
+
 export function workerCount(value=4){
   if(!/^[1-4]$/.test(String(value)))throw new ReportError('INVALID_CONFIG','PCNX_BROWSER_WORKERS must be an integer from 1 to 4.');
   return Number(value);
@@ -271,6 +293,7 @@ export class BrowserWorkers {
     try{pages=[...r.ctx.pages()];if(closedOnly&&pages.length||new Set(pages).size!==pages.length||pages.some(p=>p.isClosed())||!pages.length&&!anchorGone(r.page))return false;}catch{return false;}
     const ctx=r.ctx,page=r.page,x={id:key,r,ctx,page,pages};
     if(KEEP_PERSON_TABS.enabled&&!await connectorOwnsAll(r,pages))return false;
+    if(!KEEP_PERSON_TABS.enabled&&switchEvidenceOn())personTabEvidence(r,pages,closedOnly?'resolve_closed':'resolve_out');
     const same=()=>{try{return this.held.get(key)===r&&r.ctx===ctx&&r.page===page&&ctx.pages().length===pages.length&&ctx.pages().every(p=>pages.includes(p)&&!p.isClosed())&&(pages.length>0||anchorGone(page));}catch{return false;}};
     try{if(!await this.proveHeld(x,same)||!same())return false;}catch{return false;}
     if(pages.length&&(!await teardownFence(pages)||!same()||pages.some(p=>p.url()!==origin+'/#/home')))return false;
@@ -296,6 +319,7 @@ export class BrowserWorkers {
       captured.push({id,r,ctx:r.ctx,page:r.page,pages:[...found]});
     }}catch{return false;}
     if(KEEP_PERSON_TABS.enabled)for(const x of captured)if(!await connectorOwnsAll(x.r,x.pages))return false;
+    if(!KEEP_PERSON_TABS.enabled&&switchEvidenceOn())for(const x of captured)personTabEvidence(x.r,x.pages,'review');
     const pending=new Map(captured.map(x=>[x.id,x.r]));
     const same=x=>{try{return !this.active.size&&this.held.size===pending.size&&[...this.held].every(([id,r])=>pending.get(id)===r)&&this.held.get(x.id)===x.r&&x.r.ctx===x.ctx&&x.r.page===x.page&&x.ctx.pages().length===x.pages.length&&x.ctx.pages().every(p=>x.pages.includes(p)&&!p.isClosed())&&(x.pages.length>0||anchorGone(x.page));}catch{return false;}};
     const prove=x=>this.proveHeld(x,same);

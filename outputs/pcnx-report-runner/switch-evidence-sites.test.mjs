@@ -11,15 +11,16 @@ import {fc} from './prop.mjs';
 import {HOME_BLOCKER_FORMS,HOME_BLOCKER_SWITCHES} from './report.mjs';
 import {OUTCOMES,RELEASES,observePool} from './proof-workers-support.mjs';
 import {ProbeWorld,patchProbes,HOME,origin,foreignPage,personHome,personCloseWindow} from './prop-workers-support.mjs';
-import {BrowserWorkers} from './browser-workers.mjs';
+import {BrowserWorkers,connectorOwnsAll,personTabFacts} from './browser-workers.mjs';
 import {configureSwitchEvidence,SWITCH_EVIDENCE_FILE,summarizeSwitchEvidence} from './switch-evidence.mjs';
 
 let restore;
 before(()=>{restore=patchProbes({realTeardown:true});});
 after(()=>restore?.());
 
-// Evidence reads: the only calls the observation may add.
-const EVIDENCE_READS=new Set(['evaluate:homeFormsInPage','evaluate:fence']);
+// Evidence reads: the only calls the observation may add (Page.opener() is answered by Playwright's client from its own
+// records, no page round trip; the person-tab evidence uses it as KEEP_PERSON_TABS would).
+const EVIDENCE_READS=new Set(['evaluate:homeFormsInPage','evaluate:fence','opener']);
 const FORMS={zero:{typed_text:0,save_control:0,frame:0},typed:{typed_text:2,save_control:0,frame:0},save:{typed_text:0,save_control:1,frame:0},frame:{typed_text:0,save_control:0,frame:1},malformed:'none',throw:'throw'};
 
 // ProbeWorld plus: the classifier's value-free probe answered from the page state, the Home-content count answered from
@@ -220,4 +221,40 @@ test('switch evidence | shutdown abort | TESTED | what is recorded: the inventor
     assert.deepEqual(on.windowActions,off.windowActions);assert.equal(off.windowActions.filter(([a])=>a==='close').length,2);
     assert.equal(fenceReads(off),0);assert.deepEqual(off.journal,[]);
   }
+});
+
+test('switch evidence | person tabs (DEFECT-WORKERS-06) | GUARD: review and out-resolution return and keep the same windows with evidence on and off; the only additions are Page.opener() lookups',async()=>{
+  const g=await guard({runs:400,seeded:[...SEEDED,['acq:a:ok','rel:a:preserve','home:a','tab:a','review'],['acq:a:ok','rel:a:preserve','home:a','popup:a','tab:a','out:a','resolveOuts','autoclose:a']]});
+  assert.ok(g.kinds.keep_person_tabs>0,JSON.stringify(g));
+});
+test('switch evidence | person tabs | TESTED | what is recorded: pages in the window, pages the connector did not open, and would_keep; the window is returned exactly as today',async()=>{
+  const facts=async h=>{const r=await runHistory(h,true);return {last:r.steps.at(-1).value,facts:summarizeSwitchEvidence(r.journal).kinds.keep_person_tabs?.distinct.map(d=>[d.n,d.facts])};};
+  // A person's Ctrl+T tab at Home in a retained window: today the window is returned with the tab; the rule would keep it.
+  assert.deepEqual(await facts(['acq:a:ok','rel:a:preserve','home:a','tab:a','out:a','resolveOuts']),{last:1,facts:[[1,{site:'resolve_out',pages:2,person_pages:1,provable:true,would_keep:true}]]});
+  // Only the connector's own pages (its anchor and a popup it opened): nothing to keep.
+  assert.deepEqual(await facts(['acq:a:ok','rel:a:preserve','home:a','popup:a','review']),{last:false,facts:[[1,{site:'review',pages:2,person_pages:0,provable:true,would_keep:false}]]});
+  assert.deepEqual(await facts(['acq:a:ok','rel:a:preserve','shut:a','resolveClosed']),{last:1,facts:[[1,{site:'resolve_closed',pages:0,person_pages:0,provable:true,would_keep:false}]]});
+});
+// Inventories as in prop-workers-pool's DEFECT-WORKERS-06 property: pages owned or not, opener none / throws / another page,
+// closed or not, ownership record present or missing.
+const inventory=fc.record({n:fc.integer({min:1,max:4}),owned:fc.array(fc.boolean(),{minLength:4,maxLength:4}),closed:fc.array(fc.boolean(),{minLength:4,maxLength:4}),
+  opener:fc.array(fc.oneof(fc.constant('none'),fc.constant('throws'),fc.integer({min:0,max:3})),{minLength:4,maxLength:4}),record:fc.boolean()});
+const build=inv=>{
+  const pages=Array.from({length:inv.n},(_,i)=>({i,isClosed:()=>inv.closed[i]&&i>0}));
+  for(const p of pages)p.opener=async()=>{const o=inv.opener[p.i];if(o==='throws')throw new Error('x');return o==='none'?null:pages[o]??null;};
+  const owned=new Set(pages.filter(p=>inv.owned[p.i]));
+  return {pages,r:inv.record?{ownedPages:owned}:{}};
+};
+test('switch evidence | person tabs | PROVED-BOUNDED | would_keep is exactly what KEEP_PERSON_TABS (connectorOwnsAll) would decide, and the evidence never changes the ownership record',async()=>{
+  let kept=0,returned=0;
+  await fc.assert(fc.asyncProperty(inventory,async inv=>{
+    const a=build(inv),before=a.r.ownedPages?[...a.r.ownedPages]:null;
+    const f=await personTabFacts(a.r,a.pages,'review');
+    assert.deepEqual(a.r.ownedPages?[...a.r.ownedPages]:null,before);
+    const b=build(inv),owns=await connectorOwnsAll(b.r,b.pages);
+    assert.equal(f.would_keep,!owns,JSON.stringify(inv));
+    if(f.provable)assert.equal(f.person_pages>0,!owns);
+    f.would_keep?kept++:returned++;
+  }),{numRuns:600});
+  assert.ok(kept>50&&returned>50,JSON.stringify({kept,returned}));
 });
