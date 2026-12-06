@@ -56,6 +56,7 @@ export async function setInquiryDates(p,start,end,a,z,{settleMs=600,pollMs=75,ti
  }finally{for(const [event,fn]of listeners)p.off?.(event,fn);}
 }
 const home=`${origin}/#/home`;
+const CLEANUP_DIALOG_CSS='[role="dialog"],[role="alertdialog"],.p-dialog,.p-dialog-mask,.p-confirm-dialog,.modal.show';
 const submitSelector='[id^="nxSubmitButton_"]:visible';
 const foreignPage=(context,anchor,page)=>context.pages().some(p=>p!==anchor&&p!==page&&!p.isClosed());
 
@@ -64,7 +65,7 @@ export async function inquire({PATID,month},r,dir){
  const file=path.join(dir,`${month}_${PATID}.json`),evidence={PATID,month,from_date:a,through_date:z,posted:false,request_submitted:false,started_at:new Date().toISOString()};
  const cached=await readFile(file,'utf8').then(JSON.parse).catch(()=>null);if(cached?.status!=='Needs review'&&cached?.request_scope_verified&&cached?.identity_verified&&cached?.coverage!=='Review response'&&cached.response_sha256===createHash('sha256').update(cached.raw_response||'').digest('hex'))return {...cached,cached:true};
  const anchor=r.page,context=r.ctx;
- let task,ownedForm,submittedForm,trace;
+ let task,ownedForm,submittedForm,cleanupProbe,trace;
  const noteError=err=>Object.assign(evidence,{status:'Needs review',error:String(err.message).split('\n')[0],error_detail:String(err.message),completed_at:new Date().toISOString()});
  try {
   task=await r.acquireTaskPage({reuseOnly:true});r.busy=true;
@@ -92,23 +93,30 @@ export async function inquire({PATID,month},r,dir){
   },{url:formUrl,expected:pinned,button:discardHandle,search:clientHandle,click});
   if(!await ownedForm())throw Error('The 270 form controls changed');
   // 0.18.57: after Process Request -> OK, PCNX re-renders the 270 form (new elements, cleared values), so the pinned
-  // controls above no longer match and the strict check cannot pass again (live Dec 4: response captured, Discard never
-  // clicked). After submission only, the inquiry's own form is recognised by its owned task page, the same form URL,
-  // exactly one 271 response textarea and one Client ID search box (the 270 form's markers), at most one submit
-  // button, no visible dialog and exactly one enabled, displayed Discard outside any dialog. All checks
+  // controls above no longer match and the strict check cannot pass again.
+  // 0.18.58: the 0.18.57 post-submission check also required one Client ID search box and one 271 textarea and split
+  // the controls by tag; on live PCNX (Dec 4 7:17 PM) it still declined, so Discard was never clicked. The click now
+  // rests only on what proves ownership: the inquiry's own task page, the 270 form URL this tab opened, no visible
+  // dialog, at most one visible submit button and exactly one visible, enabled Discard outside any dialog. The checks
   // and the click run in one browser evaluation. Any mismatch leaves the page for review, as before.
-  submittedForm=async()=>ownedPage()&&p.url()===formUrl&&await discard.or(client).or(field).or(submits).or(dialogs).evaluateAll((nodes,{url,dialogSelector})=>{
-   if(location.href!==url||nodes.some(n=>n.matches(dialogSelector)))return false;
-   // The union is the visible Discard, the Client ID search box, the 271 textarea, submit buttons and visible dialogs.
-   const markers=nodes.filter(n=>n.matches('textarea')&&n.getAttribute('aria-label')==='271 Eligibility Benefit Response Data textarea');
-   const submits=nodes.filter(n=>n.matches('[id^="nxSubmitButton_"]'));
-   const buttons=nodes.filter(n=>!markers.includes(n)&&!submits.includes(n)&&n.matches('button,[role="button"],input[type="button"],input[type="submit"]'));
-   const searches=nodes.filter(n=>!markers.includes(n)&&!submits.includes(n)&&!buttons.includes(n));
-   if(markers.length!==1||submits.length>1||buttons.length!==1||searches.length!==1||!searches[0].matches('input,textarea,[role="textbox"],[role="combobox"]'))return false;
-   const [button]=buttons;
-   if(button.matches(':disabled,[aria-disabled="true"]')||!button.getClientRects().length||button.closest(dialogSelector))return false;
+  submittedForm=async()=>ownedPage()&&p.url()===formUrl&&await discard.evaluateAll((nodes,{url,dialogCss,submitCss})=>{
+   const shown=n=>{const b=n.getBoundingClientRect();return b.width>0&&b.height>0&&getComputedStyle(n).visibility!=='hidden';};
+   if(location.href!==url||nodes.length!==1)return false;
+   if(document.querySelector('dialog[open]')||[...document.querySelectorAll(dialogCss)].some(shown))return false;
+   if([...document.querySelectorAll(submitCss)].filter(shown).length>1)return false;
+   const [button]=nodes;
+   if(!button.isConnected||!shown(button)||button.matches(':disabled,[aria-disabled="true"]')||button.closest(dialogCss+',dialog'))return false;
    button.click();return true;
-  },{url:formUrl,dialogSelector:'[role="dialog"],[role="alertdialog"],dialog[open],.p-dialog,.p-dialog-mask,.p-confirm-dialog,.modal.show'});
+  },{url:formUrl,dialogCss:CLEANUP_DIALOG_CSS,submitCss:'[id^="nxSubmitButton_"]'});
+  // 0.18.58: counts-only picture of the form at cleanup (no text values, no patient data), saved to the evidence file
+  // whether or not Discard is clicked, so the real post-response shape can be read without seeing the page.
+  cleanupProbe=async()=>{
+   const n=l=>l.count().then(c=>Math.min(64,c)).catch(()=>-1);
+   const probe={url_equals_formUrl:p.url()===formUrl,owned_page:ownedPage(),discard_visible_count:await n(discard),client_search_count:await n(client),textarea_271_count:await n(field),submit_count:await n(submits),dialog_count:await n(dialogs)};
+   Object.assign(probe,await discard.evaluateAll((nodes,dialogCss)=>({discard_enabled:nodes.length>0&&nodes.every(x=>!x.matches(':disabled,[aria-disabled="true"]')),discard_in_dialog:nodes.some(x=>!!x.closest(dialogCss+',dialog')),discard_is_submit:nodes.some(x=>/^nxSubmitButton_/.test(x.id||''))}),CLEANUP_DIALOG_CSS).catch(()=>({discard_enabled:null,discard_in_dialog:null,discard_is_submit:null})));
+   probe.union_by_tag_role=await discard.or(client).or(field).or(submits).or(dialogs).evaluateAll(nodes=>{const c={};for(const x of nodes){const role=(x.getAttribute('role')||'').toLowerCase().replace(/[^a-z]/g,'').slice(0,20),k=x.tagName.toLowerCase().replace(/[^a-z0-9-]/g,'').slice(0,20)+(role?'/'+role:'');c[k]=Math.min(64,(c[k]||0)+1);}return c;}).catch(()=>null);
+   return probe;
+  };
   const transport=[];trace=q=>{const b=q.postData()||'',match=d=>[d,dateText(d),d.replaceAll('-','')].some(s=>b.includes(s));if(match(a)||match(z))transport.push({endpoint:new URL(q.url()).pathname,from_date_sent:match(a),through_date_sent:match(z),patient_id_sent:b.includes(PATID)});};p.on('request',trace);
   await client.fill(PATID);
   const hit=p.getByRole('row').filter({hasText:`(${PATID})`});await hit.waitFor({timeout:15000});if(await hit.count()!==1)throw Error('Ambiguous patient match');
@@ -150,7 +158,10 @@ export async function inquire({PATID,month},r,dir){
    if(task){
     if(trace)task.page.off('request',trace);
     try{
-     if(await ownedForm?.(true)||evidence.request_submitted&&await submittedForm?.()){
+     const probe=evidence.request_submitted&&cleanupProbe?await cleanupProbe().catch(()=>null):null;
+     const path=await ownedForm?.(true)?'strict':evidence.request_submitted&&await submittedForm?.()?'post_submission':'declined';
+     if(probe)evidence.cleanup_probe={...probe,decision:path};
+     if(path!=='declined'){
       // Live Dec 4: PCNX goes straight back to Home after Discard, with no confirmation. Any dialog after the click is
       // unexpected and is left for review without being clicked.
       const tp=task.page,box=tp.getByRole('textbox',{name:'What can I help you find?',exact:true}),until=Date.now()+15000;
