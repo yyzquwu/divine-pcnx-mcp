@@ -6,7 +6,7 @@ import {fc,product,RUNS} from './prop.mjs';
 import {canon,nameKey,chartIdentityMatches,resolvePatient,validateDocuments} from './documents.mjs';
 import {verifyPrintout,describePrintout,pagePrintoutMetadata} from './document-printout.mjs';
 import {verifyRows,validateEpisodeChoice,asamColumns} from './chart-summary.mjs';
-import {parseEpisode,parseProfile,pageEpisodes} from './patient-profile.mjs';
+import {parseEpisode,parseProfile,pageEpisodes,headerSemanticsReadable} from './patient-profile.mjs';
 import {provider} from './report.mjs';
 import {captureDetail} from './document-detail.mjs';
 import {ALPHA,ORIGIN,entry,cellsFor,fakePage,roles} from './proof-docs-support.mjs';
@@ -445,13 +445,45 @@ test('DEFECT-DOCS-04/-07 guard | TESTED | for every ordinary profile the frozen 
   fc.assert(fc.property(semanticRaw(),identityArb,(r,id)=>{seen[guardProfile(r,id)]++;}),{numRuns:2000});
   assert.ok(seen.same>4000,JSON.stringify(seen));
 });
-test('INV-DOCS-17b | COUNTEREXAMPLE | parseProfile never throws on any JSON input',{todo:'DEFECT-DOCS-04'},()=>{
+// Fixed Dec 3 2026 (DEFECT-DOCS-04): header_semantics shapes that made the old parser throw (headerSemanticsReadable false)
+// are ignored and the profile is needs_review with 'unreadable_header_semantics'.
+const MALFORMED_SEMANTICS=[{cells:'x'},{cells:[null]},{cells:1},{cells:true},{cells:{}},{cells:[{descendants:5}]},{cells:[{descendants:{}}]},{cells:[{descendants:[null]}]},{cells:[{},undefined]},{cells:[{descendants:true}]}];
+test('INV-DOCS-17b | TESTED | parseProfile never throws on any JSON input; malformed header semantics give needs_review | DEFECT-DOCS-04 fixed Dec 3 2026',()=>{
   assert.doesNotThrow(()=>parseProfile({header_semantics:{cells:'x'}},{}));
   assert.doesNotThrow(()=>parseProfile({header_semantics:{cells:[null]}},{}));
+  const json=fc.jsonValue({maxDepth:4});
+  const rawArb=fc.oneof(json,fc.record({header:json,selected_client:json,episode_options:json,header_cells:json,header_semantics:fc.oneof(json,fc.record({cells:fc.oneof(json,fc.array(fc.oneof(json,fc.record({text:json,attributes:json,descendants:fc.oneof(json,fc.array(json,{maxLength:3}))})),{maxLength:4}))}))},{requiredKeys:[]}));
+  fc.assert(fc.property(rawArb,json,(r,id)=>{
+    const p=parseProfile(r,id);
+    if(!headerSemanticsReadable(r?.header_semantics)){assert.equal(p.state,'needs_review');assert.ok(p.issues.includes('unreadable_header_semantics'));}
+    else assert.ok(!p.issues.includes('unreadable_header_semantics'));
+  }),{numRuns:3000});
 });
-test('INV-DOCS-17b pin | current behaviour: non-array or null semantic cells throw a TypeError',()=>{
-  assert.throws(()=>parseProfile({header_semantics:{cells:'x'}},{}),TypeError);
-  assert.throws(()=>parseProfile({header_semantics:{cells:[null]}},{}),TypeError);
+test('INV-DOCS-17b pin | non-array or null semantic cells (and non-iterable or null descendants) give needs_review, never a TypeError; the readable rest of the profile is kept',()=>{
+  const id={patid:'999',name:'DOE, JOHN'},base={header:'DOE, JOHN (000999)',episode_options:[{label:'All Episodes',selected:true},OPTS[1]],header_cells:['DOB: 01/02/1980']};
+  assert.equal(parseProfile(base,id).state,'verified_visible_profile');
+  for(const s of MALFORMED_SEMANTICS){
+    assert.equal(headerSemanticsReadable(s),false,JSON.stringify(s));
+    assert.throws(()=>oldProfile.parseProfile({...base,header_semantics:s},id),TypeError,JSON.stringify(s)); // the old crash
+    const p=parseProfile({...base,header_semantics:s},id);
+    assert.equal(p.state,'needs_review');assert.deepEqual(p.issues,['unreadable_header_semantics']);
+    assert.equal(p.identity_verified,true);assert.equal(p.demographics.date_of_birth.value,'1980-01-02');
+  }
+  for(const s of [undefined,null,{},{cells:null},{cells:''},{cells:0},{cells:[]},{cells:['x',1,{}]},{cells:[{descendants:'ab'}]},{cells:[{descendants:[]}]},{cells:[{descendants:['x',{}]}]}]){
+    assert.equal(headerSemanticsReadable(s),true,JSON.stringify(s));
+    assert.deepStrictEqual(parseProfile({...base,header_semantics:s},id),oldProfile.parseProfile({...base,header_semantics:s},id),JSON.stringify(s));
+  }
+});
+test('DEFECT-DOCS-04 guard | TESTED | headerSemanticsReadable is false exactly when the frozen 9ec381a parser throws on that header_semantics (JSON values, prototype names excluded)',()=>{
+  const json=fc.jsonValue({maxDepth:3}).filter(v=>!/__proto__|constructor/i.test(JSON.stringify(v)??''));
+  const semArb=fc.oneof(json,fc.record({cells:fc.oneof(json,fc.array(fc.oneof(json,fc.record({attributes:json,descendants:fc.oneof(json,fc.array(json,{maxLength:3}))})),{maxLength:4}))}));
+  let readable=0,unreadable=0;
+  fc.assert(fc.property(semArb,s=>{
+    let threw=false;try{oldProfile.parseProfile({header_semantics:s},{});}catch{threw=true;}
+    assert.equal(headerSemanticsReadable(s),!threw,JSON.stringify(s));
+    if(threw)unreadable++;else{readable++;assert.deepStrictEqual(parseProfile({header_semantics:s},{}),oldProfile.parseProfile({header_semantics:s},{}));}
+  }),{numRuns:4000});
+  assert.ok(readable>100&&unreadable>100,JSON.stringify({readable,unreadable}));
 });
 
 // INV-DOCS-18: demographics never invent a value. Every recorded value is the text after a label in one of the
