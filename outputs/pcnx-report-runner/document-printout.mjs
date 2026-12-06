@@ -10,7 +10,7 @@ export {openExportDialog} from './report.mjs';
 import {watchDownload} from './download.mjs';
 import {pdfPython} from './document-pdf.mjs';
 import {setInquiryDates} from './inquiry.mjs';
-import {readPdfInspection,pdfPageForms} from './pdf-inspection.mjs';
+import {readPdfInspection,pdfPageForms,pdfReaderFailure} from './pdf-inspection.mjs';
 
 const viewerOrigin='https://lasapcnx.netsmartcloud.com';
 const iso=s=>{const [m,d,y]=s.split('/');return `${y}-${m.padStart(2,'0')}-${d.padStart(2,'0')}`;};
@@ -280,6 +280,14 @@ export async function openPrintoutViewer(p,{timeout=120000,bound=PRINTOUT_VIEWER
  await button.click();
  return await popup;
 }
+// The printout's PDF text through pdf_text.py --inspect: its stdout. FINDING-PDF-01 (Dec 5 2026): a run that ends with an exit
+// status (which used to reach the job as a bare number in its code) is refused with a named code and a message saying what
+// happened and what to do (pdfReaderFailure); every other failure (a named Node code such as ENOENT, a time-out) is rethrown
+// unchanged. The options exist for tests; printout() uses the defaults.
+export async function readPrintoutPdf(file,{python=pdfPython(),script=fileURLToPath(new URL('./pdf_text.py',import.meta.url)),timeout=30000,maxBuffer=24*1024*1024}={}){
+ try{return (await promisify(execFile)(python,[script,file,'--inspect'],{windowsHide:true,timeout,maxBuffer})).stdout;}
+ catch(e){const f=pdfReaderFailure(e);if(f)throw new ReportError(f.code,f.message,f.status);throw e;}
+}
 export async function printout(r,v,id,dir,identity,update){
  const p=r.page,med=v.form==='Patient Medications Printout',field=p.getByRole('textbox',{name:med?'Patient Name (PATID) search':'PATID search',exact:true});
  guard(p);const patient=await field.inputValue();
@@ -302,8 +310,7 @@ export async function printout(r,v,id,dir,identity,update){
   if(new URL(dl.url()).origin!==viewerOrigin)throw new ReportError('UNVERIFIED_ORIGIN','Download did not come from the approved report viewer.',403);
   await mkdir(dir,{recursive:true});const file=path.join(dir,`${id}.pdf`);await dl.saveAs(file);const b=await readFile(file);
   if(b.length<100||b.length>20*1024*1024||b.subarray(0,5).toString()!=='%PDF-')throw new ReportError('INVALID_DOWNLOAD','Printout was not a supported PDF.',502);
-  const python=pdfPython();
-  const {stdout}=await promisify(execFile)(python,[fileURLToPath(new URL('./pdf_text.py',import.meta.url)),file,'--inspect'],{windowsHide:true,timeout:30000,maxBuffer:24*1024*1024});
+  const stdout=await readPrintoutPdf(file);
   const pages=JSON.parse(stdout.split('\n').find(s=>s.startsWith('PCNX_PDF_JSON='))?.slice(14)||'null');if(!Array.isArray(pages))throw new ReportError('PDF_TEXT_UNAVAILABLE','PDF text extraction failed; original retained.',502);
   const verification=verifyPrintout(pages,v,identity,{inspection:pdfPageForms(readPdfInspection(stdout),pages.length)});
   const data={action:'printout',form:v.form,identity,request:{patient,provider,start_date:v.start_date,end_date:v.end_date,verified_before_generation:true},pdf:{source_file:file,bytes:b.length,sha256:createHash('sha256').update(b).digest('hex'),source_origin:viewerOrigin},document_identity_verified:verification.identity_ok,document_dates_verified:verification.dates_ok,verification,pages,generated_at:new Date().toISOString(),coverage:{longitudinal_completeness:false,limitations:['A patient/date-specific printout does not establish all chart or medication history.','Clinical date and identity checks are retained separately from report parameter checks.']}};

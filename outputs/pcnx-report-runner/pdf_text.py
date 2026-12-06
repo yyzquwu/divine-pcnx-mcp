@@ -1,4 +1,14 @@
 import json,sys
+# Dec 5 2026. The document readers (document-printout.mjs, document-pdf.mjs) pass --inspect; billing passes the file alone.
+# Called with the file alone, everything here behaves exactly as before: the same output, limit, errors and exit status.
+inspecting=sys.argv[2:]==['--inspect']
+if inspecting:
+ # FINDING-PDF-01: with --inspect a failure also prints one line saying what happened, numbers and a class name only (never
+ # text or a path): the page limit with the page count, or the class of the error. Exit status and stderr are as before.
+ def failed(t,e,tb,hook=sys.excepthook):
+  try: print('PCNX_PDF_ERROR='+json.dumps(getattr(e,'pcnx_pdf_error',None) or {'reason':'reader_error','error':t.__name__[:80]},ensure_ascii=True),flush=True)
+  finally: hook(t,e,tb)
+ sys.excepthook=failed
 try:
  import pymupdf as f
 except ModuleNotFoundError as e:
@@ -10,7 +20,10 @@ except ModuleNotFoundError as e:
 else:
  f.TOOLS.mupdf_display_errors(False);f.TOOLS.mupdf_display_warnings(False)
  d,read = f.open(sys.argv[1]),lambda p: p.get_text()
-if len(d)>200: raise ValueError('Printout exceeds 200-page limit')
+limit=200
+if len(d)>limit:
+ e=ValueError(f'Printout exceeds {limit}-page limit');e.pcnx_pdf_error={'reason':'page_limit','pages':len(d),'limit':limit}
+ raise e
 print('PCNX_PDF_JSON='+json.dumps([{'page':i+1,'text':read(p)} for i,p in enumerate(d)],ensure_ascii=True))
 # DEFECT-DATAIN-14. Opt-in, passed only by the document readers (document-printout.mjs, document-pdf.mjs; billing passes the
 # file alone and gets the line above only, unchanged): one more line of per-page counts about paint the text layer above

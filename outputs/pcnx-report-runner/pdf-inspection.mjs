@@ -46,3 +46,24 @@ export function pdfPageForms(facts,pageCount,{forms=PDF_PAGE_FORMS}={}){
  }
  return {inspected:true,pages_inspected:pages.length,pages_recognised:recognised_pages.length,form_counts,recognised_pages};
 }
+
+// FINDING-PDF-01 (Dec 5 2026): the line pdf_text.py --inspect prints when it fails, or null when absent or unreadable.
+export function readPdfError(stdout){
+ const line=typeof stdout==='string'?stdout.split('\n').find(s=>s.startsWith('PCNX_PDF_ERROR=')):undefined;
+ if(line===undefined)return null;
+ try{const x=JSON.parse(line.slice('PCNX_PDF_ERROR='.length));return x&&typeof x==='object'&&!Array.isArray(x)?x:null;}catch{return null;}
+}
+// The most pages the printout reader reads (pdf_text.py with --inspect; billing, which passes the file alone, keeps 200).
+export const PRINTOUT_PAGE_LIMIT=200;
+// FINDING-PDF-01. Pure: the named outcome {code, status, message} for a failed run of pdf_text.py by the printout reader,
+// or null to keep today's outcome. e is the execFile error. Only an exit status (a number in e.code, which used to become the
+// job's code as a bare number) is translated; a named code (ENOENT, ERR_CHILD_PROCESS_STDIO_MAXBUFFER, ...) and a time-out
+// (code null) give null, so their outcome is exactly today's. Numbers and an error class name only, never text or a path.
+export function pdfReaderFailure(e){
+ if(!e||typeof e!=='object'||typeof e.code!=='number')return null;
+ const x=readPdfError(e.stdout);
+ if(x?.reason==='page_limit'&&Number.isSafeInteger(x.pages)&&Number.isSafeInteger(x.limit)&&x.pages>x.limit)
+  return {code:'PRINTOUT_PAGE_LIMIT',status:422,message:`The printout has ${x.pages} pages, more than the ${x.limit} pages a printout can be read in. Its PDF is kept privately but was not read or accepted. Narrow the date range (request shorter ranges one after another) and try again.`};
+ const kind=x?.reason==='reader_error'&&typeof x.error==='string'&&/^[A-Za-z_][A-Za-z0-9_.]{0,79}$/.test(x.error)?`, ${x.error}`:'';
+ return {code:'PDF_TEXT_UNAVAILABLE',status:502,message:`The PDF text reader stopped with an error (exit code ${e.code}${kind}) before it returned the printout's pages. Its PDF is kept privately but was not read or accepted. Request the printout again; if it fails the same way, narrow the date range, and report it if it still fails.`};
+}
