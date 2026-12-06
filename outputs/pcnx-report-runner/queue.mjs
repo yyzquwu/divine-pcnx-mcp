@@ -35,6 +35,19 @@ const READ_ONLY_QUEUE_REPORTS = new Set(['report-discovery']);
 const NEVER_REQUEUE_REPORTS = new Set(['historical-eligibility', 'patient-documents']);
 export const requeueable = j => !(j.requeues >= 1) && !NEVER_REQUEUE_REPORTS.has(j.filters?.report) && (READ_ONLY_QUEUE_REPORTS.has(j.filters?.report) || reportById(j.filters?.report) !== undefined);
 
+// DEFECT-QUEUE-02 (by design, decided Dec 5 2026): a sign-in failure inside one parallel worker window still pauses the
+// whole queue as a sign-in hold (the main session's proof is invalidated, so nothing new starts on a session that may be
+// expiring). The hold now says why: the waiting job carries hold_origin "worker", the failure's code and the step
+// (worker_startup: the worker's own session start in acquire; worker_task: during the job in its window). Built only from
+// the error already in hand; no page is read. Absent for every other sign-in hold. Pure: same input, same answer.
+// It clears like any sign-in hold (server.mjs tickRecover): the non-interactive Connect reloads the marked main page at
+// clean Home (report.mjs open), Home is verified and the queue resumes, with no click and no sign-in reservation.
+export const HOLD_ORIGIN_FIELDS=Object.freeze(['hold_origin','hold_origin_code','hold_origin_step']);
+export function workerHoldOrigin({parallel,worker,error}){
+  if(!parallel||error?.code!=='SIGN_IN_REQUIRED'||!(worker||error.worker_auth_failed))return null;
+  return {hold_origin:'worker',hold_origin_code:error.code,hold_origin_step:worker?'worker_task':'worker_startup'};
+}
+
 // Alerts carry only an event, a code, the hold start time and the report name. No patient data, filters or
 // job results. Delivery never throws: the JSONL line is best-effort, and the webhook is fire-and-forget with a
 // 5 second bound.
@@ -228,7 +241,8 @@ export class Queue {
             if(BILLING_REPORTS.has(j.filters.report)){j.process_outcome_unknown=true;this.startHold('report_review',{code:'INTERRUPTED',job:j});}
             this.store.save(j);break;
           }
-          if(parallel&&e.code==='SIGN_IN_REQUIRED'&&(worker||e.worker_auth_failed))this.workers.invalidateAuth();
+          const origin=workerHoldOrigin({parallel,worker:!!worker,error:e});
+          if(origin)this.workers.invalidateAuth();
           if(e.auth_telemetry)j.performance={...j.performance,...jobTiming({auth:e.auth_telemetry})};
           if(e.quarantine)j.quarantine=e.quarantine;
           if(e.report_failure)j.report_failure=reportFailure({...e.report_failure,attempt:j.attempts});
@@ -245,6 +259,7 @@ export class Queue {
               ? 'Check the verification prompt in the dedicated PCNX window. This request resumes when PCNX Home is verified.'
               : signInWaitMessage;
             Object.assign(j, {state:'waiting_sign_in',code:e.code,hold_since:since,message,...(e.auto_reconnect_code?{auto_reconnect_code:e.auto_reconnect_code}:{})});
+            for(const k of HOLD_ORIGIN_FIELDS)delete j[k];if(origin)Object.assign(j,origin);
             this.startHold('sign_in',{code:e.code,job:j,since});
           }
           // 0.18.45: a surface already on the main PCNX window, met before this request opened anything, is a wait under
@@ -295,7 +310,7 @@ export class Queue {
     if(this.pauseReason==='report_review'&&!reviewed)throw new ReportError('REPORT_DATE_REVIEW_REQUIRED','Return the owned PCNX window to authenticated Home after reviewing the date warning before resuming.',409);
     for (const j of this.store.jobs(['waiting_sign_in'])) {
       if(BILLING_REPORTS.has(j.filters?.report)&&mayHaveProcessed(j)){this.store.save({...j,state:'failed',code:'INTERRUPTED',message:'A billing attempt that may have clicked Process never resumes. Submit a new request if needed.',finished_at:new Date().toISOString()});continue;}
-      delete j.code; delete j.hold_since; delete j.auto_reconnect_code; this.store.save({ ...j, state: 'queued', message: 'Sign-in complete; queued for export' });
+      delete j.code; delete j.hold_since; delete j.auto_reconnect_code; for(const k of HOLD_ORIGIN_FIELDS)delete j[k]; this.store.save({ ...j, state: 'queued', message: 'Sign-in complete; queued for export' });
     }
     this.store.queueReview?.(false);this.pauseReason=null;this.paused = false;this.workerHoldGlobal=false;this.holdAutoRelease=false; setImmediate(() => this.pump());
   }

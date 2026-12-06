@@ -353,9 +353,16 @@ test('B-DOC-179 | for every hold (event, kind, code, since, report, count) and e
 });
 
 // ---------------------------------------------------------------------------------------------------------------
-// OPEN in base. B-HIST-073 (incident REPORT.md #2): a sign-in failure inside ONE parallel worker's own context puts the
-// whole queue into the global sign-in pause, although the main session is at verified Home (queue.mjs:217 and 228-235:
-// the SIGN_IN_REQUIRED branch does not distinguish a worker-local failure from a main-session one).
+// B-HIST-073 (incident REPORT.md #2): a sign-in failure inside ONE parallel worker's own context puts the whole queue into
+// the global sign-in pause, although the main session is at verified Home (queue.mjs execute: the SIGN_IN_REQUIRED branch
+// does not distinguish a worker-local failure from a main-session one).
+// BY DESIGN, decided Dec 5 2026 (Anson): the pause stays. Measured first (fake browser, default settings, fake clock): the
+// hold clears by itself. The worker failure marks the main page (BrowserWorkers.invalidateAuth, report.mjs taskAuthInvalid),
+// so the main page no longer proves Home (report.mjs isAuthenticated); server.mjs tickRecover (every 15 s) waits
+// autoRecoverDelays[0] = 60 s from its first look, then makes the non-interactive Connect: report.mjs open() reloads the
+// marked page (only at clean Home, no form or Discard), Home is proved, and the queue resumes. At default settings that is
+// 75 s, one reload, no click, no prompt and no sign-in reservation (auto-reconnect budget untouched). The hold now records
+// why it was raised: hold_origin "worker" with the failure's code and step on the job, origin fields on pcnx_status.
 async function workerLocalAuthFailure() {
   const store = new Store(':memory:'), pool = slotPool(2);
   const owner = {status: async () => ({state: 'ready'}), close: async () => {}, reportReviewResolved: async () => true};
@@ -364,20 +371,125 @@ async function workerLocalAuthFailure() {
   const a = q.submit(docs('A'));
   await until(() => store.job(a.id).state !== 'queued' && store.job(a.id).state !== 'running');
   await settle(5);
-  const out = {state: store.job(a.id).state, paused: q.paused, reason: q.pauseReason, mainReady: (await owner.status()).state === 'ready', invalidated: pool.invalid};
+  const j = store.job(a.id);
+  const out = {state: j.state, paused: q.paused, reason: q.pauseReason, mainReady: (await owner.status()).state === 'ready', invalidated: pool.invalid,
+    origin: [j.hold_origin, j.hold_origin_code, j.hold_origin_step]};
   q.closing = true; store.close();
   return out;
 }
-test('B-HIST-073 | OPEN DEFECT | a sign-in failure confined to one worker context, with the main session verified at Home at the same moment, does not put the whole queue into a global sign-in pause', {todo: 'DEFECT-QUEUE-02'}, async () => {
-  await fc.assert(fc.asyncProperty(fc.constant(null), async () => {
-    const r = await workerLocalAuthFailure();
-    assert.equal(r.mainReady, true);
-    assert.notEqual(r.reason, 'sign_in', 'worker-local auth failure became a global sign-in pause');
-  }), {numRuns: 1});
+// The real server and the real Runner on a synthetic main page (prop-workers-support.mjs ProbeWorld answers the reads the real
+// isAuthenticated / homeProof / status make), default server settings, the fake clock of node:test. A worker-local sign-in
+// failure is injected the way BrowserWorkers.acquire / documents() raise it; the worker pool's acquire and release are stubs.
+async function workerHoldOnServer(t) {
+  const [{createTestServer}, {Runner}, {ProbeWorld, HOME}, {AutoReconnect}] = await Promise.all([import('./test-vault.mjs'), import('./report.mjs'), import('./prop-workers-support.mjs'), import('./auto-reconnect.mjs')]);
+  const {mkdtemp, mkdir, rm} = await import('node:fs/promises'), os = await import('node:os');
+  const reserve = AutoReconnect.prototype.reserve; let reserves = 0;
+  AutoReconnect.prototype.reserve = async function (...a) { reserves++; return reserve.apply(this, a); };
+  t.after(() => { AutoReconnect.prototype.reserve = reserve; });
+  t.mock.timers.enable({apis: ['setTimeout', 'setInterval', 'Date'], now: Date.parse('2026-12-05T18:00:00Z')});
+  const t0 = Date.now(), flush = async (n = 20) => { for (let i = 0; i < n; i++) await new Promise(r => setImmediate(r)); };
+  const world = new ProbeWorld(), browser = world.browser(), ctx = world.context(browser), page = world.page(ctx); page.url_ = HOME; ctx.pages_.push(page);
+  const actions = [];
+  page.reload = async () => { actions.push(['reload', Date.now() - t0]); };
+  for (const k of ['click', 'fill', 'type', 'press', 'goto']) page[k] = async () => { actions.push([k, Date.now() - t0]); };
+  const runner = new Runner(path.join(dir, 'unused'), {chromium: {launch: async () => { actions.push(['launch']); throw new Error('no launch in this test'); }}});
+  Object.assign(runner, {browser, ctx, page, headless: true, auth: {cfg: {headless: true, reuse_session: true, auto_sign_in: true}, saved: true, session: {session_storage: {}}}});
+  runner.saveSession = async () => {};
+  const signIn = runner.signIn; runner.signIn = async function (...a) { actions.push(['signIn', Date.now() - t0]); return signIn.apply(this, a); };
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'pcnx-q02-')), downloads = path.join(stateDir, 'downloads'); await mkdir(downloads);
+  const app = await createTestServer({port: 0, stateDir, downloads, runner, alertWebhook: ''});
+  const worker = {status: async () => ({state: 'ready'})};
+  app.workers.acquire = async () => worker; app.workers.release = async () => true;
+  let calls = 0;
+  app.queue.documents = async () => { if (calls++) return {synthetic: true}; throw Object.assign(new ReportError('SIGN_IN_REQUIRED', 'synthetic worker-local sign-in failure', 409), {worker_auth_failed: true}); };
+  const j = app.queue.submit(docs('A'));
+  await flush(60);
+  const held = {job: app.store.job(j.id), queue: {paused: app.queue.paused, reason: app.queue.pauseReason}, mainProvesHome: await runner.reportReviewResolved()};
+  const hold = await fetch(app.base + '/api/status', {headers: {'X-PCNX-Token': app.token}}).then(r => r.json()).then(s => s.hold);
+  let clearedAt = null;
+  for (let s = 1; s <= 600 && clearedAt === null; s++) { t.mock.timers.tick(1000); await flush(); if (!app.queue.paused) clearedAt = s; }
+  await flush(60);
+  const out = {held, hold, clearedAt, after: app.store.job(j.id), actions, reserves, attemptsToday: app.autoReconnect.snapshot().attempts_today};
+  t.mock.timers.reset();
+  app.queue.closing = true; await app.close().catch(() => {}); await rm(stateDir, {recursive: true, force: true});
+  return out;
+}
+test('B-HIST-073 DEFECT-QUEUE-02 | BY DESIGN, decided Dec 5 2026 | a sign-in failure confined to one worker window pauses the whole queue as a sign-in hold that records its worker origin, and clears by itself at clean Home (75 s at default settings) with one reload, no click and no sign-in reservation', async t => {
+  const r = await workerHoldOnServer(t);
+  assert.equal(r.held.job.state, 'waiting_sign_in');
+  assert.deepEqual(r.held.queue, {paused: true, reason: 'sign_in'});
+  assert.equal(r.held.mainProvesHome, false, 'the worker failure invalidated the main-session proof');
+  assert.deepEqual([r.held.job.hold_origin, r.held.job.hold_origin_code, r.held.job.hold_origin_step], ['worker', 'SIGN_IN_REQUIRED', 'worker_task']);
+  assert.deepEqual({reason: r.hold.reason, code: r.hold.code, job_id: r.hold.job_id, origin: r.hold.origin, origin_code: r.hold.origin_code, origin_step: r.hold.origin_step},
+    {reason: 'sign_in', code: 'SIGN_IN_REQUIRED', job_id: r.held.job.id, origin: 'worker', origin_code: 'SIGN_IN_REQUIRED', origin_step: 'worker_task'});
+  assert.deepEqual(Object.keys(r.hold).slice(-3), ['origin', 'origin_code', 'origin_step'], 'the origin fields are added after today\'s fields');
+  assert.equal(r.clearedAt, 75, 'first recovery tick at 15 s, first attempt 60 s later');
+  assert.deepEqual(r.actions, [['reload', 75000]], 'one reload of the marked main page, nothing clicked, no sign-in');
+  assert.equal(r.reserves, 0); assert.equal(r.attemptsToday, 0);
+  assert.equal(r.after.state, 'complete', 'the same request resumed and ran');
+  for (const k of ['hold_origin', 'hold_origin_code', 'hold_origin_step']) assert.equal(k in r.after, false, k + ' is cleared on resume');
 });
-test('DEFECT-QUEUE-02 pin | current behaviour: a worker-local sign-in failure invalidates the main-session proof and pauses the whole queue as a sign-in hold although the main session reports ready', async () => {
+test('DEFECT-QUEUE-02 pin | Dec 5 2026 behaviour: a worker-local sign-in failure invalidates the main-session proof and pauses the whole queue as a sign-in hold (by design) and the waiting job records the worker origin', async () => {
   const r = await workerLocalAuthFailure();
-  assert.deepEqual(r, {state: 'waiting_sign_in', paused: true, reason: 'sign_in', mainReady: true, invalidated: 1});
+  assert.deepEqual(r, {state: 'waiting_sign_in', paused: true, reason: 'sign_in', mainReady: true, invalidated: 1, origin: ['worker', 'SIGN_IN_REQUIRED', 'worker_task']});
+});
+
+// Guard (DEFECT-QUEUE-02): the live Queue against a frozen copy of today's queue.mjs (prop-queue-frozen.mjs, 394e43c) over
+// generated job sets, with and without workers, every failure kind at job start and during the job, then a resume. Every
+// observable is identical except the three hold_origin fields, which appear exactly on a job waiting for sign-in after a
+// worker-local sign-in failure and are gone after the resume.
+const GUARD_FAILS = ['ok', 'signin_task', 'signin_start', 'signin_start_main', 'refusal', 'timeout', 'review', 'worker_not_ready', 'surface'];
+async function guardRun(QueueClass, {withWorkers, jobs, resume, reviewed}) {
+  const store = new Store(':memory:'), log = [];
+  const plan = new Map(jobs.map((x, i) => ['job-' + i, x]));
+  const fail = async (jid, where) => {
+    log.push(['run', jid, where]); await tick();
+    const k = plan.get(jid).fail;
+    if (k === 'signin_task') throw new ReportError('SIGN_IN_REQUIRED', 'synthetic', 409);
+    if (k === 'refusal') throw Object.assign(new Error('synthetic refusal'), {auto_reconnect_refusal: true, code: 'AUTO_RECONNECT_BUDGET'});
+    if (k === 'timeout') throw new ReportError('PCNX_TIMEOUT', 'synthetic', 504);
+    if (k === 'review') throw Object.assign(new ReportError('WORKER_REVIEW_REQUIRED', 'synthetic', 409), {worker_review_required: true});
+    if (k === 'surface') throw surfaceError();
+    return {synthetic: true};
+  };
+  const owner = {status: async () => ({state: 'ready'}), close: async () => {}, run: (f, jid) => fail(jid, 'main')};
+  const workers = withWorkers ? {limit: 2, held: new Map(), invalid: 0, invalidateAuth() { this.invalid++; log.push(['invalidate']); },
+    acquire: async id => { log.push(['acquire', id]); await tick(); const k = plan.get(id).fail;
+      if (k === 'signin_start') throw Object.assign(new ReportError('SIGN_IN_REQUIRED', 'synthetic', 409), {worker_auth_failed: true});
+      if (k === 'signin_start_main') throw new ReportError('SIGN_IN_REQUIRED', 'The main session changed during worker preparation.', 409);
+      return {status: async () => ({state: k === 'worker_not_ready' ? 'sign_in_required' : 'ready'}), run: (f, jid) => fail(jid, 'worker')}; },
+    release: async id => { log.push(['release', id]); return true; }} : null;
+  const q = new QueueClass(store, owner, dir, async () => ({}), {workers});
+  q.documents = (v, id, u, r) => fail(id, r === owner ? 'main' : 'worker');
+  jobs.forEach((x, i) => store.save(job({id: 'job-' + i, filters: x.kind === 'docs' ? docs('Q' + i) : censusFilters('c' + i)})));
+  await q.pump(); await settle(30);
+  const snap = () => ({jobs: store.jobs().map(j => { const {created_at, started_at, last_started_at, finished_at, hold_since, performance, ...rest} = j; return rest; }),
+    paused: q.paused, reason: q.pauseReason, hold: (({hold_since, ...h}) => h)(store.queueHold() ?? {}), invalid: workers?.invalid ?? 0});
+  const first = snap();
+  let resumed = null;
+  if (resume) { try { q.resume({reviewed}); resumed = 'ok'; } catch (e) { resumed = e.code; } await settle(30); }
+  const second = snap();
+  q.closing = true; await settle(5); store.close();
+  return {first, second, resumed, log};
+}
+const strip = s => ({...s, jobs: s.jobs.map(j => { const c = {...j}; for (const k of ['hold_origin', 'hold_origin_code', 'hold_origin_step']) delete c[k]; return c; })});
+test('DEFECT-QUEUE-02 guard | TESTED Dec 5 2026 | against a frozen copy of today\'s queue, every job record, hold, pause, invalidation and browser call is unchanged except the added worker-origin fields, which appear only on a job waiting after a worker-local sign-in failure and are cleared by the resume', async () => {
+  const {FrozenQueue} = await import('./prop-queue-frozen.mjs');
+  const kinds = {seen: new Set()};
+  await fc.assert(fc.asyncProperty(fc.boolean(), fc.array(fc.record({kind: fc.constantFrom('docs', 'census'), fail: fc.constantFrom(...GUARD_FAILS)}), {minLength: 1, maxLength: 3}), fc.boolean(), fc.boolean(), async (withWorkers, jobs, resume, reviewed) => {
+    const live = await guardRun(Queue, {withWorkers, jobs, resume, reviewed}), frozen = await guardRun(FrozenQueue, {withWorkers, jobs, resume, reviewed});
+    assert.deepEqual(live.log, frozen.log); assert.equal(live.resumed, frozen.resumed);
+    assert.deepEqual(strip(live.first), frozen.first); assert.deepEqual(strip(live.second), frozen.second);
+    for (const [phase, s] of [['first', live.first], ['second', live.second]]) for (const j of s.jobs) {
+      const i = Number(j.id.slice(4)), x = jobs[i];
+      const want = j.state === 'waiting_sign_in' && withWorkers && ['signin_task', 'refusal', 'worker_not_ready'].includes(x.fail) ? 'worker_task'
+        : j.state === 'waiting_sign_in' && withWorkers && x.fail === 'signin_start' ? 'worker_startup' : null;
+      if (want) kinds.seen.add(want);
+      assert.deepEqual([j.hold_origin, j.hold_origin_code, j.hold_origin_step], want ? ['worker', 'SIGN_IN_REQUIRED', want] : [undefined, undefined, undefined], `${phase} ${JSON.stringify({withWorkers, jobs, resume})} ${j.id}`);
+    }
+  }), {numRuns: RUNS(300), examples: [[true, [{kind: 'docs', fail: 'signin_task'}, {kind: 'docs', fail: 'ok'}], true, false], [true, [{kind: 'census', fail: 'signin_start'}], true, false],
+    [true, [{kind: 'docs', fail: 'signin_start_main'}], false, false], [false, [{kind: 'docs', fail: 'signin_task'}], true, false]]});
+  assert.deepEqual([...kinds.seen].sort(), ['worker_startup', 'worker_task'], 'both origins reached');
 });
 
 // OPEN in base. B-HIST-075 (incident REPORT.md #1): hold counters (expired, surface requeues, auto releases ...) live
