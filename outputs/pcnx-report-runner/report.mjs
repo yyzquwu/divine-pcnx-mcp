@@ -315,11 +315,13 @@ export class Runner {
       await installSessionStorage(page,seed,{replace:true});this.page=page;
       await page.goto(`${origin}/#/home`,{waitUntil:'domcontentloaded'});
       // Propagation: the anchor was verified authenticated above; this routes a new owned tab of the same context.
-      // Reuse-only tasks can initialize a tab from the existing session but never perform provider or login routing.
-      const result=reuseOnly
-        ? {ready:await this.waitAuthenticated(page),popups:[],diagnostics:null}
-        : await this.bootstrapTaskSession(page,()=>this.isAuthenticated(page),{propagate:true,allowedPages:[anchor]});
+      // 0.18.56: reuse-only tasks (inquiries) propagate the verified session to their new tab exactly like document
+      // tasks. A new PCNX tab is not authenticated without this step (Dec 4 live: "could not reuse the verified PCNX
+      // session"). Propagation is not the main runner's sign-in routing and is not subject to the sign-in gap.
+      const result=await this.bootstrapTaskSession(page,()=>this.isAuthenticated(page),{propagate:true,allowedPages:[anchor]});
       popups=result.popups;this.taskAuthDiagnostics=result.diagnostics;
+      // Reuse-only tasks require no other page: close the propagation's own popups once the tab is authenticated.
+      if(reuseOnly&&result.ready){for(const popup of popups)await popup.close().catch(()=>{});popups=[];}
       const review=await reviewError();if(review){preserved=true;throw review;}
       if(!result.ready){this.noteAuth('task_session_failed');this.taskAuthInvalid={context,anchor};this.authMessage='The task could not reuse the PCNX session. Check pcnx_status for retry timing or a verification prompt.';const error=new ReportError('SIGN_IN_REQUIRED','The owned task page could not reuse the verified PCNX session.',409);error.auth_diagnostics=result.diagnostics;throw error;}
       if(reuseOnly&&!await this.reportReviewResolved({allowedPages:[anchor,page]})){
