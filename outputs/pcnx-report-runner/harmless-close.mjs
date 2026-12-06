@@ -6,7 +6,7 @@
 // classified or closed here. The close is the worker's designed teardown (BrowserContext.close through the worker's own
 // Runner.close), one attempt only; nothing inside PCNX is clicked, answered, discarded or submitted. Results are fixed
 // enums: no page text, URL, control name or patient data leaves this module.
-import {origin,dateText} from './report.mjs';
+import {origin,dateText,HOME_BLOCKER_FORMS,HOME_BLOCKER_SWITCHES,homeFormsInPage,homeFormCounts,homeBlocking} from './report.mjs';
 import {reportById} from './catalog.mjs';
 import {futureDateWarningShape} from './report-date-confirmation.mjs';
 
@@ -58,8 +58,26 @@ async function formDates(p,spec,f){
   }
   return all?'requested':'blank';
 }
+// Dec 3 2026 (DEFECT-WORKERS-07): the stricter clean Home. The forms and their switches (all off) are defined once in report.mjs
+// and shared with the retained-window Home proof; re-exported here for callers of this module.
+export {HOME_BLOCKER_FORMS,HOME_BLOCKER_SWITCHES,homeFormCounts,homeBlocking};
+// Pure: today's clean-Home evidence from the value-free probe result (no sign-in control, #/home, no dialog, no Process control,
+// no Discard, Logout and the Divine banner).
+export function homeEvidence(s){return !(s.secret||s.login)&&!!(s.hash==='#/home'&&!s.dialogs&&!s.submits.length&&!s.discard&&s.logout&&s.divine);}
+// Pure: the clean-Home decision. s is the probe result, forms the homeFormsInPage read (undefined or null when it was not read or
+// could not be read), switches the forms switched on. Returns {home_clean, home_evidence, seen, blocking}: home_evidence is today's
+// verdict, seen the whole count per form (or null), blocking the switched-on forms seen. Names and counts only, never text. With
+// every switch off, home_clean === home_evidence for every input.
+export function homeClean(s,forms,switches=HOME_BLOCKER_SWITCHES){
+  const evidence=homeEvidence(s),seen=homeFormCounts(forms),blocking=evidence?homeBlocking(seen,switches):[];
+  return {home_clean:evidence&&!blocking.length,home_evidence:evidence,seen,blocking};
+}
 // One page of the worker's own context -> one fixed kind. Anything not positively identified is 'unknown'.
-export async function pageKind(p,{anchor,task=false,job,error}){
+// switches: the Home-content forms switched on (default HOME_BLOCKER_SWITCHES, all off). observe: optional; called once for each
+// page with today's Home evidence with {home_clean, seen, blocking} (counts and form names only) so a caller can count what real
+// Home pages hold. The in-page count is read only when a form is switched on or an observer is given; otherwise the page reads are
+// exactly today's.
+export async function pageKind(p,{anchor,task=false,job,error,switches=HOME_BLOCKER_SWITCHES,observe}){
   if(p.isClosed())return 'unknown';
   const f=job?.filters||{},spec=reportById(f.report),docs=f.report==='patient-documents'&&DOC_ACTIONS.has(f.action),printout=docs&&f.action==='printout';
   const url=p.url();
@@ -72,7 +90,13 @@ export async function pageKind(p,{anchor,task=false,job,error}){
   const s=await p.evaluate(probe);
   if(s.secret||s.login)return 'unknown';
   // Review fix 11: the same evidence as teardownFence (Logout and the Divine banner), not the URL hash alone.
-  if(s.hash==='#/home'&&!s.dialogs&&!s.submits.length&&!s.discard&&s.logout&&s.divine)return 'home_clean';
+  // Dec 3 2026 (DEFECT-WORKERS-07): plus no switched-on Home-content form (none by default).
+  if(homeEvidence(s)){
+    const read=typeof observe==='function'||HOME_BLOCKER_FORMS.some(f=>switches?.[f]===true);
+    const h=homeClean(s,read?await Promise.resolve().then(()=>p.evaluate(homeFormsInPage)).catch(()=>null):undefined,switches);
+    if(typeof observe==='function')try{observe({home_clean:h.home_clean,seen:h.seen&&{...h.seen},blocking:[...h.blocking]});}catch{/* Observation never changes the verdict. */}
+    return h.home_clean?'home_clean':'unknown';
+  }
   // own_report_form / own_report_date_warning: the job's own catalog form on the worker's anchor page, pinned by
   // its exact Process id, with no other form and with dates that are blank or exactly the requested ones.
   if(anchor&&spec&&s.submits.length===1&&s.submits[0]===`nxSubmitButton_${spec.form_id}`){
@@ -93,7 +117,7 @@ export async function pageKind(p,{anchor,task=false,job,error}){
 }
 const bounded=(promise,ms)=>{let timer;return Promise.race([promise.catch(()=>null),new Promise(resolve=>{timer=setTimeout(()=>resolve(null),ms);})]).finally(()=>clearTimeout(timer));};
 // Classifies every page of a held worker context. Returns {kinds, rule, harmless}; never throws.
-export async function classifyWorker(r,{job,error,budgetMs=4000}={}){
+export async function classifyWorker(r,{job,error,budgetMs=4000,switches,observe}={}){
   try{
     const ctx=r?.ctx,anchor=r?.page,owned=r?.ownedPages;
     if(!ctx||!anchor||anchor.isClosed()||typeof ctx.pages!=='function')return {harmless:false,reason:'no_window'};
@@ -103,7 +127,7 @@ export async function classifyWorker(r,{job,error,budgetMs=4000}={}){
     for(let depth=0;depth<8;depth++){let added=false;for(const q of pages){if(owned.has(q)||q.isClosed())continue;const parent=await Promise.resolve().then(()=>q.opener()).catch(()=>null);if(parent&&owned.has(parent)){owned.add(q);added=true;}}if(!added)break;}
     if(pages.some(p=>!owned.has(p)))return {harmless:false,reason:'provenance'};
     const created=r.createdPages instanceof Set?r.createdPages:new Set();
-    const kinds=await bounded(Promise.all(pages.map(p=>pageKind(p,{anchor:p===anchor,task:p!==anchor&&created.has(p),job,error}))),budgetMs);
+    const kinds=await bounded(Promise.all(pages.map(p=>pageKind(p,{anchor:p===anchor,task:p!==anchor&&created.has(p),job,error,switches,observe}))),budgetMs);
     if(!kinds)return {harmless:false,reason:'timed_out'};
     const rules=[...new Set(kinds.filter(k=>k!=='home_clean'))].sort();
     if(kinds.some(k=>!ALLOWED.has(k)))return {harmless:false,reason:'not_on_list',kinds,pages};
@@ -114,9 +138,9 @@ export async function classifyWorker(r,{job,error,budgetMs=4000}={}){
 // One attempt: classify, confirm the inventory did not change, close the worker's own window through its designed
 // teardown, then prove the window is gone and the main session is still at verified clean authenticated Home.
 // {closed:false} leaves the window exactly as it was (the caller keeps today's hold).
-export async function autoClose(r,{job,error,owner,budgetMs}={}){
+export async function autoClose(r,{job,error,owner,budgetMs,switches,observe}={}){
   const ctx=r?.ctx,anchor=r?.page;
-  const c=await classifyWorker(r,{job,error,budgetMs});
+  const c=await classifyWorker(r,{job,error,budgetMs,switches,observe});
   if(!c.harmless)return {closed:false,reason:c.reason};
   try{
     const now=ctx.pages();

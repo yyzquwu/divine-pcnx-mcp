@@ -50,6 +50,47 @@ test('DEFECT-WORKERS-07 pin (real browser) | a retained window at Home holding a
     assert.equal(await f.workers.resolveOuts(),1,id);assert.equal(page.isClosed(),true,id);assert.equal(f.workers.held.has(key),false,id);
   }
 });
+// Dec 3 2026: the stricter clean Home is built behind HOME_BLOCKER_SWITCHES, all off (the two pins above stay true by default).
+// Switched on, in real Chrome: the in-page count and both paths on the recorded pages, and the fixture Home page still clean.
+test('DEFECT-WORKERS-07 switched on (real browser) | TESTED | with its form switched on, typed text, a Save-type button or a frame keeps the window in both paths; the fixture Home page is still clean Home',async t=>{
+  const {HOME_BLOCKER_FORMS,HOME_BLOCKER_SWITCHES}=await import('./harmless-close.mjs'),{homeFormsInPage}=await import('./report.mjs');
+  const f=await fixture(t),saved={...HOME_BLOCKER_SWITCHES};
+  const set=on=>{for(const k of HOME_BLOCKER_FORMS)HOME_BLOCKER_SWITCHES[k]=on.includes(k);};
+  t.after(()=>Object.assign(HOME_BLOCKER_SWITCHES,saved));
+  const cases=[
+    ['typed_text','editable','<div contenteditable="true" aria-label="Note">unsaved synthetic text</div>',{typed_text:1,save_control:0,frame:0}],
+    ['typed_text','textarea','<textarea aria-label="Note">typed synthetic</textarea>',{typed_text:1,save_control:0,frame:0}],
+    ['frame','frame','<iframe srcdoc="<input value=&quot;typed synthetic&quot;>"></iframe>',{typed_text:0,save_control:0,frame:1}],
+    ['save_control','save','<button>Save</button>',{typed_text:0,save_control:1,frame:0}]];
+  // Narrow recognition: empty, hidden, read-only or zero-size content is not counted.
+  const quiet='<textarea aria-label="Empty"></textarea><div contenteditable="true"> </div><input readonly value="synthetic"><input type="checkbox" checked><iframe style="display:none"></iframe><iframe width="0" height="0" style="border:0"></iframe><button style="display:none">Save</button>';
+  try{
+    for(const [form,id,extra,counts] of cases){
+      set([form]);
+      const {r,key}=await f.retain(id,home+extra);const page=r.page;
+      assert.deepEqual(await page.evaluate(homeFormsInPage),counts,id);
+      assert.equal(await pageKind(page,{anchor:true,job:{filters:docs}}),'unknown',id);
+      if(id==='editable'){
+        await r.ctx.newPage();
+        assert.deepEqual(await f.workers.autoCloseHeld(key,{job:{id,filters:docs},error:new ReportError('PCNX_TIMEOUT','synthetic')}),{closed:false,reason:'not_on_list'});
+        for(const p of r.ctx.pages())if(p!==page)await p.close();
+      }
+      f.workers.markOut(key,{job_id:id,code:'WORKER_REVIEW_REQUIRED',report:'patient-documents',since:new Date().toISOString()});
+      assert.equal(await f.workers.resolveOuts(),0,id);assert.equal(page.isClosed(),false,id);assert.equal(f.workers.held.has(key),true,id);
+      // Off again (the default), the same window is returned as today.
+      set([]);
+      assert.equal(await f.workers.resolveOuts(),1,id);assert.equal(page.isClosed(),true,id);
+    }
+    set([...HOME_BLOCKER_FORMS]);
+    for(const [id,html] of [['plain',home],['quiet',home+quiet]]){
+      const {r,key}=await f.retain(id,html);const page=r.page;
+      assert.deepEqual(await page.evaluate(homeFormsInPage),{typed_text:0,save_control:0,frame:0},id);
+      assert.equal(await pageKind(page,{anchor:true,job:{filters:docs}}),'home_clean',id);
+      f.workers.markOut(key,{job_id:id,code:'WORKER_REVIEW_REQUIRED',report:'patient-documents',since:new Date().toISOString()});
+      assert.equal(await f.workers.resolveOuts(),1,id);assert.equal(page.isClosed(),true,id);
+    }
+  }finally{Object.assign(HOME_BLOCKER_SWITCHES,saved);}
+});
 test('DEFECT-WORKERS-06 pin (real browser) | a tab a person opened in a retained window (not created by the connector) is closed with it once both are at clean Home',async t=>{
   const f=await fixture(t);
   const {r,key}=await f.retain('tab',null);

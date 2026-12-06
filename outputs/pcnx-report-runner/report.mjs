@@ -212,8 +212,50 @@ function editedTaskField(page,ownedSearch){
     return field.value!==field.defaultValue;
   }),ownedSearch).catch(()=>true);
 }
-async function homeProof(r,{timeoutMs=3000,allowedPages}={},auth,clearAuth=async()=>true){
+// Dec 3 2026 (DEFECT-WORKERS-07, DEFECT-REPORT-06): content on a Home page that a stricter "clean Home" can refuse, one switch
+// per form, ALL OFF. Nothing records what a real PCNX Home page holds; a form that is ordinarily present on Home would keep every
+// worker window and stop the queue for a person, so each form stays off until counts from real pages show it is absent there.
+//   typed_text   a visible, enabled text field, textarea or contenteditable region holding text (the Home search box excluded)
+//   save_control a visible button whose label starts with Save, Submit, Sign, Finalize, Process or Discard
+//   frame        a visible iframe, frame, object or embed (content the page checks cannot see into)
+// The same names, the same in-page read (homeFormsInPage) and the same rule (homeBlocking) serve the auto-close classifier
+// (harmless-close.mjs pageKind) and the retained-window Home proof (Runner.workerTeardownHome). To turn a form on, set its switch to
+// true. The main session's Home proof (reportReviewResolved) never uses them.
+export const HOME_BLOCKER_FORMS=Object.freeze(['typed_text','save_control','frame']);
+export const HOME_BLOCKER_SWITCHES=Object.seal({typed_text:false,save_control:false,frame:false});
+// In-page and value-free: whole counts per form only; no text, value, label or address leaves the page.
+export function homeFormsInPage(){
+  const shown=e=>{if(!e.isConnected||!e.getClientRects().length)return false;const s=getComputedStyle(e);if(s.visibility==='hidden'||s.display==='none')return false;const r=e.getBoundingClientRect();return r.width>0&&r.height>0;};
+  const label=e=>(e.getAttribute('aria-labelledby')?.split(/\s+/).map(id=>document.getElementById(id)?.textContent||'').join(' ')||e.getAttribute('aria-label')||e.innerText||e.value||'').replace(/\s+/g,' ').trim();
+  const TEXT=['text','search','email','tel','url','number','password'];
+  const typed=[...document.querySelectorAll('input,textarea,[contenteditable]')].filter(e=>{
+    if(!shown(e)||e.disabled||e.readOnly||e.getAttribute('aria-label')==='What can I help you find?')return false;
+    if(e.tagName==='TEXTAREA')return !!e.value.trim();
+    if(e.tagName==='INPUT')return TEXT.includes(e.type)&&!!e.value.trim();
+    return e.isContentEditable&&!!e.textContent.trim();
+  }).length;
+  const save=[...document.querySelectorAll('button,[role="button"],input[type="button"],input[type="submit"]')].filter(e=>shown(e)&&/^(save|submit|sign|finali[sz]e|process|discard)\b/i.test(label(e))).length;
+  const frame=[...document.querySelectorAll('iframe,frame,object,embed')].filter(shown).length;
+  return {typed_text:typed,save_control:save,frame};
+}
+// Pure: an in-page read -> {typed_text,save_control,frame} whole counts (capped at 999), or null when it is not such a read.
+export function homeFormCounts(raw){
+  if(!raw||typeof raw!=='object'||Array.isArray(raw))return null;
+  const out={};
+  for(const f of HOME_BLOCKER_FORMS){const v=raw[f];if(!Number.isSafeInteger(v)||v<0)return null;out[f]=Math.min(v,999);}
+  return out;
+}
+// Pure: the switched-on forms that block clean Home. counts null (the page could not be read) blocks on every switched-on form.
+export function homeBlocking(counts,switches=HOME_BLOCKER_SWITCHES){
+  const on=HOME_BLOCKER_FORMS.filter(f=>switches?.[f]===true);
+  return counts?on.filter(f=>counts[f]>0):on;
+}
+// switches (Dec 3 2026): the Home-content forms to refuse, read at the start of the proof; null (the main session) checks none.
+// With no form switched on the proof makes exactly the reads it made before.
+async function homeProof(r,{timeoutMs=3000,allowedPages}={},auth,clearAuth=async()=>true,switches=null){
     const p=r.page,ctx=r.ctx;
+    const on=switches?HOME_BLOCKER_FORMS.filter(f=>switches[f]===true):[],enabled=Object.fromEntries(on.map(f=>[f,true]));
+    const content=async()=>!homeBlocking(homeFormCounts(await p.evaluate(homeFormsInPage)),enabled).length;
     const budget=Number.isSafeInteger(timeoutMs)&&timeoutMs>=50&&timeoutMs<=3000?timeoutMs:3000,started=performance.now();
     const pages=allowedPages===undefined?[p]:Array.isArray(allowedPages)?[...allowedPages]:allowedPages;
     const owned=()=>!!p&&!!ctx&&!p.isClosed()&&r.page===p&&r.ctx===ctx&&p.url()===`${origin}/#/home`&&Array.isArray(pages)&&pages.includes(p)&&new Set(pages).size===pages.length&&ctx.pages().every(q=>pages.includes(q))&&pages.every(q=>q.isClosed()||ctx.pages().includes(q));
@@ -222,8 +264,9 @@ async function homeProof(r,{timeoutMs=3000,allowedPages}={},auth,clearAuth=async
     try{result=await Promise.race([(async()=>{
       if(!owned())return 'ownership_or_route';
       if(!await clear())return 'dialog_or_form';
+      if(on.length&&!await content())return 'home_content';
       if(!await auth(p))return 'authentication';
-      if(!owned()||!await clear()||!owned())return 'surface_changed';
+      if(!owned()||!await clear()||on.length&&!await content()||!owned())return 'surface_changed';
       return 'verified';
     })(),new Promise(resolve=>{timer=setTimeout(()=>resolve('timed_out'),budget);})]);}
     catch{result='unavailable';}finally{clearTimeout(timer);}
@@ -782,8 +825,9 @@ export class Runner {
   }
   async reportReviewResolved(options){return homeProof(this,options,p=>this.isAuthenticated(p));}
   // Only held-worker teardown may use live evidence without making an invalidated session reusable.
+  // Dec 3 2026 (DEFECT-WORKERS-07): also refuses the Home-content forms switched on in HOME_BLOCKER_SWITCHES (none by default).
   async workerTeardownHome(options){
-    return homeProof(this,options,liveAuthenticated,async p=>!await p.getByRole('button',{name:'Login with Enterprise Credentials',exact:true}).isVisible());
+    return homeProof(this,options,liveAuthenticated,async p=>!await p.getByRole('button',{name:'Login with Enterprise Credentials',exact:true}).isVisible(),HOME_BLOCKER_SWITCHES);
   }
   async reportReviewStatus(){
     const [surface,home_verified]=await Promise.all([reportSurface(this.page),this.reportReviewResolved()]);
