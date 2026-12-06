@@ -700,7 +700,9 @@ const noteResult = (scope, r) => { if (!(r?.ready === true && r.clean !== false)
 const noteException = (scope, e) => recordFailure(scope, e?.routing_exception ? 'exception' : stopCodeFor(null, e));
 
 export function stopCodeFor(reason, error) {
-  if (reason && reason !== 'authenticated') return REASON_STOP_CODES[reason] ?? 'unknown';
+  // Dec 3 2026 (DEFECT-RECONNECT-03): own keys only, so an Object.prototype name ('constructor', 'toString', '__proto__')
+  // is 'unknown' like any other unmapped reason (it already was by the time #applyFailure stored it).
+  if (reason && reason !== 'authenticated') return Object.hasOwn(REASON_STOP_CODES, reason) ? REASON_STOP_CODES[reason] : 'unknown';
   if (error?.routing_exception) return 'exception';
   if (error) return error instanceof ReportError && ['SIGN_IN_REQUIRED', 'SESSION_REUSE_UNAVAILABLE'].includes(error.code) ? 'not_ready' : 'exception';
   return 'not_ready';

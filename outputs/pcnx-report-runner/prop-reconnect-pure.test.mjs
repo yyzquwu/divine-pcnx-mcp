@@ -138,12 +138,29 @@ test('B-DOC-055 | for every reason string that is not an Object.prototype member
   }), { examples: [['never_seen_before', undefined], ['identifier_changed', undefined], [null, new Error('boom')], ['authenticated', undefined]] });
   for (const code of FAILURE_CODES) assert.ok(validState({ ...freshState(T0), consecutive_failures: 1, backoff_step: 1, failing_since: iso(T0), last_failure_at: iso(T0), last_failure_code: code }), code);
 });
-test('B-DOC-055 | OPEN DEFECT | for every reason string, stopCodeFor returns a member of FAILURE_CODES', { todo: 'DEFECT-RECONNECT-03' }, () => {
+test('B-DOC-055 | TESTED, fixed Dec 3 2026 (DEFECT-RECONNECT-03) | for every reason string, including every Object.prototype member name, stopCodeFor returns a member of FAILURE_CODES', () => {
+  for (const name of PROTO_NAMES) assert.equal(stopCodeFor(name), 'unknown', name);
   fc.assert(fc.property(arbReason, arbError, (reason, error) => { assert.ok(FAILURE_CODES.has(stopCodeFor(reason, error)), String(reason)); }));
 });
-test('DEFECT-RECONNECT-03 pin | stopCodeFor(\'toString\') returns Object.prototype.toString, not a failure code; a settle with it still stores unknown', async () => {
-  assert.equal(stopCodeFor('toString'), Object.prototype.toString);
-  assert.equal(stopCodeFor('__proto__'), Object.prototype);
+// Guard: the function as it was at 57a54f1, frozen. For every reason and error that is not an Object.prototype member
+// name the result is exactly today's. For those names today's value was never stored (#applyFailure turned anything that
+// is not a failure code into unknown, see the pin), so nothing reachable changes.
+const stopCodeFor57a54f1 = (reason, error) => {
+  if (reason && reason !== 'authenticated') return REASON_STOP_CODES[reason] ?? 'unknown';
+  if (error?.routing_exception) return 'exception';
+  if (error) return error instanceof ReportError && ['SIGN_IN_REQUIRED', 'SESSION_REUSE_UNAVAILABLE'].includes(error.code) ? 'not_ready' : 'exception';
+  return 'not_ready';
+};
+test('DEFECT-RECONNECT-03 guard | for every reason (every mapped key, authenticated, empty, null, undefined, any string, near-miss spellings, numbers) that is not an Object.prototype member name, and every thrown value, stopCodeFor equals the frozen 57a54f1 function', () => {
+  const nearMiss = Object.keys(REASON_STOP_CODES).flatMap(k => [k.toUpperCase(), ` ${k}`, `${k} `, k.replace('_', '-')]);
+  const arbAnyReason = fc.oneof(arbReason, fc.string({ maxLength: 40 }), fc.integer(), fc.constantFrom(...nearMiss));
+  fc.assert(fc.property(arbAnyReason.filter(r => !PROTO_NAMES.includes(r)), arbError, (reason, error) => { assert.equal(stopCodeFor(reason, error), stopCodeFor57a54f1(reason, error)); }));
+  for (const reason of Object.keys(REASON_STOP_CODES)) for (const error of [undefined, new Error('x')]) assert.equal(stopCodeFor(reason, error), stopCodeFor57a54f1(reason, error), reason);
+});
+test('DEFECT-RECONNECT-03 pin, fixed Dec 3 2026 | stopCodeFor(\'toString\'), (\'__proto__\') and (\'constructor\') return unknown; a settle with it stores unknown, as it always did', async () => {
+  assert.equal(stopCodeFor('toString'), 'unknown');
+  assert.equal(stopCodeFor('__proto__'), 'unknown');
+  assert.equal(stopCodeFor('constructor'), 'unknown');
   const X = await harness({ cfg: { max: 60, gap: 5, backoff: [5, 10, 20, 30], person: 60, over: 60 }, start: T0 });
   await X.g.settle(await X.g.reserve('sign_in'), { ok: false, stop_code: stopCodeFor('constructor') });
   assert.equal(X.g.snapshot().last_failure_code, 'unknown');
