@@ -114,7 +114,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   };
   const nextSteps={report_review:'Open the visible PCNX window, resolve the dialog without discarding forms, return to Home, then call pcnx_connect.',sign_in:'In the dedicated PCNX window, complete sign-in and any verification prompt, then return to Home. The existing queue resumes automatically after clean authenticated Home is verified; use pcnx_connect if the window is not visible.',dialog_open:'A PCNX dialog is open on the signed-in dedicated page. Do not discard or submit anything: open the visible PCNX window, resolve the dialog, return to Home, then call pcnx_connect.'};
   // Hold details are durable: report-date holds are stored with the hold row, sign-in holds on the waiting job.
-  const holdStatus=()=>{
+  const holdStatusBase=()=>{
     const p=pauseStatus();if(!p.paused_for_report_review&&!p.paused_for_sign_in)return null;
     const review=p.paused_for_report_review,meta=review?(store.queueHold()??{}):{},waiting=review?undefined:store.first(['waiting_sign_in']);
     const dialogOpen = runner.modalHint && runner.modalHint !== 'login';
@@ -128,6 +128,13 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
       // 0.18.45 (H): recovery never ends. stopped is always null (kept for readers); waiting names a state only a person
       // can finish (no routing while it lasts, observation continues); next_at is the next attempt.
       ...(review?{}:{auto_recovery:{attempts:recovery.attempts,max:null,next_at:!recovery.next_at||recovery.waiting==='verification_required'?null:new Date(recovery.next_at).toISOString(),stopped:null,waiting:recovery.waiting,observing_home:!queue.closing,home_check_ms:autoRecoverPollMs,last:recovery.last,last_restart:recovery.restart??null}})};
+  };
+  // DEFECT-QUEUE-02 (Dec 5 2026): a sign-in hold raised by one worker window's sign-in failure says so (queue.mjs
+  // workerHoldOrigin), from the same waiting job the hold's code comes from. Added last; absent for every other hold.
+  const holdStatus=()=>{
+    const h=holdStatusBase();if(h?.reason!=='sign_in')return h;
+    const w=store.first(['waiting_sign_in']);
+    return w?.hold_origin==='worker'?{...h,origin:'worker',origin_code:w.hold_origin_code??null,origin_step:w.hold_origin_step??null}:h;
   };
   // 0.18.45 (H): while a sign-in failure streak or a person-only prompt is waiting, status says so plainly (not over a
   // ready or running session, and not over a review hold's own message).

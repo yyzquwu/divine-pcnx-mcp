@@ -9,7 +9,9 @@ import {product} from './prop.mjs';
 import {Runner,origin} from './report.mjs';
 import {BrowserWorkers,parallelRead,CAREFUL_CANCEL,KEEP_PERSON_TABS,connectorOwnsAll} from './browser-workers.mjs';
 import {classifyWorker} from './harmless-close.mjs';
-import {validateDocuments} from './documents.mjs';
+import {validateDocuments,DOCUMENT_ACTIONS} from './documents.mjs';
+import {Store} from './store.mjs';
+import {Queue} from './queue.mjs';
 import {World} from './proof-workers-support.mjs';
 import {FrozenBrowserWorkers} from './proof-workers-frozen.mjs';
 import {reports} from './catalog.mjs';
@@ -359,18 +361,70 @@ const filters=fc.oneof(
   fc.record({report:fc.oneof(fc.constantFrom(...CATALOG,'check-eft','report-discovery','historical-eligibility'),fc.string()),action:fc.anything()},{requiredKeys:['report']})
 );
 const allowed=f=>CATALOG.includes(f.report)&&f.report!=='patient-documents'||f.report==='patient-documents'&&WORKER_DOC_ACTIONS.includes(f.action);
-// Dec 3 2026 (worker-pool fix round, section E rule): left OPEN on purpose. documents() (documents.mjs) does not re-check
-// the action when a queued job runs; an unknown or missing action is not refused there but runs a discover-like read
-// (task page, a patient search when patid is set, a page snapshot). Making such a job exclusive would move that read from
-// a worker window into the main PCNX window, a change on a path reachable from jobs saved by older versions. The safe fix
-// is to refuse such a job before it is dispatched (queue.mjs or a run-time validateDocuments in documents.mjs), outside
-// this round's files. The two tests below pin the facts that fix needs.
-test('B-HIST-012 | OPEN DEFECT | parallelRead admits a request to the worker pool only for a catalog report or a patient-documents request with a supported worker action',{todo:'DEFECT-WORKERS-05 (left open: see the note above; a fix belongs at dispatch, not in parallelRead)'},()=>{
-  fc.assert(fc.property(filters,f=>{assert.equal(parallelRead(f),allowed(f),JSON.stringify(f));}),{examples:[[{report:'patient-documents',action:'bogus'}]]});
+// Dec 3 2026 (worker-pool fix round, section E rule): left open then. documents() (documents.mjs) does not re-check the
+// action when a queued job runs; an unknown or missing action is not refused there but runs a discover-like read (task
+// page, a patient search when patid is set, a page snapshot).
+// Decided Dec 5 2026 (Anson): such a job is refused where jobs are dispatched (Queue.execute, queue.mjs), before any browser
+// work, with the submit route's code INVALID_REQUEST. The known actions are one exported constant, DOCUMENT_ACTIONS
+// (documents.mjs), shared by submit validation and dispatch. parallelRead is unchanged: the refused job does no browser work
+// in either class, and every known action keeps today's class and runner (guard below).
+// Live store, Dec 5 2026 (11,845 saved jobs): actions present are index, document, documents, printout, profile, chart, loc,
+// lookup, sage_lookup, discover; all ten are in DOCUMENT_ACTIONS, so no saved job is refused.
+const dispatchOwner=()=>{const o={statusCalls:0,status:async()=>{o.statusCalls++;return {state:'ready'};},close:async()=>{}};return o;};
+// One queued job through the real Queue: which runner documents() received, whether its slot was parallel, the outcome.
+async function dispatchRun(f,{withWorkers}){
+  const store=new Store(':memory:'),owner=dispatchOwner(),worker={id:'worker',status:async()=>({state:'ready'})};
+  const seen={acquired:0,released:0,documents:[],refusedBeforeStatus:null};
+  const workers=withWorkers?{limit:2,held:new Map(),invalidateAuth(){},acquire:async()=>{seen.acquired++;return worker;},release:async()=>{seen.released++;return true;}}:null;
+  const q=new Queue(store,owner,'unused',async()=>{throw new Error('no inquiry here');},{workers});
+  q.documents=async(v,id,update,r)=>{seen.documents.push({runner:r===worker?'worker':r===owner?'main':'other',parallel:q.active.get(id)?.parallel,action:v.action});return {synthetic:true};};
+  const j=store.save({id:'job-1',filters:f,state:'queued',priority:'interactive',created_at:new Date().toISOString(),attempts:0});
+  await q.pump();
+  const done=store.job(j.id);q.closing=true;store.close();
+  return {state:done.state,code:done.code??null,message:done.message,attempts:done.attempts,acquired:seen.acquired,released:seen.released,documents:seen.documents,mainStatusCalls:owner.statusCalls};
+}
+// Frozen copy of today's dispatch decision (394e43c: browser-workers.mjs parallelRead and queue.mjs pump/execute): the class
+// is parallel exactly when workers exist and parallelRead holds; a parallel job runs on a worker window, a serial one on the
+// main runner; a patient-documents job of either class goes to documents().
+const frozenParallelRead=f=>f?.report==='patient-documents'&&f.action!=='sage_lookup'||!!reports.find(r=>r.id===f?.report);
+const frozenDispatch=(f,withWorkers)=>{const parallel=withWorkers&&frozenParallelRead(f);return {state:'complete',runner:parallel?'worker':'main',parallel,acquired:parallel?1:0};};
+const docExtras=fc.record({query:fc.oneof(fc.string({maxLength:40}),fc.constantFrom('SMITH, JOHN','Doe Jr.','000999','(555) 010-0000','O\'Brien-Núñez')),patid:fc.stringMatching(/^\d{1,12}$/),
+  expected_name:fc.string({maxLength:40}),form:fc.constantFrom('Progress Note Printout','Patient Medications Printout'),start_date:fc.constant('2026-01-01'),end_date:fc.constant('2026-01-31'),
+  index_snapshot_id:fc.uuid(),episode:fc.string({maxLength:20})},{requiredKeys:[]});
+test('DEFECT-WORKERS-05 guard | TESTED Dec 5 2026 | every known document action is dispatched exactly as today: same runner, same parallel or serial class, completed by documents(), with or without workers',async()=>{
+  assert.deepEqual([...DOCUMENT_ACTIONS].sort(),[...WORKER_DOC_ACTIONS,'sage_lookup'].sort());
+  for(const a of ['index','document','documents','printout','profile','chart','loc','lookup','sage_lookup','discover'])assert.ok(DOCUMENT_ACTIONS.includes(a),a+' (present in the live store) must stay known');
+  await fc.assert(fc.asyncProperty(fc.constantFrom(...DOCUMENT_ACTIONS),docExtras,fc.boolean(),async(action,extra,withWorkers)=>{
+    const f={report:'patient-documents',...extra,action,programs:['ALL'],format:'json'};
+    const got=await dispatchRun(f,{withWorkers}),want=frozenDispatch(f,withWorkers);
+    assert.equal(parallelRead(f),frozenParallelRead(f));
+    assert.equal(got.state,want.state,JSON.stringify(f));assert.equal(got.acquired,want.acquired);assert.equal(got.released,want.acquired);
+    assert.deepEqual(got.documents,[{runner:want.runner,parallel:want.parallel,action}]);
+  }),{numRuns:400,examples:DOCUMENT_ACTIONS.flatMap(a=>[[a,{},true],[a,{},false]])});
 });
-test('DEFECT-WORKERS-05 pin | current behaviour: an unknown or retired patient-documents action is routed to a worker window',()=>{
+test('DEFECT-WORKERS-05 guard | TESTED Dec 5 2026 | parallelRead is unchanged against the frozen copy over every filter shape',()=>{
+  fc.assert(fc.property(filters,f=>{assert.equal(parallelRead(f),frozenParallelRead(f),JSON.stringify(f));}),{numRuns:2000});
+});
+const docActionValue=fc.oneof(fc.constantFrom(...WORKER_DOC_ACTIONS,'sage_lookup','bogus','Lookup',' lookup','lookup ','sage-lookup','retired_action','',null,0,'constructor','toString'),fc.string({maxLength:12}),fc.jsonValue({maxDepth:2}));
+test('B-HIST-012 | TESTED, fixed Dec 5 2026 | a queued patient-documents job runs only with a known action; any other action, or none, fails INVALID_REQUEST before any browser work, in either class',async()=>{
+  await fc.assert(fc.asyncProperty(fc.option(docActionValue,{nil:undefined}),fc.boolean(),async(action,withWorkers)=>{
+    const f={report:'patient-documents',query:'SYNTHETIC',programs:['ALL'],format:'json',...(action===undefined?{}:{action})};
+    const got=await dispatchRun(f,{withWorkers});
+    if(DOCUMENT_ACTIONS.includes(action)){assert.equal(got.state,'complete');assert.equal(got.documents.length,1);return;}
+    assert.deepEqual({state:got.state,code:got.code,acquired:got.acquired,released:got.released,documents:got.documents.length,mainStatusCalls:got.mainStatusCalls},
+      {state:'failed',code:'INVALID_REQUEST',acquired:0,released:0,documents:0,mainStatusCalls:0},JSON.stringify(f));
+  }),{numRuns:300,examples:[['bogus',true],[undefined,true],[null,false],['Lookup',true]]});
+});
+test('DEFECT-WORKERS-05 pin | Dec 5 2026 behaviour: an unknown, retired or missing patient-documents action keeps its class but fails INVALID_REQUEST at dispatch; no worker window is acquired and documents() never runs',async()=>{
   for(const action of ['bogus','retired_action','Lookup','',null])assert.equal(parallelRead({report:'patient-documents',action}),true,String(action));
   assert.equal(parallelRead({report:'patient-documents',action:'sage_lookup'}),false);
+  for(const action of ['bogus','retired_action','Lookup','',null,undefined]){
+    const got=await dispatchRun({report:'patient-documents',query:'SYNTHETIC',...(action===undefined?{}:{action})},{withWorkers:true});
+    assert.deepEqual({state:got.state,code:got.code,acquired:got.acquired,documents:got.documents.length,attempts:got.attempts},{state:'failed',code:'INVALID_REQUEST',acquired:0,documents:0,attempts:1},String(action));
+    assert.match(got.message,/does not support/);
+  }
+  // The submit route refuses the same requests with the same code (and HTTP status 400).
+  for(const action of ['bogus','retired_action','Lookup','',null])assert.throws(()=>validateDocuments({action,query:'SYNTHETIC'}),e=>e.code==='INVALID_REQUEST'&&e.status===400);
 });
 test('DEFECT-WORKERS-05 facts | the actions documents.mjs accepts are exactly WORKER_DOC_ACTIONS plus sage_lookup; each of them is routed today as a fix must keep it; a validated request always carries its action',()=>{
   const unsupported=a=>{try{validateDocuments({action:a});return false;}catch(e){return e.message==='Use a supported document action.';}};
