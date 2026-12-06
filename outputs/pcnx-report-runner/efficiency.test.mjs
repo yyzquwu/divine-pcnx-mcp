@@ -31,9 +31,10 @@ test('old export metadata stays available beyond 100 snapshots through HTTP and 
     const headers = {'X-PCNX-Token':app.token};
     const r = await fetch(`${app.base}/api/jobs/${ids[0]}/export`,{headers}), d = await r.json();
     assert.equal(r.status,200); assert.equal(d.source.id,ids[0]); assert.equal(d.file,path.join(downloads,ids[0]+'.csv')); assert.equal(d.source.sha256,'a'.repeat(64));
-    await c.connect(new StdioClientTransport({command:process.execPath,args:[path.join(root,'mcp.mjs')],env:{...process.env,PCNX_TOOLSET:'legacy',PCNX_CONNECTION_FILE:path.join(stateDir,'private','connection.json')},stderr:'pipe'}));
-    const out = await c.callTool({name:'pcnx_export',arguments:{id:ids[0]}});
-    assert.equal(out.isError,undefined); assert.equal(out.structuredContent.file,d.file); assert.equal(out.structuredContent.source.id,ids[0]);
+    await c.connect(new StdioClientTransport({command:process.execPath,args:[path.join(root,'mcp.mjs')],env:{...process.env,PCNX_TOOLSET:'compact',PCNX_CONNECTION_FILE:path.join(stateDir,'private','connection.json')},stderr:'pipe'}));
+    // Dec 5 2026: legacy pcnx_export (removed in 0.19.0) is compact pcnx_job output file: the same GET /api/jobs/<id>/export.
+    const out = await c.callTool({name:'pcnx_job',arguments:{job_id:ids[0],output:'file'}}), outData = JSON.parse(out.content[0].text);
+    assert.equal(out.isError,undefined); assert.equal(outData.file,d.file); assert.equal(outData.source.id,ids[0]);
     app.queue.paused=true;
     const j=app.queue.submit({...filters,end_date:'2026-10-02'});
     const pending=await fetch(`${app.base}/api/jobs/${j.id}/export`,{headers}); assert.equal(pending.status,409); assert.equal((await pending.json()).code,'NOT_READY');

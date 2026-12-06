@@ -1,36 +1,36 @@
-// Bug-history property tests, area SURFACE: the MCP tool surfaces (mcp-server.mjs, mcp-compact.mjs, mcp-legacy.mjs,
-// mcp-common.mjs, mcp-saved-tools.mjs). In-memory MCP transport with a recording API; never the local service.
+// Bug-history property tests, area SURFACE: the MCP tool surface (mcp-server.mjs, mcp-compact.mjs,
+// mcp-common.mjs, mcp-saved-tools.mjs). The legacy surface was removed in 0.19.0 (Dec 5 2026); tests that ran on both toolsets
+// now run on the compact one. In-memory MCP transport with a recording API; never the local service.
 import test, {after, mock} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {fc} from './prop.mjs';
-import {legacyToolsSnapshot} from './mcp-legacy-tools.snapshot.mjs';
 import {compactToolsSnapshot} from './mcp-compact-tools.snapshot.mjs';
-import {arb} from './proof-surface-mcp-support.mjs';
+import {arb, LEGACY_TOOL_NAMES} from './proof-surface-mcp-support.mjs';
 import {mcpSurface, textOf} from './prop-surface-support.mjs';
 
 const open = [];
 after(() => Promise.all(open.map(s => s.close())));
 const surfaceOf = async (toolset, respond, readFile) => { const s = await mcpSurface(toolset, (...a) => respond.current(...a), readFile); open.push(s); return s; };
 const responder = {current: () => ({state: 'complete', rows: []})};
-const compact = await surfaceOf('compact', responder), legacy = await surfaceOf('legacy', responder);
+const compact = await surfaceOf('compact', responder);
 const errOf = r => { try { return JSON.parse(textOf(r)); } catch { return {}; } };
 const JOB = '00000000-0000-4000-8000-000000000999';
 const compactNames = new Set(compactToolsSnapshot.map(t => t.name));
-const legacyOnly = legacyToolsSnapshot.tools.map(t => t.name).filter(n => !compactNames.has(n));
+const legacyOnly = LEGACY_TOOL_NAMES.filter(n => !compactNames.has(n));
 const roundTrips = x => { try { assert.deepStrictEqual(JSON.parse(JSON.stringify(x)), x); return true; } catch { return false; } };
 
 // ---------------------------------------------------------------------------------------------------------------------------
 // B-DOC-153. For every status body (hold null or a random hold object without legacy tool names), pcnx_status returns that
-// body unchanged in both toolsets: the parsed output deep-equals the body and a null hold stays null (not dropped).
+// body unchanged: the parsed output deep-equals the body and a null hold stays null (not dropped).
 const holdArb = fc.option(fc.record({reason: fc.constantFrom('report_review', 'sign_in'), code: fc.constantFrom('REPORT_DATE_REVIEW_REQUIRED', 'SIGN_IN_REQUIRED', 'WORKER_REVIEW_REQUIRED'),
   job_id: fc.option(fc.constant(JOB), {nil: null}), next_step: fc.string({maxLength: 20}), blocked_queued: fc.nat(9), extra: fc.jsonValue({maxDepth: 2})}, {requiredKeys: ['reason', 'code']}), {nil: null});
-test('B-DOC-153 | pcnx_status passes the service body through unchanged in both toolsets, and a null hold stays null', async () => {
+test('B-DOC-153 | pcnx_status passes the service body through unchanged, and a null hold stays null', async () => {
   await fc.assert(fc.asyncProperty(fc.record({state: fc.constantFrom('ready', 'report_review_required', 'status_unavailable'), hold: holdArb, queued: fc.nat(20)})
     .filter(b => roundTrips(b) && !legacyOnly.some(n => JSON.stringify(b).includes(n))), async body => {
     responder.current = () => body;
-    for (const s of [compact, legacy]) {
+    for (const s of [compact]) {
       const {result, calls} = await s.call('pcnx_status', {});
       assert.deepEqual(calls.map(c => [c.url, c.body]), [['/api/status', undefined]]);
       const out = JSON.parse(textOf(result));
@@ -197,17 +197,17 @@ test('B-DOC-157 | compact responses carry one JSON copy, never name a legacy-onl
 });
 
 // ---------------------------------------------------------------------------------------------------------------------------
-// B-DOC-158 (MCP half). An automation client could claim to be a person. For every pcnx_connect argument object, in both
-// toolsets, including an attended field of any type: the forwarded body never contains attended. (The HTTP half, attended
+// B-DOC-158 (MCP half). An automation client could claim to be a person. For every pcnx_connect argument object
+// (including an attended field of any type): the forwarded body never contains attended. (The HTTP half, attended
 // honoured only with same-origin browser headers, stays with auto-reconnect-routing.test.mjs.)
-test('B-DOC-158 | pcnx_connect never forwards an attended claim from an MCP client, whatever its type, in either toolset', async () => {
+test('B-DOC-158 | pcnx_connect never forwards an attended claim from an MCP client, whatever its type', async () => {
   responder.current = () => ({state: 'ready'});
   await fc.assert(fc.asyncProperty(fc.record({attended: fc.oneof(fc.boolean(), fc.constant('true'), fc.integer(), fc.constant(null), fc.jsonValue({maxDepth: 1})), billing_recovery: fc.constantFrom('catalog_only_after_review', 'enable')}, {requiredKeys: ['attended']}), async args => {
-    for (const s of [compact, legacy]) {
+    for (const s of [compact]) {
       const {calls} = await s.call('pcnx_connect', args);
       for (const k of calls) assert.ok(k.body === undefined || !Object.hasOwn(k.body, 'attended'), `${k.url} ${JSON.stringify(k.body)}`);
     }
-    for (const s of [compact, legacy]) assert.equal(Object.hasOwn(s.tools.find(t => t.name === 'pcnx_connect').inputSchema.properties ?? {}, 'attended'), false);
+    for (const s of [compact]) assert.equal(Object.hasOwn(s.tools.find(t => t.name === 'pcnx_connect').inputSchema.properties ?? {}, 'attended'), false);
   }), {examples: [[{attended: true}]]});
 });
 
@@ -253,10 +253,10 @@ test('B-DOC-160 | the three saved-data tools make one request each, to their rea
 });
 
 // ---------------------------------------------------------------------------------------------------------------------------
-// B-DOC-246 (MCP half). The version was hard-coded in places. Both toolsets report the version in package.json, read at
+// B-DOC-246 (MCP half). The version was hard-coded in places. The MCP server reports the version in package.json, read at
 // run time. (The HTTP half, /api/health and /api/status, is in prop-surface-http.test.mjs.) Not a random property: the
 // domain is the one package.json in the checkout.
-test('B-DOC-246 | the MCP server reports the package.json version in both toolsets', () => {
+test('B-DOC-246 | the MCP server reports the package.json version', () => {
   const version = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
-  for (const s of [compact, legacy]) assert.deepEqual(s.client.getServerVersion(), {name: 'divine-pcnx', version});
+  for (const s of [compact]) assert.deepEqual(s.client.getServerVersion(), {name: 'divine-pcnx', version});
 });

@@ -432,9 +432,9 @@ test('session/open rejects a non-boolean attended and unknown fields as before',
 test('app.js Connect PCNX sends attended:true; automation clients do not', async () => {
   const app = await readFile(path.join(root, 'app.js'), 'utf8');
   assert.match(app, /api\('\/api\/session\/open', \{ attended: true \}\)/);
-  for (const f of ['mcp-compact.mjs', 'mcp-legacy.mjs', 'client.mjs', 'Connect-PCNX.ps1']) assert.equal(/attended/.test(await readFile(path.join(root, f), 'utf8')), false, f);
+  for (const f of ['mcp-compact.mjs', 'client.mjs', 'Connect-PCNX.ps1']) assert.equal(/attended/.test(await readFile(path.join(root, f), 'utf8')), false, f);
 });
-for (const toolset of ['compact', 'legacy']) {
+for (const toolset of ['compact']) { // Dec 5 2026: the legacy toolset was removed in 0.19.0
   test(`MCP ${toolset}: pcnx_connect schema has no attended and never forwards it`, async () => {
     const calls = [];
     const server = buildServer({ api: async (url, body) => { calls.push([url, body]); return { state: 'ready' }; }, toolset });

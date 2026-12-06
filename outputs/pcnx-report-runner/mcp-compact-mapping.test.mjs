@@ -476,9 +476,9 @@ test('client sends a per-call timeout override, used for wait requests', async (
   assert.ok(seenSignal);
 });
 
-test('pcnx_status passes the hold object through in both toolsets, and null means no hold', async () => {
+test('pcnx_status passes the hold object through, and null means no hold', async () => {
   const hold = { reason: 'report_review', code: 'REPORT_DATE_REVIEW_REQUIRED', hold_since: '2026-10-21T10:00:00.000Z', job_id: JOB, report: 'census', blocked_queued: 2, next_step: 'Use pcnx_connect.' };
-  for (const toolset of ['compact', 'legacy']) {
+  for (const toolset of ['compact']) { // Dec 5 2026: the legacy toolset was removed in 0.19.0
     const api = fakeApi(url => (url === '/api/status' ? { state: 'report_review_required', hold } : { ok: true }));
     const server = buildServer({ api, readFile: async () => Buffer.alloc(0), toolset });
     const [ct, st] = InMemoryTransport.createLinkedPair();

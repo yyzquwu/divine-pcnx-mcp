@@ -38,11 +38,11 @@ test('the three saved-data tools route to read-only saved-data endpoints with pa
   } finally { await client.close(); }
 });
 
-test('service errors surface as tool errors and the legacy rollback surface is unchanged', async () => {
+// Dec 5 2026: the legacy rollback surface (which never listed these three tools) was removed in 0.19.0; asking for it now fails.
+test('service errors surface as tool errors and the removed legacy surface cannot be built', async () => {
   const client = await connect(async () => { throw Object.assign(new Error('No saved snapshot.'), { code: 'NO_SNAPSHOT' }); });
   try { const r = await client.callTool({ name: 'pcnx_worklist', arguments: { list: 'plans-due', as_of: '2026-11-10' } }); assert.equal(r.isError, true); assert.equal(parse(r).code, 'NO_SNAPSHOT'); } finally { await client.close(); }
-  const legacy = await connect(async () => ({}), 'legacy');
-  try { const names = (await legacy.listTools()).tools.map(t => t.name); for (const n of ['pcnx_changes', 'pcnx_worklist', 'pcnx_match']) assert.equal(names.includes(n), false); } finally { await legacy.close(); }
+  await assert.rejects(connect(async () => ({}), 'legacy'), /legacy tool set was removed in 0.19.0/);
 });
 
 test('HTTP routes answer from the store without queuing jobs; changes run on the comparison worker', async () => {

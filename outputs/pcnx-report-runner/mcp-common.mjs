@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { createHash } from 'node:crypto';
 
-// Shared by the legacy and compact toolsets. Both receive the same injected `api` and `readFile`.
+// Shared by the compact toolset modules (mcp-compact.mjs, mcp-saved-tools.mjs, mcp-caller.mjs).
 export const txt = z.string().min(1).max(250);
 export const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 

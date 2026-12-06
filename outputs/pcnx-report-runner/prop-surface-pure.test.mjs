@@ -93,12 +93,13 @@ test('B-DOC-152 | projection keeps exactly the requested keys each row owns and 
 
 // ---------------------------------------------------------------------------------------------------------------------------
 // B-DOC-161. A mistyped PCNX_TOOLSET could silently select a toolset. For every string t: compact when t trimmed and
-// lower-cased is '' or 'compact', legacy when it is 'legacy', otherwise an error naming both accepted values.
+// lower-cased is '' or 'compact'; otherwise an error. Dec 5 2026: the legacy surface was removed in 0.19.0, so 'legacy' (trimmed,
+// any case) is now refused too, with its own message saying it was removed and to unset the variable or use "compact".
 // Catalog correction: the code trims and folds case on purpose (mcp-server.mjs:13; mcp-compact-surface.test.mjs accepts ' Legacy ').
 const near = fc.oneof(fc.constantFrom('compact', 'legacy', 'COMPACT', ' Legacy ', 'compac', 'legacy2', 'full', 'compact\n', '\u00a0legacy', 'legacy,compact', 'l', 'legacy_v1', 'ćompact'),
   fc.tuple(fc.constantFrom('compact', 'legacy'), fc.string({unit: fc.constantFrom(' ', '\t', 'x', 'C', '-', '\n'), maxLength: 3}), fc.string({unit: fc.constantFrom(' ', '\t', 'x', 'C', '-'), maxLength: 3}))
     .map(([w, a, b]) => a + w.split('').map((c, i) => i % 2 ? c.toUpperCase() : c).join('') + b), fc.string({maxLength: 10}));
-test('B-DOC-161 | PCNX_TOOLSET selects compact only for blank or "compact" and legacy only for "legacy" (trimmed, any case); every other value is refused', () => {
+test('B-DOC-161 | PCNX_TOOLSET selects compact only for blank or "compact" (trimmed, any case); "legacy" is refused as removed in 0.19.0 and every other value is refused', () => {
   const saved = process.env.PCNX_TOOLSET;
   try {
     delete process.env.PCNX_TOOLSET;
@@ -106,8 +107,8 @@ test('B-DOC-161 | PCNX_TOOLSET selects compact only for blank or "compact" and l
     fc.assert(fc.property(near, t => {
       const n = t.trim().toLowerCase();
       if (n === '' || n === 'compact') assert.equal(resolveToolset(t), 'compact');
-      else if (n === 'legacy') assert.equal(resolveToolset(t), 'legacy');
-      else assert.throws(() => resolveToolset(t), /PCNX_TOOLSET must be "compact" or "legacy"/, JSON.stringify(t));
+      else if (n === 'legacy') assert.throws(() => resolveToolset(t), /^Error: PCNX_TOOLSET=legacy is no longer available: the legacy tool set was removed in 0.19.0. Unset PCNX_TOOLSET or set it to "compact".$/, JSON.stringify(t));
+      else assert.throws(() => resolveToolset(t), /^Error: PCNX_TOOLSET must be "compact" or unset.$/, JSON.stringify(t));
     }), {examples: [['full'], ['compac'], [' Legacy ']]});
   } finally { if (saved === undefined) delete process.env.PCNX_TOOLSET; else process.env.PCNX_TOOLSET = saved; }
 });

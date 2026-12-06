@@ -1,17 +1,16 @@
-// Invariant proofs, area SURFACE: the two MCP tool surfaces (mcp-server.mjs, mcp-compact.mjs, mcp-legacy.mjs, mcp-common.mjs,
-// mcp-saved-tools.mjs and the two tools/list snapshots). In-memory transport and a recording API; never the local service.
+// Invariant proofs, area SURFACE: the MCP tool surface (mcp-server.mjs, mcp-compact.mjs, mcp-common.mjs, mcp-saved-tools.mjs and
+// the tools/list snapshot). In-memory transport and a recording API; never the local service. The 0.14.x legacy surface was
+// removed in 0.19.0 (Dec 5 2026); its proofs and the legacy-to-compact equivalence proof (INV-SURFACE-19) went with it.
 import test, {after} from 'node:test';
 import assert from 'node:assert/strict';
 import {fc} from './prop.mjs';
 import {compactToolsSnapshot} from './mcp-compact-tools.snapshot.mjs';
-import {legacyToolsSnapshot} from './mcp-legacy-tools.snapshot.mjs';
 import {surface, savedReadUrls, arb, textOf} from './proof-surface-mcp-support.mjs';
 import {McpServer} from '@modelcontextprotocol/sdk/server/mcp.js';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {InMemoryTransport} from '@modelcontextprotocol/sdk/inMemory.js';
 import {buildServer} from './mcp-server.mjs';
 import {registerCompact} from './mcp-compact.mjs';
-import {registerLegacy} from './mcp-legacy.mjs';
 import {tagServer, registerUsage} from './mcp-caller.mjs';
 import {randomUUID, createHash} from 'node:crypto';
 import {mkdtemp, writeFile, rm} from 'node:fs/promises';
@@ -31,16 +30,16 @@ import {patientData} from './patient-data.mjs';
 import {identityMatch} from './identity-match.mjs';
 import {workflowRequest} from './workflow-bridge.mjs';
 
-const compact = await surface('compact'), legacy = await surface('legacy');
-after(() => Promise.all([compact.close(), legacy.close()]));
+const compact = await surface('compact');
+after(() => compact.close());
 const saved = savedReadUrls();
 const schemaOf = (s, name) => s.tools.find(t => t.name === name).inputSchema;
 const argsFor = (s, name) => arb(schemaOf(s, name));
 
-// INV-SURFACE-15. Domain: the complete registered tool sets (32 compact incl. pcnx_usage, 39 legacy) and both snapshots.
+// INV-SURFACE-15. Domain: the complete registered tool set (32 compact incl. pcnx_usage) and its snapshot.
 // A tool listed but not handled, or handled but not listed, would be a call the client can make with no matching code.
 test('INV-SURFACE-15 | PROVED-EXHAUSTIVE | every tool name in each snapshot is registered with a handler and every registered handler is in its snapshot', async () => {
-  for (const [s, names] of [[compact, compactToolsSnapshot.map(t => t.name)], [legacy, legacyToolsSnapshot.tools.map(t => t.name)]]) {
+  for (const [s, names] of [[compact, compactToolsSnapshot.map(t => t.name)]]) {
     const registered = Object.keys(s.server._registeredTools).sort();
     assert.deepEqual(registered, [...names].sort());
     assert.deepEqual(s.tools.map(t => t.name).sort(), registered);
@@ -56,11 +55,11 @@ test('INV-SURFACE-15 | PROVED-EXHAUSTIVE | every tool name in each snapshot is r
 
 // INV-SURFACE-16. Argument: a read-only tool (annotations.readOnlyHint true) may only issue GET requests or POSTs to the saved-read
 // routes client.mjs lists (client.mjs:45-53), which server.mjs serves from the store alone (server.mjs:402-459, 486-491) and
-// which the client may retry. Every read-only handler in mcp-compact.mjs, mcp-legacy.mjs and mcp-saved-tools.mjs builds its URL
-// from constants. Cross-check: random schema-valid arguments for every read-only tool on both surfaces.
+// which the client may retry. Every read-only handler in mcp-compact.mjs and mcp-saved-tools.mjs builds its URL
+// from constants. Cross-check: random schema-valid arguments for every read-only tool.
 test('INV-SURFACE-16 | PROVED-BY-ARGUMENT | a read-only tool can never reach a route that queues work, opens PCNX or changes state', async () => {
   let reads = 0;
-  for (const s of [compact, legacy]) for (const t of s.tools.filter(t => t.annotations?.readOnlyHint === true)) {
+  for (const s of [compact]) for (const t of s.tools.filter(t => t.annotations?.readOnlyHint === true)) {
     await fc.assert(fc.asyncProperty(argsFor(s, t.name), async args => {
       const {calls} = await s.call(t.name, args);
       for (const c of calls) {
@@ -74,14 +73,14 @@ test('INV-SURFACE-16 | PROVED-BY-ARGUMENT | a read-only tool can never reach a r
   assert.ok(reads > 0);
 });
 
-// INV-SURFACE-17. Domain: every (tool, declared property, wrong-typed value) on both surfaces: a string property given a number,
+// INV-SURFACE-17. Domain: every (tool, declared property, wrong-typed value): a string property given a number,
 // boolean, null or object; a number given a string, boolean, null or a fraction (integers); a boolean given a string, number or
 // null; an array given a string, object or null; an object given a string, array or null. The rest of the arguments are one
 // schema-valid sample. The call must fail validation before any API call.
 test('INV-SURFACE-17 | PROVED-EXHAUSTIVE | a wrong-typed argument is rejected before any local API call, on every property of every tool', async () => {
   const wrong = {string: [7, true, null, {}], integer: ['1', true, null, 1.5], number: ['1', true, null], boolean: ['true', 1, null], array: ['x', {}, null], object: ['x', [], null]};
   let n = 0;
-  for (const s of [compact, legacy]) for (const t of s.tools) {
+  for (const s of [compact]) for (const t of s.tools) {
     const props = t.inputSchema.properties ?? {};
     const [base] = fc.sample(argsFor(s, t.name), {numRuns: 1, seed: 7});
     for (const [k, p] of Object.entries(props)) {
@@ -101,9 +100,9 @@ test('INV-SURFACE-17 | PROVED-EXHAUSTIVE | a wrong-typed argument is rejected be
 // ignored, at every object level a tool defines. Before the fix both surfaces registered raw zod shapes and the SDK wrapped them
 // in a stripping z.object(), so a misspelled filter vanished and the call ran without it. Now buildServer installs
 // strictRegistration (mcp-common.mjs) before any other registerTool wrapper; every tool's schema is a strict object, nested
-// objects included, and the published schemas carry additionalProperties:false. Domain: every tool on both surfaces (71) x every
-// object node with declared properties in its published schema (top level plus 4 nested: pcnx_match rows, pcnx_document_coverage
-// indexes on both surfaces, pcnx_changes pins values; and the already-strict pcnx_workflow / pcnx_source_set objects) x random
+// objects included, and the published schemas carry additionalProperties:false. Domain: every tool (32; 71 while the legacy
+// surface existed) x every object node with declared properties in its published schema (top level plus nested: pcnx_match rows,
+// pcnx_document_coverage indexes, pcnx_changes pins values; and the already-strict pcnx_workflow / pcnx_source_set objects) x random
 // unknown names and values. Record keys stay open on purpose (see the open-field test below).
 const SECRET = 'VALUE-000999-NOT-ECHOED';
 // Object nodes with declared properties, as routes from the tool's argument root: 'p:<name>' property, 'i' array item, 'r' record value.
@@ -133,7 +132,7 @@ function placeAt(schema, route, extra, seed) {
 const notDefined = names => fc.stringMatching(/^[a-z][a-z_]{0,14}$/).filter(n => !names.includes(n) && !['__proto__', 'constructor', 'prototype'].includes(n));
 test('INV-SURFACE-18 | PROVED-EXHAUSTIVE | an unknown argument is rejected and never silently dropped, at every level, before any local API call (fixed Dec 3 2026)', async () => {
   let n = 0, nested = 0;
-  for (const s of [compact, legacy]) for (const t of s.tools) {
+  for (const s of [compact]) for (const t of s.tools) {
     const routes = objectRoutes(t.inputSchema);
     assert.equal(routes[0].route.length, 0, t.name);
     for (const {route, schema} of routes) {
@@ -152,10 +151,10 @@ test('INV-SURFACE-18 | PROVED-EXHAUSTIVE | an unknown argument is rejected and n
       }
     }
   }
-  assert.ok(n >= 71 * 6 && nested >= 5 * 6, `${n} ${nested}`);
+  assert.ok(n >= 32 * 6 && nested >= 5 * 6, `${n} ${nested}`);
 });
 test('INV-SURFACE-18 | TESTED | a name one edit away from an accepted argument is pointed out; names that do not look like argument names and values are never repeated', async () => {
-  const cases = [[compact, 'pcnx_query', {domain: 'census', patids: ['000999']}, 'patids', 'patid'], [legacy, 'pcnx_census', {patId: '000999'}, 'patId', 'patid'],
+  const cases = [[compact, 'pcnx_query', {domain: 'census', patids: ['000999']}, 'patids', 'patid'],
     [compact, 'pcnx_report', {report: 'census', start_date: '2026-10-01', end_date: '2026-10-31', moed: 'live'}, 'moed', 'mode'], [compact, 'pcnx_job', {jobid: GUARD_JOB}, 'jobid', 'job_id'],
     [compact, 'pcnx_match', {rows: [{nmae: 'INVENTED PERSON'}]}, 'nmae', 'name'], [compact, 'pcnx_patient_activity', {patids: ['000999'], as_of: '2026-11-01', ofset: 1}, 'ofset', 'offset']];
   for (const [s, tool, args, wrong, right] of cases) {
@@ -177,10 +176,6 @@ test('DEFECT-SURFACE-03 pinned (fixed Dec 3 2026): a misspelled patient filter i
   assert.equal(c.result.isError, true);
   assert.deepEqual(c.calls, []);
   assert.match(textOf(c.result), /Unknown argument "patids" for pcnx_query\. Accepted arguments: domain, snapshot_id, patid, .*"patids" is one edit away from "patid"\./);
-  const l = await legacy.call('pcnx_census', {patId: '000999'});
-  assert.equal(l.result.isError, true);
-  assert.deepEqual(l.calls, []);
-  assert.match(textOf(l.result), /Unknown argument "patId" for pcnx_census\. Accepted arguments: snapshot_id, patid, site, status, level_of_care, limit, offset\. "patId" is one edit away from "patid"\./);
 });
 
 // DEFECT-SURFACE-03, open fields. Record keys stay open at the MCP layer on purpose; each field's own validator decides.
@@ -195,7 +190,7 @@ test('DEFECT-SURFACE-03 open fields | TESTED | record keys pass the MCP layer an
   const match = await compact.call('pcnx_match', {rows: [{patid: '000999'}], snapshot_ids: {zz_report: 'snap-1'}});
   assert.equal(match.result.isError, undefined); assert.deepEqual(match.calls[0].body.snapshot_ids, {zz_report: 'snap-1'});
   withStore(s => assert.throws(() => identityMatch(s, match.calls[0].body), e => /snapshot_ids maps report names/.test(e.message)));
-  for (const [s, tool, args] of [[compact, 'pcnx_patient_cohort', {patids: ['000999']}], [compact, 'pcnx_patient_activity', {patids: ['000999'], as_of: '2026-11-01'}], [compact, 'pcnx_patient_overview', {patid: '000999'}], [compact, 'pcnx_patient_ids', {patids: ['000999']}], [legacy, 'pcnx_patient_cohort', {patids: ['000999']}]]) {
+  for (const [s, tool, args] of [[compact, 'pcnx_patient_cohort', {patids: ['000999']}], [compact, 'pcnx_patient_activity', {patids: ['000999'], as_of: '2026-11-01'}], [compact, 'pcnx_patient_overview', {patid: '000999'}], [compact, 'pcnx_patient_ids', {patids: ['000999']}]]) {
     const r = await s.call(tool, {...args, snapshot_ids: {zz_domain: 'snap-1'}});
     assert.equal(r.result.isError, true, tool); assert.equal(r.calls.length, 0, tool);
   }
@@ -207,7 +202,7 @@ test('DEFECT-SURFACE-03 open fields | TESTED | record keys pass the MCP layer an
 // DEFECT-SURFACE-03, server-generated follow-up calls. Every {tool, arguments} the service hands back (next_query and
 // example_queries in patient-cohort, patient-activity, authorization-review, snapshot-changes, saved-changes, worklists,
 // snapshot-bulk and document-coverage, the 10 sites that build one) must be accepted by the strict schema of the tool it names
-// on the surface that returned it, and running it must not be refused. The local API is the real saved-data functions over an
+// and running it must not be refused. The local API is the real saved-data functions over an
 // in-memory store of invented rows; the request bodies are the ones the MCP tools send, so spread arguments (...v) are covered.
 async function hintWorld() {
   const s = new Store(':memory:'), dir = await mkdtemp(path.join(tmpdir(), 'pcnx-proof-hints-'));
@@ -242,7 +237,7 @@ async function hintWorld() {
 const hintsIn = (x, out = []) => { if (Array.isArray(x)) x.forEach(y => hintsIn(y, out)); else if (x && typeof x === 'object') { if (typeof x.tool === 'string' && x.arguments && typeof x.arguments === 'object') out.push(x); Object.values(x).forEach(y => hintsIn(y, out)); } return out; };
 test('DEFECT-SURFACE-03 follow-ups | TESTED | every follow-up call the service suggests is accepted by the strict schema of the tool it names and runs without refusal', async () => {
   const w = await hintWorld();
-  const c = await surface('compact', w.respond), l = await surface('legacy', w.respond);
+  const c = await surface('compact', w.respond);
   const seen = {}, runs = Number(process.env.PCNX_PROP_RUNS ?? 25);
   try {
     const sub = fc.subarray(w.P, {minLength: 1}), opt = a => fc.option(a, {nil: undefined}), one = fc.integer({min: 1, max: 2});
@@ -255,18 +250,17 @@ test('DEFECT-SURFACE-03 follow-ups | TESTED | every follow-up call the service s
       ['pcnx_changes', fc.record({domains: fc.constant(['admissions']), limit: fc.constant(1), allow_scope_difference: opt(fc.boolean()), compare_all_columns: opt(fc.boolean())}), true],
       ['pcnx_worklist', fc.record({list: fc.constant('authorizations-ending'), as_of: fc.constantFrom('2026-11-05', '2026-11-09'), days: opt(fc.integer({min: 5, max: 40})), limit: fc.constant(1), statuses: opt(fc.constant(['Approved', 'Pending']))}), true],
       ['pcnx_snapshots', fc.record({patids: sub, actions: fc.constant(['index']), snapshots_per_action: fc.constant(1), compact: opt(fc.boolean()), max_age_minutes: opt(fc.constantFrom(0, 60))}), true],
-      ['pcnx_patient_snapshots', fc.record({patids: sub, actions: fc.constant(['index']), snapshots_per_action: fc.constant(1), compact: opt(fc.boolean()), max_age_minutes: opt(fc.constantFrom(0, 60))}), false],
       ['pcnx_document_coverage', fc.oneof(
         fc.record({index_snapshot_id: fc.constant(w.index), limit: fc.integer({min: 1, max: 3}), document_types: opt(fc.constant(['Plan', 'Note'])), categories: opt(fc.constant(['Clinical Documentation'])), states: opt(fc.constant(['unread']))}),
         fc.record({indexes: fc.constant([{index_snapshot_id: w.index, expected_patid: '000999'}]), rows_per_index: fc.integer({min: 0, max: 2}), document_types: opt(fc.constant(['Plan', 'Note']))}))],
     ];
-    for (const [tool, gen, compactOnly] of sources) for (const s of compactOnly === true ? [c] : compactOnly === false ? [l] : [c, l]) {
+    for (const [tool, gen] of sources) for (const s of [c]) {
       if (!s.tools.some(t => t.name === tool)) continue;
       for (const args of fc.sample(gen.map(clean), {numRuns: runs, seed: 20261203})) {
         const first = await s.call(tool, args);
         assert.notEqual(first.result.isError, true, `${tool} ${JSON.stringify(args)}: ${textOf(first.result)}`);
         for (const h of hintsIn(JSON.parse(textOf(first.result)))) {
-          const key = `${s === c ? 'compact' : 'legacy'} ${tool} -> ${h.tool}`; seen[key] = (seen[key] ?? 0) + 1;
+          const key = `compact ${tool} -> ${h.tool}`; seen[key] = (seen[key] ?? 0) + 1;
           const target = s.server._registeredTools[h.tool];
           assert.ok(target, `${key}: not a tool on this surface`);
           const parsed = target.inputSchema.safeParse(h.arguments);
@@ -277,26 +271,25 @@ test('DEFECT-SURFACE-03 follow-ups | TESTED | every follow-up call the service s
         }
       }
     }
-  } finally { await c.close(); await l.close(); await w.close(); }
+  } finally { await c.close(); await w.close(); }
   console.log('[DEFECT-SURFACE-03 follow-ups]', JSON.stringify(seen));
   for (const k of ['compact pcnx_patient_cohort -> pcnx_patient_data', 'compact pcnx_patient_activity -> pcnx_patient_activity', 'compact pcnx_authorization_review -> pcnx_authorization_review', 'compact pcnx_authorization_review -> pcnx_patient_data',
     'compact pcnx_snapshot_changes -> pcnx_snapshot_changes', 'compact pcnx_snapshot_changes -> pcnx_patient_data', 'compact pcnx_changes -> pcnx_changes', 'compact pcnx_worklist -> pcnx_worklist', 'compact pcnx_snapshots -> pcnx_snapshots',
-    'compact pcnx_document_coverage -> pcnx_document_coverage', 'legacy pcnx_patient_cohort -> pcnx_patient_data', 'legacy pcnx_patient_activity -> pcnx_patient_activity', 'legacy pcnx_authorization_review -> pcnx_authorization_review',
-    'legacy pcnx_snapshot_changes -> pcnx_snapshot_changes', 'legacy pcnx_patient_snapshots -> pcnx_patient_snapshots', 'legacy pcnx_document_coverage -> pcnx_document_coverage'])
+    'compact pcnx_document_coverage -> pcnx_document_coverage'])
     assert.ok(seen[k] >= 1, `no follow-up seen for ${k}`);
 });
 
 // Guard for DEFECT-SURFACE-03. Oracle: a frozen copy of buildServer as it was before the fix (mcp-server.mjs at 7d0cf98), built
-// from today's registerCompact / registerLegacy / tagServer / registerUsage, so the SDK still wraps each raw shape in a
-// stripping z.object(). Domain: every tool on both surfaces (71), arguments generated from the oracle's own published schema
+// from today's registerCompact / tagServer / registerUsage, so the SDK still wraps each raw shape in a
+// stripping z.object(). Domain: every tool (32; 71 while the legacy surface existed), arguments generated from the oracle's own published schema
 // (only defined arguments: every required one, random subsets of the optional ones, nested objects included). For each call the
 // strict surface must send exactly the oracle's local API requests (method, path, query, body, client options), return the same
 // result, and parse the arguments to the same value (so every default is still applied).
-function oracleServer({api, readFile, toolset}) {
+function oracleServer({api, readFile}) {
   const server = new McpServer({name: 'divine-pcnx', version: '0'});
-  const tagged = tagServer(server, api, {schema: toolset !== 'legacy'});
-  (toolset === 'legacy' ? registerLegacy : registerCompact)(server, {api: tagged, readFile});
-  if (toolset === 'compact') registerUsage(server, {api: tagged});
+  const tagged = tagServer(server, api);
+  registerCompact(server, {api: tagged, readFile});
+  registerUsage(server, {api: tagged});
   return server;
 }
 const GUARD_JOB = '00000000-0000-4000-8000-000000000999';
@@ -313,10 +306,10 @@ async function pairedSurface(make, toolset) {
   const call = async (name, args) => { calls.length = 0; const r = await client.callTool({name, arguments: args}); return {result: r, calls: [...calls]}; };
   return {server, tools, call, close: () => client.close()};
 }
-test('DEFECT-SURFACE-03 guard | TESTED | for arguments the tool defines, every tool on both surfaces sends the same local requests, returns the same result and applies the same defaults as the non-strict registration', async () => {
+test('DEFECT-SURFACE-03 guard | TESTED | for arguments the tool defines, every tool sends the same local requests, returns the same result and applies the same defaults as the non-strict registration', async () => {
   const runs = Number(process.env.PCNX_PROP_RUNS ?? 40), seed = Number(process.env.PCNX_PROP_SEED) || 20261203;
   const accepted = {}, total = {};
-  for (const toolset of ['compact', 'legacy']) {
+  for (const toolset of ['compact']) {
     const now = await pairedSurface(buildServer, toolset), old = await pairedSurface(oracleServer, toolset);
     try {
       assert.deepEqual(now.tools.map(t => t.name), old.tools.map(t => t.name));
@@ -335,7 +328,7 @@ test('DEFECT-SURFACE-03 guard | TESTED | for arguments the tool defines, every t
     } finally { await now.close(); await old.close(); }
   }
   const keys = Object.keys(total);
-  assert.equal(keys.length, 71);
+  assert.equal(keys.length, 32);
   console.log('[DEFECT-SURFACE-03 guard] calls', Object.values(total).reduce((x, y) => x + y, 0), 'schema-valid', Object.values(accepted).reduce((x, y) => x + y, 0), 'tools with fewer than 5 schema-valid samples:', keys.filter(k => accepted[k] < 5).join(', ') || 'none');
   for (const k of keys) assert.ok(accepted[k] >= 1, `${k}: no schema-valid sample`);
 });
@@ -346,74 +339,32 @@ test('DEFECT-SURFACE-03 guard | TESTED | documented defaults still reach the ser
   assert.deepEqual(o.calls, [{url: '/api/patient/overview', body: {patid: '000999', limit: 3}}]);
   const ch = await compact.call('pcnx_patient_cohort', {patids: ['000999']});
   assert.deepEqual(ch.calls, [{url: '/api/patient/cohort', body: {patids: ['000999'], rows_per_domain: 2}}]);
-  const l = await legacy.call('pcnx_census', {});
-  assert.deepEqual(l.calls, [{url: '/api/data/census', body: {limit: 100, offset: 0}}]);
-  const r = await legacy.call('pcnx_refresh', {report: 'census', start_date: '2026-10-01', end_date: '2026-10-31'});
+  const q = await compact.call('pcnx_query', {domain: 'census'});
+  assert.deepEqual(q.calls, [{url: '/api/data/census', body: {limit: 25, offset: 0}}]);
+  const r = await compact.call('pcnx_report', {mode: 'refresh', report: 'census', start_date: '2026-10-01', end_date: '2026-10-31'});
   assert.deepEqual(r.calls[0].body.programs, ['ALL']);
 });
 
-// INV-SURFACE-19. Same request, same local API call: every legacy tool and its compact replacement, with random legacy-valid
-// arguments (explicit limit and offset where the legacy tool pages, because the documented defaults differ: legacy 100, compact
-// 25). The mapping is the one mcp-compact-surface.test.mjs documents; it is applied here argument by argument.
-const pageKeys = v => ({...(v.limit !== undefined ? {limit: v.limit} : {}), ...(v.offset !== undefined ? {offset: v.offset} : {})});
-const strip = (v, keys) => Object.fromEntries(Object.entries(v).filter(([k]) => !keys.includes(k)));
-const queryMap = domain => v => ['pcnx_query', {domain, ...v}];
-const mapping = {
-  pcnx_census: queryMap('census'), pcnx_authorizations: queryMap('authorizations'), pcnx_eligibility: queryMap('eligibility'),
-  pcnx_financial_eligibility: queryMap('financial_eligibility'), pcnx_medications: queryMap('medications'), pcnx_diagnoses: queryMap('diagnoses'),
-  pcnx_jobs: v => ['pcnx_job', {job_ids: v.ids}],
-  pcnx_export: v => ['pcnx_job', {job_id: v.id, output: 'file'}],
-  pcnx_refresh: v => ['pcnx_report', {mode: 'refresh', ...v}],
-  pcnx_source_readiness: v => ['pcnx_source_set', {...v, readiness: true}],
-  pcnx_patient_snapshots: v => ['pcnx_snapshots', v],
-};
-for (const name of ['pcnx_status', 'pcnx_reports', 'pcnx_workflow_status', 'pcnx_workflow', 'pcnx_snapshots', 'pcnx_source_set', 'pcnx_patient_data', 'pcnx_patient_overview', 'pcnx_patient_cohort', 'pcnx_patient_activity', 'pcnx_authorization_review', 'pcnx_patient_ids', 'pcnx_snapshot_changes', 'pcnx_inquire_month', 'pcnx_connect', 'pcnx_document_coverage'])
-  mapping[name] = v => [name, v];
-const compared = {};
-const equivalenceMismatches = async (runs, seed) => {
-  const out = [];
-  for (const [legacyName, toCompact] of Object.entries(mapping)) {
-    compared[legacyName] ??= 0;
-    const schema = schemaOf(legacy, legacyName), paged = schema.properties?.limit && schema.properties?.offset;
-    const gen = argsFor(legacy, legacyName).chain(v => paged ? fc.record({limit: fc.integer({min: 1, max: 100}), offset: fc.integer({min: 0, max: 50})}).map(p => ({...v, ...p})) : fc.constant(v));
-    for (const v of fc.sample(gen, {numRuns: runs, seed})) {
-      const l = await legacy.call(legacyName, v);
-      if (l.result.isError) continue; // a legacy-invalid request has no legacy behaviour to match
-      const [cname, cargs] = toCompact(v);
-      const c = await compact.call(cname, cargs);
-      compared[legacyName]++;
-      try { assert.deepEqual(c.calls, l.calls); } catch { out.push({legacy: legacyName, args: v, legacy_calls: l.calls, compact: cname, compact_args: cargs, compact_calls: c.calls, compact_error: c.result.isError ? textOf(c.result) : null}); }
-    }
-  }
-  return out;
-};
-test('INV-SURFACE-19 | TESTED | a legacy tool and its compact replacement send the same local API request for the same arguments', async () => {
-  const mismatches = await equivalenceMismatches(Number(process.env.PCNX_PROP_RUNS ?? 30), Number(process.env.PCNX_PROP_SEED) || 20261203);
-  console.log('[INV-SURFACE-19] compared', JSON.stringify(compared));
-  assert.deepEqual(mismatches.slice(0, 3), []);
-  for (const [name, n] of Object.entries(compared)) assert.ok(n >= 3, `${name}: only ${n} legacy-valid samples`);
-});
-
 // INV-SURFACE-20. Argument (mcp-compact.mjs:53-62, 70): the compact wrapper returns JSON.stringify(compactOnly(data)); compactOnly is
-// the identity on JSON whose strings contain no legacy tool name and whose objects have no "tool" key naming one. Legacy returns
-// JSON.stringify(data). So for such responses both surfaces return the same text.
-test('INV-SURFACE-20 | PROVED-BY-ARGUMENT | for the same service response (without legacy tool names), the compact and legacy surfaces return identical result text', async () => {
+// the identity on JSON whose strings contain no legacy tool name and whose objects have no "tool" key naming one. The removed legacy
+// surface returned JSON.stringify(data), so the compact text is exactly that text. (Dec 5 2026: the legacy comparison side was
+// removed with the legacy surface; the assertion against JSON.stringify(d) is unchanged.)
+test('INV-SURFACE-20 | PROVED-BY-ARGUMENT | for a service response without legacy tool names, the compact surface returns exactly JSON.stringify of the response', async () => {
   const legacyName = /pcnx_[a-z_]+/;
   const data = fc.dictionary(fc.string({maxLength: 8}), fc.jsonValue({maxDepth: 3}), {maxKeys: 6}).filter(d => !legacyName.test(JSON.stringify(d)) && !('_images' in d));
   let current;
-  const c = await surface('compact', () => current), l = await surface('legacy', () => current);
+  const c = await surface('compact', () => current);
   try {
     await fc.assert(fc.asyncProperty(data, async d => {
       current = d;
-      const a = await c.call('pcnx_status', {}), b = await l.call('pcnx_status', {});
-      assert.equal(textOf(a.result), textOf(b.result));
+      const a = await c.call('pcnx_status', {});
       assert.equal(textOf(a.result), JSON.stringify(d));
     }), {numRuns: 150});
-  } finally { await c.close(); await l.close(); }
+  } finally { await c.close(); }
 });
 
-// INV-SURFACE-21. Argument: no compact or legacy handler transforms a patient ID; patid/patids are passed through by spread or
-// pick (mcp-compact.mjs:196,216,227,290,347,354-383,437-439; mcp-legacy.mjs). Cross-check: leading-zero IDs on every patient tool.
+// INV-SURFACE-21. Argument: no compact handler transforms a patient ID; patid/patids are passed through by spread or
+// pick (mcp-compact.mjs:196,216,227,290,347,354-383,437-439). Cross-check: leading-zero IDs on every patient tool.
 test('INV-SURFACE-21 | PROVED-BY-ARGUMENT | patient IDs reach the service exactly as given: leading zeros, length and order preserved', async () => {
   const id = fc.tuple(fc.integer({min: 0, max: 6}), fc.stringMatching(/^[1-9]\d{0,5}$/)).map(([z, d]) => '0'.repeat(z) + d);
   const ids = fc.uniqueArray(id, {minLength: 1, maxLength: 5});

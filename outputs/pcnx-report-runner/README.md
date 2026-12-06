@@ -183,16 +183,16 @@ Automatic reconnect is always on and gates all unattended routing (state `privat
 
 ## MCP tools
 
-`PCNX_TOOLSET` is `compact` (default, 32 tools) or `legacy` (39 older tools, for rollback); anything else stops the MCP server. Each tool call is one local HTTP request.
+The MCP server has one tool surface, `compact` (32 tools). `PCNX_TOOLSET` may be unset or `compact`. The 39-tool `legacy` set was removed in 0.19.0: `PCNX_TOOLSET=legacy`, like any other value, stops the MCP server at start with a one-line message to unset the variable or set it to `compact`. Each tool call is one local HTTP request.
 
-| Compact tool | Purpose (legacy equivalents) |
+| Compact tool | Purpose (pre-0.15 names it replaces, which the service may still mention; they are rewritten) |
 |---|---|
 | `pcnx_report` | Report rows, `mode` `auto`/`refresh`/`live` (`pcnx_fetch`, `pcnx_refresh`, `pcnx_live_report`) |
 | `pcnx_job` | `job_id` with `output` `rows` or `file`, or up to 50 `job_ids` (`pcnx_jobs`, `pcnx_export`) |
 | `pcnx_source_set` | Saved-data preflight; `readiness: true` for 1 to 10 requests (`pcnx_source_readiness`) |
 | `pcnx_query` | Saved records by `domain`: `census`, `authorizations`, `eligibility`, `financial_eligibility`, `medications`, `diagnoses`, `plan_reviews`, `draft_documents` |
 | `pcnx_snapshots` | Saved snapshots; with `patid`/`patids`, patient snapshots (`pcnx_patient_snapshots`) |
-| `pcnx_patient_search`, `pcnx_sage_client_lookup` | Patient search (`pcnx_patients`); Admission Client Search (compact only) |
+| `pcnx_patient_search`, `pcnx_sage_client_lookup` | Patient search (`pcnx_patients`); Admission Client Search |
 | `pcnx_patient_chart`, `pcnx_printout` | Chart parts (`pcnx_patient_profile`, `_documents`, `_loc`); printouts (`pcnx_document`) |
 | `pcnx_document_detail`, `pcnx_document_batch`, `pcnx_document_coverage` | Document previews and coverage |
 | `pcnx_patient_data`, `pcnx_patient_overview` | One patient's saved rows; domains `admissions`, `authorizations`, `coverage`, `financial-eligibility`, `services-closed`, `services-submitted`, `discharges`, `medications`, `diagnoses`, `progress-notes`, `plan-reviews`, `draft-documents`; `source_row_numbers` (1 to 50, needs `snapshot_id`) |
@@ -201,14 +201,14 @@ Automatic reconnect is always on and gates all unattended routing (state `privat
 | `pcnx_patient_ids` | Candidate saved IDs by leading-zero padding; never merged |
 | `pcnx_authorization_review` | Authorizations for 1 to 50 PATIDs against `as_of`, `days_ahead` 0 to 365 (30) |
 | `pcnx_snapshot_changes` | Two explicit snapshots of one domain; `allow_scope_difference` |
-| `pcnx_changes` | Changes since the previous capture per domain (compact only); admissions skips Length of Stay and Age unless `compare_all_columns` |
-| `pcnx_worklist` | `authorizations-ending`, `no-recent-service`, `plans-due`, `drafts-aging` (compact only); `rules` below |
-| `pcnx_match` | Up to 200 rows to saved IDs: exact, leading-zero, unique name+DOB, ambiguous, not found (compact only) |
-| `pcnx_usage` | Jobs, reuses, browser time, queue waits by day, caller and kind (compact only) |
-| `pcnx_billing_export`, `pcnx_billing_auth_probe` | Billing (compact only) |
+| `pcnx_changes` | Changes since the previous capture per domain; admissions skips Length of Stay and Age unless `compare_all_columns` |
+| `pcnx_worklist` | `authorizations-ending`, `no-recent-service`, `plans-due`, `drafts-aging`; `rules` below |
+| `pcnx_match` | Up to 200 rows to saved IDs: exact, leading-zero, unique name+DOB, ambiguous, not found |
+| `pcnx_usage` | Jobs, reuses, browser time, queue waits by day, caller and kind |
+| `pcnx_billing_export`, `pcnx_billing_auth_probe` | Billing |
 | `pcnx_status`, `pcnx_reports`, `pcnx_connect`, `pcnx_discover_report`, `pcnx_inquire_month`, `pcnx_workflow_status`, `pcnx_workflow` | Status, reference, live actions |
 
-- Compact results are one JSON copy; rows default to 25 (max 500); `fields` keeps named keys (`fields_not_found`). A parameter that does not fit the `mode`, `domain` or `parts` is `INVALID_REQUEST`. Legacy names in server messages are rewritten. On both toolsets an argument a tool does not define, at any level, is refused before any request is sent; the error names it (never its value) and lists the accepted arguments, and the tool lists publish `additionalProperties: false`. Record arguments keep open keys: the service checks `pins` and `pcnx_match` `snapshot_ids`; workflow window `filters` go to the Divine database unchecked.
+- Compact results are one JSON copy; rows default to 25 (max 500); `fields` keeps named keys (`fields_not_found`). A parameter that does not fit the `mode`, `domain` or `parts` is `INVALID_REQUEST`. Legacy names in server messages are rewritten. An argument a tool does not define, at any level, is refused before any request is sent; the error names it (never its value) and lists the accepted arguments, and the tool lists publish `additionalProperties: false`. Record arguments keep open keys: the service checks `pins` and `pcnx_match` `snapshot_ids`; workflow window `filters` go to the Divine database unchecked.
 - `pcnx_connect` (optional `billing_recovery`) is unattended, like `Connect-PCNX.ps1`; only the local page's Connect button is attended.
 - `pcnx_worklist` `rules: true` applies SAPC Provider Manual windows: authorization submission by level of care (non-residential 30 days ahead, latest on time 21 days before the end; residential and RBH 7 days), plan intervals by census level of care (OP/IOP/RS review 30, update 90; residential 15, 30). drafts-aging applies the progress-note rule by default (3 business days after service, Crisis 1 day) unless `days` or `rules: false` is given. Other defaults: `days` 30/30/14/7. Rule-placed items carry `listed_by`; every authorization item has `sapc_submission_window`.
 
@@ -279,7 +279,7 @@ CSV is the default; `-Format xlsx` for Excel; `-OutputPath` saves an extra copy.
 
 | Environment variable | Meaning |
 |---|---|
-| `PCNX_TOOLSET` | `compact` (default) or `legacy` |
+| `PCNX_TOOLSET` | Unset or `compact`; any other value, including the removed `legacy`, stops the MCP server at start |
 | `PCNX_BROWSER_WORKERS` | Worker pool 1 to 4 (default 4) |
 | `PCNX_STATE_DIR`, `PCNX_DOWNLOADS_DIR` | State and downloads folders; must be fully qualified (drive, UNC or device path) or are refused |
 | `PCNX_CONNECTION_FILE` | Explicit `connection.json` for the MCP client, which then never starts the service |
@@ -332,6 +332,6 @@ Runtime order: Node `PCNX_NODE`, `$DIVINE_RUNTIME\node\bin\node.exe`, PATH, Code
 ## Development
 
 - `npm test` runs `node --test --test-concurrency=1 test.mjs *.test.mjs` serially with synthetic data. `prop.mjs` with `fast-check` supports property tests.
-- `mcp-compact-tools.snapshot.mjs` and `mcp-legacy-tools.snapshot.mjs` pin the tool surfaces (`mcp-compact-surface.test.mjs`).
+- `mcp-compact-tools.snapshot.mjs` pins the tool surface (`mcp-compact-schema.test.mjs`).
 - `Build-PCNX.ps1` packages the code with `README.md`, `package.json`, `package-lock.json`, `config.json` and `requirements-pdf.txt`; `Verify-PCNXPackage.ps1` checks each file against `manifest.json` (SHA-256). Update `manifest.json` when this file changes.
 - Browser fixtures cannot prove PCNX server behaviour; confirm it at rollout.

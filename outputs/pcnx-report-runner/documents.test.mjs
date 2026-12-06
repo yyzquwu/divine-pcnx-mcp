@@ -66,6 +66,8 @@ test('All Doc grid pagination captures accessible cells and preserves incomplete
  function render(){const rows=data[cat]||[];panel.setAttribute('aria-label',cat);panel.innerHTML='<div role="table">'+rows.slice(page*2,page*2+2).map(r=>'<div role="row">'+r.map(c=>'<div role="cell">'+c+'</div>').join('')+'</div>').join('')+'</div><span>'+Math.min(page*2+2,rows.length)+' of '+rows.length+' rows</span><button onclick="page=0;render()">Clear Filters</button><button aria-label="Go to first page" '+(page===0?'disabled':'')+' onclick="page=0;render()">First</button><button aria-label="Go to next page" '+((page+1)*2>=rows.length?'disabled':'')+' onclick="setTimeout(()=>{page++;render()},200)">Next</button>';};render();</script>`;
  try{await p.route('**/*',route=>route.fulfill({contentType:'text/html',body:html}));await p.goto('https://lasapcpcnx.netsmartcloud.com/#/home');const d=await captureIndex(p,{patid:'123',name:'ALPHA EXAMPLE',episode_scope:'All Episodes'},'fixture',()=>{});assert.equal(d.entries.length,4);assert.equal(d.sections[0].captured_pages,2);assert.equal(d.sections[0].count_verified,true);assert.equal(d.entries[3].historical,true);assert.equal(d.sections[4].rejected_rows.length,1);assert.equal(d.coverage.all_visible_category_pages_captured,false);}finally{await browser.close();}
 });
+// Dec 5 2026: ran on the legacy toolset until 0.19.0 removed it; now the compact toolset: pcnx_patient_documents is
+// pcnx_patient_chart parts [documents] and pcnx_document is pcnx_printout (same local requests), one JSON text copy.
 test('MCP document jobs serialize, page saved evidence, retain exact hashes on restart, and reject tampering',async()=>{
  const root=path.dirname(fileURLToPath(import.meta.url)),stateDir=await mkdtemp(path.join(os.tmpdir(),'pcnx-doc-test-')),dir=path.join(stateDir,'private','documents');
  const runner={status:async()=>({state:'ready'}),close:async()=>{}};let app=await createServer({port:0,stateDir,runner}),active=0,peak=0;
@@ -73,12 +75,12 @@ test('MCP document jobs serialize, page saved evidence, retain exact hashes on r
  app.queue.documents=async(v,id)=>{peak=Math.max(peak,++active);await new Promise(r=>setTimeout(r,15));active--;const d={action:v.action,identity:{patid:'123',verified_in_chart_header:true},generated_at:new Date().toISOString(),coverage:{longitudinal_completeness:false},entries:[{document_id:id+':1',document_type:'Fictional note',status:'Draft'},{document_id:id+':2',document_type:'Fictional note',status:'Final'}]},b=JSON.stringify(d),source_file=path.join(dir,id+'.json');await writeFile(source_file,b);return {source_file,sha256:createHash('sha256').update(b).digest('hex')};};
  const c=new Client({name:'documents-test',version:'1'});
  try{
-  await c.connect(new StdioClientTransport({command:process.execPath,args:[path.join(root,'mcp.mjs')],env:{...process.env,PCNX_TOOLSET:'legacy',PCNX_CONNECTION_FILE:path.join(stateDir,'private','connection.json')},stderr:'pipe'}));
-  const call=async(name,args)=>{const r=await c.callTool({name,arguments:args});assert.ok(!r.isError,JSON.stringify(r));return r.structuredContent;};
-  const a=await call('pcnx_patient_documents',{name:'Alpha Example'}),b=await call('pcnx_document',{patid:'123',kind:'progress-note',start_date:'2026-07-08',end_date:'2026-07-08'});
+  await c.connect(new StdioClientTransport({command:process.execPath,args:[path.join(root,'mcp.mjs')],env:{...process.env,PCNX_TOOLSET:'compact',PCNX_CONNECTION_FILE:path.join(stateDir,'private','connection.json')},stderr:'pipe'}));
+  const call=async(name,args)=>{const r=await c.callTool({name,arguments:args});assert.ok(!r.isError,JSON.stringify(r));return JSON.parse(r.content[0].text);};
+  const a=await call('pcnx_patient_chart',{parts:['documents'],name:'Alpha Example'}),b=await call('pcnx_printout',{patid:'123',kind:'progress-note',start_date:'2026-07-08',end_date:'2026-07-08'});
   assert.equal((await app.queue.wait(a.id)).state,'complete');assert.equal((await app.queue.wait(b.id)).state,'complete');assert.equal(peak,1);
-  const q=await call('pcnx_patient_documents',{snapshot_id:a.id,limit:1});assert.equal(q.rows[0].status,'Draft');assert.equal(q.next_offset,1);
-  assert.equal((await call('pcnx_patient_documents',{snapshot_id:a.id,limit:1,offset:1})).rows[0].status,'Final');
+  const q=await call('pcnx_patient_chart',{parts:['documents'],snapshot_id:a.id,limit:1});assert.equal(q.rows[0].status,'Draft');assert.equal(q.next_offset,1);
+  assert.equal((await call('pcnx_patient_chart',{parts:['documents'],snapshot_id:a.id,limit:1,offset:1})).rows[0].status,'Final');
   for(const v of [{snapshot_id:'../../x'},{snapshot_id:a.id,limit:101},{snapshot_id:a.id,offset:-1},{snapshot_id:a.id,sql:'SELECT 1'}])await assert.rejects(readDocuments(app.store,dir,v));
   await c.close();await app.close();app=await createServer({port:0,stateDir,runner});assert.deepEqual(await readDocuments(app.store,dir,{snapshot_id:a.id,limit:1}),q);
   const f=path.join(dir,a.id+'.json'),bytes=await readFile(f);await writeFile(f,Buffer.concat([bytes,Buffer.from(' ')]));await assert.rejects(readDocuments(app.store,dir,{snapshot_id:a.id}),e=>e.code==='SOURCE_CHANGED');

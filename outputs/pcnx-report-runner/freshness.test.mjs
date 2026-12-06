@@ -242,6 +242,5 @@ test('MCP: requested_by is stripped from tool arguments and sent as a header; de
   seen.length=0;c=await connect('rbh-roster-job','whatever');
   try{await c.callTool({name:'pcnx_report',arguments:args});}finally{await c.close();}
   assert.equal(seen[0].by,'rbh-roster-job');
-  const legacy=buildServer({api,toolset:'legacy'}),[ct,st]=InMemoryTransport.createLinkedPair();await legacy.connect(st);const lc=new Client({name:'legacy-client',version:'1'});await lc.connect(ct);
-  try{const t=(await lc.listTools()).tools.find(t=>t.name==='pcnx_refresh');assert.equal('requested_by' in t.inputSchema.properties,false);seen.length=0;await lc.callTool({name:'pcnx_refresh',arguments:{report:'census',start_date:'2000-01-01',end_date:'2026-11-11'}});assert.equal(seen[0].by,'legacy-client');}finally{await lc.close();}
+  // Dec 5 2026: the legacy toolset (no requested_by field; calls tagged by the client name) was removed in 0.19.0; its check went with it.
 });

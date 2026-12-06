@@ -129,16 +129,20 @@ test('queue completion waiting avoids periodic SQLite reads and releases all lis
   const stopped=q.wait('a');q.closing=true;await assert.rejects(stopped,e=>e.code==='STOPPING');assert.equal(q.waiters.size,0);
 });
 
+// Dec 5 2026: ran on the legacy toolset until 0.19.0 removed it; now the compact toolset: pcnx_live_report / pcnx_refresh /
+// pcnx_fetch are pcnx_report modes live / refresh / auto, and pcnx_job rows=true is pcnx_job output rows. The legacy schema
+// default (max_age_minutes 60 in the published schema) has no compact counterpart: compact applies 60 in code, so the test
+// checks the tool is listed and the refresh reuses the job, as before.
 test('MCP exposes cached defaults, live report rows and bounded job paging; errors retain job IDs',async()=>{
-  const f=await fixture(),c=new Client({name:'live-api-test',version:'1'}),transport=new StdioClientTransport({command:process.execPath,args:[path.join(root,'mcp.mjs')],env:{...process.env,PCNX_TOOLSET:'legacy',PCNX_CONNECTION_FILE:path.join(f.stateDir,'private','connection.json')},stderr:'pipe'});
+  const f=await fixture(),c=new Client({name:'live-api-test',version:'1'}),transport=new StdioClientTransport({command:process.execPath,args:[path.join(root,'mcp.mjs')],env:{...process.env,PCNX_TOOLSET:'compact',PCNX_CONNECTION_FILE:path.join(f.stateDir,'private','connection.json')},stderr:'pipe'});
   try{
-    await c.connect(transport);const {tools}=await c.listTools();assert.equal(tools.length,39);assert.equal(tools.find(t=>t.name==='pcnx_refresh').inputSchema.properties.max_age_minutes.default,60);
-    const call=async(name,args)=>{const r=await c.callTool({name,arguments:args});assert.ok(!r.isError,JSON.stringify(r));return r.structuredContent;};
-    const a=await call('pcnx_live_report',{...filters,limit:1});assert.equal(a.state,'complete');assert.equal(a.rows[0]['Patient ID'],'00123');
-    const b=await call('pcnx_job',{id:a.id,rows:true,wait_ms:8000,offset:1,limit:2});assert.equal(b.rows.length,2);assert.equal(b.snapshot.id,a.id);assert.equal(f.ctl.calls,1);
-    const next=await call('pcnx_refresh',filters);await f.app.queue.wait(next.id);assert.equal(next.id,a.id);assert.equal(f.ctl.calls,1);
-    const cached=await call('pcnx_fetch',{...filters,limit:1});assert.equal(cached.reused,true);assert.equal(cached.rows.length,1);assert.equal(f.ctl.calls,1);
-    assert.equal((await c.callTool({name:'pcnx_job',arguments:{id:a.id,offset:1}})).isError,true);
-    f.ctl.fail=true;const r=await c.callTool({name:'pcnx_live_report',arguments:filters});assert.equal(r.isError,true);const err=JSON.parse(r.content[0].text);assert.equal(err.code,'DOWNLOAD_FAILED');assert.equal(f.app.store.job(err.job_id).state,'failed');
+    await c.connect(transport);const {tools}=await c.listTools();assert.equal(tools.length,32);assert.ok(tools.find(t=>t.name==='pcnx_report').inputSchema.properties.max_age_minutes);
+    const call=async(name,args)=>{const r=await c.callTool({name,arguments:args});assert.ok(!r.isError,JSON.stringify(r));return JSON.parse(r.content[0].text);};
+    const a=await call('pcnx_report',{mode:'live',...filters,limit:1});assert.equal(a.state,'complete');assert.equal(a.rows[0]['Patient ID'],'00123');
+    const b=await call('pcnx_job',{job_id:a.id,output:'rows',wait_ms:8000,offset:1,limit:2});assert.equal(b.rows.length,2);assert.equal(b.snapshot.id,a.id);assert.equal(f.ctl.calls,1);
+    const next=await call('pcnx_report',{mode:'refresh',...filters});await f.app.queue.wait(next.id);assert.equal(next.id,a.id);assert.equal(f.ctl.calls,1);
+    const cached=await call('pcnx_report',{mode:'auto',...filters,limit:1});assert.equal(cached.reused,true);assert.equal(cached.rows.length,1);assert.equal(f.ctl.calls,1);
+    assert.equal((await c.callTool({name:'pcnx_job',arguments:{job_id:a.id,offset:1}})).isError,true);
+    f.ctl.fail=true;const r=await c.callTool({name:'pcnx_report',arguments:{mode:'live',...filters}});assert.equal(r.isError,true);const err=JSON.parse(r.content[0].text);assert.equal(err.code,'DOWNLOAD_FAILED');assert.equal(f.app.store.job(err.job_id).state,'failed');
   }finally{await c.close();await f.app.close();}
 });

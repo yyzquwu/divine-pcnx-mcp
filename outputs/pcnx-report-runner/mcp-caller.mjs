@@ -9,8 +9,7 @@ import { errorResult, date } from './mcp-common.mjs';
 const NOT_TAGGED = new Set(['pcnx_connect', 'pcnx_workflow']);
 export const requestedByField = z.string().max(200).optional().describe('Usage label only.');
 
-// schema=false (legacy rollback toolset): its tool list stays byte-identical; calls are still tagged by the fallback.
-export function tagServer(server, api, { env = process.env, schema = true } = {}) {
+export function tagServer(server, api, { env = process.env } = {}) {
   const scope = new AsyncLocalStorage();
   const fixed = callerSlug(env.PCNX_REQUESTED_BY);
   const fallback = () => fixed ?? callerSlug(server.server?.getClientVersion?.()?.name) ?? UNKNOWN;
@@ -18,7 +17,7 @@ export function tagServer(server, api, { env = process.env, schema = true } = {}
   const register = server.registerTool.bind(server);
   // Job-creating tools (readOnlyHint false, except connect/workflow, which create no connector job) accept requested_by.
   server.registerTool = (name, config, cb) => {
-    if (!schema || config?.annotations?.readOnlyHint !== false || NOT_TAGGED.has(name) || !config.inputSchema || 'requested_by' in config.inputSchema) return register(name, config, cb);
+    if (config?.annotations?.readOnlyHint !== false || NOT_TAGGED.has(name) || !config.inputSchema || 'requested_by' in config.inputSchema) return register(name, config, cb);
     return register(name, { ...config, inputSchema: { ...config.inputSchema, requested_by: requestedByField } }, (v, extra) => {
       const { requested_by, ...rest } = v ?? {};
       return scope.run(callerSlug(requested_by) ?? fallback(), () => cb(rest, extra));
