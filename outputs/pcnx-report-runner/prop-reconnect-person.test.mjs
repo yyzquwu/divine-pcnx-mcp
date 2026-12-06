@@ -21,7 +21,23 @@ const DEFAULT_CFG = { max: 60, gap: 5, backoff: [5, 10, 20, 30], person: 60, ove
 const NON_PERSON = [...fixed.FAILURE_CODES].filter(c => !PERSON.has(c));
 // Files the fixed class may add beside the state file without the frozen class (the DEFECT-RECONNECT-02 failure anchor).
 const EXTRA_FILES = new Set([fixed.FAILURE_ANCHOR_FILE].filter(Boolean));
-const comparableFiles = fs => [...fs.files.entries()].filter(([p]) => !p.endsWith('.tmp') && !EXTRA_FILES.has(p.split(/[\\/]/).pop())).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+// Refusal lines follow the per-(code, source) throttle since DEFECT-RECONNECT-04 (the frozen class remembered only the
+// last pair, so interleaved refusals wrote more lines there). They are left out of the line-for-line comparison and
+// checked by the new rule instead (refuseLinesOk); one caller's refusal lines are compared with the frozen class in
+// prop-reconnect-pure.test.mjs.
+const isRefuse = line => line.includes('"event":"refuse"');
+const comparableFiles = fs => [...fs.files.entries()].filter(([p]) => !p.endsWith('.tmp') && !EXTRA_FILES.has(p.split(/[\\/]/).pop()))
+  .map(([p, v]) => [p, p.endsWith('.jsonl') ? String(v).split('\n').filter(l => !isRefuse(l)).join('\n') : v]).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+function refuseLinesOk(fs, label) {
+  const last = new Map(); // per process, as before: a restart (a 'load' line) starts the throttle empty
+  for (const l of String(fs.files.get(JOURNAL_FILE(DIR)) ?? '').split('\n').filter(Boolean)) {
+    if (l.includes('"event":"load"')) { last.clear(); continue; }
+    if (!isRefuse(l)) continue;
+    const e = JSON.parse(l), k = `${e.code}|${e.source}`, at = Date.parse(e.at);
+    if (last.has(k)) assert.ok(at - last.get(k) >= 60000, `${label}: ${k} journaled twice within a minute`);
+    last.set(k, at);
+  }
+}
 
 // ---- two instances on one clock: the fixed class and the frozen oracle -----------------------------------------------
 async function pair({ cfg = DEFAULT_CFG, start = T0 } = {}) {
@@ -92,6 +108,7 @@ async function sameOutputs(P, label) {
   assert.equal(a.g.statusMessage(), b.g.statusMessage(), `${label}: status message`);
   assert.deepEqual(a.g.state, b.g.state, `${label}: in-memory state`);
   assert.deepEqual(comparableFiles(a.fs), comparableFiles(b.fs), `${label}: state file, journal and every other file`);
+  refuseLinesOk(a.fs, label);
   assert.deepEqual(a.alerts, b.alerts, `${label}: alerts`);
   assert.equal(a.g.personNeeded, b.g.personNeeded);
   assert.equal(a.g.failures, b.g.failures);

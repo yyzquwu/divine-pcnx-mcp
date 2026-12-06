@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { fc } from './prop.mjs';
 import { AutoReconnect, reconnectConfig, RECONNECT_DEFAULTS, validState, validStateV1, migrateV1, freshState, pacificDay, nextPacificMidnight, stopCodeFor, REASON_STOP_CODES, FAILURE_CODES, STOP_CODES, SOURCES, CODES, isRefusal } from './auto-reconnect.mjs';
 import { ReportError } from './report.mjs';
+import * as Frozen from './prop-reconnect-frozen-fixture.mjs';
 import { MIN, SEC, H, iso, memFs, clocks, pday, nextMid, STATE_FILE, readDisk, readJournal, harness, DIR } from './prop-reconnect-support.mjs';
 
 const T0 = Date.parse('2026-11-07T18:00:00Z');
@@ -138,12 +139,29 @@ test('B-DOC-055 | for every reason string that is not an Object.prototype member
   }), { examples: [['never_seen_before', undefined], ['identifier_changed', undefined], [null, new Error('boom')], ['authenticated', undefined]] });
   for (const code of FAILURE_CODES) assert.ok(validState({ ...freshState(T0), consecutive_failures: 1, backoff_step: 1, failing_since: iso(T0), last_failure_at: iso(T0), last_failure_code: code }), code);
 });
-test('B-DOC-055 | OPEN DEFECT | for every reason string, stopCodeFor returns a member of FAILURE_CODES', { todo: 'DEFECT-RECONNECT-03' }, () => {
+test('B-DOC-055 | TESTED, fixed Dec 3 2026 (DEFECT-RECONNECT-03) | for every reason string, including every Object.prototype member name, stopCodeFor returns a member of FAILURE_CODES', () => {
+  for (const name of PROTO_NAMES) assert.equal(stopCodeFor(name), 'unknown', name);
   fc.assert(fc.property(arbReason, arbError, (reason, error) => { assert.ok(FAILURE_CODES.has(stopCodeFor(reason, error)), String(reason)); }));
 });
-test('DEFECT-RECONNECT-03 pin | stopCodeFor(\'toString\') returns Object.prototype.toString, not a failure code; a settle with it still stores unknown', async () => {
-  assert.equal(stopCodeFor('toString'), Object.prototype.toString);
-  assert.equal(stopCodeFor('__proto__'), Object.prototype);
+// Guard: the function as it was at 57a54f1, frozen. For every reason and error that is not an Object.prototype member
+// name the result is exactly today's. For those names today's value was never stored (#applyFailure turned anything that
+// is not a failure code into unknown, see the pin), so nothing reachable changes.
+const stopCodeFor57a54f1 = (reason, error) => {
+  if (reason && reason !== 'authenticated') return REASON_STOP_CODES[reason] ?? 'unknown';
+  if (error?.routing_exception) return 'exception';
+  if (error) return error instanceof ReportError && ['SIGN_IN_REQUIRED', 'SESSION_REUSE_UNAVAILABLE'].includes(error.code) ? 'not_ready' : 'exception';
+  return 'not_ready';
+};
+test('DEFECT-RECONNECT-03 guard | for every reason (every mapped key, authenticated, empty, null, undefined, any string, near-miss spellings, numbers) that is not an Object.prototype member name, and every thrown value, stopCodeFor equals the frozen 57a54f1 function', () => {
+  const nearMiss = Object.keys(REASON_STOP_CODES).flatMap(k => [k.toUpperCase(), ` ${k}`, `${k} `, k.replace('_', '-')]);
+  const arbAnyReason = fc.oneof(arbReason, fc.string({ maxLength: 40 }), fc.integer(), fc.constantFrom(...nearMiss));
+  fc.assert(fc.property(arbAnyReason.filter(r => !PROTO_NAMES.includes(r)), arbError, (reason, error) => { assert.equal(stopCodeFor(reason, error), stopCodeFor57a54f1(reason, error)); }));
+  for (const reason of Object.keys(REASON_STOP_CODES)) for (const error of [undefined, new Error('x')]) assert.equal(stopCodeFor(reason, error), stopCodeFor57a54f1(reason, error), reason);
+});
+test('DEFECT-RECONNECT-03 pin, fixed Dec 3 2026 | stopCodeFor(\'toString\'), (\'__proto__\') and (\'constructor\') return unknown; a settle with it stores unknown, as it always did', async () => {
+  assert.equal(stopCodeFor('toString'), 'unknown');
+  assert.equal(stopCodeFor('__proto__'), 'unknown');
+  assert.equal(stopCodeFor('constructor'), 'unknown');
   const X = await harness({ cfg: { max: 60, gap: 5, backoff: [5, 10, 20, 30], person: 60, over: 60 }, start: T0 });
   await X.g.settle(await X.g.reserve('sign_in'), { ok: false, stop_code: stopCodeFor('constructor') });
   assert.equal(X.g.snapshot().last_failure_code, 'unknown');
@@ -163,13 +181,31 @@ test('B-DOC-057 | for a stream of refusals of one code and source at any times, 
     for (const e of await refusalLines(events)) { const want = last === null || e.at - last >= 60 * SEC; assert.equal(e.line, want); if (want) last = e.at; }
   }));
 });
-test('B-DOC-057 | OPEN DEFECT | for any interleaved stream of refusals, each (code, source) is journaled at most once in any 60-second window', { todo: 'DEFECT-RECONNECT-04' }, async () => {
+test('B-DOC-057 | TESTED, fixed Dec 3 2026 (DEFECT-RECONNECT-04) | for any interleaved stream of refusals, each (code, source) is journaled at most once in any 60-second window, and exactly for its first refusal and each one at least 60 s after its last line', async () => {
   await fc.assert(fc.asyncProperty(arbRefusals, async events => {
-    const lines = (await refusalLines(events)).filter(e => e.line);
+    const out = await refusalLines(events), lines = out.filter(e => e.line);
     for (const a of lines) for (const b of lines) if (a !== b && a.code === b.code && a.source === b.source) assert.ok(Math.abs(a.at - b.at) >= 60 * SEC, `${a.code}/${a.source} twice within a minute`);
+    const last = new Map();
+    for (const e of out) { const k = `${e.code}|${e.source}`, want = !last.has(k) || e.at - last.get(k) >= 60 * SEC; assert.equal(e.line, want, k); if (want) last.set(k, e.at); }
   }));
 });
-test('DEFECT-RECONNECT-04 pin | two sources alternating within one second each write a refusal line every time (the throttle remembers only the last refusal)', async () => {
+// Guard: the frozen class of 57a54f1 as the oracle. One caller (one code and source, any times, the wall clock also
+// stepping back): the journal is the same, line for line and time for time. Only interleaved streams change.
+async function refusalJournals(events, Klass) {
+  const h = clocks(T0), fs = memFs(), g = new Klass({ dir: 'mem-ar', clock: h.clock, uptime: h.uptime, monotonic: h.monotonic, fs });
+  for (const e of events) { h.advance(e.dt); if (e.back) h.jumpWall(-e.back); await g.noteRefusal(e.code, e.source); }
+  return readJournal(fs, 'mem-ar');
+}
+const arbOneCaller = fc.tuple(fc.constantFrom(...Object.values(CODES)), fc.constantFrom(...SOURCES, 'unscoped'), fc.array(fc.record({ dt: fc.oneof(fc.constantFrom(0, 1, 59, 60, 61).map(s => s * SEC), fc.integer({ min: 0, max: 200 }).map(s => s * SEC), fc.integer({ min: 0, max: 120000 })), back: fc.oneof(fc.constant(0), fc.constant(0), fc.constant(0), fc.integer({ min: 1, max: 300 }).map(s => s * SEC)) }), { maxLength: 40 }))
+  .map(([code, source, es]) => es.map(e => ({ ...e, code, source })));
+test('DEFECT-RECONNECT-04 guard | for every stream of refusals from one caller (one code and one source, any spacing including sub-second, the wall clock stepping back), the journal equals the frozen 57a54f1 class line for line', async () => {
+  await fc.assert(fc.asyncProperty(arbOneCaller, async events => {
+    assert.deepEqual(await refusalJournals(events, AutoReconnect), await refusalJournals(events, Frozen.AutoReconnect));
+  }));
+});
+test('DEFECT-RECONNECT-04 pin, fixed Dec 3 2026 | two sources alternating within one second: each writes its first line only (the frozen class wrote one every time)', async () => {
   const events = [0, 1, 2, 3].map(i => ({ code: CODES.COOLDOWN, source: i % 2 ? 'propagation' : 'sign_in', dt: SEC }));
-  assert.deepEqual((await refusalLines(events)).map(e => e.line), [true, true, true, true]);
+  assert.deepEqual((await refusalLines(events)).map(e => e.line), [true, true, false, false]);
+  assert.equal((await refusalJournals(events, Frozen.AutoReconnect)).length, 4);
+  assert.equal((await refusalJournals(events, AutoReconnect)).length, 2);
 });

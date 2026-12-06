@@ -98,6 +98,9 @@ export const ATTENDED_MAX_MS = 600000;
 export const FAILURE_ALERT_AT = 3;
 const SKEW_MS = 120000;
 const REFUSE_JOURNAL_MS = 60000;
+// Dec 3 2026 (DEFECT-RECONNECT-04): the refusal throttle remembers each (code, source) it journaled, at most this many
+// (5 refusal codes x 7 sources = 35 are possible; the least recently journaled is forgotten first).
+const REFUSE_JOURNAL_KEYS = 64;
 
 export const FAILING_STATUS_MESSAGE = 'Automatic sign-in did not finish. It retries by itself on its schedule (see auto_reconnect.next_allowed_at); queued work resumes after PCNX Home is verified. A person can click Connect PCNX at any time.';
 export const PERSON_STATUS_MESSAGES = Object.freeze({
@@ -256,7 +259,7 @@ export class AutoReconnect {
     this.state = null; this.loaded = false;
     this.inFlight = 0; this.attemptSeq = 0;
     this.routesOpen = 0; this.lastAttemptMono = null; this.authorities = new WeakSet(); this.revokers = new Set();
-    this.writes = Promise.resolve(); this.lastRefusal = null; this.skewJournaled = false; this.pendingAnnounce = null; this.lastFailureMono = null;
+    this.writes = Promise.resolve(); this.refusalsJournaled = new Map(); this.skewJournaled = false; this.pendingAnnounce = null; this.lastFailureMono = null;
   }
   static async open(options) { const a = new AutoReconnect(options); await a.load(); return a; }
   get gapMs() { return this.config.min_gap_minutes * 60000; }
@@ -495,10 +498,14 @@ export class AutoReconnect {
     const f = this.#failureRemaining(now, Math.max(0, this.#effective(now).elapsed));
     return f ? { code: CODES.COOLDOWN, reason: f.reason, next_allowed_at: iso(now + Math.max(1000, f.remaining)) } : null;
   }
+  // One journal line per (code, source) per minute. Until Dec 3 2026 only the last (code, source) was remembered, so two
+  // callers alternating each wrote a line every time (DEFECT-RECONNECT-04). For one (code, source) the lines are as before.
   async noteRefusal(code, source) {
-    const now = this.clock(), last = this.lastRefusal;
-    if (last && last.code === code && last.source === source && now - last.at < REFUSE_JOURNAL_MS) return;
-    this.lastRefusal = { code, source, at: now };
+    const now = this.clock(), key = `${typeof code}:${code}\u0000${typeof source}:${source}`, at = this.refusalsJournaled.get(key);
+    if (at !== undefined && now - at < REFUSE_JOURNAL_MS) return;
+    this.refusalsJournaled.delete(key);
+    if (this.refusalsJournaled.size >= REFUSE_JOURNAL_KEYS) this.refusalsJournaled.delete(this.refusalsJournaled.keys().next().value);
+    this.refusalsJournaled.set(key, now);
     await this.journal({ event: 'refuse', code, source });
   }
   // Reserve one unattended attempt before any routing. Throws a clean refusal; never routes on failure to persist.
@@ -700,7 +707,9 @@ const noteResult = (scope, r) => { if (!(r?.ready === true && r.clean !== false)
 const noteException = (scope, e) => recordFailure(scope, e?.routing_exception ? 'exception' : stopCodeFor(null, e));
 
 export function stopCodeFor(reason, error) {
-  if (reason && reason !== 'authenticated') return REASON_STOP_CODES[reason] ?? 'unknown';
+  // Dec 3 2026 (DEFECT-RECONNECT-03): own keys only, so an Object.prototype name ('constructor', 'toString', '__proto__')
+  // is 'unknown' like any other unmapped reason (it already was by the time #applyFailure stored it).
+  if (reason && reason !== 'authenticated') return Object.hasOwn(REASON_STOP_CODES, reason) ? REASON_STOP_CODES[reason] : 'unknown';
   if (error?.routing_exception) return 'exception';
   if (error) return error instanceof ReportError && ['SIGN_IN_REQUIRED', 'SESSION_REUSE_UNAVAILABLE'].includes(error.code) ? 'not_ready' : 'exception';
   return 'not_ready';

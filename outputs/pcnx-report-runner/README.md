@@ -259,7 +259,7 @@ CSV is the default; `-Format xlsx` for Excel; `-OutputPath` saves an extra copy.
 | `private_directory` | path relative to the code | | `../../work/pcnx-runner/private` | Vault folder |
 | `credential_file`, `session_file` | name | | `login.dpapi`, `session.dpapi` | Vault files (`credential_file` used by `Configure-Login.ps1`) |
 | `session_identifier_sha256` | 64 hex | | none | SHA-256 of the trimmed, lower-cased Netsmart ID; required for unattended routing |
-| `auto_reconnect_backoff_minutes` | integer or list | 1 to 10 values, each 1 to 240 | `[5,10,20,30]` | Wait after each failure; last repeats |
+| `auto_reconnect_backoff_minutes` | integer or list | 1 to 10 values, each 1 to 240 | `[5,10,20,30]` | Wait after each failure, in the order given (not sorted: a later value may be shorter); last repeats |
 | `auto_reconnect_max_per_day` | integer | 60 to 144 (lower raised to 60) | 60 | Attempts per Pacific day before slowing |
 | `auto_reconnect_min_gap_minutes` | integer | 5 to 60 | 5 | Gap between attempts |
 | `auto_reconnect_over_budget_minutes` | integer | 30 to 240 | 60 | Spacing after the budget |
