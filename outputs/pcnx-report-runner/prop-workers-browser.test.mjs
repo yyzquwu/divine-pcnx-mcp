@@ -11,7 +11,7 @@ import path from 'node:path';
 import os from 'node:os';
 import {chromium} from 'playwright';
 import {Runner,ReportError,origin} from './report.mjs';
-import {BrowserWorkers} from './browser-workers.mjs';
+import {BrowserWorkers,CAREFUL_CANCEL} from './browser-workers.mjs';
 import {pageKind} from './harmless-close.mjs';
 
 const home='<div>AVPM | DIVI | Fictional provider</div><button>Logout</button><input aria-label="What can I help you find?">';
@@ -63,4 +63,16 @@ test('DEFECT-WORKERS-04 pin (real browser) | cancel() closes an active worker wi
   const r=await f.workers.acquire('busy');await r.page.setContent(home+'<div role="dialog"><p>Synthetic unsaved dialog</p><button>OK</button></div>');
   const page=r.page;await f.workers.cancel();
   assert.equal(page.isClosed(),true);
+});
+// DEFECT-WORKERS-04 is built behind CAREFUL_CANCEL, off by default (the pin above is the default behaviour).
+test('DEFECT-WORKERS-04 with CAREFUL_CANCEL on (real browser) | cancel() keeps a worker window that shows a dialog and closes one proved at clean Home, within the proof budget',async t=>{
+  const was={...CAREFUL_CANCEL};CAREFUL_CANCEL.enabled=true;t.after(()=>Object.assign(CAREFUL_CANCEL,was));
+  const f=await fixture(t);
+  const busy=await f.workers.acquire('busy');await busy.page.setContent(home+'<div role="dialog"><p>Synthetic unsaved dialog</p><button>OK</button></div>');
+  const clean=await f.workers.acquire('clean');
+  const kept=busy.page,closed=clean.page;
+  const t0=performance.now();await f.workers.cancel();const ms=performance.now()-t0;
+  assert.equal(kept.isClosed(),false,'the dialog window was closed');
+  assert.equal(closed.isClosed(),true,'the clean Home window was kept');
+  assert.ok(ms<CAREFUL_CANCEL.proofMs+2000,`cancel took ${Math.round(ms)} ms`);
 });

@@ -6,6 +6,11 @@ import {settleOpeningOverlay} from './auth.mjs';
 import {reportCode,reportSurface} from './report-diagnostics.mjs';
 // 0.18.45: a main-session surface found while preparing a wave is not this job's doing (hold-policy.mjs mainSurface).
 const MAIN_SURFACE=new Set(['UNEXPECTED_OPEN_FORM','WORKER_REVIEW_REQUIRED','REPORT_DATE_REVIEW_REQUIRED']);
+// Careful rules (Dec 3 2026), each behind its own switch and OFF by default: off, the pool does exactly what it did before
+// for every input. Nobody has seen what these windows hold on real PCNX pages, and each rule can keep a window open that
+// today closes by itself; reports/fix-worker-pool.md says what evidence would justify turning one on.
+// DEFECT-WORKERS-04: the shutdown abort (cancel) closes only workers proved at single-page clean Home within proofMs.
+export const CAREFUL_CANCEL={enabled:false,proofMs:3000};
 
 export function workerCount(value=4){
   if(!/^[1-4]$/.test(String(value)))throw new ReportError('INVALID_CONFIG','PCNX_BROWSER_WORKERS must be an integer from 1 to 4.');
@@ -268,7 +273,30 @@ export class BrowserWorkers {
     return !this.active.size&&!this.held.size;
   }
   async showReview(){for(const r of this.held.values())for(const p of r.ctx?.pages()||[])if(!p.isClosed())await p.bringToFront();}
-  async cancel(){this.stopping=true;for(const slot of this.active.values())await slot.runner?.ctx?.close();}
+  async cancel(){
+    this.stopping=true;
+    if(!CAREFUL_CANCEL.enabled){for(const slot of this.active.values())await slot.runner?.ctx?.close();return;}
+    // DEFECT-WORKERS-04 (switch CAREFUL_CANCEL, off by default): close only the workers proved, within the budget, to be
+    // one page at clean authenticated Home; every other window stays open. All proofs run at once, so a page that never
+    // answers costs at most CAREFUL_CANCEL.proofMs and the abort stays bounded.
+    const slots=[...this.active.values()];
+    const proved=await Promise.all(slots.map(slot=>this.cancelProof(slot.runner)));
+    for(const [i,slot] of slots.entries())if(proved[i]&&slot.runner?.ctx===proved[i])await proved[i].close();
+  }
+  // Resolves to the worker's context when its only page is proved at clean authenticated Home (the retained-window Home
+  // proof, then the final DOM fence) within CAREFUL_CANCEL.proofMs; otherwise null. Never throws, never clicks.
+  async cancelProof(r){
+    const ctx=r?.ctx,page=r?.page;let timer;
+    try{
+      if(!ctx||!page||page.isClosed())return null;
+      const pages=ctx.pages();
+      if(!Array.isArray(pages)||pages.length!==1||pages[0]!==page)return null;
+      const unchanged=()=>r.ctx===ctx&&r.page===page&&!page.isClosed()&&ctx.pages().length===1&&ctx.pages()[0]===page;
+      const proof=(async()=>await r.workerTeardownHome({allowedPages:pages})===true&&unchanged()&&await teardownFence(pages)&&unchanged()&&page.url()===origin+'/#/home')();
+      const ok=await Promise.race([proof.catch(()=>false),new Promise(resolve=>{timer=setTimeout(()=>resolve(false),CAREFUL_CANCEL.proofMs);})]);
+      return ok===true?ctx:null;
+    }catch{return null;}finally{clearTimeout(timer);}
+  }
   // DEFECT-WORKERS-02 (Dec 3 2026): a window whose close fails no longer stops teardown. Every window gets the same close
   // as before, in the same order, then the separate review browser, then the bookkeeping is cleared; the first failure
   // is then thrown unchanged, so a caller sees the same rejection it saw when the loop stopped at that window.

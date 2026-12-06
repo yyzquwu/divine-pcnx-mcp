@@ -7,11 +7,12 @@ import assert from 'node:assert/strict';
 import {fc} from './prop.mjs';
 import {product} from './prop.mjs';
 import {Runner,origin} from './report.mjs';
-import {BrowserWorkers,parallelRead} from './browser-workers.mjs';
+import {BrowserWorkers,parallelRead,CAREFUL_CANCEL} from './browser-workers.mjs';
+import {FrozenBrowserWorkers} from './proof-workers-frozen.mjs';
 import {reports} from './catalog.mjs';
 import {settleWorkerHold} from './hold-policy.mjs';
 import {armNoPage} from './proof-workers-support.mjs';
-import {makePool,patchProbes,retain,foreignPage,fakeQueue,personHome,personCloseWindow,HOME} from './prop-workers-support.mjs';
+import {makePool,patchProbes,retain,foreignPage,fakeQueue,personHome,personCloseWindow,HOME,ProbeWorld} from './prop-workers-support.mjs';
 
 // The real Runner.isAuthenticated, captured before the probes are patched (B-DOC-076 runs it on a real Runner).
 const realIsAuthenticated=Runner.prototype.isAuthenticated;
@@ -274,13 +275,55 @@ async function cancelRun(surfaces){
     ws.push({s,ctx:r.ctx});}
   await w.cancel();return ws;
 }
-test('B-HIST-010 | OPEN DEFECT | cancel() closes an active worker context only when that worker is a single page at verified clean authenticated Home; any other surface stays open for review',{todo:'DEFECT-WORKERS-04'},async()=>{
+test('B-HIST-010 | OPEN DEFECT in the default configuration | cancel() closes an active worker context only when that worker is a single page at verified clean authenticated Home; any other surface stays open for review',{todo:'DEFECT-WORKERS-04 (built behind CAREFUL_CANCEL, off by default; see the switch-on tests below)'},async()=>{
   await fc.assert(fc.asyncProperty(cancelCase,async surfaces=>{
     for(const x of await cancelRun(surfaces))if(x.s!=='home')assert.ok(!x.ctx.closed,'cancel closed a worker showing '+x.s);
   }),{examples:[[['dialog']]]});
 });
 test('DEFECT-WORKERS-04 pin | current behaviour: cancel() closes an active worker whose page shows a dialog (or a form, or a second page)',async()=>{
   for(const s of ['dialog','form','extra']){const [x]=await cancelRun([s]);assert.equal(x.ctx.closed,true,s);}
+});
+
+// ---- DEFECT-WORKERS-04: the careful rule exists behind CAREFUL_CANCEL, OFF by default (Dec 3 2026) ----------------------
+// Off (default), cancel() behaves exactly as the frozen 571c1b8 copy (proof-workers-frozen.mjs): checked here over every
+// mix of worker surfaces, and for every pool path by the history guard in proof-workers-pool. The todo test above stays
+// pending because it describes the default configuration. The tests below turn the switch on for their own duration only.
+const withSwitch=async(sw,fn,extra={})=>{const was={...sw};Object.assign(sw,{enabled:true},extra);try{return await fn();}finally{Object.assign(sw,was);}};
+async function cancelRunWith(Cls,surfaces){
+  const world=new ProbeWorld(),owner=world.owner(),w=new Cls(owner,4,{autoClose:false});const ws=[];
+  for(const [i,s] of surfaces.entries()){const r=await w.acquire('a'+i);
+    if(s==='form'||s==='dialog')r.page.surface=s;if(s==='signedout')r.page.authed=false;if(s==='extra')foreignPage(world,r.ctx);if(s==='closed')r.page.closed=true;
+    ws.push({s,ctx:r.ctx});}
+  let error=null;try{await w.cancel();}catch(e){error=e?.message??String(e);}
+  return {closed:ws.map(x=>x.ctx.closed),calls:world.closeCalls.map(c=>c.tag),active:[...w.active.keys()],stopping:w.stopping,error};
+}
+const cancelMix=fc.array(fc.constantFrom('home','form','dialog','extra','signedout','closed'),{minLength:0,maxLength:4});
+test('DEFECT-WORKERS-04 guard | with CAREFUL_CANCEL off (the default) cancel() does exactly what the frozen 571c1b8 copy does for every mix of worker surfaces',async()=>{
+  assert.equal(CAREFUL_CANCEL.enabled,false,'the switch must be off by default');
+  await fc.assert(fc.asyncProperty(cancelMix,async surfaces=>{
+    assert.deepEqual(await cancelRunWith(BrowserWorkers,surfaces),await cancelRunWith(FrozenBrowserWorkers,surfaces));
+  }),{numRuns:300});
+});
+test('B-HIST-010 with CAREFUL_CANCEL on | TESTED, switch off by default | cancel() closes an active worker only when it is one page proved at clean authenticated Home; a form, a dialog, a second page, a signed-out page or a closed anchor stays open',async()=>{
+  await withSwitch(CAREFUL_CANCEL,()=>fc.assert(fc.asyncProperty(cancelMix,async surfaces=>{
+    const res=await cancelRunWith(BrowserWorkers,surfaces);
+    assert.deepEqual(res.closed,surfaces.map(s=>s==='home'),JSON.stringify(surfaces));
+    assert.equal(res.error,null);assert.equal(res.stopping,true);
+  }),{numRuns:300,examples:[[['dialog']],[['home','form','extra','signedout']]]}));
+  assert.equal(CAREFUL_CANCEL.enabled,false,'the switch is restored');
+});
+test('B-HIST-010 with CAREFUL_CANCEL on | the shutdown abort stays time-bounded: workers whose pages never answer are kept open and cancel() returns within the proof budget, closing the proved one',async()=>{
+  await withSwitch(CAREFUL_CANCEL,async()=>{
+    const {w}=makePool({limit:4});
+    const never=()=>new Promise(()=>{});
+    const hung=[];for(const id of ['h1','h2'])hung.push(await w.acquire(id));
+    const home=await w.acquire('home');
+    for(const r of hung){const p=r.page;p.evaluate=never;p.locator=()=>({count:never,innerText:never});p.getByRole=()=>({isVisible:never});}
+    const t0=performance.now();await w.cancel();const ms=performance.now()-t0;
+    assert.ok(ms<1500,`cancel took ${Math.round(ms)} ms with a 200 ms proof budget`);
+    for(const r of hung)assert.equal(r.ctx.closed,false,'a worker that never answered was closed');
+    assert.equal(home.ctx.closed,true,'the worker proved at Home was not closed');
+  },{proofMs:200});
 });
 
 // ---- B-HIST-011: showReview ----------------------------------------------------------------------------------------------
