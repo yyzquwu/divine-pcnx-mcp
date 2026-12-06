@@ -1,4 +1,5 @@
 import {releaseService,closeReleaseServices} from './release-fixture.mjs';
+import {verifiedPackage} from './proof-scripts-support.mjs';
 import test,{describe} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,writeFile,readFile,mkdir,rm,rmdir,symlink,lstat,access,readdir,realpath,copyFile} from 'node:fs/promises';
@@ -176,29 +177,16 @@ const appOf=rel=>path.join(rel,'outputs','pcnx-report-runner');
 const mcpOf=rel=>path.join(appOf(rel),'mcp.mjs');
 const claudeJson=(rel,{state,downloads}={})=>{const env={PCNX_PYTHON:process.execPath};if(state)env.PCNX_STATE_DIR=state;if(downloads)env.PCNX_DOWNLOADS_DIR=downloads;return JSON.stringify({mcpServers:{'divine-pcnx':{type:'stdio',command:process.execPath,args:[mcpOf(rel)],env}}});};
 const codexToml=(rel,{state,downloads}={})=>{const env=[`PCNX_PYTHON = ${tomlStr(process.execPath)}`];if(state)env.push(`PCNX_STATE_DIR = ${tomlStr(state)}`);if(downloads)env.push(`PCNX_DOWNLOADS_DIR = ${tomlStr(downloads)}`);return `[mcp_servers.divine-pcnx]\ncommand = ${tomlStr(process.execPath)}\nargs = [${tomlStr(mcpOf(rel))}]\nenv = { ${env.join(', ')} }\n`;};
-// A release folder that runs its own Install-PCNX.ps1 and Update-PCNX.ps1: real copies of the scripts, synthetic package.json and mcp.mjs.
-const stageRelease=async(rel,version)=>{const app=appOf(rel);await mkdir(app,{recursive:true});await copyFile(common,path.join(app,'PCNX-Common.ps1'));await copyFile(path.join(path.dirname(common),'claude-config.mjs'),path.join(app,'claude-config.mjs'));await writeFile(path.join(app,'package.json'),JSON.stringify({version}));await writeFile(path.join(app,'mcp.mjs'),'// synthetic\n');for(const s of ['Install-PCNX.ps1','Update-PCNX.ps1'])await copyFile(path.join(root,s),path.join(rel,s));await writeFile(path.join(rel,'manifest.json'),JSON.stringify({version,repository:'owner/repo',files:[]}));return rel;};
+// A release folder that runs its own Install-PCNX.ps1 and Update-PCNX.ps1 (and the Verify-PCNXPackage.ps1 Update runs): real copies of the scripts, synthetic package.json and mcp.mjs.
+const stageRelease=async(rel,version)=>{const app=appOf(rel);await mkdir(app,{recursive:true});await copyFile(common,path.join(app,'PCNX-Common.ps1'));await copyFile(path.join(path.dirname(common),'claude-config.mjs'),path.join(app,'claude-config.mjs'));await writeFile(path.join(app,'package.json'),JSON.stringify({version}));await writeFile(path.join(app,'mcp.mjs'),'// synthetic\n');for(const s of ['Install-PCNX.ps1','Update-PCNX.ps1','Verify-PCNXPackage.ps1'])await copyFile(path.join(root,s),path.join(rel,s));await writeFile(path.join(rel,'manifest.json'),JSON.stringify({version,repository:'owner/repo',files:[]}));return rel;};
 const fakeRuntime=async dir=>{await mkdir(path.join(dir,'runtime','python'),{recursive:true});await writeFile(path.join(dir,'runtime','python','python.exe'),'SYNTHETIC');};
 const installEnv=dir=>({PCNX_NODE:process.execPath,DIVINE_RUNTIME:path.join(dir,'runtime')});
 const installArgs=(codex,claude,extra=[])=>['-ConfigPath',codex,'-ClaudeConfigPath',claude,'-SkipDependencies',...extra];
 const readSrv=async claude=>JSON.parse(await readFile(claude,'utf8')).mcpServers['divine-pcnx'];
 // Local stand-in for `gh release download`: copies a synthetic package and its checksums into --dir. Never touches the network.
-const ghStub=async(dir,version)=>{
- const pkg=path.join(dir,'pkg'),bin=path.join(dir,'ghbin');await mkdir(appOf(pkg),{recursive:true});await mkdir(bin,{recursive:true});
- const entries=[];
- for(const [rel,src] of [['Install-PCNX.ps1',path.join(root,'Install-PCNX.ps1')],['outputs/pcnx-report-runner/PCNX-Common.ps1',common],['outputs/pcnx-report-runner/claude-config.mjs',path.join(path.dirname(common),'claude-config.mjs')]]){
-  const dst=path.join(pkg,...rel.split('/'));await mkdir(path.dirname(dst),{recursive:true});await copyFile(src,dst);entries.push({path:rel,sha256:sha(await readFile(dst))});
- }
- await writeFile(path.join(pkg,'manifest.json'),JSON.stringify({version,repository:'owner/repo',files:entries}));
- const zip=path.join(bin,'pcnx-mcp-windows.zip');
- await run(process.env.PCNX_POWERSHELL||'powershell.exe',['-NoProfile','-NonInteractive','-Command',`Compress-Archive -Path '${path.join(pkg,'*')}' -DestinationPath '${zip}' -Force`],{timeout:90000,windowsHide:true});
- const sums=path.join(bin,'SHA256SUMS.txt');
- await writeFile(sums,`${sha(await readFile(zip))}  pcnx-mcp-windows.zip\n`);
- // Absolute source paths: %~dp0 is not reliable once the argument loop has shifted.
- const gh=path.join(bin,'gh.cmd');
- await writeFile(gh,['@echo off','set "DIR="',':next','if "%~1"=="" goto done','if "%~1"=="--dir" set "DIR=%~2"','shift','goto next',':done',`copy /y "${zip}" "%DIR%\\" >nul`,`copy /y "${sums}" "%DIR%\\" >nul`,''].join('\r\n'));
- return gh;
-};
+// Since Dec 5 2026 Update runs Verify-PCNXPackage.ps1 on the download first, so the package is a complete one that verifies
+// (verifiedPackage in proof-scripts-support.mjs: required helpers, generic config.json, package.json and package-lock.json).
+const ghStub=async(dir,version)=>(await verifiedPackage(dir,'stub',version)).gh;
 
 test('prune keeps an older release that holds a registered PCNX_STATE_DIR or PCNX_DOWNLOADS_DIR, and removes unrelated releases',{skip:process.platform!=='win32'},async t=>{
  const dir=await fixture(),releases=path.join(dir,'pcnx-releases'),cfg=path.join(dir,'claude.json'),codexCfg=path.join(dir,'codex','config.toml');
