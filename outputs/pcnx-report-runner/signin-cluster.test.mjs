@@ -5,7 +5,7 @@
 // from 691866d); (2) evidence on vs off: identical effects, the only extra calls are one read-only read of the main page per
 // cluster firing, and one record per firing; (3) switch on: differs only where the verdict holds, and then only in the
 // documented way (sign-in out + sign-in pause instead of the global review hold); no window is ever closed.
-import test from 'node:test';
+import test,{mock} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,readFile} from 'node:fs/promises';
 import os from 'node:os';
@@ -82,7 +82,7 @@ function build(s,log,{evidence=false}={}){
   for(const [i,o] of s.outs.entries()){
     const id='out'+i,r=windowRunner(log,id,o.urls);w.keep(id,r,o.reason);
     records.set(id,{id,code:o.code,report_failure:o.failure});
-    if(o.out)markOut(id,{job_id:id,code:o.code,report:'census',since:new Date(now-o.ageMin*60000).toISOString(),auth:false});
+    if(o.out)markOut(id,{job_id:id,code:o.code,report:'census',since:new Date(now-(o.ageMs??o.ageMin*60000)).toISOString(),auth:false});
   }
   const j={id:'job',filters:{report:'authorization-status'},state:'failed',code:s.code,report_failure:s.failure};records.set('job',j);
   const key=w.keep('job',windowRunner(log,'job',s.urls),s.reason);
@@ -130,7 +130,16 @@ const nearArb=fc.record({limit:fc.integer({min:2,max:4}),autoClose:bool,policy:f
   urls:fc.oneof(signinUrls,urlsArb),reason:fc.constant('startup_surface'),errorCode:fc.constant('WORKER_REVIEW_REQUIRED'),authFailed:fc.constant(false)});
 const anyArb=fc.oneof({weight:2,arbitrary:scenarioArb},{weight:1,arbitrary:nearArb});
 
-async function run(fn,s,opts){const log=[];const x=build(s,log,opts);await fn(x.queue,x.j,x.key,x.error);for(let i=0;i<5;i++)await tick();return {log,out:outcome(x)};}
+// Every run happens at one frozen instant: building the outs, the decision and any evidence record all read the same Date.now,
+// so an out exactly on the window's edge is decided the same way on a loaded machine (Dec 6 2026: a run with
+// worker_hold_window_minutes 5 and an out 5 minutes old flipped when a few real milliseconds passed). Only Date is frozen;
+// setImmediate and setTimeout stay real.
+export const FROZEN_NOW=Date.parse('2026-12-05T18:00:21.000Z');
+async function run(fn,s,opts){
+  mock.timers.enable({apis:['Date'],now:FROZEN_NOW});
+  try{const log=[];const x=build(s,log,opts);await fn(x.queue,x.j,x.key,x.error);for(let i=0;i<5;i++)await tick();return {log,out:outcome(x)};}
+  finally{mock.timers.reset();}
+}
 // The switch is set only the way the service sets it: configureSigninCluster(config.json). Restored to the default after.
 const withSwitch=async(on,fn)=>{assert.equal(configureSigninCluster(on?{signin_cluster_recovery:true}:{}),on);try{return await fn();}finally{configureSigninCluster({});}};
 // Every config.json shape that must leave the rule off: key absent, false, and any value other than exactly true.
@@ -288,4 +297,18 @@ test('Dec 5 2026 stall | evidence facts | TESTED: the incident record is count-o
   assert.deepEqual(clean,{code:'WORKER_REVIEW_REQUIRED',stage:'report_setup',read_state:'complete',origin_class:'pcnx',route_class:'home',logout:false,enterprise:false,chooser:false,discard:false,form_return:false,
     modals:1,report_controls:0,owned_popups:1,read_failures:0,popups_signin:1,popups_blank:0,popups_pcnx:0,popups_other:0,inventory:'ok',outs:1,outs_ok:1,this_ok:true,would_sign_in:true,applied:false,
     main_read:'ok',main_logout:false,main_enterprise:true,main_modals:0,main_route:'home'});
+});
+
+// The window's edge, with the clock frozen. The product rule (BrowserWorkers.recentOuts: now - since <= window) counts an out
+// exactly worker_hold_window_minutes old; one millisecond older it no longer counts.
+test('Dec 5 2026 stall | window edge, clock frozen | TESTED: an out exactly on the edge or 1 ms inside counts; 1 ms outside does not',async()=>{
+  const at=ms=>({...INCIDENT,policy:{worker_hold_window_minutes:5},outs:[{...INCIDENT.outs[0],ageMs:ms}]});
+  for(const [ms,counts] of [[300000-1,true],[300000,true],[300000+1,false]]){
+    const a=await run(frozenSettleWorkerHold,at(ms)),off=await run(settleWorkerHold,at(ms));
+    assert.deepEqual(off,a,`off = frozen copy at ${ms} ms`);
+    assert.deepEqual(off.out,counts?{paused:true,pause:'report_review',global:true,outs:['out0'],held:['job','out0'],auto_closed:0}
+      :{paused:false,pause:null,global:false,outs:['job','out0'],held:['job','out0'],auto_closed:0},`off at ${ms} ms`);
+    const on=await withSwitch(true,()=>run(settleWorkerHold,at(ms)));
+    assert.deepEqual(on.out,counts?{paused:true,pause:'sign_in',global:false,outs:['job','out0'],held:['job','out0'],auto_closed:0}:off.out,`on at ${ms} ms`);
+  }
 });
