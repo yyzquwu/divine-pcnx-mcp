@@ -15,7 +15,7 @@ import { buildServer } from './mcp-server.mjs';
 import { Runner, origin } from './report.mjs';
 import { lockedHome } from './idle-session.mjs';
 import {createTestServer as createServer} from './test-vault.mjs';
-import { autoSignIn, bootstrapTaskSession } from './auth.mjs';
+import { autoSignIn, bootstrapTaskSession, ENTERPRISE_SETTLE_MS } from './auth.mjs';
 import { AutoReconnect, CODES, installAutoReconnect, currentAutoReconnect, gateRoute, FAILING_STATUS_MESSAGE, PERSON_STATUS_MESSAGES } from './auto-reconnect.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
@@ -889,15 +889,20 @@ test('attended_connect journal: an attended request that fails or is refused BUS
   } finally { await done(); }
 });
 test('fence: a popup seen in context.pages before its popup event is owned through its opener, so the DIVI step proceeds', async () => {
-  const dir = await tempDir(), g = await guardIn(dir), s = surface({ outcome: 'none' });
-  let chooser = false, chosen = 0;
-  const popup = { isClosed: () => true, url: () => 'https://login.microsoftonline.com/x', opener: async () => s.page, on() {}, off() {}, locator: () => ({ innerText: async () => '', count: async () => 0 }) };
-  const role = s.page.getByRole, locator = s.page.locator;
-  s.page.getByRole = (r, o) => { const c = role(r, o); if (o?.name === 'Login with Enterprise Credentials') { const click = c.click; c.click = async () => { await click(); chooser = true; popup.isClosed = () => false; s.ctx.pages = () => [s.page, popup]; setTimeout(() => { popup.isClosed = () => true; }, 150); }; c.isVisible = async () => !chooser; } return c; };
-  s.page.locator = sel => sel === '#niam-system-code-header' ? { isVisible: async () => chooser } : locator(sel);
-  s.page.getByText = () => ({ last: () => ({ isVisible: async () => chooser && !s.st.signed, click: async () => { chosen++; s.st.signed = true; } }) });
-  const r = await bootstrapTaskSession(s.page, async () => s.st.signed, { runner: { autoReconnect: g }, propagate: true, timeout: 3000 });
-  assert.equal(chosen, 1); assert.equal(r.ready, true); assert.equal(g.snapshot().consecutive_failures, 0);
+  // Dec 5 2026: the DIVI choice is armed through the same capture fence as Enterprise (auth.mjs act(): every Enterprise,
+  // DIVI and Next action first runs control.evaluate(surfaceFence)). This test's own stand-in DIVI control had no evaluate,
+  // so arming threw and the pass ended bootstrap_unavailable before DIVI (diagnostics: provider_waits 14, actions
+  // Enterprise then DIVI, unavailable.step 'exception'). It now uses chooserWithPopup, whose DIVI control is armed like
+  // Enterprise (the 0.18.53 candidate, 9691522, made the same change). As before, the popup appears only in context.pages()
+  // with its opener set, and no popup event is ever emitted. It stays open past ENTERPRISE_SETTLE_MS (1500 ms): for that long
+  // after the Enterprise click the DIVI step waits on the settle alone and never looks at context.pages(), so a popup that
+  // closed sooner (the old 150 ms) was never seen and its ownership never tested.
+  const g = await guardIn(await tempDir()), { s, state } = chooserWithPopup({ popupUrl: 'https://login.microsoftonline.com/x', closeAfterMs: ENTERPRISE_SETTLE_MS + 500 });
+  const r = await bootstrapTaskSession(s.page, async () => s.st.signed, { runner: { autoReconnect: g }, propagate: true, timeout: ENTERPRISE_SETTLE_MS + 2500 });
+  assert.equal(state().chosen, 1); assert.equal(r.ready, true); assert.equal(g.snapshot().consecutive_failures, 0);
+  assert.equal(state().openAtChoice, false, 'DIVI only after the owned popup closed');
+  assert.equal(r.popups.length, 1); assert.equal(r.popups[0], state().popup, 'the popup was owned through its opener');
+  assert.equal(r.diagnostics.owned_popups, 1); assert.equal(r.diagnostics.provider_actions, 1);
 });
 // 0.18.45 (H) item 4: the Divine system choice waits while an owned outside sign-in popup is still open (Nov 12 00:30Z:
 // DIVI chosen beside an open popup, receipt lost, bootstrap_unavailable). Fenced (unattended/propagation) routing, the
@@ -929,7 +934,7 @@ function chooserWithPopup({ closeAfterMs = 300, popupUrl = 'https://auth.netsmar
       chosen++; openAtChoice = !!popup && !popup.isClosed(); s.st.signed = true;
     } };
   } });
-  return { s, state: () => ({ chosen, openAtChoice, chooser }) };
+  return { s, state: () => ({ chosen, openAtChoice, chooser, popup }) };
 }
 test('routing: the Divine system choice waits for an open owned sign-in popup to resolve, then is chosen once', async () => {
   const g = await guardIn(await tempDir()), { s, state } = chooserWithPopup({ closeAfterMs: 300 });
