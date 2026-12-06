@@ -1,7 +1,7 @@
 import {ReportError} from './report.mjs';
 import {reportById} from './catalog.mjs';
 import {UNKNOWN} from './caller.mjs';
-import {pacificDay,pacificDayBounds,freshnessGlance,freshnessConfig} from './freshness.mjs';
+import {pacificDay,pacificDayBounds,freshnessGlance,freshnessConfig,liveReuseMode} from './freshness.mjs';
 
 // 0.18.45: usage attribution from saved job metadata only. Nothing here reads the rows or history tables,
 // patient identifiers, names or row contents: only report ids, actions, states, codes, timings, export
@@ -47,8 +47,9 @@ export function withCallers(store,j) {
   return {...j,requested_by:j.requested_by??UNKNOWN,...(joined.length?{joined_by:joined}:{})};
 }
 
-// Added to /api/status: who asked for each active job, and the latest capture per report.
-export const statusExtras=(store,activeIds)=>({active_job_callers:Object.fromEntries(activeIds.map(id=>[id,store.job(id)?.requested_by??UNKNOWN])),freshness:{...freshnessGlance(store),policy_errors:freshnessConfig().errors}});
+// Added to /api/status: who asked for each active job, the latest capture per report, and (Dec 5 2026) the live_reuse mode
+// ("policy" or "off"; freshness.mjs), so a caller can see what mode live means on this install.
+export const statusExtras=(store,activeIds)=>({active_job_callers:Object.fromEntries(activeIds.map(id=>[id,store.job(id)?.requested_by??UNKNOWN])),freshness:{...freshnessGlance(store),policy_errors:freshnessConfig().errors,live_reuse:liveReuseMode()}});
 
 const fail=m=>{throw new ReportError('INVALID_QUERY',m);};
 const DAY=/^\d{4}-\d{2}-\d{2}$/;

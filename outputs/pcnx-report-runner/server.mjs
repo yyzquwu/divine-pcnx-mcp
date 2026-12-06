@@ -658,7 +658,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
         if(!res.destroyed)sendData(fetched(store,j.id,f.options,!!f.saved||j.reused,f.reuse??j.reuse));return;
       }
       if(req.method==='POST'&&u.pathname==='/api/data/live'){
-        const {filters,options}=liveRequest(await readBody(req)),hit=liveSnapshot(store,filters); // null unless config.json live_reuse is "policy"
+        const {filters,options}=liveRequest(await readBody(req)),hit=liveSnapshot(store,filters); // null when live_reuse is "off" (a missing key means "policy" since Dec 5 2026)
         if(hit){noteReuse(store,filters,hit.reuse,currentCaller());acceptedId=hit.job.id;if(!res.destroyed)sendData(fetched(store,hit.job.id,options,true,hit.reuse));return;}
         const job=queue.submit(filters,0,{coalesce:'unstarted'}); // joins only a never-started identical job
         acceptedId=job.id;

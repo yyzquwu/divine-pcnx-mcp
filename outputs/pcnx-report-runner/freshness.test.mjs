@@ -223,7 +223,8 @@ test('HTTP: refresh/fetch reuse by policy, header and body caller tags, forced r
     assert.equal(cen.snapshot_id,c.id);assert.equal(cen.captured_today,true);assert.equal(cen.within_policy,true);assert.ok(cen.age_minutes<=1);
     assert.equal(st.freshness.reports.find(z=>z.report==='county-aid-code').latest_capture_at,null);assert.deepEqual(st.freshness.policy_errors,[]);
     assert.equal((await x.call('/api/usage',{from:'bad'})).status,400);
-    const fr=(await x.call('/api/freshness')).data;assert.equal(fr.reports.find(z=>z.report==='census').snapshot_id,c.id);assert.equal(fr.freshness_policy.policies.length,reports.length); // integ 0.18.45: one policy per catalog report (12 with workstream B's two)
+    const fr=(await x.call('/api/freshness')).data;assert.ok(['policy','off'].includes(st.freshness.live_reuse));assert.equal(st.freshness.live_reuse,fr.live_reuse); // Dec 5 2026: pcnx_status shows the live_reuse mode, the same one /api/freshness shows
+    assert.equal(fr.reports.find(z=>z.report==='census').snapshot_id,c.id);assert.equal(fr.freshness_policy.policies.length,reports.length); // integ 0.18.45: one policy per catalog report (12 with workstream B's two)
   }finally{await x.app.close();}
 }));
 
