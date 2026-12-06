@@ -910,7 +910,9 @@ function Get-PCNXReleaseRootFromMcp([string]$McpPath) {
 # empty values are false: they resolve against the working directory of whichever process reads them.
 function Test-PCNXFullyQualifiedPath($Value) {
     if ($Value -isnot [string]) { return $false }
-    return [bool]($Value -match '^[A-Za-z]:[\\/]' -or $Value -match '^\\\\\?\\' -or $Value -match '^\\\\[^\\/]+[\\/]+[^\\/]+')
+    # Dec 3 2026 (DEFECT-STORE-04 = DEFECT-SURFACE-02): the device prefix must be followed by more than separators (paths.mjs DEVICE;
+    # \z, not $, because a .NET $ also matches before a final newline and the JS rule does not).
+    return [bool]($Value -match '^[A-Za-z]:[\\/]' -or $Value -match '^\\\\\?\\(?![\\/]*\z)' -or $Value -match '^\\\\[^\\/]+[\\/]+[^\\/]+')
 }
 
 # A registration is the release a divine-pcnx entry runs (Root, from its mcp.mjs path) and the state and downloads folders it

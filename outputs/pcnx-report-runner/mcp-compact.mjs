@@ -50,15 +50,22 @@ const legacyProse = {
 const legacyRefs = { pcnx_patient_snapshots: 'pcnx_snapshots' };
 const legacyText = new RegExp(`\\b(${Object.keys(legacyProse).join('|')})\\b`, 'g');
 // Walks JSON-shaped data only (server responses, errors).
+// Dec 3 2026 (DEFECT-SURFACE-06): saved data is never rewritten. The values under SAVED_DATA_KEYS (saved source rows, history
+// entries, worklist items built from row values) are returned as they are, and only a continuation object (keys tool and
+// arguments, the shape of every service next_query / example_query) is renamed or replaced; any other object with a "tool"
+// field keeps its fields. The service names legacy tools only in an error message (export-policy.mjs), a limitations text
+// (patient-cohort.mjs) and one next_query (snapshot-bulk.mjs, pcnx_patient_snapshots); all three are rewritten as before.
+const SAVED_DATA_KEYS = new Set(['rows', 'entries', 'items']);
+const isContinuation = value => typeof value.tool === 'string' && Object.keys(value).every(k => k === 'tool' || k === 'arguments');
 const compactOnly = value => {
   if (typeof value === 'string') return value.replace(legacyText, m => legacyProse[m]);
   if (Array.isArray(value)) return value.map(compactOnly);
   if (value === null || typeof value !== 'object') return value;
-  if (typeof value.tool === 'string' && Object.hasOwn(legacyProse, value.tool)) {
+  if (isContinuation(value) && Object.hasOwn(legacyProse, value.tool)) {
     const { tool, ...rest } = value;
     return legacyRefs[tool] ? { tool: legacyRefs[tool], ...compactOnly(rest) } : { note: 'No compact continuation for this result; use the compact tool list.' };
   }
-  return Object.fromEntries(Object.entries(value).map(([k, x]) => [k, compactOnly(x)]));
+  return Object.fromEntries(Object.entries(value).map(([k, x]) => [k, SAVED_DATA_KEYS.has(k) ? x : compactOnly(x)]));
 };
 
 export function registerCompact(server, { api, readFile }) {

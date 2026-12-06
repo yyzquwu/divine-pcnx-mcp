@@ -437,18 +437,96 @@ test('INV-SURFACE-21 | PROVED-BY-ARGUMENT | patient IDs reach the service exactl
   }), {numRuns: 60});
 });
 
-// INV-SURFACE-41. COUNTEREXAMPLE (DEFECT-SURFACE-06, cosmetic in practice). Claim: for the same service response the compact
-// surface returns the same data as the legacy surface. compactOnly (mcp-compact.mjs:53-62) walks the whole response, including
-// saved source rows, so a row value that mentions a legacy tool name is rewritten, and any object with a "tool" field naming a
-// legacy tool is replaced by a note, dropping its other fields.
-test('INV-SURFACE-41 | COUNTEREXAMPLE | the compact surface returns the service data unchanged (only server prose and continuations may be renamed)', {todo: 'DEFECT-SURFACE-06'}, async () => {
+// INV-SURFACE-41 (DEFECT-SURFACE-06, fixed Dec 3 2026). Claim: for the same service response the compact surface returns the
+// same data as the legacy surface wherever the data is saved data. compactOnly used to walk the whole response, including saved
+// source rows, so a row value that mentioned a legacy tool name was rewritten, and any object with a "tool" field naming a legacy
+// tool was replaced by a note, dropping its other fields. Now the values under rows, entries and items are returned unchanged,
+// and only a continuation object (keys tool and arguments only) is renamed or replaced.
+test('INV-SURFACE-41 | TESTED | the compact surface returns the service data unchanged (only server prose and continuations may be renamed) | DEFECT-SURFACE-06 fixed Dec 3 2026', async () => {
   const row = {rows: [{Notes: 'copied from pcnx_census', tool: 'pcnx_document', 'Patient ID': '000999'}]};
   const c = await surface('compact', () => row);
   try { assert.deepEqual(JSON.parse(textOf((await c.call('pcnx_query', {domain: 'census'})).result)), row); } finally { await c.close(); }
 });
-test('DEFECT-SURFACE-06 pinned: a source row mentioning a legacy tool name is rewritten, and a row with a legacy "tool" value is replaced', async () => {
-  const c = await surface('compact', () => ({rows: [{Notes: 'copied from pcnx_census'}, {tool: 'pcnx_document', 'Patient ID': '000999'}]}));
+test('DEFECT-SURFACE-06 pinned: a source row mentioning a legacy tool name, or with a legacy "tool" value, is returned unchanged; the service prose and continuations are still renamed', async () => {
+  const data = {
+    rows: [{Notes: 'copied from pcnx_census'}, {tool: 'pcnx_document', 'Patient ID': '000999'}],
+    entries: [{Comment: 'see pcnx_fetch'}], items: [{status: 'pcnx_jobs'}],
+    limitations: ['use pcnx_source_readiness for a stricter freshness requirement'],
+    patients: [{actions: {index: {next_query: {tool: 'pcnx_patient_snapshots', arguments: {patid: '000999', offset: 3}}}, chart: {next_query: {tool: 'pcnx_document', arguments: {patid: '000999'}}}}}],
+    record: {tool: 'pcnx_document', 'Patient ID': '000999'},
+  };
+  const c = await surface('compact', () => data);
   try {
-    assert.deepEqual(JSON.parse(textOf((await c.call('pcnx_query', {domain: 'census'})).result)), {rows: [{Notes: 'copied from pcnx_query (domain census)'}, {note: 'No compact continuation for this result; use the compact tool list.'}]});
+    assert.deepEqual(JSON.parse(textOf((await c.call('pcnx_status', {})).result)), {
+      rows: data.rows, entries: data.entries, items: data.items,
+      limitations: ['use pcnx_source_set (readiness true) for a stricter freshness requirement'],
+      patients: [{actions: {index: {next_query: {tool: 'pcnx_snapshots', arguments: {patid: '000999', offset: 3}}}, chart: {next_query: {note: 'No compact continuation for this result; use the compact tool list.'}}}}],
+      record: {tool: 'pcnx_printout', 'Patient ID': '000999'}, // not a continuation: its fields are kept (the string is prose-renamed as before)
+    });
   } finally { await c.close(); }
+});
+
+// Guard for DEFECT-SURFACE-06. Oracle: compactOnly exactly as at commit 1dda569 (frozen below, identifiers prefixed). The new
+// compact answer equals the oracle's for every response whose saved-data containers (rows, entries, items) hold no legacy tool
+// name and whose objects with a legacy "tool" are continuations (keys tool and arguments), which is every response the service
+// produces today: its only legacy mentions are an error message, a limitations text and a pcnx_patient_snapshots next_query.
+// Generated over JSON with legacy names spliced into strings, keys and tool fields anywhere else. Inside rows / entries / items
+// the new answer is the input itself.
+const OLD_legacyProse = {
+  pcnx_fetch: 'pcnx_report (mode auto)', pcnx_refresh: 'pcnx_report (mode refresh)', pcnx_live_report: 'pcnx_report (mode live)',
+  pcnx_jobs: 'pcnx_job (job_ids)', pcnx_export: 'pcnx_job (output file)', pcnx_source_readiness: 'pcnx_source_set (readiness true)',
+  pcnx_census: 'pcnx_query (domain census)', pcnx_authorizations: 'pcnx_query (domain authorizations)', pcnx_eligibility: 'pcnx_query (domain eligibility)',
+  pcnx_financial_eligibility: 'pcnx_query (domain financial_eligibility)', pcnx_medications: 'pcnx_query (domain medications)', pcnx_diagnoses: 'pcnx_query (domain diagnoses)',
+  pcnx_patient_profile: 'pcnx_patient_chart (parts profile)', pcnx_patient_documents: 'pcnx_patient_chart (parts documents)', pcnx_patient_loc: 'pcnx_patient_chart (parts loc)',
+  pcnx_patient_snapshots: 'pcnx_snapshots', pcnx_patients: 'pcnx_patient_search', pcnx_document: 'pcnx_printout',
+};
+// Continuation tool references that can be re-issued unchanged under the compact name. Other legacy references are replaced by a note.
+const OLD_legacyRefs = { pcnx_patient_snapshots: 'pcnx_snapshots' };
+const OLD_legacyText = new RegExp(`\\b(${Object.keys(OLD_legacyProse).join('|')})\\b`, 'g');
+// Walks JSON-shaped data only (server responses, errors).
+const oldCompactOnly = value => {
+  if (typeof value === 'string') return value.replace(OLD_legacyText, m => OLD_legacyProse[m]);
+  if (Array.isArray(value)) return value.map(oldCompactOnly);
+  if (value === null || typeof value !== 'object') return value;
+  if (typeof value.tool === 'string' && Object.hasOwn(OLD_legacyProse, value.tool)) {
+    const { tool, ...rest } = value;
+    return OLD_legacyRefs[tool] ? { tool: OLD_legacyRefs[tool], ...oldCompactOnly(rest) } : { note: 'No compact continuation for this result; use the compact tool list.' };
+  }
+  return Object.fromEntries(Object.entries(value).map(([k, x]) => [k, oldCompactOnly(x)]));
+};
+const OLD_NAMES = Object.keys(OLD_legacyProse);
+test('DEFECT-SURFACE-06 guard | TESTED | the compact answer equals the 1dda569 answer for every response outside saved-data containers and non-continuation tool objects', async () => {
+  const name = fc.constantFrom(...OLD_NAMES, 'pcnx_query', 'pcnx_connect', 'pcnx_patient_data');
+  const text = fc.oneof(fc.string({maxLength: 6}), fc.tuple(fc.string({maxLength: 4}), name, fc.string({maxLength: 4})).map(([a, n, b]) => a + n + b));
+  const key = fc.constantFrom('message', 'limitations', 'note', 'next_query', 'example_query', 'patients', 'actions', 'results', 'review', 'sign_in', 'source', 'tool', 'arguments', 'x');
+  const value = fc.letrec(tie => ({
+    v: fc.oneof({depthSize: 'small', maxDepth: 4},
+      text, fc.integer(), fc.boolean(), fc.constant(null),
+      fc.array(tie('v'), {maxLength: 3}),
+      fc.record({tool: name, arguments: fc.dictionary(fc.constantFrom('patid', 'offset', 'domain'), text, {maxKeys: 2})}, {requiredKeys: ['tool']}),
+      fc.dictionary(key, tie('v'), {maxKeys: 3})),
+  })).v;
+  const hasLegacy = v => OLD_NAMES.some(n => JSON.stringify(v).includes(n));
+  const outside = (v, inside = false) => {
+    if (Array.isArray(v)) return v.every(x => outside(x, inside));
+    if (v === null || typeof v !== 'object') return true;
+    if (typeof v.tool === 'string' && OLD_NAMES.includes(v.tool) && !Object.keys(v).every(k => k === 'tool' || k === 'arguments')) return false;
+    return Object.entries(v).every(([k, x]) => ['rows', 'entries', 'items'].includes(k) ? !hasLegacy(x) : outside(x, inside));
+  };
+  const dataArb = fc.dictionary(key, value, {maxKeys: 5}).filter(d => !('_images' in d));
+  const savedArb = fc.record({rows: fc.array(fc.dictionary(fc.constantFrom('Notes', 'tool', 'Patient ID', 'message'), text, {maxKeys: 3}), {maxLength: 3}), entries: fc.array(value, {maxLength: 2}), items: fc.array(value, {maxLength: 2})}, {requiredKeys: []});
+  let current, same = 0, savedKept = 0;
+  const c = await surface('compact', () => current);
+  try {
+    await fc.assert(fc.asyncProperty(dataArb, savedArb, async (d, saved) => {
+      current = {...d, ...saved};
+      const got = JSON.parse(textOf((await c.call('pcnx_status', {})).result));
+      if (outside(current)) { assert.deepEqual(got, JSON.parse(JSON.stringify(oldCompactOnly(current)))); same++; }
+      for (const k of ['rows', 'entries', 'items']) if (k in saved) { assert.deepEqual(got[k], JSON.parse(JSON.stringify(saved[k]))); savedKept++; }
+    }), {numRuns: 400});
+    // The service texts that name legacy tools today, exactly as before.
+    const texts = ['New note/service exports are limited to 31 inclusive days. Use pcnx_fetch for saved data and a nonoverlapping plan of missing windows; use those smaller requests for fresh data.', 'use pcnx_source_readiness for a stricter freshness requirement'];
+    for (const t of texts) { current = {message: t, limitations: [t]}; assert.deepEqual(JSON.parse(textOf((await c.call('pcnx_status', {})).result)), oldCompactOnly(current)); }
+  } finally { await c.close(); }
+  assert.ok(same > 100 && savedKept > 100, JSON.stringify({same, savedKept}));
 });

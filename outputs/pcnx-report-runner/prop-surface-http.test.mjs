@@ -210,7 +210,7 @@ async function patientDocJob(state, keys) {
   return json(await api('GET', `/api/jobs/${id}`));
 }
 const leaks = body => { const t = JSON.stringify(body); return Object.keys(body.filters ?? {}).filter(k => !ALLOWED.includes(k)).concat(['000999', 'Invented', 'DOC-'].filter(v => t.includes(v))); };
-test('B-HIST-032 | OPEN DEFECT | a patient-documents job in a terminal non-success state never returns its patient selectors', {todo: 'DEFECT-SURFACE-07'}, async () => {
+test('B-HIST-032 | TESTED | a patient-documents job in a terminal non-success state never returns its patient selectors | DEFECT-SURFACE-07 fixed Dec 3 2026', async () => {
   await fc.assert(fc.asyncProperty(fc.constantFrom('failed', 'cancelled'), fc.subarray(Object.keys(SELECTORS), {minLength: 1}), async (state, keys) => {
     assert.deepEqual(leaks(await patientDocJob(state, keys)), [], state);
   }), {numRuns: RUNS(30)});
@@ -222,10 +222,30 @@ test('B-HIST-032 | a failed patient-documents job never returns its patient sele
     assert.deepEqual(Object.keys(body.filters).sort(), [...ALLOWED].sort());
   }), {numRuns: RUNS(30)});
 });
-test('DEFECT-SURFACE-07 pinned: a cancelled patient-documents job returns its patid and name selectors', async () => {
+test('DEFECT-SURFACE-07 pinned: a cancelled patient-documents job returns only report/action/form/format/dates, like a failed one', async () => {
   const body = await patientDocJob('cancelled', ['patid', 'expected_name']);
-  assert.equal(body.filters.patid, '000999');
-  assert.equal(body.filters.expected_name, 'Invented Person');
+  assert.equal(body.filters.patid, undefined);
+  assert.equal(body.filters.expected_name, undefined);
+  assert.deepEqual(Object.keys(body.filters).sort(), [...ALLOWED].sort());
+  assert.equal(body.state, 'cancelled');
+});
+// Guard for DEFECT-SURFACE-07. Oracle: the 1dda569 rule (filters reduced only when state is failed and the report is
+// patient-documents). For every state the service writes or reads (queued, running, waiting_sign_in, complete, failed,
+// cancelled, plus unknown strings) and reports with and without selectors, the whole job response is identical to the
+// oracle's except for a cancelled patient-documents job, whose filters are now reduced.
+test('DEFECT-SURFACE-07 guard | TESTED | the job endpoint answer equals the 1dda569 answer for every state and report except a cancelled patient-documents job', async () => {
+  const states = ['queued', 'running', 'waiting_sign_in', 'complete', 'failed', 'cancelled', 'Cancelled', 'canceled', 'stopped'];
+  const reportsArb = fc.constantFrom('patient-documents', 'census', 'diagnosis-history', 'authorization-status');
+  await fc.assert(fc.asyncProperty(fc.constantFrom(...states), reportsArb, fc.subarray(Object.keys(SELECTORS)), async (state, report, keys) => {
+    const id = randomUUID(), filters = {report, action: 'printout', format: 'json', form: 'Progress Note Printout', start_date: '2026-10-01', end_date: '2026-10-31', ...Object.fromEntries(keys.map(k => [k, SELECTORS[k]]))};
+    app.store.save({id, filters, state, code: 'X', message: 'Invented.', created_at: '2026-10-31T00:00:00.000Z'});
+    const body = json(await api('GET', `/api/jobs/${id}`));
+    const oldStrip = state === 'failed' && report === 'patient-documents', newStrip = oldStrip || (state === 'cancelled' && report === 'patient-documents');
+    const expected = newStrip ? Object.fromEntries(Object.entries(filters).filter(([k]) => ALLOWED.includes(k))) : filters;
+    assert.deepStrictEqual(body.filters, expected, `${state} ${report}`);
+    if (!newStrip) assert.deepStrictEqual(body.filters, filters); // the oracle's answer
+    assert.equal(body.state, state);
+  }), {numRuns: RUNS(80)});
 });
 
 // ---------------------------------------------------------------------------------------------------------------------------

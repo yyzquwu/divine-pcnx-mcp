@@ -751,12 +751,39 @@ test('Test-PCNXFullyQualifiedPath accepts drive-absolute, UNC and device paths a
  const dir=await fixture(),cases=path.join(dir,'cases.json'),helper=path.join(dir,'matrix.ps1');
  t.after(()=>cleanup(dir));
  const accept=['C:\\runtime\\node.exe','c:/runtime/node.exe','D:\\pcnx-releases\\0.15.0','\\\\server\\share\\pcnx','\\\\?\\C:\\pcnx','\\\\?\\UNC\\server\\share\\pcnx'];
- const refuse=['C:node.exe','C:relative\\mcp.mjs','\\relative\\mcp.mjs','/relative/mcp.mjs','relative\\mcp.mjs','\\\\server','','   ',5];
+ // Dec 3 2026 (DEFECT-STORE-04 = DEFECT-SURFACE-02): the bare device prefix (only separators after \\?\) is refused.
+ const refuse=['C:node.exe','C:relative\\mcp.mjs','\\relative\\mcp.mjs','/relative/mcp.mjs','relative\\mcp.mjs','\\\\server','','   ',5,'\\\\?\\','\\\\?\\\\','\\\\?\\/'];
  await writeFile(cases,JSON.stringify([...accept.map(v=>({v,want:true})),...refuse.map(v=>({v,want:false}))]));
  await writeFile(helper,`param([string]$Common,[string]$Cases)\n. $Common\nforeach ($c in (Get-Content -LiteralPath $Cases -Raw | ConvertFrom-Json)) { "$([bool]$c.want)|$(Test-PCNXFullyQualifiedPath $c.v)|$($c.v)" }\n`);
  const rows=(await ps(helper,['-Common',common,'-Cases',cases])).stdout.split(/\r?\n/).filter(Boolean);
  assert.equal(rows.length,accept.length+refuse.length,rows.join('\n'));
  assert.deepEqual(rows.filter(r=>{const [want,got]=r.split('|');return want!==got;}),[]);
+});
+
+// DEFECT-STORE-04 = DEFECT-SURFACE-02 guard: Test-PCNXFullyQualifiedPath agrees with paths.mjs isFullyQualifiedWindows on every
+// string of 0..4 tokens over the INV-SURFACE-13 alphabet (22,621 strings) plus device-prefix strings ending in a newline (where a
+// .NET $ would differ from a JS $). The JS rule's change against 1dda569 is proved in proof-surface-client.test.mjs (exactly the
+// three bare prefixes), so the PowerShell rule changed on exactly the same strings.
+test('Test-PCNXFullyQualifiedPath decides exactly like paths.mjs isFullyQualifiedWindows (bare device prefix refused by both) | DEFECT-STORE-04 fixed Dec 3 2026',{skip:process.platform!=='win32'},async t=>{
+ const {isFullyQualifiedWindows}=await import('./paths.mjs');
+ const dir=await fixture(),cases=path.join(dir,'domain.json'),helper=path.join(dir,'domain.ps1');
+ t.after(()=>cleanup(dir));
+ const tokens=['C:','c',':','\\','/','.','..','?','srv',' ','CON','::$DATA'],domain=[];
+ const walk=(s,d)=>{domain.push(s);if(d<4)for(const tk of tokens)walk(s+tk,d+1);};walk('',0);
+ // The device prefix is itself 4 tokens, so add it followed by every string of 1..3 tokens (12+144+1,728) and a few others.
+ const tails=[];const walkTail=(s,d)=>{if(s)tails.push(s);if(d<3)for(const tk of tokens)walkTail(s+tk,d+1);};walkTail('',0);
+ for(const tl of tails)domain.push('\\\\?\\'+tl);
+ domain.push('\\\\?\\\n','\\\\?\\\\\n','\\\\?\\x\n','C:\\\n','\\\\srv\\share\n','\\\\?\\//\\','\\\\?\\\\x','\\\\?\\/x');
+ assert.equal(domain.length,22621+1884+8);
+ await writeFile(cases,JSON.stringify(domain));
+ await writeFile(helper,`param([string]$Common,[string]$Cases)\n. $Common\n$out=foreach ($v in (Get-Content -LiteralPath $Cases -Raw | ConvertFrom-Json)) { if (Test-PCNXFullyQualifiedPath ([string]$v)) { '1' } else { '0' } }\n$out -join ''\n`);
+ const got=(await ps(helper,['-Common',common,'-Cases',cases])).stdout.trim();
+ assert.equal(got.length,domain.length);
+ const diff=domain.filter((s,i)=>(got[i]==='1')!==isFullyQualifiedWindows(s));
+ assert.deepEqual(diff,[]);
+ for(const s of ['\\\\?\\','\\\\?\\\\','\\\\?\\/'])assert.equal(got[domain.indexOf(s)],'0',JSON.stringify(s));
+ assert.equal(got[domain.indexOf('\\\\?\\\n')],'1'); // a trailing newline is not a separator: accepted by both, as before
+ for(const s of ['\\\\?\\.','\\\\?\\C:','\\\\?\\\\x','\\\\?\\/x'])assert.equal(got[domain.indexOf(s)],'1',JSON.stringify(s));
 });
 
 test('the registration preflight refuses a partially qualified divine-pcnx mcp.mjs, command, PCNX_PYTHON, state or downloads path (Claude Code and Codex), and accepts drive-absolute and UNC ones',{skip:process.platform!=='win32'},async t=>{

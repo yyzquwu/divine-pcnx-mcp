@@ -176,9 +176,13 @@ test('B-DOC-157 | compact responses carry one JSON copy, never name a legacy-onl
     assert.equal(result.structuredContent, undefined);
     assert.equal(result.content.filter(c => c.type === 'text').length, 1);
     const text = textOf(result);
-    assert.ok(!legacyWord.test(text), `legacy name left in ${text}`);
-    if (fail) { assert.equal(result.isError, true); assert.equal(errOf(result).code, 'SOURCE_CHANGED'); return; }
-    // Every reference object became either the compact name with the same arguments or a note.
+    // Since DEFECT-SURFACE-06 (Dec 3 2026) saved data (the values under rows, entries and items) is returned unchanged, so the
+    // "no legacy name" check applies to everything outside those containers, and the containers must equal the input.
+    const SAVED = ['rows', 'entries', 'items'];
+    const withoutSaved = v => Array.isArray(v) ? v.map(withoutSaved) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).filter(([k]) => !SAVED.includes(k)).map(([k, x]) => [k, withoutSaved(x)])) : v;
+    if (fail) { assert.ok(!legacyWord.test(text), `legacy name left in ${text}`); assert.equal(result.isError, true); assert.equal(errOf(result).code, 'SOURCE_CHANGED'); return; }
+    assert.ok(!legacyWord.test(JSON.stringify(withoutSaved(JSON.parse(text)))), `legacy name left in ${text}`);
+    // Every reference object became either the compact name with the same arguments or a note; saved data is unchanged.
     const walk = (a, b) => {
       if (a && typeof a === 'object' && !Array.isArray(a) && typeof a.tool === 'string' && legacyOnly.includes(a.tool)) {
         if (a.tool === 'pcnx_patient_snapshots') { assert.equal(b.tool, 'pcnx_snapshots'); assert.deepEqual(b.arguments, JSON.parse(JSON.stringify(a.arguments))); }
@@ -186,7 +190,7 @@ test('B-DOC-157 | compact responses carry one JSON copy, never name a legacy-onl
         return;
       }
       if (Array.isArray(a)) a.forEach((x, i) => walk(x, b[i]));
-      else if (a && typeof a === 'object') for (const k of Object.keys(a)) walk(a[k], b[k]);
+      else if (a && typeof a === 'object') for (const k of Object.keys(a)) { if (SAVED.includes(k)) assert.deepEqual(b[k], JSON.parse(JSON.stringify(a[k])), k); else walk(a[k], b[k]); }
     };
     walk(data, JSON.parse(text));
   }), {examples: [[{state: 'complete', body: {next_query: {tool: 'pcnx_patient_snapshots', arguments: {patid: '000999'}}}}, false, ''], [{state: 'complete', body: 'use pcnx_census then pcnx_fetch'}, true, 'see pcnx_refresh']]});

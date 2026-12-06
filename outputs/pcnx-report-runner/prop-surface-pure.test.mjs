@@ -26,7 +26,8 @@ const RUNS_DB = Number(process.env.PCNX_PROP_RUNS ?? 120);
 // resolve against the current directory of that drive. Generators build each class of value by construction (not with the
 // code's own regexes): root-relative, drive-relative and relative values are never fully qualified, and envPath refuses each
 // with INVALID_CONFIG naming the variable; drive-absolute, UNC (\\server\share) and device (\\?\x) values are accepted and
-// returned unchanged; unset and empty give undefined; non-strings are never qualified.
+// returned unchanged; unset and empty give undefined; non-strings are never qualified. The bare device prefix (\\?\ followed
+// only by separators) resolves against the current drive and is refused (DEFECT-STORE-04, Dec 3 2026).
 // Catalog correction: the code's UNC rule needs two BACKslashes (paths.mjs:6); //server/share is refused (fail-closed).
 const segChar = fc.constantFrom('a', 'b', 'Z', '0', '.', ' ', '-', '$', ':', '?', '~');
 const seg = fc.string({unit: segChar, minLength: 1, maxLength: 6});
@@ -42,11 +43,11 @@ const unqualified = fc.oneof(
 const qualified = fc.oneof(
   fc.tuple(letter, sep, tail).map(([l, s, t]) => `${l}:${s}${t}`),                       // C:\x
   fc.tuple(seg.filter(x => x !== '?'), sep, seg, tail).map(([a, s, b, t]) => `\\\\${a}${s}${b}${t}`), // \\server\share
-  tail.map(t => `\\\\?\\${t}`));                                                         // \\?\x
+  tail.filter(t => !/^[\\/]*$/.test(t)).map(t => `\\\\?\\${t}`)); // \\?\x; not the bare prefix (refused since DEFECT-STORE-04, Dec 3 2026)
 test('B-DOC-162 | only drive-absolute, UNC and device values are fully qualified; root-relative, drive-relative and relative values are refused by envPath with INVALID_CONFIG naming the variable', () => {
   const name = 'PCNX_SYNTHETIC_DIR';
   // The examples include every value paths.test.mjs lists (its accepted, refused and envPath lists).
-  const refusedExamples = ['\\x', '/x', 'C:x', 'C:', 'rel', 'C:foo', 'c:relative\\x', '\\foo', '\\pcnx\\python.exe', '/foo', '/pcnx/python.exe', '\\\\server', '\\\\server\\', 'foo\\bar', 'foo/bar', './x', '..\\x', ' C:\\x', 'ab:\\x', 'rel\\x', 'rel/x', '\\rel', '/pcnx/x', 'rel\\state', 'C:state'];
+  const refusedExamples = ['\\\\?\\', '\\\\?\\\\', '\\\\?\\/', '\\x', '/x','C:x', 'C:', 'rel', 'C:foo', 'c:relative\\x', '\\foo', '\\pcnx\\python.exe', '/foo', '/pcnx/python.exe', '\\\\server', '\\\\server\\', 'foo\\bar', 'foo/bar', './x', '..\\x', ' C:\\x', 'ab:\\x', 'rel\\x', 'rel/x', '\\rel', '/pcnx/x', 'rel\\state', 'C:state'];
   const acceptedExamples = ['C:\\x', '\\\\srv\\share', '\\\\?\\C:\\x', 'C:\\runtime\\node.exe', 'c:/runtime/node.exe', 'D:\\pcnx-releases\\0.15.0', 'Z:\\', '\\\\server\\share\\pcnx', '\\\\server\\share', '\\\\?\\C:\\pcnx', '\\\\?\\UNC\\server\\share\\pcnx', 'C:\\pcnx\\x'];
   fc.assert(fc.property(unqualified, s => {
     assert.equal(isFullyQualifiedWindows(s), false, JSON.stringify(s));

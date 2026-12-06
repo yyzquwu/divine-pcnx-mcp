@@ -685,7 +685,10 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
         }
         return;
       }
-      const match = u.pathname.match(/^\/api\/jobs\/([a-f0-9-]{36})(\/download|\/export|\/data)?$/);
+      // Dec 3 2026 (DEFECT-SURFACE-05): the ID part accepts upper-case hex too (the MCP schemas accept any-case UUIDs), so such an
+      // ID reaches the route and gets "Job not found"; the store lookup below stays exact (no case folding), and the suffixes
+      // stay case-sensitive.
+      const match = u.pathname.match(/^\/api\/jobs\/([a-fA-F0-9-]{36})(\/download|\/export|\/data)?$/);
       if (req.method === 'GET' && match) {
         const job = store.job(match[1]);
         if (!job) throw new ReportError('NOT_FOUND', 'Job not found. Completed files remain in downloads after a restart.', 404);
@@ -698,7 +701,8 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
           if(match[2])sendData(jobData(store,job.id,options));
           else{
             const current=store.job(job.id);
-            if(current.state==='failed'&&current.filters?.report==='patient-documents'){
+            // Dec 3 2026 (DEFECT-SURFACE-07): every terminal state that is not success (jobs-read.mjs: complete, failed, cancelled).
+            if((current.state==='failed'||current.state==='cancelled')&&current.filters?.report==='patient-documents'){
               current.filters=Object.fromEntries(Object.entries(current.filters).filter(([key])=>['report','action','form','format','start_date','end_date'].includes(key)));
             }
             send(200,withCallers(store,current));

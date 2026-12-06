@@ -142,17 +142,54 @@ test('INV-SURFACE-38 | PROVED-EXHAUSTIVE | no route echoes the token, any file p
   assert.equal(ok.status, 200); assert.match(ok.text, /Invented Person/);
 });
 
-// DEFECT-SURFACE-05 (minor): the MCP schemas accept any-case UUIDs (z.string().uuid()), but the job route only matches lowercase
-// hex (server.mjs:677), so an upper-case job ID that the tool accepted is answered "Endpoint not found".
-test('INV-SURFACE-40 | COUNTEREXAMPLE | every job ID the MCP job schemas accept reaches the job route', {todo: 'DEFECT-SURFACE-05'}, async () => {
+// DEFECT-SURFACE-05 (minor, fixed Dec 3 2026): the MCP schemas accept any-case UUIDs (z.string().uuid()), but the job route only
+// matched lowercase hex, so an upper-case job ID that the tool accepted was answered "Endpoint not found". The ID part of the route
+// now accepts A-F too; the store lookup stays exact, so an upper-case ID is "Job not found" unless a job has exactly that ID.
+const JOB_NOT_FOUND = 'Job not found. Completed files remain in downloads after a restart.';
+test('INV-SURFACE-40 | TESTED | every job ID the MCP job schemas accept reaches the job route | DEFECT-SURFACE-05 fixed Dec 3 2026', async () => {
   const r = await api('GET', `/api/jobs/${'abcdef00-0000-4000-8000-000000000999'.toUpperCase()}`);
   assert.notEqual(JSON.parse(r.text).message, 'Endpoint not found.');
 });
-test('DEFECT-SURFACE-05 pinned: an upper-case job ID passes the MCP schema but the job route answers 404 Endpoint not found', async () => {
-  const id = 'abcdef00-0000-4000-8000-000000000999';
-  assert.equal(JSON.parse((await api('GET', `/api/jobs/${id}`)).text).message, 'Job not found. Completed files remain in downloads after a restart.');
-  const r = await api('GET', `/api/jobs/${id.toUpperCase()}`);
-  assert.equal(r.status, 404); assert.equal(JSON.parse(r.text).message, 'Endpoint not found.');
+test('DEFECT-SURFACE-05 pinned: an upper-case or mixed-case job ID reaches the job route and is looked up exactly (Job not found, never the lower-case job)', async () => {
+  const id = '0f0e0d0c-0b0a-4909-8807-0605040302ab';
+  app.store.save({id, filters: {report: 'census', start_date: '2026-10-01', end_date: '2026-10-31', programs: ['ALL'], format: 'csv'}, state: 'failed', code: 'X', message: 'Invented.', created_at: '2026-10-31T00:00:00.000Z'});
+  const lower = await api('GET', `/api/jobs/${id}`);
+  assert.equal(lower.status, 200); assert.equal(JSON.parse(lower.text).id, id);
+  for (const other of [id.toUpperCase(), id.replace('ab', 'AB'), 'ABCDEF00-0000-4000-8000-000000000999']) for (const s of ['', '/data', '/export', '/download']) {
+    const r = await api('GET', `/api/jobs/${other}${s}`);
+    assert.equal(r.status, 404, other + s); assert.equal(JSON.parse(r.text).code, 'NOT_FOUND'); assert.equal(JSON.parse(r.text).message, JOB_NOT_FOUND, other + s);
+  }
+  // The suffixes stay case-sensitive, as before.
+  for (const s of ['/DATA', '/Download', '/EXPORT']) assert.equal(JSON.parse((await api('GET', `/api/jobs/${id}${s}`)).text).message, 'Endpoint not found.', s);
+});
+// Guard for DEFECT-SURFACE-05. Oracle: the 1dda569 route pattern. For every path built from an ID part (random 30..40
+// characters over hex digits of both cases, '-', 'g', 'G', '/', '%', '.') and a suffix in any case, a path the old pattern
+// routed gets the same status, code and message as before against a fixed stored job and an unknown lower-case ID; a path only
+// the new pattern routes (an upper-case hex letter in the ID) gets 404 Job not found; every other path stays Endpoint not found.
+const OLD_ROUTE = /^\/api\/jobs\/([a-f0-9-]{36})(\/download|\/export|\/data)?$/;
+const NEW_ROUTE = /^\/api\/jobs\/([a-fA-F0-9-]{36})(\/download|\/export|\/data)?$/;
+test('DEFECT-SURFACE-05 guard | TESTED | lower-case and non-matching job paths answer exactly as with the 1dda569 route; only upper-case hex IDs change, to Job not found', async () => {
+  const known = '0f0e0d0c-0b0a-4909-8807-0605040302cd';
+  app.store.save({id: known, filters: {report: 'census', start_date: '2026-10-01', end_date: '2026-10-31', programs: ['ALL'], format: 'csv'}, state: 'failed', code: 'X', message: 'Invented.', created_at: '2026-10-31T00:00:00.000Z'});
+  const idPart = fc.oneof(
+    fc.constant(known), fc.constant(known.toUpperCase()), fc.constant('abcdef00-0000-4000-8000-000000000999'),
+    fc.string({unit: fc.constantFrom(...'0123456789abcdefABCDEF-gG./'), minLength: 34, maxLength: 38}),
+    fc.uuid().map(u => u.toUpperCase()), fc.uuid());
+  const suffix = fc.constantFrom('', '/download', '/export', '/data', '/DATA', '/Export', '/x', '/');
+  let routedOld = 0, routedNewOnly = 0, unrouted = 0;
+  await fc.assert(fc.asyncProperty(idPart, suffix, async (idp, s) => {
+    const p = `/api/jobs/${idp}${s}`;
+    if (!/^[\x21-\x7e]+$/.test(p) || /%/.test(p)) return;
+    const r = await api('GET', p), body = JSON.parse(r.text || '{}');
+    if (OLD_ROUTE.test(p)) {
+      routedOld++;
+      if (idp === known && s === '') { assert.equal(r.status, 200); assert.equal(body.id, known); }
+      else if (idp !== known) { assert.equal(r.status, 404); assert.equal(body.message, JOB_NOT_FOUND, p); }
+    } else if (NEW_ROUTE.test(p)) {
+      routedNewOnly++; assert.equal(r.status, 404, p); assert.equal(body.code, 'NOT_FOUND'); assert.equal(body.message, JOB_NOT_FOUND, p);
+    } else { unrouted++; assert.equal(body.message, 'Endpoint not found.', p); }
+  }), {numRuns: 400});
+  assert.ok(routedOld > 20 && routedNewOnly > 20 && unrouted > 20, JSON.stringify({routedOld, routedNewOnly, unrouted}));
 });
 
 // INV-SURFACE-39. Domain: every reachable combination of {export running, Connect in progress (never both: Connect refuses while

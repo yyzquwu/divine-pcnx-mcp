@@ -90,13 +90,36 @@ const driveDependent = () => {
   walk('', 0);
   return bad;
 };
-test('INV-SURFACE-13 | COUNTEREXAMPLE | an accepted configuration path never depends on the current directory or drive', {todo: 'DEFECT-SURFACE-02'}, () => {
+// Fixed Dec 3 2026 (DEFECT-SURFACE-02 = DEFECT-STORE-04): DEVICE now requires something other than separators after the prefix.
+test('INV-SURFACE-13 | PROVED-EXHAUSTIVE | an accepted configuration path never depends on the current directory or drive | DEFECT-SURFACE-02 fixed Dec 3 2026', () => {
   assert.deepEqual(driveDependent(), []);
 });
-test('DEFECT-SURFACE-02 pinned: exactly the bare device prefix \\\\?\\ (plus separators) is accepted yet drive-relative; every other accepted string in the domain is drive-independent', () => {
-  assert.deepEqual(driveDependent(), ['\\\\?\\', '\\\\?\\\\', '\\\\?\\/']);
-  assert.equal(path.win32.resolve('D:\\beta', '\\\\?\\'), 'D:\\?');
-  if (process.platform === 'win32') assert.equal(envPath('PCNX_STATE_DIR', {PCNX_STATE_DIR: '\\\\?\\'}), '\\\\?\\');
+test('DEFECT-SURFACE-02 pinned: the bare device prefix \\\\?\\ (plus separators) is refused (it resolves against the current drive); real device paths are accepted', () => {
+  for (const p of ['\\\\?\\', '\\\\?\\\\', '\\\\?\\/', '\\\\?\\\\\\/', '\\\\?\\//']) {
+    assert.equal(isFullyQualifiedWindows(p), false, p);
+    if (process.platform === 'win32') assert.throws(() => envPath('PCNX_STATE_DIR', {PCNX_STATE_DIR: p}), e => e.code === 'INVALID_CONFIG', p);
+  }
+  assert.equal(path.win32.resolve('D:\\beta', '\\\\?\\'), 'D:\\?'); // why it is refused
+  for (const p of ['\\\\?\\C:\\pcnx', '\\\\?\\UNC\\server\\share\\pcnx', '\\\\?\\.', '\\\\?\\\\x', '\\\\?\\/x', '\\\\?\\Volume{0f0e0d0c-0b0a-4909-8807-060504030201}\\pcnx']) assert.equal(isFullyQualifiedWindows(p), true, p);
+});
+// Guard for DEFECT-SURFACE-02. Oracle: isFullyQualifiedWindows exactly as at commit 1dda569, frozen here. Over the whole
+// 271,453-string domain of INV-SURFACE-13 the new rule differs from the old on exactly the three recorded strings, each of
+// them drive-dependent; every other string is accepted or refused exactly as before.
+const OLD_DEVICE = /^\\\\\?\\/;
+const oldFullyQualified = p => typeof p === 'string' && (/^[A-Za-z]:[\\/]/.test(p) || /^\\\\[^\\/]+[\\/]+[^\\/]+/.test(p) || OLD_DEVICE.test(p));
+test('DEFECT-SURFACE-02 guard | PROVED-EXHAUSTIVE | over the 271,453-string domain the new rule differs from the frozen 1dda569 rule on exactly the three bare device prefixes', () => {
+  const changed = [];
+  let total = 0;
+  const walk = (s, d) => { total++; if (isFullyQualifiedWindows(s) !== oldFullyQualified(s)) changed.push(s); if (d < 5) for (const t of pathTokens) walk(s + t, d + 1); };
+  walk('', 0);
+  assert.equal(total, 271453);
+  assert.deepEqual(changed, ['\\\\?\\', '\\\\?\\\\', '\\\\?\\/']);
+  for (const s of changed) assert.equal(oldFullyQualified(s), true);
+  // Outside the token domain: random strings behind the prefix differ only when the rest is separators only.
+  fc.assert(fc.property(fc.string({unit: fc.constantFrom('\\', '/', '?', 'C', ':', '.', 'x', ' ', '\n', '\u0000'), maxLength: 8}), rest => {
+    const s = '\\\\?\\' + rest;
+    assert.equal(isFullyQualifiedWindows(s), oldFullyQualified(s) && !/^[\\/]*$/.test(rest), JSON.stringify(s));
+  }), {numRuns: 3000});
 });
 test('INV-SURFACE-13b | PROVED-EXHAUSTIVE | envPath returns accepted values unchanged, undefined only for the empty string, and refuses every other value with INVALID_CONFIG; accepted values outside the bare device prefix are drive-independent', () => {
   const tokens = pathTokens;
