@@ -260,5 +260,16 @@ export class BrowserWorkers {
   }
   async showReview(){for(const r of this.held.values())for(const p of r.ctx?.pages()||[])if(!p.isClosed())await p.bringToFront();}
   async cancel(){this.stopping=true;for(const slot of this.active.values())await slot.runner?.ctx?.close();}
-  async close(){this.stopping=true;for(const slot of this.active.values())await slot.runner?.close();for(const r of this.held.values())await r.close();if(this.browser&&this.browser!==this.owner.browser)await this.browser.close();this.browser=null;this.active.clear();this.held.clear();this.outs.clear();this.reasons.clear();this.heldKeys.clear();}
+  // DEFECT-WORKERS-02 (Dec 3 2026): a window whose close fails no longer stops teardown. Every window gets the same close
+  // as before, in the same order, then the separate review browser, then the bookkeeping is cleared; the first failure
+  // is then thrown unchanged, so a caller sees the same rejection it saw when the loop stopped at that window.
+  async close(){
+    this.stopping=true;let failed=null;
+    const attempt=async fn=>{try{await fn();}catch(e){failed??={e};}};
+    for(const slot of this.active.values())await attempt(()=>slot.runner?.close());
+    for(const r of this.held.values())await attempt(()=>r.close());
+    if(this.browser&&this.browser!==this.owner.browser)await attempt(()=>this.browser.close());
+    this.browser=null;this.active.clear();this.held.clear();this.outs.clear();this.reasons.clear();this.heldKeys.clear();
+    if(failed)throw failed.e;
+  }
 }
