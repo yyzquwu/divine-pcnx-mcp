@@ -4,6 +4,7 @@ import {reportById} from './catalog.mjs';
 import {autoClose} from './harmless-close.mjs';
 import {settleOpeningOverlay} from './auth.mjs';
 import {reportCode,reportSurface} from './report-diagnostics.mjs';
+import {switchEvidenceOn,recordSwitchEvidence,homeClassifyFacts} from './switch-evidence.mjs';
 // 0.18.45: a main-session surface found while preparing a wave is not this job's doing (hold-policy.mjs mainSurface).
 const MAIN_SURFACE=new Set(['UNEXPECTED_OPEN_FORM','WORKER_REVIEW_REQUIRED','REPORT_DATE_REVIEW_REQUIRED']);
 // Careful rules (Dec 3 2026), each behind its own switch and OFF by default: off, the pool does exactly what it did before
@@ -219,7 +220,10 @@ export class BrowserWorkers {
     if(['cleanup_failed','close_failed'].includes(this.reasons.get(key)))return {closed:false,reason:'close_path_failed'};
     return this.serial(async()=>{
       if(this.held.get(key)!==r)return {closed:false,reason:'changed'};
-      const res=await autoClose(r,{job,error,owner:this.owner});
+      // Dec 5 2026 (switch evidence, DEFECT-WORKERS-07): with switch_evidence on, the classifier's existing observer counts
+      // what each Home page holds and what the stricter clean Home would say (one count read per Home page). Verdict unchanged.
+      const observe=switchEvidenceOn()?o=>recordSwitchEvidence('home_classify',homeClassifyFacts(o)):undefined;
+      const res=await autoClose(r,observe?{job,error,owner:this.owner,observe}:{job,error,owner:this.owner});
       if(res.closed){
         this.forget(key);this.autoClosed++;
         this.autoCloseLast={at:new Date().toISOString(),rule:res.rule,code:error?.code??null,report:job?.filters?.report??null,home_verified:!!res.verified};
