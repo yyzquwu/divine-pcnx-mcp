@@ -230,3 +230,21 @@ test('switch evidence facts | TESTED | the stricter verdicts: Home with every sw
   assert.equal('would_abort' in carefulCancelFacts({pages:1,onePage:true,urlHome:true,read:'closed'}),false);
   assert.equal(carefulCancelFacts({pages:1,onePage:true,urlHome:true,read:'unreadable'}).would_abort,false);
 });
+
+test('switch evidence | server | TESTED | the service starts the journal in its private directory (beside auto-reconnect.jsonl), with config.json switch_evidence absent it is on, and orderly close flushes it and turns it off',async()=>{
+  const {createTestServer}=await import('./test-vault.mjs');
+  const root=await tempDir();
+  try{
+    const app=await createTestServer({port:0,stateDir:path.join(root,'state'),downloads:path.join(root,'downloads'),runner:{status:async()=>({state:'ready'}),close:async()=>{}},alertWebhook:'',browserWorkers:1});
+    let closed=false;
+    try{
+      assert.equal(switchEvidenceOn(),true);
+      recordSwitchEvidence('keep_person_tabs',{site:'review',pages:1});recordSwitchEvidence('keep_person_tabs',{site:'review',pages:1});
+      await app.close();closed=true;
+      assert.equal(switchEvidenceOn(),false);
+      const priv=path.join(root,'state','private');
+      assert.ok((await readdir(priv)).includes('auto-reconnect.jsonl'));
+      assert.deepEqual((await lines(path.join(priv,SWITCH_EVIDENCE_FILE))).map(r=>[r.kind,r.n,r.facts]),[['keep_person_tabs',1,{site:'review',pages:1}],['keep_person_tabs',1,{site:'review',pages:1}]]);
+    }finally{if(!closed)await app.close().catch(()=>{});}
+  }finally{await rm(root,{recursive:true,force:true}).catch(()=>{});}
+});
