@@ -40,20 +40,30 @@ test('canConnect permits saved-session-only restoration without a saved password
   assert.equal(await r.canConnect(),true);assert.equal(await r.canAutoSignIn(),false);
 });
 
-// Synthetic Netsmart sign-in page driven through the real Runner and autoSignIn; the saved-login read is where a failure is injected.
-function stuckRunner(load){
-  const pg={home:false},el={isVisible:async()=>true,isEnabled:async()=>true,fill:async()=>{},click:async()=>{}};
-  const page={on(){},off(){},opener:async()=>null,isClosed:()=>false,url:()=>pg.home?origin+'/#/home':'https://auth.netsmartcloud.com/login?code=SECRET-CODE',getByRole:()=>el,getByText:()=>({last:()=>el}),
+// Synthetic Netsmart sign-in page driven through the real Runner and autoSignIn on the pinned saved-session route
+// (session_identifier_sha256 set: autoSignIn -> gateRoute -> routeTaskSession). Dec 5 2026: the legacy saved-password loop, whose
+// saved-login read used to be the injection point, is gone; the failure is now injected at the pinned route's first page access
+// (its popup listener, registered before the route's own try), so it reaches Runner.signIn's catch as an unexpected exception.
+// Every page action and every saved-data read is counted; none may happen.
+const PIN='5'.repeat(64);
+function stuckRunner(route){
+  const pg={home:false,actions:0,vaultReads:0},act=async()=>{pg.actions++;},el={isVisible:async()=>true,isEnabled:async()=>true,fill:act,click:act,press:act,type:act};
+  const page={on(event){if(event==='popup')route(pg);},off(){},opener:async()=>null,isClosed:()=>false,evaluate:async()=>false,reload:act,goto:act,close:act,
+    url:()=>pg.home?origin+'/#/home':'https://auth.netsmartcloud.com/login?code=SECRET-CODE',getByRole:()=>el,getByText:()=>({last:()=>el}),
     locator:()=>({isVisible:async()=>false,count:async()=>0,innerText:async()=>pg.home?'AVPM | DIVI | Synthetic':'Sign in'})};
-  const r=new Runner('unused');Object.assign(r,{ctx:{pages:()=>[page]},page,headless:true,auth:{saved:true,cfg:{headless:true,reuse_session:false},vault:{load:async name=>load(name,pg)}}});
-  return r;
+  const ctx={pages:()=>[page]};page.context=()=>ctx;
+  const read=async()=>{pg.vaultReads++;throw Error('the saved login is never read');};
+  const r=new Runner('unused');Object.assign(r,{ctx,page,headless:true,auth:{saved:true,cfg:{headless:true,reuse_session:false,session_identifier_sha256:PIN},vault:{load:read,exists:read}}});
+  return {r,pg};
 }
 const leaky=()=>Object.assign(new Error('failed https://login.microsoftonline.com/common?code=SECRET-CODE for synthetic.user@example.test with synthetic-password'),{code:'EBUSY'});
 
 // 0.18.43: this was "manual attempt plus two automatic attempts". The first failure now latches, so recovery never routes again.
+// Dec 5 2026: rewritten for the pinned route (the legacy loop it used to drive was removed); same assertions, `routes` counts
+// entries into the pinned router where `loads` counted saved-login reads.
 test('non-interactive connect with an unexpected sign-in failure starts the hold, counts one failure, and automatic recovery retries only after the backoff',async t=>{
-  const logged=t.mock.method(console,'error',()=>{});let loads=0;
-  const r=stuckRunner(async(name,pg)=>{if(++loads<3)throw leaky();pg.home=true;return {username:'synthetic.user@example.test',password:'synthetic-password'};});
+  const logged=t.mock.method(console,'error',()=>{});let routes=0;
+  const {r,pg}=stuckRunner(p=>{if(++routes<3)throw leaky();p.home=true;});
   const stateDir=await mkdtemp(path.join(tmpdir(),'pcnx-signin-')),downloads=path.join(stateDir,'downloads');await mkdir(downloads);
   const app=await createServer({port:0,stateDir,downloads,runner:r,alertWebhook:'',autoRecoverDelays:[400,400,400],autoRecoverPollMs:10});
   try{
@@ -67,9 +77,12 @@ test('non-interactive connect with an unexpected sign-in failure starts the hold
     assert.doesNotMatch(s.message,/Signing in/);assert.match(s.message,/retries by itself/);assert.equal(s.auto_reconnect.stopped,false);assert.equal(s.auto_reconnect.last_failure_code,'exception');assert.ok(s.auto_reconnect.next_allowed_at);
     // 0.18.45 (H): not stopped; the next automatic attempt waits for the guard's first backoff step (5 minutes).
     await new Promise(x=>setTimeout(x,1200));s=await status();
-    assert.equal(s.hold.auto_recovery.stopped,null);assert.equal(s.hold.auto_recovery.attempts,0);assert.equal(app.queue.paused,true);assert.equal(loads,1,'nothing retried inside the backoff');
+    assert.equal(s.hold.auto_recovery.stopped,null);assert.equal(s.hold.auto_recovery.attempts,0);assert.equal(app.queue.paused,true);assert.equal(routes,1,'nothing retried inside the backoff');
+    assert.equal(s.auto_reconnect.consecutive_failures,1,'one failure counted');assert.ok(Date.parse(s.auto_reconnect.next_allowed_at)-Date.now()>60000,'the next automatic attempt waits for the backoff');
+    assert.deepEqual([pg.actions,pg.vaultReads],[0,0],'no page action and no saved-data read');
     const lines=logged.mock.calls.map(c=>c.arguments[0]).filter(l=>typeof l==='string'&&l.includes('auto_sign_in_failed'));
     assert.equal(lines.length,1);for(const l of lines){assert.deepEqual(Object.keys(JSON.parse(l)),['event','step','code','origin']);assert.doesNotMatch(l,/https?:|SECRET|synthetic|password/i);}
+    assert.deepEqual(JSON.parse(lines[0]),{event:'auto_sign_in_failed',step:'unknown',code:'EBUSY',origin:'unknown'});
   }finally{await app.close();await rm(stateDir,{recursive:true,force:true});}
 });
 
