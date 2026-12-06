@@ -698,7 +698,8 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
           if(match[2])sendData(jobData(store,job.id,options));
           else{
             const current=store.job(job.id);
-            if(current.state==='failed'&&current.filters?.report==='patient-documents'){
+            // Dec 3 2026 (DEFECT-SURFACE-07): every terminal state that is not success (jobs-read.mjs: complete, failed, cancelled).
+            if((current.state==='failed'||current.state==='cancelled')&&current.filters?.report==='patient-documents'){
               current.filters=Object.fromEntries(Object.entries(current.filters).filter(([key])=>['report','action','form','format','start_date','end_date'].includes(key)));
             }
             send(200,withCallers(store,current));
