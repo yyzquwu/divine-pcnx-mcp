@@ -76,7 +76,7 @@ export function homeClean(s,forms,switches=HOME_BLOCKER_SWITCHES){
 // switches: the Home-content forms switched on (default HOME_BLOCKER_SWITCHES, all off). observe: optional; called once for each
 // page with today's Home evidence with {home_clean, seen, blocking} (counts and form names only) so a caller can count what real
 // Home pages hold. The in-page count is read only when a form is switched on or an observer is given; otherwise the page reads are
-// exactly today's.
+// exactly today's. With no form switched on the observer's read is not awaited: the observer is called later, when it settles.
 export async function pageKind(p,{anchor,task=false,job,error,switches=HOME_BLOCKER_SWITCHES,observe}){
   if(p.isClosed())return 'unknown';
   const f=job?.filters||{},spec=reportById(f.report),docs=f.report==='patient-documents'&&DOC_ACTIONS.has(f.action),printout=docs&&f.action==='printout';
@@ -92,8 +92,19 @@ export async function pageKind(p,{anchor,task=false,job,error,switches=HOME_BLOC
   // Review fix 11: the same evidence as teardownFence (Logout and the Divine banner), not the URL hash alone.
   // Dec 3 2026 (DEFECT-WORKERS-07): plus no switched-on Home-content form (none by default).
   if(homeEvidence(s)){
-    const read=typeof observe==='function'||HOME_BLOCKER_FORMS.some(f=>switches?.[f]===true);
-    const h=homeClean(s,read?await Promise.resolve().then(()=>p.evaluate(homeFormsInPage)).catch(()=>null):undefined,switches);
+    // Dec 5 2026 (switch evidence): with no form switched on the verdict is today's, decided without any count read; an
+    // observer gets the counts from a read that is issued here and NEVER awaited (it is called when the read settles, with
+    // seen null when the read fails or loses to a close), so observing cannot delay or change the classification.
+    if(!HOME_BLOCKER_FORMS.some(f=>switches?.[f]===true)){
+      const h=homeClean(s,undefined,switches);
+      if(typeof observe==='function'){
+        let pending;try{pending=Promise.resolve(p.evaluate(homeFormsInPage));}catch(e){pending=Promise.reject(e);}
+        pending.then(raw=>raw,()=>null).then(raw=>{const c=homeClean(s,raw,switches);try{observe({home_clean:h.home_clean,seen:c.seen&&{...c.seen},blocking:[...c.blocking]});}catch{/* Observation never changes the verdict. */}},()=>{});
+      }
+      return h.home_clean?'home_clean':'unknown';
+    }
+    // A form switched on: the verdict needs the count, so it is read and awaited (and an observer is told at once).
+    const h=homeClean(s,await Promise.resolve().then(()=>p.evaluate(homeFormsInPage)).catch(()=>null),switches);
     if(typeof observe==='function')try{observe({home_clean:h.home_clean,seen:h.seen&&{...h.seen},blocking:[...h.blocking]});}catch{/* Observation never changes the verdict. */}
     return h.home_clean?'home_clean':'unknown';
   }

@@ -5,13 +5,14 @@
 // new pages, closes, focus) and each page's own sequence of calls must be identical, except for added read-only
 // evaluations of the Home-content count or the final fence. With evidence off there is no extra read and no record.
 // Synthetic only: invented pages and values, no network, no real browser.
-import test,{before,after} from 'node:test';
+import test,{before,after,mock} from 'node:test';
 import assert from 'node:assert/strict';
 import {fc} from './prop.mjs';
 import {HOME_BLOCKER_FORMS,HOME_BLOCKER_SWITCHES} from './report.mjs';
 import {OUTCOMES,RELEASES,observePool} from './proof-workers-support.mjs';
 import {ProbeWorld,patchProbes,HOME,origin,foreignPage,personHome,personCloseWindow} from './prop-workers-support.mjs';
 import {BrowserWorkers,connectorOwnsAll,personTabFacts} from './browser-workers.mjs';
+import {classifyWorker} from './harmless-close.mjs';
 import {configureSwitchEvidence,SWITCH_EVIDENCE_FILE,summarizeSwitchEvidence} from './switch-evidence.mjs';
 
 let restore;
@@ -21,7 +22,7 @@ after(()=>restore?.());
 // Evidence reads: the only calls the observation may add (Page.opener() is answered by Playwright's client from its own
 // records, no page round trip; the person-tab evidence uses it as KEEP_PERSON_TABS would).
 const EVIDENCE_READS=new Set(['evaluate:homeFormsInPage','evaluate:fence','opener']);
-const FORMS={zero:{typed_text:0,save_control:0,frame:0},typed:{typed_text:2,save_control:0,frame:0},save:{typed_text:0,save_control:1,frame:0},frame:{typed_text:0,save_control:0,frame:1},malformed:'none',throw:'throw'};
+const FORMS={zero:{typed_text:0,save_control:0,frame:0},typed:{typed_text:2,save_control:0,frame:0},save:{typed_text:0,save_control:1,frame:0},frame:{typed_text:0,save_control:0,frame:1},malformed:'none',throw:'throw',hang:'hang'};
 
 // ProbeWorld plus: the classifier's value-free probe answered from the page state, the Home-content count answered from
 // page.forms, and a trace of every call (page calls per page, window actions in one ordered list).
@@ -41,14 +42,15 @@ export class TraceWorld extends ProbeWorld{
       w.note(p,'evaluate:'+name);
       if(name==='probe'){await w.tick();if(p.closed)throw new Error('Target closed');
         return {editable_values:0,savers:false,logout:!!p.authed&&p.surface!=='dialog',divine:p.banner!==false,dialogs:p.surface==='dialog'?1:0,submits:p.surface==='form'?['nxSubmitButton_000999']:[],discard:p.surface==='form',secret:0,login:!p.authed,hash:new URL(p.url_).hash};}
-      if(name==='homeFormsInPage'){await w.tick();if(p.closed)throw new Error('Target closed');if(p.forms==='throw')throw new Error('Synthetic read failure');return p.forms;}
+      if(name==='homeFormsInPage'){await w.tick();if(p.closed)throw new Error('Target closed');if(p.forms==='throw')throw new Error('Synthetic read failure');if(p.forms==='hang')return new Promise((_,reject)=>{(p.hung??=[]).push(reject);});return p.forms;}
       return evaluate(fn,arg);
     };
     return p;
   }
   context(browser){
     const c=super.context(browser),w=this,{close,newPage}=c;
-    c.close=async()=>{w.windowActions.push(['close',c.tag]);return close();};
+    // A read still pending when its window closes fails, as Playwright's does.
+    c.close=async()=>{w.windowActions.push(['close',c.tag]);const out=await close();for(const p of c.pages_)for(const reject of p.hung??[])reject(new Error('Target closed'));return out;};
     c.newPage=async()=>{w.windowActions.push(['newPage',c.tag]);return newPage();};
     return c;
   }
@@ -262,4 +264,52 @@ test('switch evidence | person tabs | PROVED-BOUNDED | would_keep is exactly wha
     f.would_keep?kept++:returned++;
   }),{numRuns:600});
   assert.ok(kept>50&&returned>50,JSON.stringify({kept,returned}));
+});
+
+// Dec 5 2026 (review): the classifier's count read is never awaited. A Home page whose count read never settles must not
+// delay or change the classification: with setTimeout mocked (so the 4 s budget can never run out), autoCloseHeld and
+// classifyWorker settle after the same number of event-loop rounds, with the same result and the same closes, evidence on
+// or off. An awaited read would never settle here.
+async function rounds(promise){
+  let done=false,value;promise.then(v=>{done=true;value=v;},e=>{done=true;value={error:String(e?.message)};});
+  for(let i=0;i<300;i++){if(done)return {rounds:i,value};await new Promise(r=>setImmediate(r));}
+  return {rounds:'unsettled'};
+}
+async function classifyTicks(on,forms,how){
+  const fs={async stat(){throw Object.assign(new Error('missing'),{code:'ENOENT'});},async rename(){},async appendFile(){}};
+  const stop=configureSwitchEvidence({dir:'evidence',enabled:on,fs});
+  try{
+    const world=new TraceWorld(),owner=world.owner(),w=new BrowserWorkers(owner,2,{autoClose:true}),x={world,owner,w};
+    for(const a of ['acq:a:ok','rel:a:preserve','home:a','popup:a','forms:a:'+forms])await step(x,a);
+    const key=w.heldKey('a'),r=w.held.get(key),job={filters:{report:'patient-documents',action:'index',patid:'000999'}},error={code:'WORKER_REVIEW_REQUIRED'};
+    mock.timers.enable({apis:['setTimeout']});
+    let res;
+    try{
+      res=await rounds(how==='classify'?classifyWorker(r,{job,error,...(on?{observe:()=>{}}:{})}).then(c=>({harmless:c.harmless,reason:c.reason??null,rule:c.rule??null,kinds:c.kinds??null})):w.autoCloseHeld(key,{job,error}));
+    }finally{mock.timers.reset();}
+    return {...res,windowActions:world.windowActions,countReads:world.calls.filter(([,c])=>c==='evaluate:homeFormsInPage').length};
+  }finally{await stop();}
+}
+test('switch evidence | Clean Home | GUARD (review, Dec 5 2026): a count read that never settles changes nothing: classifyWorker and autoCloseHeld settle in the same number of rounds with the same result and closes, evidence on or off',async()=>{
+  for(const how of ['classify','autoclose'])for(const forms of ['hang','zero','typed','throw']){
+    const off=await classifyTicks(false,forms,how),on=await classifyTicks(true,forms,how);
+    const ctx=JSON.stringify({how,forms});
+    assert.notEqual(off.rounds,'unsettled',ctx);
+    assert.equal(on.rounds,off.rounds,ctx);
+    assert.deepEqual(on.value,off.value,ctx);
+    assert.deepEqual(on.windowActions,off.windowActions,ctx);
+    assert.equal(off.countReads,0,ctx);assert.equal(on.countReads,1,ctx);
+    if(how==='autoclose')assert.equal(off.value.closed,true,ctx);
+  }
+  // The record arrives when the read settles: a failed read, or one that loses to the close, is 'unreadable'; a read that
+  // never settles records nothing.
+  const failed=await runHistory(['acq:a:ok','rel:a:preserve','home:a','popup:a','forms:a:throw','autoclose:a'],true);
+  assert.deepEqual(summarizeSwitchEvidence(failed.journal).kinds.home_classify.distinct.map(d=>d.facts),[{read:'unreadable',today:'home_clean',stricter:'unknown'}]);
+  assert.equal(failed.steps.at(-1).value.closed,true);
+  const lost=await runHistory(['acq:a:ok','rel:a:preserve','home:a','popup:a','forms:a:hang','autoclose:a'],true);
+  assert.deepEqual(summarizeSwitchEvidence(lost.journal).kinds.home_classify.distinct.map(d=>d.facts),[{read:'unreadable',today:'home_clean',stricter:'unknown'}]);
+  assert.equal(lost.steps.at(-1).value.closed,true);
+  const hung=await runHistory(['acq:a:ok','rel:a:preserve','home:a','forms:a:hang','autoclose:a'],true);
+  assert.equal(summarizeSwitchEvidence(hung.journal).kinds.home_classify,undefined);
+  assert.deepEqual(hung.steps.at(-1).value,{closed:false,reason:'clean_home'});
 });
