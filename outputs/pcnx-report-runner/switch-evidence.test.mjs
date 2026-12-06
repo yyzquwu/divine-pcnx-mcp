@@ -31,7 +31,7 @@ const FILE=path.join('dir',SWITCH_EVIDENCE_FILE);
 test('switch evidence | TESTED | the fixed lists equal the switches they observe (report.mjs HOME_BLOCKER_FORMS, auth.mjs EXTRA_SIGNIN_HOSTS)',()=>{
   assert.deepEqual([...EVIDENCE_HOME_FORMS],[...HOME_BLOCKER_FORMS]);
   assert.deepEqual([...EVIDENCE_SIGNIN_HOSTS],Object.keys(EXTRA_SIGNIN_HOSTS));
-  assert.deepEqual(KINDS,['home_classify','home_teardown','careful_cancel','keep_person_tabs','signin_host']);
+  assert.deepEqual(KINDS,['home_classify','home_teardown','careful_cancel','keep_person_tabs','signin_host','signin_cluster']);
   // No fact key collides with the record's own keys.
   for(const k of KINDS)for(const key of Object.keys(SWITCH_EVIDENCE_SCHEMA[k]))assert.ok(!['t','v','kind','n','facts'].includes(key));
 });

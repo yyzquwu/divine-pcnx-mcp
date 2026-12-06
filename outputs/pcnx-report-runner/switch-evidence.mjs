@@ -1,6 +1,6 @@
 // Dec 5 2026: count-only evidence for the five behaviour switches that stay OFF (DEFECT-WORKERS-04 CAREFUL_CANCEL,
 // DEFECT-WORKERS-06 KEEP_PERSON_TABS, DEFECT-WORKERS-07 / DEFECT-REPORT-06 HOME_BLOCKER_SWITCHES, DEFECT-AUTH-03
-// EXTRA_SIGNIN_HOSTS). At the moments a stricter rule would decide, the connector records what that rule WOULD have
+// EXTRA_SIGNIN_HOSTS), plus the Dec 5 stall rule SIGNIN_CLUSTER (hold-policy.mjs), also OFF. At the moments a rule would decide, the connector records what that rule WOULD have
 // decided, so each switch can later be decided from real counts. Nothing here clicks, waits or changes a result.
 //
 // The writer enforces the schema itself, so no caller can leak anything: a line is
@@ -50,6 +50,17 @@ export const SWITCH_EVIDENCE_SCHEMA=Object.freeze({
   keep_person_tabs:Object.freeze({site:list(['resolve_out','resolve_closed','review']),pages:INT,person_pages:INT,provable:BOOL,would_keep:BOOL}),
   // DEFECT-AUTH-03, sign-in host checks (auth.mjs closeStaleSignInPopups, and the end of a routed sign-in pass): one per own popup checked.
   signin_host:Object.freeze({effect:list(['popup_cleanup','identity_unresolved']),host_class:list(['accepted_today',...EVIDENCE_SIGNIN_HOSTS,'blank','other']),today:list(['examine_prompt','leave_open','identity_unresolved','timeout'])}),
+  // Dec 5 2026 stall, SIGNIN_CLUSTER (hold-policy.mjs settleWorkerHold): one per firing of the cluster rule (a second worker
+  // window taken out within worker_hold_window_minutes), which today starts the global review hold. The facts of the window
+  // being settled (its job's saved failure surface and its extra pages by origin class), how many other recent outs there are
+  // and how many pass the same window test, the main window's state from one read-only read, and the verdict:
+  // would_sign_in = SIGNIN_CLUSTER would start the sign-in pause instead; applied = it did (only when switched on).
+  signin_cluster:Object.freeze({code:list(['WORKER_REVIEW_REQUIRED','UNEXPECTED_OPEN_FORM','REPORT_DATE_REVIEW_REQUIRED','WORKER_CLEANUP_FAILED','other']),stage:list(['report_setup','other','none']),
+    read_state:list(['complete','partial','unavailable','timed_out','page_closed','none']),origin_class:list(['pcnx','report_viewer','microsoft','netsmart_auth','other','unknown','none']),route_class:list(['home','login','form','other','unknown','none']),
+    logout:BOOL,enterprise:BOOL,chooser:BOOL,discard:BOOL,form_return:BOOL,modals:INT,report_controls:INT,owned_popups:INT,read_failures:INT,
+    popups_signin:INT,popups_blank:INT,popups_pcnx:INT,popups_other:INT,inventory:list(['ok','unreadable']),
+    outs:INT,outs_ok:INT,this_ok:BOOL,would_sign_in:BOOL,applied:BOOL,
+    main_read:list(['ok','unreadable','closed','none']),main_logout:BOOL,main_enterprise:BOOL,main_modals:INT,main_route:list(['home','login','form','other','unknown'])}),
 });
 
 const version=(()=>{try{const v=JSON.parse(readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)),'package.json'),'utf8')).version;return typeof v==='string'&&/^\d+\.\d+\.\d+$/.test(v)?v:'unknown';}catch{return 'unknown';}})();
@@ -165,6 +176,21 @@ export function carefulCancelFacts({pages,onePage,urlHome,fence,read,inTime}){
   if(fence&&typeof fence==='object')Object.assign(facts,{fence_home:fence.home===true,fence_logout:fence.logout===true,fence_divine:fence.divine===true,fence_clear:fence.clear===true});
   if(read==='ok'||read==='late')facts.in_time=read==='ok'&&inTime===true;
   if(read==='ok'||read==='late'||read==='unreadable')facts.would_abort=read==='ok'&&inTime===true&&onePage&&urlHome&&['home','logout','divine','clear'].every(k=>fence?.[k]===true);
+  return facts;
+}
+
+// settleWorkerHold's cluster check: mine = {code, failure (saved report_failure), popups ({signin,blank,pcnx,other} or null)},
+// the other-out counts and verdicts, and the main window's reportSurface result (or null) with its read outcome word.
+export function signinClusterFacts({mine,outs,outs_ok,this_ok,would_sign_in,applied,main,mainRead}={}){
+  const f=mine?.failure,s=f?.surface&&typeof f.surface==='object'?f.surface:null,p=mine?.popups,word=(v,ok,dflt)=>ok.includes(v)?v:dflt;
+  const facts={code:word(mine?.code,['WORKER_REVIEW_REQUIRED','UNEXPECTED_OPEN_FORM','REPORT_DATE_REVIEW_REQUIRED','WORKER_CLEANUP_FAILED'],'other'),
+    stage:f?.primary_stage==='report_setup'?'report_setup':f?.primary_stage?'other':'none',
+    read_state:s?s.read_state:'none',origin_class:s?s.origin_class:'none',route_class:s?s.route_class:'none',
+    ...(s?{logout:s.logout_visible,enterprise:s.enterprise_login_visible,chooser:s.system_chooser_visible,discard:s.discard_visible,form_return:s.form_return_visible,
+      modals:s.modal_count,report_controls:s.report_control_count,owned_popups:s.owned_popup_count,read_failures:s.read_failures}:{}),
+    ...(p&&typeof p==='object'?{popups_signin:p.signin,popups_blank:p.blank,popups_pcnx:p.pcnx,popups_other:p.other,inventory:'ok'}:{inventory:'unreadable'}),
+    outs,outs_ok,this_ok,would_sign_in,applied,main_read:mainRead};
+  if(main&&typeof main==='object'&&mainRead!=='none')Object.assign(facts,{main_logout:main.logout_visible,main_enterprise:main.enterprise_login_visible,main_modals:main.modal_count,main_route:main.route_class});
   return facts;
 }
 

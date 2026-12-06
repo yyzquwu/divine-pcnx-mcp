@@ -273,7 +273,7 @@ CSV is the default; `-Format xlsx` for Excel; `-OutputPath` saves an extra copy.
 | `worker_hold_window_minutes` | integer | 5 to 240 | 30 | Worker-window escalation window |
 | `isolate_worker_holds` | boolean | | `true` | `false`: every retained worker window is a global hold |
 | `auto_close_harmless_windows` | boolean | | `true` | Close a worker's own harmless window |
-| `switch_evidence` | boolean | | `true` | Count, in private `switch-evidence.jsonl`, what the five switched-off stricter rules would have decided (counts, booleans and fixed words only; at most one line per distinct observation per hour; 512 KB, one previous file); never changes an action or result. Any value other than `true` is off: no record and no extra page read |
+| `switch_evidence` | boolean | | `true` | Count, in private `switch-evidence.jsonl`, what the switched-off rules (the five stricter rules and the stall rule `SIGNIN_CLUSTER`) would have decided (counts, booleans and fixed words only; at most one line per distinct observation per hour; 512 KB, one previous file); never changes an action or result. Any value other than `true` is off: no record and no extra page read |
 | `freshness_policy` | object | minutes 0 to 1440 | table above | `{"enabled", "default": {"minutes","same_day"}, "reports": {"<id>": n or {...}}}`; 0 or `enabled: false` disables policy reuse; errors in status `freshness` |
 | `live_reuse` | string | `"off"` or `"policy"` | `"policy"` (key missing) | `"policy"`: live requests reuse a saved capture inside the report's `freshness_policy` window (see Saved versus live); `"off"` or any other value: live always exports |
 | `report_title_overrides` | object | 3 to 80 characters | none | Search title for `problem-list-reminder`, `documents-in-draft` |
