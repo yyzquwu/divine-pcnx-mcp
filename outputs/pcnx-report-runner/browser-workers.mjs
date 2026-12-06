@@ -298,16 +298,16 @@ export class BrowserWorkers {
     const proved=await Promise.all(slots.map(slot=>this.cancelProof(slot.runner)));
     for(const [i,slot] of slots.entries())if(proved[i]&&slot.runner?.ctx===proved[i])await proved[i].close();
   }
-  // Resolves to the worker's context when its only page is proved at clean authenticated Home (the retained-window Home
-  // proof, then the final DOM fence) within CAREFUL_CANCEL.proofMs; otherwise null. Never throws, never clicks.
+  // Resolves to the worker's context when its only page is proved at clean authenticated Home (the single retained-window
+  // Home proof, proveHeld, then the final DOM fence) within CAREFUL_CANCEL.proofMs; otherwise null. Never throws or clicks.
   async cancelProof(r){
     const ctx=r?.ctx,page=r?.page;let timer;
     try{
       if(!ctx||!page||page.isClosed())return null;
       const pages=ctx.pages();
       if(!Array.isArray(pages)||pages.length!==1||pages[0]!==page)return null;
-      const unchanged=()=>r.ctx===ctx&&r.page===page&&!page.isClosed()&&ctx.pages().length===1&&ctx.pages()[0]===page;
-      const proof=(async()=>await r.workerTeardownHome({allowedPages:pages})===true&&unchanged()&&await teardownFence(pages)&&unchanged()&&page.url()===origin+'/#/home')();
+      const unchanged=()=>{try{return r.ctx===ctx&&r.page===page&&!page.isClosed()&&ctx.pages().length===1&&ctx.pages()[0]===page;}catch{return false;}};
+      const proof=(async()=>await this.proveHeld({r,ctx,page,pages},unchanged)&&unchanged()&&await teardownFence(pages)&&unchanged()&&page.url()===origin+'/#/home')();
       const ok=await Promise.race([proof.catch(()=>false),new Promise(resolve=>{timer=setTimeout(()=>resolve(false),CAREFUL_CANCEL.proofMs);})]);
       return ok===true?ctx:null;
     }catch{return null;}finally{clearTimeout(timer);}
