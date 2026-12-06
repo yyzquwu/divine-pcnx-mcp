@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { fc } from './prop.mjs';
 import { AutoReconnect, reconnectConfig, RECONNECT_DEFAULTS, validState, validStateV1, migrateV1, freshState, pacificDay, nextPacificMidnight, stopCodeFor, REASON_STOP_CODES, FAILURE_CODES, STOP_CODES, SOURCES, CODES, isRefusal } from './auto-reconnect.mjs';
 import { ReportError } from './report.mjs';
+import * as Frozen from './prop-reconnect-frozen-fixture.mjs';
 import { MIN, SEC, H, iso, memFs, clocks, pday, nextMid, STATE_FILE, readDisk, readJournal, harness, DIR } from './prop-reconnect-support.mjs';
 
 const T0 = Date.parse('2026-11-07T18:00:00Z');
@@ -180,13 +181,31 @@ test('B-DOC-057 | for a stream of refusals of one code and source at any times, 
     for (const e of await refusalLines(events)) { const want = last === null || e.at - last >= 60 * SEC; assert.equal(e.line, want); if (want) last = e.at; }
   }));
 });
-test('B-DOC-057 | OPEN DEFECT | for any interleaved stream of refusals, each (code, source) is journaled at most once in any 60-second window', { todo: 'DEFECT-RECONNECT-04' }, async () => {
+test('B-DOC-057 | TESTED, fixed Dec 3 2026 (DEFECT-RECONNECT-04) | for any interleaved stream of refusals, each (code, source) is journaled at most once in any 60-second window, and exactly for its first refusal and each one at least 60 s after its last line', async () => {
   await fc.assert(fc.asyncProperty(arbRefusals, async events => {
-    const lines = (await refusalLines(events)).filter(e => e.line);
+    const out = await refusalLines(events), lines = out.filter(e => e.line);
     for (const a of lines) for (const b of lines) if (a !== b && a.code === b.code && a.source === b.source) assert.ok(Math.abs(a.at - b.at) >= 60 * SEC, `${a.code}/${a.source} twice within a minute`);
+    const last = new Map();
+    for (const e of out) { const k = `${e.code}|${e.source}`, want = !last.has(k) || e.at - last.get(k) >= 60 * SEC; assert.equal(e.line, want, k); if (want) last.set(k, e.at); }
   }));
 });
-test('DEFECT-RECONNECT-04 pin | two sources alternating within one second each write a refusal line every time (the throttle remembers only the last refusal)', async () => {
+// Guard: the frozen class of 57a54f1 as the oracle. One caller (one code and source, any times, the wall clock also
+// stepping back): the journal is the same, line for line and time for time. Only interleaved streams change.
+async function refusalJournals(events, Klass) {
+  const h = clocks(T0), fs = memFs(), g = new Klass({ dir: 'mem-ar', clock: h.clock, uptime: h.uptime, monotonic: h.monotonic, fs });
+  for (const e of events) { h.advance(e.dt); if (e.back) h.jumpWall(-e.back); await g.noteRefusal(e.code, e.source); }
+  return readJournal(fs, 'mem-ar');
+}
+const arbOneCaller = fc.tuple(fc.constantFrom(...Object.values(CODES)), fc.constantFrom(...SOURCES, 'unscoped'), fc.array(fc.record({ dt: fc.oneof(fc.constantFrom(0, 1, 59, 60, 61).map(s => s * SEC), fc.integer({ min: 0, max: 200 }).map(s => s * SEC), fc.integer({ min: 0, max: 120000 })), back: fc.oneof(fc.constant(0), fc.constant(0), fc.constant(0), fc.integer({ min: 1, max: 300 }).map(s => s * SEC)) }), { maxLength: 40 }))
+  .map(([code, source, es]) => es.map(e => ({ ...e, code, source })));
+test('DEFECT-RECONNECT-04 guard | for every stream of refusals from one caller (one code and one source, any spacing including sub-second, the wall clock stepping back), the journal equals the frozen 57a54f1 class line for line', async () => {
+  await fc.assert(fc.asyncProperty(arbOneCaller, async events => {
+    assert.deepEqual(await refusalJournals(events, AutoReconnect), await refusalJournals(events, Frozen.AutoReconnect));
+  }));
+});
+test('DEFECT-RECONNECT-04 pin, fixed Dec 3 2026 | two sources alternating within one second: each writes its first line only (the frozen class wrote one every time)', async () => {
   const events = [0, 1, 2, 3].map(i => ({ code: CODES.COOLDOWN, source: i % 2 ? 'propagation' : 'sign_in', dt: SEC }));
-  assert.deepEqual((await refusalLines(events)).map(e => e.line), [true, true, true, true]);
+  assert.deepEqual((await refusalLines(events)).map(e => e.line), [true, true, false, false]);
+  assert.equal((await refusalJournals(events, Frozen.AutoReconnect)).length, 4);
+  assert.equal((await refusalJournals(events, AutoReconnect)).length, 2);
 });
