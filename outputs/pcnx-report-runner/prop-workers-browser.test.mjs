@@ -11,7 +11,7 @@ import path from 'node:path';
 import os from 'node:os';
 import {chromium} from 'playwright';
 import {Runner,ReportError,origin} from './report.mjs';
-import {BrowserWorkers} from './browser-workers.mjs';
+import {BrowserWorkers,CAREFUL_CANCEL,KEEP_PERSON_TABS} from './browser-workers.mjs';
 import {pageKind} from './harmless-close.mjs';
 
 const home='<div>AVPM | DIVI | Fictional provider</div><button>Logout</button><input aria-label="What can I help you find?">';
@@ -63,4 +63,28 @@ test('DEFECT-WORKERS-04 pin (real browser) | cancel() closes an active worker wi
   const r=await f.workers.acquire('busy');await r.page.setContent(home+'<div role="dialog"><p>Synthetic unsaved dialog</p><button>OK</button></div>');
   const page=r.page;await f.workers.cancel();
   assert.equal(page.isClosed(),true);
+});
+// DEFECT-WORKERS-06 is built behind KEEP_PERSON_TABS, off by default (the pin above is the default behaviour).
+test('DEFECT-WORKERS-06 with KEEP_PERSON_TABS on (real browser) | a retained window holding a tab a person opened stays retained at clean Home, and returns to the pool once the person closes the tab',async t=>{
+  const was={...KEEP_PERSON_TABS};KEEP_PERSON_TABS.enabled=true;t.after(()=>Object.assign(KEEP_PERSON_TABS,was));
+  const f=await fixture(t);
+  const {r,key}=await f.retain('tab',null);const anchor=r.page;
+  const tab=await Object.getPrototypeOf(r.ctx).newPage.call(r.ctx);await tab.goto(origin+'/#/home');
+  assert.equal(r.ownedPages.has(tab),false,'the person\'s tab must not be owned');
+  f.workers.markOut(key,{job_id:'tab',code:'WORKER_REVIEW_REQUIRED',report:'patient-documents',since:new Date().toISOString()});
+  assert.equal(await f.workers.resolveOuts(),0);assert.equal(tab.isClosed(),false);assert.equal(anchor.isClosed(),false);assert.equal(f.workers.held.has(key),true);
+  await tab.close();
+  assert.equal(await f.workers.resolveOuts(),1);assert.equal(anchor.isClosed(),true);assert.equal(f.workers.held.has(key),false);
+});
+// DEFECT-WORKERS-04 is built behind CAREFUL_CANCEL, off by default (the pin above is the default behaviour).
+test('DEFECT-WORKERS-04 with CAREFUL_CANCEL on (real browser) | cancel() keeps a worker window that shows a dialog and closes one proved at clean Home, within the proof budget',async t=>{
+  const was={...CAREFUL_CANCEL};CAREFUL_CANCEL.enabled=true;t.after(()=>Object.assign(CAREFUL_CANCEL,was));
+  const f=await fixture(t);
+  const busy=await f.workers.acquire('busy');await busy.page.setContent(home+'<div role="dialog"><p>Synthetic unsaved dialog</p><button>OK</button></div>');
+  const clean=await f.workers.acquire('clean');
+  const kept=busy.page,closed=clean.page;
+  const t0=performance.now();await f.workers.cancel();const ms=performance.now()-t0;
+  assert.equal(kept.isClosed(),false,'the dialog window was closed');
+  assert.equal(closed.isClosed(),true,'the clean Home window was kept');
+  assert.ok(ms<CAREFUL_CANCEL.proofMs+2000,`cancel took ${Math.round(ms)} ms`);
 });
