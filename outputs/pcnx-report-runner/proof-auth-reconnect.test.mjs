@@ -259,6 +259,8 @@ test('INV-AUTH-13 | PROVED-EXHAUSTIVE | with the default schedule the back-off w
   for (let n = 1; n < waits.length; n++) assert.ok(waits[n] >= waits[n - 1]);
 });
 // The configured list is accepted in any order (:140), so a later failure can wait less than an earlier one.
+// Dec 3 2026 (section E): left open on purpose. The live config is not known, and either refusing a non-monotone list or
+// sorting it would change the waits on a machine that has one. The README now says the order is the operator's choice.
 test('INV-AUTH-14 | COUNTEREXAMPLE | for every accepted auto_reconnect_backoff_minutes the back-off wait is monotone non-decreasing in the failure step', { todo: 'DEFECT-AUTH-02' }, () => {
   fc.assert(fc.property(fc.array(fc.integer({ min: 1, max: 240 }), { minLength: 1, maxLength: 10 }), list => {
     const g = new AutoReconnect({ dir: 'X:\\none', config: { auto_reconnect_backoff_minutes: list }, fs: memFs() });
