@@ -13,8 +13,7 @@ Assert-PCNXRegistrationsSupported -ClaudeConfigPath $claudeCfg -CodexConfigPath 
 # A manifest path must be a plain relative path as Build-PCNX writes it: names separated by '/', no backslash, drive, colon or
 # leading '/', no empty, '.' or '..' name, no name ending in '.' or ' ' (Windows drops those, so 'config.json.' would be
 # config.json), no '~' (8.3 short-name aliases), no character Windows forbids in a file name and no device name (CON, NUL, COM1...).
-# Every path Build-PCNX emits is such a path. Verify-PCNXPackage.ps1 is not run here: it needs PowerShell 7.2 and Update PCNX.cmd
-# runs Windows PowerShell 5.1.
+# Every path Build-PCNX emits is such a path. This check runs after Verify-PCNXPackage.ps1 (below), as a second line of defence.
 function Test-PCNXUpdatePath($Path) {
     if ($Path -isnot [string] -or !$Path) { return $false }
     $bad = [IO.Path]::GetInvalidFileNameChars()
@@ -44,11 +43,29 @@ if (Test-Path -LiteralPath $conn) {
         if ($active) { throw 'The PCNX service is still running. Stop it while idle before updating.' }
     }
 }
+$verifier = Join-Path $PSScriptRoot 'Verify-PCNXPackage.ps1'
+if (!(Test-Path -LiteralPath $verifier -PathType Leaf)) { throw 'Verify-PCNXPackage.ps1 is missing from this release, so a download could not be checked. Nothing was changed.' }
+$work = Join-Path $PSScriptRoot 'work'
+$madeWork = !(Test-Path -LiteralPath $work)
 $tmp = Join-Path $PSScriptRoot ('work\update-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 & $ghSource release download --repo $Repo --pattern 'pcnx-mcp-windows.zip' --pattern 'SHA256SUMS.txt' --dir $tmp
 if ($LASTEXITCODE) { throw 'Release download failed. Verify gh auth status and private repository access.' }
 $zip = Join-Path $tmp 'pcnx-mcp-windows.zip'
+# The package and its checksum file pass Verify-PCNXPackage.ps1 (this release's copy, run by this same PowerShell) before anything
+# is backed up or replaced. If they do not, the download folder is removed again and the release is exactly as it was.
+try { $null = & $verifier -PackagePath $zip -ChecksumPath (Join-Path $tmp 'SHA256SUMS.txt') }
+catch {
+    $why = $_.Exception.Message
+    # A JSON reader's own error can quote a whole damaged file; the reason is kept to its first 300 characters.
+    if ($why.Length -gt 300) { $why = $why.Substring(0, 300) + ' ...' }
+    $msg = "The downloaded release did not pass verification, so the update stopped and nothing was changed: $why"
+    try {
+        Remove-Item -LiteralPath $tmp -Recurse -Force
+        if ($madeWork -and !(Get-ChildItem -LiteralPath $work -Force | Select-Object -First 1)) { Remove-Item -LiteralPath $work }
+    } catch { $msg = "The downloaded release did not pass verification, so the update stopped before any software file was replaced: $why The downloaded files could not be removed from $tmp." }
+    throw $msg
+}
 $expected = ((Get-Content -LiteralPath (Join-Path $tmp 'SHA256SUMS.txt')) | Where-Object { $_ -match '  pcnx-mcp-windows\.zip$' }) -replace '  .*$', ''
 if ($expected -notmatch '^[a-fA-F0-9]{64}$' -or (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) { throw 'Release checksum failed.' }
 $pkg = Join-Path $tmp 'package'

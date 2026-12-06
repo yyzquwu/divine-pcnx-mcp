@@ -10,7 +10,8 @@ import {promisify} from 'node:util';
 import path from 'node:path';
 import {fc, product} from './prop.mjs';
 import {isWin, fixture, cleanup, ps, psBatch, PWSH, root, common, claudeScript, makeRelease, stageScripts, snapshotTree, isolatedEnv,
-  appOf, mcpOf, exists, tomlStr, sha, fakeRuntime, claudeJson, codexToml, startFakeService, DEEP, runs, sampleOf, domainNote, once, onFileEnd, concurrentSuite, PROCS, FAKE_SERVER} from './proof-scripts-support.mjs';
+  appOf, mcpOf, exists, tomlStr, sha, fakeRuntime, claudeJson, codexToml, startFakeService, DEEP, runs, sampleOf, domainNote, once, onFileEnd, concurrentSuite, PROCS, FAKE_SERVER,
+  PS51, verifiedPackage} from './proof-scripts-support.mjs';
 const T = concurrentSuite('proof-scripts-lifecycle', test, describe, after);
 import {REFUSALS} from './proof-scripts-tomlgen.mjs';
 
@@ -19,9 +20,10 @@ const readSrv = async f => JSON.parse(await readFile(f, 'utf8')).mcpServers['div
 const codexMcp = async f => { const m = (await readFile(f, 'utf8')).match(/args = \["((?:[^"\\]|\\.)*)"/); return m && JSON.parse(`"${m[1]}"`); };
 const same = async (a, b) => (await realpath(a)).toLowerCase() === (await realpath(b)).toLowerCase();
 // A release folder that can run Install / Update / Rollback: real script copies, synthetic package.json, mcp.mjs, manifest.
+// Verify-PCNXPackage.ps1 too: Update runs this release's copy on every download (since Dec 5 2026).
 async function stageRelease(rel, version) {
   await makeRelease(path.dirname(rel), path.basename(rel), version);
-  await stageScripts(rel, ['Install-PCNX.ps1', 'Update-PCNX.ps1', 'Rollback-PCNX.ps1']);
+  await stageScripts(rel, ['Install-PCNX.ps1', 'Update-PCNX.ps1', 'Rollback-PCNX.ps1', 'Verify-PCNXPackage.ps1']);
   await writeFile(path.join(rel, 'manifest.json'), JSON.stringify({version, repository: 'owner/repo', files: []}));
   return rel;
 }
@@ -522,31 +524,11 @@ T(`INV-SCRIPTS-24 | PROVED-EXHAUSTIVE (full domain with PCNX_PROP_DEEP=1; defaul
 // ---- Update: package stand-in ------------------------------------------------------------------------------------------------
 // files: [{path: manifest path, entry: zip entry name (default path), content}]; the real Install-PCNX.ps1, PCNX-Common.ps1 and
 // claude-config.mjs are always included (Update runs the packaged Install); `install` / `claudeConfig` replace their contents.
-async function ghPackage(dir, tag, version, files, {install, claudeConfig} = {}) {
-  const pkg = path.join(dir, `pkg-${tag}`), bin = path.join(dir, `ghbin-${tag}`);
-  await mkdir(pkg, {recursive: true}); await mkdir(bin, {recursive: true});
-  const all = [{path: 'Install-PCNX.ps1', content: install ?? await readFile(path.join(root, 'Install-PCNX.ps1'))},
-    {path: 'outputs/pcnx-report-runner/PCNX-Common.ps1', content: await readFile(common)},
-    {path: 'outputs/pcnx-report-runner/claude-config.mjs', content: claudeConfig ?? await readFile(claudeScript)}, ...files];
-  const spec = [];
-  for (const [i, f] of all.entries()) { const src = path.join(pkg, `blob-${i}`); await writeFile(src, f.content); spec.push({name: f.entry ?? f.path, src}); }
-  const manifestSrc = path.join(pkg, 'manifest.json');
-  await writeFile(manifestSrc, JSON.stringify({version, repository: 'owner/repo', files: all.map(f => ({path: f.path, sha256: sha(f.content)}))}));
-  spec.push({name: 'manifest.json', src: manifestSrc});
-  const specFile = path.join(pkg, 'spec.json'), zip = path.join(bin, 'pcnx-mcp-windows.zip'), maker = path.join(pkg, 'zip.ps1');
-  await writeFile(specFile, JSON.stringify(spec));
-  await writeFile(maker, `param([string]$Spec,[string]$Zip)
-Add-Type -AssemblyName System.IO.Compression
-$fs = [IO.File]::Open($Zip, 'Create'); $z = [IO.Compression.ZipArchive]::new($fs, 'Create')
-try { foreach ($e in (Get-Content -LiteralPath $Spec -Raw | ConvertFrom-Json)) { $x = $z.CreateEntry($e.name); $st = $x.Open(); $b = [IO.File]::ReadAllBytes($e.src); $st.Write($b, 0, $b.Length); $st.Dispose() } } finally { $z.Dispose(); $fs.Dispose() }
-`);
-  await ps(PWSH, maker, ['-Spec', specFile, '-Zip', zip], isolatedEnv(dir));
-  const sums = path.join(bin, 'SHA256SUMS.txt');
-  await writeFile(sums, `${sha(await readFile(zip))}  pcnx-mcp-windows.zip\n`);
-  const gh = path.join(bin, 'gh.cmd');
-  await writeFile(gh, ['@echo off', 'set "DIR="', ':next', 'if "%~1"=="" goto done', 'if "%~1"=="--dir" set "DIR=%~2"', 'shift', 'goto next', ':done', `copy /y "${zip}" "%DIR%\\" >nul`, `copy /y "${sums}" "%DIR%\\" >nul`, ''].join('\r\n'));
-  return gh;
-}
+// Since Dec 5 2026 Update runs Verify-PCNXPackage.ps1 on the download first, so the package is a complete one that verifies
+// (verifiedPackage: the required helpers, generic config.json, package.json and package-lock.json of `version`) unless `files`
+// break it on purpose.
+const ghPackage = async (dir, tag, version, files, opts = {}) => (await verifiedPackage(dir, tag, version, files, opts)).gh;
+const GENERIC_CONFIG = () => readFile(path.join(root, 'outputs', 'pcnx-report-runner', 'config.json'));
 // A release holding private state, exports, a customised config and local files that no manifest lists.
 async function updatableRelease(dir) {
   const rel = await stageRelease(path.join(dir, 'release'), '0.15.0');
@@ -564,6 +546,13 @@ async function updatableRelease(dir) {
 }
 const runUpdate = (dir, rel, gh) => ps(PWSH, path.join(rel, 'Update-PCNX.ps1'), ['-Repo', 'owner/repo', '-ConfigPath', path.join(dir, 'config.toml'), '-ClaudeConfigPath', path.join(dir, 'claude.json'), '-SkipDependencies'], isolatedEnv(dir, {PCNX_GH: gh}));
 const UPDATE_OWN = /^(manifest\.json|mcp-config\.toml|work[\\/]update-[0-9a-f]{32}([\\/].*)?)$/;
+// Update's refusal when the download does not pass Verify-PCNXPackage.ps1 (Dec 5 2026); the verifier's message follows. Process
+// output is compared with all white space removed (an engine may wrap a long error line).
+const VERIFY_FAILED = 'The downloaded release did not pass verification, so the update stopped and nothing was changed: ';
+// PowerShell 7 colours and frames a script's error on stderr ("     | " before each wrapped line): colour codes, white space and
+// the frame bars are removed before comparing.
+const flat = s => String(s ?? '').replace(/\x1b\[[0-9;]*m/g, '').replace(/[\s|]+/g, '');
+const hasRefusal = (out, msg) => flat(out).includes(flat(VERIFY_FAILED + msg));
 
 // ---- INV-SCRIPTS-25: Update replaces exactly the manifest-listed software files -----------------------------------------------
 T('INV-SCRIPTS-25 | TESTED | update replaces exactly the files its manifest lists (config.json excepted) and leaves private state, exports, config and unlisted files byte-identical', {skip: !isWin, timeout: 1800000}, async t => {
@@ -572,13 +561,14 @@ T('INV-SCRIPTS-25 | TESTED | update replaces exactly the files its manifest list
     const dir = await fixture(`update-${k}`);
     t.after(() => cleanup(dir));
     const rel = await updatableRelease(dir);
-    const files = s.files.map(n => ({path: `outputs/pcnx-report-runner/${n}`, content: Buffer.from(`// NEW ${n} ${s.salt}\n`)}));
-    const gh = await ghPackage(dir, 'p', '0.15.1', files);
+    // A packaged config.json must be the generic template for the package to verify (Dec 5 2026); the local one is kept either way.
+    const files = await Promise.all(s.files.map(async n => ({path: `outputs/pcnx-report-runner/${n}`, content: n === 'config.json' ? await GENERIC_CONFIG() : Buffer.from(`// NEW ${n} ${s.salt}\n`)})));
+    const pkg = await verifiedPackage(dir, 'p', '0.15.1', files);
     const before = await snapshotTree(rel);
-    const res = await runUpdate(dir, rel, gh);
+    const res = await runUpdate(dir, rel, pkg.gh);
     assert.match(res.stdout, /Updated to PCNX MCP 0\.15\.1/);
     const after = await snapshotTree(rel);
-    const listed = new Set(['Install-PCNX.ps1', ...['PCNX-Common.ps1', 'claude-config.mjs', ...s.files.filter(n => n !== 'config.json')].map(n => path.join('outputs', 'pcnx-report-runner', n))]);
+    const listed = new Set(pkg.paths.filter(p => !/^outputs\/pcnx-report-runner\/config\.json$/i.test(p)).map(p => path.join(...p.split('/'))));
     for (const [k2, v] of Object.entries(after)) {
       if (UPDATE_OWN.test(k2) || listed.has(k2)) continue;
       if (k2 === 'work' || k2 === path.join('outputs', 'pcnx-report-runner')) continue;
@@ -595,13 +585,16 @@ T('INV-SCRIPTS-25 | TESTED | update replaces exactly the files its manifest list
 // before anything is copied; its destination must resolve inside the release; and the keep-local-config rule compares resolved
 // paths. Minimal manifests: a private file named with backslashes, config.json named with backslashes, a path that leaves the
 // release through ..\package (which resolves back inside the extracted package, so the package-side check passes), and config.json
-// with a trailing dot (Windows drops it, so it names config.json). Controls that are still accepted, exactly as before: config.json
-// spelled in another case (the local config is kept), and one module named twice in two spellings (copied once).
+// with a trailing dot (Windows drops it, so it names config.json). Control that is still accepted, exactly as before: config.json
+// spelled in another case (the local config is kept). Since Dec 5 2026 Update runs Verify-PCNXPackage.ps1 on the download first,
+// so each of these packages is now refused by the verifier (its message after the fixed prefix VERIFY_FAILED), the download folder
+// is removed again and the release is byte-identical including work\; Test-PCNXUpdatePath stays as a second check behind it. One
+// module named twice in two spellings, accepted (copied once) until Dec 5 2026, is now refused the same way.
 const ESCAPES = {
-  'private file via backslashes': {path: 'work\\pcnx-runner\\private\\archive-worker.json', entry: 'work/pcnx-runner/private/archive-worker.json', check: rel => path.join(rel, 'work', 'pcnx-runner', 'private', 'archive-worker.json')},
-  'config.json via backslashes': {path: 'outputs\\pcnx-report-runner\\config.json', entry: 'outputs/pcnx-report-runner/config.json', check: rel => path.join(appOf(rel), 'config.json')},
-  'outside the release via ..': {path: '../package/escape.mjs', entry: 'escape.mjs', check: rel => path.join(path.dirname(rel), 'package', 'escape.mjs')},
-  'config.json with a trailing dot': {path: 'outputs/pcnx-report-runner/config.json.', entry: 'outputs/pcnx-report-runner/config.json', check: rel => path.join(appOf(rel), 'config.json')}
+  'private file via backslashes': {path: 'work\\pcnx-runner\\private\\archive-worker.json', entry: 'work/pcnx-runner/private/archive-worker.json', check: rel => path.join(rel, 'work', 'pcnx-runner', 'private', 'archive-worker.json'), verifier: 'Unexpected release file path.'},
+  'config.json via backslashes': {path: 'outputs\\pcnx-report-runner\\config.json', entry: 'outputs/pcnx-report-runner/config.json', check: rel => path.join(appOf(rel), 'config.json'), verifier: 'Invalid manifest entry.'},
+  'outside the release via ..': {path: '../package/escape.mjs', entry: 'escape.mjs', check: rel => path.join(path.dirname(rel), 'package', 'escape.mjs'), verifier: 'Unexpected or duplicate release file.'},
+  'config.json with a trailing dot': {path: 'outputs/pcnx-report-runner/config.json.', entry: 'outputs/pcnx-report-runner/config.json', check: rel => path.join(appOf(rel), 'config.json'), verifier: 'Invalid manifest entry.'}
 };
 const escapeRuns = {};
 const updateEscape = (t, label) => (escapeRuns[label] ??= updateEscapeRun(label));
@@ -623,25 +616,30 @@ for (const label of Object.keys(ESCAPES)) {
   T(`DEFECT-SCRIPTS-06 pin (fixed Dec 3 2026) | update refuses the manifest path before anything is copied, and the release is byte-identical: ${label}`, {skip: !isWin, timeout: 600000}, async t => {
     const {before, after, res, treeBefore, treeAfter} = await updateEscape(t, label);
     assert.equal(res.ok, false, res.out);
-    assert.match(res.out, /Unexpected release file path\./);
+    assert.ok(hasRefusal(res.out, ESCAPES[label].verifier), `${label}: ${res.out}`);
     assert.ok(before === null ? after === null : after?.equals(before), `${label}: the target changed`);
-    assert.deepEqual(notUpdateWork(treeAfter), notUpdateWork(treeBefore), `${label}: the release changed`);
+    assert.deepEqual(treeAfter, treeBefore, `${label}: the release changed (the download folder must be removed again)`);
   });
 }
 const STILL_ACCEPTED = {
-  'config.json in another case (the local config is kept)': {files: [{path: 'OUTPUTS/PCNX-Report-Runner/CONFIG.JSON', entry: 'outputs/pcnx-report-runner/config.json'}], expect: 'kept'},
-  'one module named twice in two spellings (copied once)': {files: [{path: 'outputs/pcnx-report-runner/a.mjs'}, {path: 'outputs/pcnx-report-runner/A.MJS', entry: 'second/a.mjs'}], expect: 'replaced'}
+  'config.json in another case (the local config is kept)': {files: [{path: 'OUTPUTS/PCNX-Report-Runner/CONFIG.JSON', entry: 'outputs/pcnx-report-runner/config.json', generic: true}], expect: 'kept'},
+  'one module named twice in two spellings (refused by the package verifier since Dec 5 2026)': {files: [{path: 'outputs/pcnx-report-runner/a.mjs'}, {path: 'outputs/pcnx-report-runner/A.MJS', entry: 'second/a.mjs'}], expect: 'refused', verifier: 'Unexpected or duplicate release file.'}
 };
-T('DEFECT-SCRIPTS-06 | TESTED (fixed Dec 3 2026) | plain manifest paths that were accepted before are still accepted with the same effect: config.json spelled in another case keeps the local config, a module named twice is replaced', {skip: !isWin, timeout: 900000}, async t => {
+T('DEFECT-SCRIPTS-06 | TESTED (fixed Dec 3 2026; verifier Dec 5 2026) | config.json spelled in another case is still accepted and keeps the local config; a module named twice in two spellings is now refused by the package verifier with the release byte-identical', {skip: !isWin, timeout: 900000}, async t => {
   await Promise.all(Object.entries(STILL_ACCEPTED).map(async ([label, x]) => {
     const dir = await fixture('update-accepted');
     t.after(() => cleanup(dir));
-    const rel = await updatableRelease(dir), configBefore = await readFile(path.join(appOf(rel), 'config.json'));
-    const gh = await ghPackage(dir, 'a', '0.15.1', x.files.map(f => ({...f, content: Buffer.from('SYNTHETIC REPLACED\n')})));
+    const rel = await updatableRelease(dir), configBefore = await readFile(path.join(appOf(rel), 'config.json')), treeBefore = await snapshotTree(rel);
+    const gh = await ghPackage(dir, 'a', '0.15.1', await Promise.all(x.files.map(async f => ({...f, content: f.generic ? await GENERIC_CONFIG() : Buffer.from('SYNTHETIC REPLACED\n')}))));
     const res = await runUpdate(dir, rel, gh).then(r => ({ok: true, out: r.stdout}), err => ({ok: false, out: err.stderr + err.stdout}));
+    if (x.expect === 'refused') {
+      assert.equal(res.ok, false, `${label}: ${res.out}`);
+      assert.ok(hasRefusal(res.out, x.verifier), `${label}: ${res.out}`);
+      assert.deepEqual(await snapshotTree(rel), treeBefore, `${label}: the release changed`);
+      return;
+    }
     assert.equal(res.ok, true, `${label}: ${res.out}`);
-    if (x.expect === 'kept') assert.ok((await readFile(path.join(appOf(rel), 'config.json'))).equals(configBefore), `${label}: the local config changed`);
-    else assert.equal(await readFile(path.join(appOf(rel), 'a.mjs'), 'utf8'), 'SYNTHETIC REPLACED\n', label);
+    assert.ok((await readFile(path.join(appOf(rel), 'config.json'))).equals(configBefore), `${label}: the local config changed`);
   }));
 });
 
@@ -713,14 +711,15 @@ T('DEFECT-SCRIPTS-07 pin (fixed Dec 3 2026) | a file locked part-way through an 
 });
 
 // A failure after files were replaced. Domain: {b.mjs readable but not writable (a, Install, Common and claude-config are replaced
-// first), the packaged Install fails after every file was copied (its claude-config.mjs exits 7)}; the package also adds a module and
-// a module in a new folder. Expected: the release is byte-identical to before (the Install case keeps the mcp-config.toml Install
+// first), the packaged Install fails after every file was copied (its claude-config.mjs exits 7)}; the package also adds a module (and
+// the root helpers the fixture release lacks). Until Dec 5 2026 it also added a module in a new folder (lib/added.mjs); the package
+// verifier Update now runs refuses any such path, so no verified package can add a folder and that case was removed. Expected: the release is byte-identical to before (the Install case keeps the mcp-config.toml Install
 // writes before registering), no registration exists, and the message names the backup folder.
 const updateRestoreRuns = once(() => Promise.all(['write-locked file', 'Install fails'].map(async kind => {
   const dir = await fixture(kind === 'Install fails' ? 'update-restore-install' : 'update-restore-lock');
   onFileEnd(() => cleanup(dir));
   const rel = await updatableRelease(dir);
-  const files = ['a.mjs', 'new-module.mjs', 'b.mjs', 'c.mjs', 'lib/added.mjs'].map(n => ({path: `outputs/pcnx-report-runner/${n}`, content: Buffer.from(`// NEW ${n}\n`)}));
+  const files = ['a.mjs', 'new-module.mjs', 'b.mjs', 'c.mjs'].map(n => ({path: `outputs/pcnx-report-runner/${n}`, content: Buffer.from(`// NEW ${n}\n`)}));
   const gh = await ghPackage(dir, 'r', '0.15.1', files, kind === 'Install fails' ? {claudeConfig: Buffer.from('process.exit(7);\n')} : {});
   const before = await snapshotTree(rel);
   const [r] = await psBatch({dir, env: {PCNX_GH: gh}, cases: [{rel, b: path.join(appOf(rel), 'b.mjs'), lock: kind === 'write-locked file'}], body: `$lock = if ($c.lock) { [IO.File]::Open($c.b, 'Open', 'Read', 'Read') } else { $null }
@@ -728,7 +727,7 @@ $lines = New-Object System.Collections.ArrayList
 try { & (Join-Path $c.rel 'Update-PCNX.ps1') -Repo 'owner/repo' -ConfigPath '${path.join(dir, 'config.toml')}' -ClaudeConfigPath '${path.join(dir, 'claude.json')}' -SkipDependencies | ForEach-Object { $null = $lines.Add([string]$_) }; @{ ok = $true; out = @($lines) } } catch { @{ ok = $false; out = @($lines); m = $_.Exception.Message } } finally { if ($lock) { $lock.Dispose() } }`});
   return {kind, r, before, after: await snapshotTree(rel), codex: await exists(path.join(dir, 'config.toml')), claude: await exists(path.join(dir, 'claude.json'))};
 })));
-T('DEFECT-SCRIPTS-07 | TESTED (fixed Dec 3 2026) | when a file cannot be written part-way, or the packaged Install fails after every file was copied, the update puts the previous files back (added files and folders removed), keeps the old manifest, leaves no registration and names the backup folder', {skip: !isWin, timeout: 900000}, async () => {
+T('DEFECT-SCRIPTS-07 | TESTED (fixed Dec 3 2026) | when a file cannot be written part-way, or the packaged Install fails after every file was copied, the update puts the previous files back (added files removed), keeps the old manifest, leaves no registration and names the backup folder', {skip: !isWin, timeout: 900000}, async () => {
   for (const x of await updateRestoreRuns()) {
     assert.equal(x.r.ok, false, x.kind);
     assert.match(x.r.m, /^Update to PCNX MCP 0\.15\.1 failed, so the previous software files were put back\. Previous software is saved at .*[\\/]work[\\/]update-[0-9a-f]{32}[\\/]previous-software\. /s, x.kind);
@@ -764,7 +763,9 @@ T('DEFECT-SCRIPTS-06 and -07 guard | TESTED (both variants with PCNX_PROP_DEEP=1
   t.after(() => cleanup(dir));
   await fakeRuntime(dir);
   const always = new Set(['Install-PCNX.ps1', 'outputs/pcnx-report-runner/PCNX-Common.ps1', 'outputs/pcnx-report-runner/claude-config.mjs']);
-  const names = JSON.parse(await readFile(path.join(root, 'manifest.json'), 'utf8')).files.map(f => f.path).filter(p => !always.has(p));
+  // package.json, package-lock.json and config.json keep the valid contents verifiedPackage gives them, so the package verifies.
+  const valid = /^outputs\/pcnx-report-runner\/(package\.json|package-lock\.json|config\.json)$/;
+  const names = JSON.parse(await readFile(path.join(root, 'manifest.json'), 'utf8')).files.map(f => f.path).filter(p => !always.has(p) && !valid.test(p));
   const installShas = [sha(scripts['Install-PCNX.ps1']), sha(await readFile(path.join(root, 'Install-PCNX.ps1')))];
   const variants = sampleOf(['no local config, registered', 'customised config, no registrations'], 1);
   const twins = [];
@@ -780,6 +781,103 @@ T('DEFECT-SCRIPTS-06 and -07 guard | TESTED (both variants with PCNX_PROP_DEEP=1
     assert.deepEqual(await twinTree(N, nn, skip, content), await twinTree(O, no, skip, content), x.v);
   }
   t.diagnostic(`${names.length + always.size} manifest paths, ${variants.length} variants, identical outcome and files`);
+});
+
+// ---- DEFECT-SCRIPTS-06 (Dec 5 2026): Update runs Verify-PCNXPackage.ps1 before it changes anything ---------------------------------
+// Oracle: Update-PCNX.ps1 exactly as it was at commit 394e43c (before the verifier call), read from git by blob id and checked by
+// SHA-256. Healthy guard: a verifying package that lists every path today's manifest.json lists, applied by the frozen and by today's
+// Update on twin releases, run as a process (`powershell.exe -File`, as Update PCNX.cmd runs it, and PowerShell 7) in both variants.
+// Exit code, every printed line and every file under the twin must be identical.
+const ORACLE_DEC5 = {'Update-PCNX.ps1': ['c3a6d8a914450095aa336241c0adcdcb594ed3da', '6567960e9f2e08f4a6603ce63bbb4ddf0972e68c46715546d9e86c2b265f8899']};
+const oracleDec5 = once(async () => {
+  const [blob, hash] = ORACLE_DEC5['Update-PCNX.ps1'];
+  const {stdout} = await run('git', ['-C', root, 'cat-file', 'blob', blob], {encoding: 'buffer', windowsHide: true, maxBuffer: 16 * 1024 * 1024}).catch(() => ({stdout: null}));
+  if (!stdout) return null;
+  assert.equal(sha(stdout), hash, 'oracle copy of Update-PCNX.ps1 at 394e43c');
+  return stdout;
+});
+const NO_ORACLE_DEC5 = 'git or commit 394e43c is not available, so the Update-PCNX.ps1 of Dec 5 2026 cannot be read';
+const ENGINES = [['PowerShell 7', PWSH], ['Windows PowerShell 5.1', PS51]];
+const runProcess = (engine, c, gh, dir) => ps(engine, c.script, ['-Repo', c.args.Repo, '-ConfigPath', c.args.ConfigPath, '-ClaudeConfigPath', c.args.ClaudeConfigPath, '-SkipDependencies'], isolatedEnv(dir, {PCNX_GH: gh}))
+  .then(r => ({code: 0, out: r.stdout, err: r.stderr}), e => ({code: e.code, out: e.stdout, err: e.stderr}));
+T('DEFECT-SCRIPTS-06 guard (Dec 5 2026) | TESTED | with a package that verifies, Update gives exactly the outcome of the Update of 394e43c (no verifier): same exit code, same printed lines, same files and bytes, under Windows PowerShell 5.1 and PowerShell 7, with a customised local config and no registrations, and with no local config and both clients registered', {skip: !isWin, timeout: 1800000}, async t => {
+  const frozen = await oracleDec5();
+  if (!frozen) return t.skip(NO_ORACLE_DEC5);
+  const dir = await fixture('gv');
+  t.after(() => cleanup(dir));
+  await fakeRuntime(dir);
+  const always = new Set(['Install-PCNX.ps1', 'outputs/pcnx-report-runner/PCNX-Common.ps1', 'outputs/pcnx-report-runner/claude-config.mjs']);
+  const valid = /^outputs\/pcnx-report-runner\/(package\.json|package-lock\.json|config\.json)$/;
+  const names = JSON.parse(await readFile(path.join(root, 'manifest.json'), 'utf8')).files.map(f => f.path).filter(p => !always.has(p) && !valid.test(p));
+  const cases = [];
+  for (const [e, [label, engine]] of ENGINES.entries()) for (const [i, v] of ['no local config, registered', 'customised config, no registrations'].entries()) {
+    const id = 'abcd'[2 * e + i];
+    // Windows PowerShell 5.1 (.NET Framework) cannot copy or expand a file whose full path reaches 260 characters, with the
+    // frozen Update as with today's: on 5.1 the package leaves out the paths whose backup copy (the longest destination,
+    // <release>\work\update-<32 hex>\previous-software\<path>) would pass 247 characters. Reported as left out.
+    const longest = (await realpath(dir)).length + `\\${id}o\\release\\work\\update-${'0'.repeat(32)}\\previous-software\\`.length;
+    const fits = engine === PS51 ? names.filter(p => longest + p.length <= 247) : names;
+    cases.push({label: `${label}, ${v}`, engine, id, left: names.length - fits.length, o: await updateTwin(dir, id + 'o', v, {'Update-PCNX.ps1': frozen}, fits), n: await updateTwin(dir, id + 'n', v, null, fits)});
+  }
+  // One run at a time (each run starts PowerShell and the packaged Install). The twins differ only in the Update-PCNX.ps1 they ran,
+  // which the update saves in its backup folder; the package replaces the root copy with the same bytes in both.
+  for (const x of cases) {
+    const O = path.join(dir, x.id + 'o'), N = path.join(dir, x.id + 'n'), no = normalizer([O, await realpath(O)]), nn = normalizer([N, await realpath(N)]);
+    const ro = await runProcess(x.engine, x.o.c, x.o.gh, dir), rn = await runProcess(x.engine, x.n.c, x.n.gh, dir);
+    assert.equal(ro.code, 0, `${x.label}: the frozen Update did not succeed: ${ro.err}`);
+    assert.deepEqual({code: rn.code, out: nn(rn.out), err: nn(rn.err)}, {code: ro.code, out: no(ro.out), err: no(ro.err)}, x.label);
+    assert.match(rn.out, /Updated to PCNX MCP 0\.15\.1/, x.label);
+    const skip = rel => /[\\/]previous-software[\\/]Update-PCNX\.ps1$/.test(rel);
+    assert.deepEqual(await twinTree(N, nn, skip), await twinTree(O, no, skip), x.label);
+  }
+  t.diagnostic(`${names.length + always.size} manifest paths, ${cases.length} runs per side (2 engines x 2 variants), identical exit code, output and files; left out on Windows PowerShell 5.1 for path length: ${cases.map(c => c.left).join(', ')}`);
+});
+
+// A package that fails verification leaves the release, the work folder and both config files byte-identical, under both engines.
+// Domain: one package per kind of verifier refusal Update can meet on a download, plus a release with no work folder (the folder
+// Update makes for the download is removed again) and a release whose Verify-PCNXPackage.ps1 is missing (refused before download).
+const FAILING = {
+  'checksum file names another hash': {sums: h => `${'0'.repeat(64)}  pcnx-mcp-windows.zip\n`, verifier: 'Release checksum failed.'},
+  'private data in the package': {files: [{path: 'work/pcnx-runner/private/login.dpapi', content: 'SYNTHETIC'}], verifier: 'Unexpected release file path.'},
+  'a file the manifest does not declare': {edit: ({entries}) => entries.push({name: 'outputs/pcnx-report-runner/undeclared.mjs', data: Buffer.from('// SYNTHETIC\n')}), verifier: 'Release contains undeclared files.'},
+  'a file whose bytes differ from its manifest hash': {edit: ({entries}) => { entries.find(e => e.name === 'outputs/pcnx-report-runner/a.mjs').data = Buffer.from('// TAMPERED\n'); }, files: [{path: 'outputs/pcnx-report-runner/a.mjs', content: '// NEW a.mjs\n'}], verifier: 'Manifest hash failed: outputs/pcnx-report-runner/a.mjs'},
+  'a required helper missing': {edit: ({entries, manifest}) => { entries.splice(entries.findIndex(e => e.name === 'Rollback-PCNX.ps1'), 1); manifest.files = manifest.files.filter(f => f.path !== 'Rollback-PCNX.ps1'); }, verifier: 'Required helper missing: Rollback-PCNX.ps1'},
+  'package.json of another version': {files: [{path: 'outputs/pcnx-report-runner/package.json', content: JSON.stringify({version: '0.15.2'})}], verifier: 'Release versions do not match.'},
+  'a config.json that is not the generic template': {files: [{path: 'outputs/pcnx-report-runner/config.json', content: JSON.stringify({private_directory: 'C:/private'})}], verifier: 'Release config is not the generic public template.'},
+  'no work folder in the release, checksum refused': {sums: h => `${h}  pcnx-mcp-windows.zip\n${h}  pcnx-mcp-windows.zip\n`, noWork: true, verifier: 'Release checksum failed.'}
+};
+const failingRuns = once(async () => {
+  const dir = await fixture('update-verify-fail');
+  onFileEnd(() => cleanup(dir));
+  await fakeRuntime(dir);
+  const out = [];
+  for (const [e, [engine, exe]] of ENGINES.entries()) for (const [k, [label, x]] of [...Object.entries(FAILING), ['no Verify-PCNXPackage.ps1 in the release', {missing: true}]].entries()) {
+    const d = path.join(dir, `f${e}${k}`), rel = await updatableRelease(d);
+    const state = path.join(d, 'external-state'), codex = path.join(d, 'config.toml'), claude = path.join(d, 'claude.json');
+    await writeFile(claude, claudeJson(rel, {state})); await writeFile(codex, codexToml(rel, {state}));
+    if (x.noWork) await rm(path.join(rel, 'work'), {recursive: true});
+    if (x.missing) await rm(path.join(rel, 'Verify-PCNXPackage.ps1'));
+    const pkg = await verifiedPackage(d, 'f', '0.15.1', (x.files ?? []).map(f => ({...f, content: Buffer.from(f.content)})), {edit: x.edit, sums: x.sums});
+    const before = await snapshotTree(d);
+    const c = {script: path.join(rel, 'Update-PCNX.ps1'), args: {Repo: 'owner/repo', ConfigPath: codex, ClaudeConfigPath: claude}};
+    const [r] = await psBatch({dir: d, engine: exe, env: {PCNX_GH: pkg.gh}, cases: [{...c, args: {...c.args, SkipDependencies: true}}], body: RUN_SCRIPT});
+    const mid = await snapshotTree(d);
+    const p = await runProcess(exe, c, pkg.gh, d);
+    out.push({label: `${engine}: ${label}`, x, r, p, before, mid, after: await snapshotTree(d)});
+  }
+  return out;
+});
+T('DEFECT-SCRIPTS-06 | TESTED (fixed Dec 5 2026) | Update runs Verify-PCNXPackage.ps1 on the download before anything is backed up or replaced: a package that fails verification stops the update with the verifier\'s reason, exit code 1, and the release, its work folder and both config files byte-identical (Windows PowerShell 5.1 and PowerShell 7)', {skip: !isWin, timeout: 1800000}, async t => {
+  for (const y of await failingRuns()) {
+    const want = y.x.missing ? 'Verify-PCNXPackage.ps1 is missing from this release, so a download could not be checked. Nothing was changed.' : VERIFY_FAILED + y.x.verifier;
+    assert.equal(y.r.ok, false, `${y.label}: not refused`);
+    assert.equal(y.r.m, want, y.label);
+    assert.deepEqual(y.r.out, [y.r.out[0]], `${y.label}: printed more than the data-folder line`);
+    assert.equal(y.p.code, 1, `${y.label}: exit code`);
+    assert.ok(flat(y.p.err).includes(flat(want)), `${y.label}: ${y.p.err}`);
+    assert.deepEqual(y.mid, y.before, `${y.label}: in-process run changed files`);
+    assert.deepEqual(y.after, y.before, `${y.label}: process run changed files`);
+  }
 });
 
 T.flush();

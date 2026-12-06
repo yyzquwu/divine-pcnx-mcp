@@ -230,3 +230,61 @@ export const codexToml = (rel, {state, downloads} = {}) => {
   if (downloads) env.push(`PCNX_DOWNLOADS_DIR = ${tomlStr(downloads)}`);
   return `[mcp_servers.divine-pcnx]\ncommand = ${tomlStr(process.execPath)}\nargs = [${tomlStr(mcpOf(rel))}]\nenv = { ${env.join(', ')} }\n`;
 };
+
+// ---- Packages for Update-PCNX.ps1, which runs Verify-PCNXPackage.ps1 on the download first (since Dec 5 2026) ----------------
+// A zip written here (stored entries, UTF-8 names exactly as given, so a test can put any name in, duplicates and backslashes
+// included) and a package that passes the verifier: the 13 required helpers, the generic public config.json, package.json and
+// package-lock.json of `version`, PCNX-Common.ps1 and claude-config.mjs, each listed once in manifest.json with its SHA-256.
+export const PACKAGE_HELPERS = ['.gitignore', 'README.md', 'Install-PCNX.ps1', 'Install PCNX.cmd', 'Start PCNX.cmd', 'Update-PCNX.ps1', 'Update PCNX.cmd', 'requirements.txt', 'Build-PCNX.ps1', 'Verify-PCNXPackage.ps1', 'Test-PCNXInstall.ps1', 'Rollback-PCNX.ps1', 'Prune-PCNXReleases.ps1'];
+export async function writeZip(file, entries) {
+  const {crc32} = await import('node:zlib');
+  const locals = [], centrals = [];
+  let offset = 0;
+  for (const e of entries) {
+    const name = Buffer.from(e.name, 'utf8'), data = Buffer.from(e.data), crc = crc32(data) >>> 0;
+    const head = Buffer.alloc(30);
+    head.writeUInt32LE(0x04034b50, 0); head.writeUInt16LE(20, 4); head.writeUInt16LE(0x0800, 6); head.writeUInt16LE(0, 8);
+    head.writeUInt16LE(0, 10); head.writeUInt16LE(0x0021, 12); head.writeUInt32LE(crc, 14); head.writeUInt32LE(data.length, 18);
+    head.writeUInt32LE(data.length, 22); head.writeUInt16LE(name.length, 26); head.writeUInt16LE(0, 28);
+    const cen = Buffer.alloc(46);
+    cen.writeUInt32LE(0x02014b50, 0); cen.writeUInt16LE(20, 4); cen.writeUInt16LE(20, 6); cen.writeUInt16LE(0x0800, 8); cen.writeUInt16LE(0, 10);
+    cen.writeUInt16LE(0, 12); cen.writeUInt16LE(0x0021, 14); cen.writeUInt32LE(crc, 16); cen.writeUInt32LE(data.length, 20); cen.writeUInt32LE(data.length, 24);
+    cen.writeUInt16LE(name.length, 28); cen.writeUInt16LE(0, 30); cen.writeUInt16LE(0, 32); cen.writeUInt16LE(0, 34); cen.writeUInt16LE(0, 36);
+    cen.writeUInt32LE(0, 38); cen.writeUInt32LE(offset, 42);
+    locals.push(head, name, data); centrals.push(cen, name);
+    offset += head.length + name.length + data.length;
+  }
+  const cd = Buffer.concat(centrals), end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(0, 4); end.writeUInt16LE(0, 6); end.writeUInt16LE(entries.length, 8); end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(cd.length, 12); end.writeUInt32LE(offset, 16); end.writeUInt16LE(0, 20);
+  await writeFile(file, Buffer.concat([...locals, cd, end]));
+}
+// files: [{path, entry (zip name, default path), content}] added to the package; one whose path or entry names a default file
+// (ignoring case) replaces it. install / claudeConfig: contents of the packaged Install-PCNX.ps1 / claude-config.mjs.
+// edit({entries, manifest}) may change the entries ({name, data}) and the manifest object before they are written; sums(hash)
+// returns the SHA256SUMS.txt text (default: the real hash). Returns the gh stand-in (a .cmd that copies both into --dir) and paths.
+export async function verifiedPackage(dir, tag, version, files = [], {install, claudeConfig, edit, sums, repository = 'owner/repo'} = {}) {
+  const bin = path.join(dir, `ghbin-${tag}`);
+  await mkdir(bin, {recursive: true});
+  const defaults = [
+    ...PACKAGE_HELPERS.map(p => ({path: p, content: p === 'Install-PCNX.ps1' ? null : Buffer.from(`// SYNTHETIC ${p}\n`)})),
+    {path: 'outputs/pcnx-report-runner/PCNX-Common.ps1', content: await readFile(common)},
+    {path: 'outputs/pcnx-report-runner/claude-config.mjs', content: claudeConfig ?? await readFile(claudeScript)},
+    {path: 'outputs/pcnx-report-runner/package.json', content: Buffer.from(JSON.stringify({version}))},
+    {path: 'outputs/pcnx-report-runner/package-lock.json', content: Buffer.from(JSON.stringify({version, packages: {'': {version}}}))},
+    {path: 'outputs/pcnx-report-runner/config.json', content: await readFile(path.join(app, 'config.json'))}];
+  defaults[PACKAGE_HELPERS.indexOf('Install-PCNX.ps1')].content = install ?? await readFile(path.join(root, 'Install-PCNX.ps1'));
+  const low = s => s.toLowerCase(), names = f => [low(f.path), low(f.entry ?? f.path)];
+  const all = [...defaults.filter(d => !files.some(f => names(f).some(n => names(d).includes(n)))), ...files];
+  const entries = all.map(f => ({name: f.entry ?? f.path, data: Buffer.from(f.content)}));
+  const manifest = {version, repository, files: all.map(f => ({path: f.path, sha256: sha(Buffer.from(f.content))}))};
+  edit?.({entries, manifest});
+  entries.push({name: 'manifest.json', data: Buffer.from(JSON.stringify(manifest))});
+  const zip = path.join(bin, 'pcnx-mcp-windows.zip'), sumsFile = path.join(bin, 'SHA256SUMS.txt');
+  await writeZip(zip, entries);
+  const hash = sha(await readFile(zip));
+  await writeFile(sumsFile, sums ? sums(hash) : `${hash}  pcnx-mcp-windows.zip\n`);
+  const gh = path.join(bin, 'gh.cmd');
+  await writeFile(gh, ['@echo off', 'set "DIR="', ':next', 'if "%~1"=="" goto done', 'if "%~1"=="--dir" set "DIR=%~2"', 'shift', 'goto next', ':done', `copy /y "${zip}" "%DIR%\\" >nul`, `copy /y "${sumsFile}" "%DIR%\\" >nul`, ''].join('\r\n'));
+  return {gh, zip, sums: sumsFile, manifest, paths: all.map(f => f.path)};
+}
