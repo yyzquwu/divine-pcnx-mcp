@@ -16,7 +16,10 @@ export class VaultWorker {
     if(!this.child.stdin||!this.child.stdout||!this.child.stderr){this.close();return;}
     for(const stream of [this.child.stdin,this.child.stdout,this.child.stderr])stream.on('error',()=>this.close());
     this.child.stdout.setEncoding('utf8');this.child.stderr.resume();
+    // 0.19 (DEFECT-AUTH-06): a closed helper keeps nothing that arrives later (close() already cleared the buffer, and
+    // no request is pending once closed, so nothing else changes).
     this.child.stdout.on('data',chunk=>{
+      if(this.closed)return;
       this.output+=chunk;
       if(this.output.length>32*1024*1024)return this.close();
       const end=this.output.indexOf('\n');if(end<0)return;
