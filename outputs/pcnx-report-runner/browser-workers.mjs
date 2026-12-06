@@ -11,6 +11,19 @@ const MAIN_SURFACE=new Set(['UNEXPECTED_OPEN_FORM','WORKER_REVIEW_REQUIRED','REP
 // today closes by itself; reports/fix-worker-pool.md says what evidence would justify turning one on.
 // DEFECT-WORKERS-04: the shutdown abort (cancel) closes only workers proved at single-page clean Home within proofMs.
 export const CAREFUL_CANCEL={enabled:false,proofMs:3000};
+// DEFECT-WORKERS-06: review and out-resolution keep a retained window that holds a page the connector did not open.
+export const KEEP_PERSON_TABS={enabled:false};
+// The harmless-close.mjs provenance rule (classifyWorker), applied to a captured page inventory: a page is the connector's
+// when it is in r.ownedPages, or its opener is (followed up to 8 levels and recorded, as auto-close does). No ownership
+// record means not provable. Must stay identical to harmless-close.mjs; prop-workers-pool.test.mjs compares the two.
+export async function connectorOwnsAll(r,pages){
+  try{
+    const owned=r?.ownedPages;
+    if(!Array.isArray(pages)||!owned)return false;
+    for(let depth=0;depth<8;depth++){let added=false;for(const q of pages){if(owned.has(q)||q.isClosed())continue;const parent=await Promise.resolve().then(()=>q.opener()).catch(()=>null);if(parent&&owned.has(parent)){owned.add(q);added=true;}}if(!added)break;}
+    return !pages.some(p=>!owned.has(p));
+  }catch{return false;}
+}
 
 export function workerCount(value=4){
   if(!/^[1-4]$/.test(String(value)))throw new ReportError('INVALID_CONFIG','PCNX_BROWSER_WORKERS must be an integer from 1 to 4.');
@@ -232,6 +245,7 @@ export class BrowserWorkers {
     let pages;
     try{pages=[...r.ctx.pages()];if(closedOnly&&pages.length||new Set(pages).size!==pages.length||pages.some(p=>p.isClosed())||!pages.length&&!anchorGone(r.page))return false;}catch{return false;}
     const ctx=r.ctx,page=r.page,x={id:key,r,ctx,page,pages};
+    if(KEEP_PERSON_TABS.enabled&&!await connectorOwnsAll(r,pages))return false;
     const same=()=>{try{return this.held.get(key)===r&&r.ctx===ctx&&r.page===page&&ctx.pages().length===pages.length&&ctx.pages().every(p=>pages.includes(p)&&!p.isClosed())&&(pages.length>0||anchorGone(page));}catch{return false;}};
     try{if(!await this.proveHeld(x,same)||!same())return false;}catch{return false;}
     if(pages.length&&(!await teardownFence(pages)||!same()||pages.some(p=>p.url()!==origin+'/#/home')))return false;
@@ -256,6 +270,7 @@ export class BrowserWorkers {
       const found=r.ctx.pages();if(!Array.isArray(found)||new Set(found).size!==found.length||found.some(p=>p.isClosed())||!found.length&&!anchorGone(r.page))return false;
       captured.push({id,r,ctx:r.ctx,page:r.page,pages:[...found]});
     }}catch{return false;}
+    if(KEEP_PERSON_TABS.enabled)for(const x of captured)if(!await connectorOwnsAll(x.r,x.pages))return false;
     const pending=new Map(captured.map(x=>[x.id,x.r]));
     const same=x=>{try{return !this.active.size&&this.held.size===pending.size&&[...this.held].every(([id,r])=>pending.get(id)===r)&&this.held.get(x.id)===x.r&&x.r.ctx===x.ctx&&x.r.page===x.page&&x.ctx.pages().length===x.pages.length&&x.ctx.pages().every(p=>x.pages.includes(p)&&!p.isClosed())&&(x.pages.length>0||anchorGone(x.page));}catch{return false;}};
     const prove=x=>this.proveHeld(x,same);

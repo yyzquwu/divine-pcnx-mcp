@@ -2,7 +2,7 @@
 // The REAL BrowserWorkers class runs against the scriptable fake world in proof-workers-support.mjs.
 import test,{after} from 'node:test';
 import assert from 'node:assert/strict';
-import {BrowserWorkers} from './browser-workers.mjs';
+import {BrowserWorkers,KEEP_PERSON_TABS} from './browser-workers.mjs';
 import {exploreReplay,fc} from './prop.mjs';
 import {World,patchRunnerProbes,observePool,LIMIT,OUTCOMES,RELEASES,HOME,armNoPage,personHome,personCloseWindow,make,perform,recover,teardown,run} from './proof-workers-support.mjs';
 import {FrozenBrowserWorkers} from './proof-workers-frozen.mjs';
@@ -431,6 +431,17 @@ test('Guard DEFECT-WORKERS-01 -02 -03 -04 -06 | TESTED against the frozen 571c1b
   console.log('[guard sequential] '+JSON.stringify(kinds));
   assert.ok(kinds.equal>1000,'most histories must contain no recorded failure');
   for(const k of GUARD_KINDS)assert.ok(kinds[k]>0,`recorded difference ${k} never reached`);
+});
+test('Guard DEFECT-WORKERS-06 with KEEP_PERSON_TABS on | TESTED against the frozen 571c1b8 copy | every generated history in which no person opens a tab gives the same results as with the switch off: the rule changes nothing for windows holding only the connector\'s pages',async()=>{
+  const was={...KEEP_PERSON_TABS};KEEP_PERSON_TABS.enabled=true;const kinds={};
+  try{
+    await fc.assert(fc.asyncProperty(fc.array(guardOp.filter(op=>op[0]!=='tab'),{minLength:1,maxLength:12}),async ops=>{
+      const res=await compareHistory(ops);kinds[res.kind]=(kinds[res.kind]??0)+1;
+      assert.notEqual(res.kind,'bad',JSON.stringify(res.detail));
+    }),{numRuns:Number(process.env.PCNX_GUARD_RUNS)||1500});
+  }finally{Object.assign(KEEP_PERSON_TABS,was);}
+  console.log('[guard KEEP_PERSON_TABS on] '+JSON.stringify(kinds));
+  assert.ok(kinds.equal>500);
 });
 test('Guard DEFECT-WORKERS-03 | TESTED against the frozen 571c1b8 copy | under the same seeded interleaving of concurrent acquires, releases and a close() or cancel() started at any point, the live pool and the frozen copy give identical results, except where the frozen copy leaks a worker context; there the live pool closes exactly those contexts, which hold no page',async()=>{
   const kinds={equal:0,leak:0};

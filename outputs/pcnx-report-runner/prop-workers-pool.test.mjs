@@ -7,7 +7,9 @@ import assert from 'node:assert/strict';
 import {fc} from './prop.mjs';
 import {product} from './prop.mjs';
 import {Runner,origin} from './report.mjs';
-import {BrowserWorkers,parallelRead,CAREFUL_CANCEL} from './browser-workers.mjs';
+import {BrowserWorkers,parallelRead,CAREFUL_CANCEL,KEEP_PERSON_TABS,connectorOwnsAll} from './browser-workers.mjs';
+import {classifyWorker} from './harmless-close.mjs';
+import {World} from './proof-workers-support.mjs';
 import {FrozenBrowserWorkers} from './proof-workers-frozen.mjs';
 import {reports} from './catalog.mjs';
 import {settleWorkerHold} from './hold-policy.mjs';
@@ -372,7 +374,7 @@ async function foreignRun({op,url,surface}){
   if(op==='outs')await w.resolveOuts();else await w.reviewResolved();
   return {w,key,r,tab};
 }
-test('B-HIST-014 | OPEN DEFECT | a retained window holding a page the connector did not open (a person\'s tab) is never closed or returned to the pool by review or out-resolution',{todo:'DEFECT-WORKERS-06'},async()=>{
+test('B-HIST-014 | OPEN DEFECT in the default configuration | a retained window holding a page the connector did not open (a person\'s tab) is never closed or returned to the pool by review or out-resolution',{todo:'DEFECT-WORKERS-06 (built behind KEEP_PERSON_TABS, off by default; see the switch-on tests below)'},async()=>{
   await fc.assert(fc.asyncProperty(fc.record({op:fc.constantFrom('outs','review'),url:fc.constantFrom(HOME,'about:blank',origin+'/#/chart/000999'),surface:fc.constantFrom('home','form')}),async c=>{
     const {w,key,tab}=await foreignRun(c);
     assert.ok(w.held.has(key)&&!tab.closed,JSON.stringify(c));
@@ -383,6 +385,64 @@ test('DEFECT-WORKERS-06 pin | current behaviour: a person\'s tab at clean Home i
     assert.equal(w.held.has(key),false,op);assert.equal(tab.closed,true,op);assert.equal(r.ctx,null,op);assert.equal(r.ownedPages.has(tab),false,op);}
   // A person's tab anywhere else keeps the window (the proof does require Home).
   for(const url of ['about:blank',origin+'/#/chart/000999']){const {w,key,tab}=await foreignRun({op:'outs',url,surface:'home'});assert.ok(w.held.has(key)&&!tab.closed,url);}
+});
+
+// ---- DEFECT-WORKERS-06: the careful rule exists behind KEEP_PERSON_TABS, OFF by default (Dec 3 2026) -------------------
+// Off (default), review and out-resolution behave exactly as the frozen 571c1b8 copy: checked here with a person's tabs in
+// the window, and for every pool path by the history guard in proof-workers-pool. The todo test above stays pending
+// because it describes the default configuration. The tests below turn the switch on for their own duration only.
+test('DEFECT-WORKERS-06 guard | with KEEP_PERSON_TABS off (the default) review and out-resolution do exactly what the frozen 571c1b8 copy does with a person\'s tabs in the window',async()=>{
+  assert.equal(KEEP_PERSON_TABS.enabled,false,'the switch must be off by default');
+  await fc.assert(fc.asyncProperty(fc.record({op:fc.constantFrom('outs','review'),url:fc.constantFrom(HOME,'about:blank',origin+'/#/chart/000999'),surface:fc.constantFrom('home','form'),tabs:fc.integer({min:0,max:2})}),async c=>{
+    const run=async Cls=>{
+      const world=new ProbeWorld(),owner=world.owner(),w=new Cls(owner,2,{autoClose:false});
+      const {key,r}=await retain(w,'h');personHome(r);const tabs=[];for(let i=0;i<c.tabs;i++)tabs.push(foreignPage(world,r.ctx,c));
+      if(c.op==='outs')w.markOut(key,{since:'2026-12-03T12:00:00.000Z'});
+      const res=c.op==='outs'?await w.resolveOuts():await w.reviewResolved();
+      return {res,held:w.held.has(key),tabs:tabs.map(t=>t.closed),calls:world.closeCalls.map(x=>x.tag)};
+    };
+    assert.deepEqual(await run(BrowserWorkers),await run(FrozenBrowserWorkers),JSON.stringify(c));
+  }),{numRuns:100});
+});
+test('B-HIST-014 with KEEP_PERSON_TABS on | TESTED, switch off by default | a retained window holding a page the connector did not open is never closed or returned to the pool by review or out-resolution',async()=>{
+  await withSwitch(KEEP_PERSON_TABS,()=>fc.assert(fc.asyncProperty(fc.record({op:fc.constantFrom('outs','review'),url:fc.constantFrom(HOME,'about:blank',origin+'/#/chart/000999'),surface:fc.constantFrom('home','form')}),async c=>{
+    const {w,key,tab}=await foreignRun(c);
+    assert.ok(w.held.has(key)&&!tab.closed,JSON.stringify(c));
+  }),{examples:[[{op:'outs',url:HOME,surface:'home'}]]}));
+  assert.equal(KEEP_PERSON_TABS.enabled,false,'the switch is restored');
+});
+test('B-HIST-014 with KEEP_PERSON_TABS on | the window returns to the pool once the person closes their tab; pages the connector created, and popups whose opener is its own page, never keep it',async()=>{
+  await withSwitch(KEEP_PERSON_TABS,async()=>{
+    for(const op of ['outs','review']){
+      const {world,w}=makePool({limit:2});
+      const {key,r}=await retain(w,'h');personHome(r);const tab=foreignPage(world,r.ctx);
+      if(op==='outs')w.markOut(key,{since:'2026-12-03T12:00:00.000Z'});
+      const again=()=>op==='outs'?w.resolveOuts():w.reviewResolved();
+      await again();assert.ok(w.held.has(key)&&!tab.closed,op+': kept while the tab is open');
+      tab.closed=true;await again();assert.equal(w.held.has(key),false,op+': released once the person closed the tab');
+      const y=makePool({limit:2});const k2=await retain(y.w,'p');personHome(k2.r);
+      const popup=foreignPage(y.world,k2.r.ctx);popup.opener=async()=>k2.r.page;
+      const made=await k2.r.ctx.newPage();made.url_=HOME;
+      if(op==='outs')y.w.markOut(k2.key,{since:'2026-12-03T12:00:00.000Z'});
+      await (op==='outs'?y.w.resolveOuts():y.w.reviewResolved());
+      assert.equal(y.w.held.has(k2.key),false,op+': the connector\'s own pages kept the window');
+      assert.equal(popup.closed&&made.closed,true,op);
+    }
+  });
+});
+test('KEEP_PERSON_TABS provenance rule | connectorOwnsAll agrees with harmless-close.mjs classifyWorker on which page inventories hold a page the connector did not open',async()=>{
+  let provenanceRefusals=0;
+  await fc.assert(fc.asyncProperty(fc.array(fc.record({owned:fc.boolean(),opener:fc.oneof(fc.constant(null),fc.constant('throws'),fc.nat(4)),closed:fc.boolean()}),{maxLength:4}),fc.boolean(),async(extra,hasOwned)=>{
+    const world=new World(),ctx=world.context(world.browser()),anchor=world.page(ctx);ctx.pages_.push(anchor);
+    const pages=extra.map(()=>{const p=world.page(ctx);ctx.pages_.push(p);return p;});
+    extra.forEach((e,i)=>{const p=pages[i];p.closed=e.closed;p.opener=async()=>{if(e.opener==='throws')throw new Error('gone');return e.opener===null?null:[anchor,...pages][e.opener%(pages.length+1)];};});
+    const ownedBase=()=>hasOwned?new Set([anchor,...pages.filter((p,i)=>extra[i].owned)]):undefined;
+    const a={ctx,page:anchor,ownedPages:ownedBase(),createdPages:new Set()},b={ctx,page:anchor,ownedPages:ownedBase(),createdPages:new Set()};
+    const c=await classifyWorker(a,{job:{filters:{report:'patient-documents',action:'index'}},budgetMs:50});
+    const verdicts=[c.reason==='provenance',!await connectorOwnsAll(b,ctx.pages())];if(verdicts[0])provenanceRefusals++;
+    assert.equal(verdicts[0],verdicts[1],JSON.stringify({extra,hasOwned,reason:c.reason??null,rule:c.rule??null}));
+  }),{numRuns:500});
+  assert.ok(provenanceRefusals>50&&provenanceRefusals<450,`both verdicts must occur (${provenanceRefusals} of 500 refused)`);
 });
 
 // ---- B-DOC-150: heldApart -------------------------------------------------------------------------------------------------
