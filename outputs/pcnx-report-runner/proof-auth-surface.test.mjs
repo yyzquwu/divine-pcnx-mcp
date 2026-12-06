@@ -15,6 +15,7 @@ import { CODES, isRefusal, PERSON_CODES, stopCodeFor } from './auto-reconnect.mj
 import { DIALOG_SELECTOR, ReportError } from './report.mjs';
 import { ENTERPRISE } from './billing-auth.mjs';
 import { fakePage, memFs, fakeClock, openGuard, MIN, ACTION_KINDS_THAT_ENTER_OR_PRESS } from './proof-auth-support.mjs';
+import { autoSignInFrozen, observeEntry, compareEntry, entrySpec } from './proof-auth-entry-frozen.mjs';
 
 const HOME = 'https://lasapcpcnx.netsmartcloud.com/#/home';
 const PINNED = 'user000999@example.test';
@@ -396,6 +397,29 @@ test('INV-AUTH-34 | PROVED-BY-ARGUMENT | with a guard installed and no pinned id
   await assert.rejects(autoSignIn(runner), e => e.code === 'SESSION_IDENTIFIER_REQUIRED');
   assert.equal(g.snapshot().consecutive_failures, 1, 'the refused attempt still counts as one failure');
   assert.ok(!/password|@/.test(runner.authMessage));
+});
+// Guard for the removal of the legacy loop (Dec 5 2026), production setting: no test exemption in this file. The oracle is
+// a frozen copy of the entry decision as it was at 394e43c (proof-auth-entry-frozen.mjs). Domain: auth absent, null,
+// empty, without cfg or with cfg; the pin absent or any falsy or truthy value (strings, numbers, NaN, arrays, objects);
+// other cfg keys; saved true, false or missing; a password submission and authPending of every truthiness; the guard on
+// the runner, installed process-wide, both or none; 1-3 consecutive calls with the clock moved 0-180 minutes before
+// each, each unscoped or inside a routing attempt as Runner.signIn makes it; five option shapes; isAuthenticated false,
+// true or throwing. Page, context and vault are traps. Every call must give exactly what the frozen copy gives:
+// result or error (code, name, message, own keys), runner fields, every trap access, isAuthenticated calls, and the
+// guard's state and files. Without the exemption the frozen copy never reaches the legacy loop, so nothing may differ.
+test('LEGACY-LOOP-REMOVED guard (production) | PROVED-BOUNDED | Dec 5 2026 | without the test exemption the sign-in entry gives exactly what it gave before the legacy loop was removed, call by call, over every runner, pin, guard placement, scope and call sequence in the domain; every call without a pin is refused with SESSION_IDENTIFIER_REQUIRED and the same message, touching neither page nor vault', async () => {
+  let refused = 0, pinned = 0, n = 0;
+  await fc.assert(fc.asyncProperty(entrySpec, async spec => {
+    const frozen = await observeEntry(autoSignInFrozen, spec), current = await observeEntry(autoSignIn, spec);
+    assert.equal(compareEntry(frozen, current, assert, JSON.stringify(spec)), 0, 'no frozen call reached the legacy loop');
+    for (const o of current) {
+      n++;
+      if (o.code === 'SESSION_IDENTIFIER_REQUIRED') { refused++; assert.deepEqual(o.touches, []); }
+      if (o.touches.some(t => t.startsWith('vault'))) assert.fail('the vault was touched');
+      if (o.touches.length) pinned++;
+    }
+  }), { numRuns: Math.max(300, Number(process.env.PCNX_PROP_RUNS ?? 200) * 3) });
+  assert.ok(refused > 0 && pinned > 0, `both the refusal and the pinned route are reached (${refused} refused, ${pinned} routed, ${n} calls)`);
 });
 
 // ---- static facts about where values can be typed ------------------------------------------------------------------
