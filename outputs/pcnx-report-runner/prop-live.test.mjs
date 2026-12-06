@@ -205,7 +205,8 @@ async function server() {
 }
 
 test('LIVE-05 | HTTP /api/data/live: a second identical live request waiting with the first shares its job and counts as a join; once the job starts a new one is created', async () => {
-  const x = await server(); configureLiveReuse({});
+  // Dec 5 2026: live_reuse now defaults to "policy"; this join test pins the join path, so it runs with "off" as before.
+  const x = await server(); configureLiveReuse({live_reuse: 'off'});
   try {
     const f = {report: 'census', start_date: '2001-01-01', end_date: '2026-11-20', programs: ['ALL']};
     x.app.queue.paused = true; // nothing starts yet
@@ -227,14 +228,17 @@ test('LIVE-05 | HTTP /api/data/live: a second identical live request waiting wit
 
 // ---------------------------------------------------------------- Part C ----------------------------------------------
 
-test('LIVE-06 | live_reuse is "policy" only for exactly that string; absent, "off" and every other value mean off', () => {
-  const values = [undefined, null, 'off', 'policy', 'Policy', 'POLICY', ' policy', 'on', 'true', true, false, 1, 0, {}, [], ['policy'], {mode: 'policy'}];
+// Dec 5 2026 (owner decision): a missing key now means "policy" (it meant off); "off" and "policy" mean themselves; any other
+// value, including a present null, means off (fail safe). A config that is not an object has no key, so it means "policy".
+test('LIVE-06 | live_reuse: a missing key means "policy", "off" means off, "policy" means policy, and every other value means off (Dec 5 2026)', () => {
+  const values = [undefined, null, 'off', 'policy', 'Policy', 'POLICY', ' policy', 'on', 'true', true, false, 1, 0, {}, [], ['policy'], {mode: 'policy'}, 'OFF', ''];
   for (const v of values) {
     const cfg = v === undefined ? {} : {live_reuse: v};
-    assert.equal(configureLiveReuse(cfg), v === 'policy' ? 'policy' : 'off', JSON.stringify(v));
-    assert.equal(liveReuseMode(), v === 'policy' ? 'policy' : 'off');
+    const want = v === undefined || v === 'policy' ? 'policy' : 'off';
+    assert.equal(configureLiveReuse(cfg), want, JSON.stringify(v));
+    assert.equal(liveReuseMode(), want);
   }
-  for (const cfg of [undefined, null, 'policy', 7]) assert.equal(configureLiveReuse(cfg), 'off');
+  for (const cfg of [undefined, null, 'policy', 7, {other: 1}]) assert.equal(configureLiveReuse(cfg), 'policy', JSON.stringify(cfg));
   configureLiveReuse({});
 });
 
@@ -314,12 +318,13 @@ test('LIVE-07 | with "policy" a live request is served from a saved capture exac
 });
 
 // End to end through /api/data/live. Sequences of live requests (two census windows), failures and the passage of time.
-// "off", absent and invalid values must give the same runner calls as each other and as plain live (one export per
-// request); "policy" must call the runner exactly when the model has no reusable capture.
+// "off" and invalid values must give the same runner calls as each other and as plain live (one export per request);
+// "policy" and, since Dec 5 2026, an absent key must call the runner exactly when the model has no reusable capture, with
+// identical traces.
 const MODES = [{name: 'absent', cfg: {}}, {name: 'off', cfg: {live_reuse: 'off'}}, {name: 'invalid', cfg: {live_reuse: 'Policy'}}, {name: 'policy', cfg: {live_reuse: 'policy'}}];
 const stepArb = fc.oneof({weight: 4, arbitrary: fc.record({t: fc.constant('live'), k: fc.nat(1)})}, fc.record({t: fc.constant('age'), m: fc.constantFrom(30, 100, 200, 400)}), fc.record({t: fc.constant('failnext')}));
 
-test('LIVE-08 | HTTP: with live_reuse off, absent or invalid every live request exports (identical runner calls); with "policy" the runner is called exactly when no capture inside the policy window may be reused', async () => {
+test('LIVE-08 | HTTP: with live_reuse off or invalid every live request exports (identical runner calls); with "policy" or the key absent (Dec 5 2026) the runner is called exactly when no capture inside the policy window may be reused', async () => {
   const servers = [];
   for (const m of MODES) servers.push(await server());
   let run = 0;
@@ -346,7 +351,7 @@ test('LIVE-08 | HTTP: with live_reuse off, absent or invalid every live request 
           configureLiveReuse(m.cfg);
           const n = x.ctl.calls.length, md = model[st.k];
           const now = Date.now(), age = md.gen === null ? null : (now - md.gen) / 60000;
-          const reusable = m.name === 'policy' && md.gen !== null && !md.failed && age <= 360 && pday(md.gen) === pday(now);
+          const reusable = (m.name === 'policy' || m.name === 'absent') && md.gen !== null && !md.failed && age <= 360 && pday(md.gen) === pday(now);
           const r = (await x.call('/api/data/live', {...raw[st.k], wait_ms: 20000})).data;
           const exported = x.ctl.calls.length > n;
           trace.push([st.k, exported, r.reused === true, r.state]);
@@ -362,9 +367,9 @@ test('LIVE-08 | HTTP: with live_reuse off, absent or invalid every live request 
         }
         x.ctl.failNext = false;
         traces[m.name] = trace;
-        if (m.name !== 'policy') assert.equal(x.ctl.calls.length - callsBefore, trace.length, `${m.name}: one export per live request`);
+        if (m.name === 'off' || m.name === 'invalid') assert.equal(x.ctl.calls.length - callsBefore, trace.length, `${m.name}: one export per live request`);
       }
-      assert.deepEqual(traces.off, traces.absent); assert.deepEqual(traces.invalid, traces.absent);
+      assert.deepEqual(traces.invalid, traces.off); assert.deepEqual(traces.absent, traces.policy);
     }), {numRuns: 10});
   } finally { configureLiveReuse({}); for (const x of servers) await x.app.close(); }
 });

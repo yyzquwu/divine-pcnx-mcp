@@ -21,6 +21,7 @@ test('paused queue preserves live login state and reconnect resumes it',async t=
   await req('/api/session/open','POST');assert.equal((await req('/api/status')).paused_for_sign_in,false);
  }finally{await app.close();}
 });
+// Dec 5 2026: the MCP half ran on the legacy toolset until 0.19.0 removed it; now the compact toolset (pcnx_job takes job_id).
 test('historical inquiry API and MCP share serialized durable jobs; invalid requests and failures cannot become counts',async t=>{
  const stateDir=await mkdtemp(path.join(tmpdir(),'pcnx-test-')),downloads=path.join(stateDir,'downloads');t.after(()=>rm(stateDir,{recursive:true,force:true}));await mkdir(downloads);
  let n=0,active=0,peak=0,fail=false;
@@ -33,9 +34,9 @@ test('historical inquiry API and MCP share serialized durable jobs; invalid requ
   const a=(await post({patid:'00123',month:'2026-07'})).data,b=(await post({patid:'00123',month:'2026-07'})).data,c=(await post({patid:'00456',month:'2026-07'})).data;
   assert.equal(a.id,b.id);assert.notEqual(a.id,c.id);assert.equal((await app.queue.wait(a.id)).result.posted,false);await app.queue.wait(c.id);assert.equal(n,2);assert.equal(peak,1);
   await app.close();app=await createServer({port:0,stateDir,downloads,runner,inquiry});assert.equal(app.store.job(a.id).result.coverage,'Active Medicaid');
-  await client.connect(new StdioClientTransport({command:process.execPath,args:[path.join(root,'mcp.mjs')],env:{...process.env,PCNX_TOOLSET:'legacy',PCNX_CONNECTION_FILE:path.join(stateDir,'private','connection.json')},stderr:'pipe'}));
-  const call=await client.callTool({name:'pcnx_inquire_month',arguments:{patid:'00789',month:'2026-08'}});assert.ok(!call.isError);const j=await app.queue.wait(call.structuredContent.id);assert.equal(j.state,'complete');assert.equal(j.result.request_scope_verified,true);
-  const job=await client.callTool({name:'pcnx_job',arguments:{id:j.id}});assert.equal(job.structuredContent.result.posted,false);
+  await client.connect(new StdioClientTransport({command:process.execPath,args:[path.join(root,'mcp.mjs')],env:{...process.env,PCNX_TOOLSET:'compact',PCNX_CONNECTION_FILE:path.join(stateDir,'private','connection.json')},stderr:'pipe'}));
+  const call=await client.callTool({name:'pcnx_inquire_month',arguments:{patid:'00789',month:'2026-08'}});assert.ok(!call.isError);const j=await app.queue.wait(JSON.parse(call.content[0].text).id);assert.equal(j.state,'complete');assert.equal(j.result.request_scope_verified,true);
+  const job=await client.callTool({name:'pcnx_job',arguments:{job_id:j.id}});assert.equal(JSON.parse(job.content[0].text).result.posted,false);
   fail=true;const bad=(await post({patid:'00999',month:'2026-08'})).data;assert.equal((await app.queue.wait(bad.id)).state,'failed');assert.equal(app.store.job(bad.id).code,'INQUIRY_REVIEW_REQUIRED');assert.equal(app.store.job(bad.id).result,undefined);
  } finally {await client.close();await app.close();}
 });

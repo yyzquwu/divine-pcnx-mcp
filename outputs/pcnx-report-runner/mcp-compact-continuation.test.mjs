@@ -6,7 +6,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { buildServer } from './mcp-server.mjs';
 import { Store } from './store.mjs';
 import { patientSnapshots } from './document-store.mjs';
-import { legacyToolsSnapshot } from './mcp-legacy-tools.snapshot.mjs';
+import { LEGACY_TOOL_NAMES } from './proof-surface-mcp-support.mjs';
 
 // Synthetic saved-snapshot rows only; the in-memory store never touches disk.
 const seed = (store, patid, action) => {
@@ -55,7 +55,7 @@ async function callError(client, name, args = {}) {
 async function compactNames(client) {
   return new Set((await client.listTools()).tools.map(t => t.name));
 }
-const legacyOnlyNames = names => legacyToolsSnapshot.tools.map(t => t.name).filter(n => !names.has(n));
+const legacyOnlyNames = names => LEGACY_TOOL_NAMES.filter(n => !names.has(n));
 
 // Every continuation tool reference in a response must be a compact tool, and no legacy-only name may appear anywhere.
 function assertCompactOnly(raw, names, label) {

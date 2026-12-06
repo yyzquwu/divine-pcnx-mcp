@@ -5,6 +5,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { buildServer } from './mcp-server.mjs';
 import { createClient } from './client.mjs';
+import { validateDocuments } from './documents.mjs';
 
 const UUID = '11111111-1111-4111-8111-111111111111';
 const JOB = '22222222-2222-4222-8222-222222222222';
@@ -476,9 +477,9 @@ test('client sends a per-call timeout override, used for wait requests', async (
   assert.ok(seenSignal);
 });
 
-test('pcnx_status passes the hold object through in both toolsets, and null means no hold', async () => {
+test('pcnx_status passes the hold object through, and null means no hold', async () => {
   const hold = { reason: 'report_review', code: 'REPORT_DATE_REVIEW_REQUIRED', hold_since: '2026-10-21T10:00:00.000Z', job_id: JOB, report: 'census', blocked_queued: 2, next_step: 'Use pcnx_connect.' };
-  for (const toolset of ['compact', 'legacy']) {
+  for (const toolset of ['compact']) { // Dec 5 2026: the legacy toolset was removed in 0.19.0
     const api = fakeApi(url => (url === '/api/status' ? { state: 'report_review_required', hold } : { ok: true }));
     const server = buildServer({ api, readFile: async () => Buffer.alloc(0), toolset });
     const [ct, st] = InMemoryTransport.createLinkedPair();
@@ -499,4 +500,20 @@ test('pcnx_status passes the hold object through in both toolsets, and null mean
 test('auth-surface diagnostic boolean roundtrips only through the explicit probe API',async()=>{
  const api=fakeApi(()=>({id:JOB,state:'queued'})),{client,close}=await connect(api);
  try{for(const v of [true,false])await call(client,'pcnx_billing_auth_probe',{diagnose_auth_surface:v});for(const v of ['true',1,null,{}])await callError(client,'pcnx_billing_auth_probe',{diagnose_auth_surface:v});assert.deepEqual(api.calls.map(c=>[c.url,c.body]),[true,false].map(v=>['/api/reports/billing-auth-probe',{diagnose_auth_surface:v}]));}finally{await close();}
+});
+
+// Dec 5 2026 (decision: the code is right). The pcnx_printout description said progress-note ranges were limited to 31 days;
+// documents.mjs accepts any printout range of at most 366 inclusive days for both kinds. The description now states that rule.
+test('Dec 5 2026: the pcnx_printout description states the range the service enforces, 366 inclusive days for both kinds', async () => {
+  const { client, close } = await connect(fakeApi());
+  try {
+    const d = (await client.listTools()).tools.find(t => t.name === 'pcnx_printout').description;
+    assert.match(d, /Ranges ≤366 inclusive days\./); assert.doesNotMatch(d, /31/);
+  } finally { await close(); }
+  for (const form of ['Progress Note Printout', 'Patient Medications Printout']) {
+    const base = { action: 'printout', patid: '000999', form };
+    assert.equal(validateDocuments({ ...base, start_date: '2025-01-01', end_date: '2026-01-01' }).end_date, '2026-01-01');
+    assert.equal(validateDocuments({ ...base, start_date: '2024-01-01', end_date: '2024-12-31' }).end_date, '2024-12-31');
+    assert.throws(() => validateDocuments({ ...base, start_date: '2025-01-01', end_date: '2026-01-02' }), e => e.code === 'INVALID_RANGE' && /366 inclusive days/.test(e.message));
+  }
 });

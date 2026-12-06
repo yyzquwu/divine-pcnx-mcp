@@ -14,7 +14,11 @@ export function savedReadUrls() {
   return out;
 }
 
-// A connected compact or legacy surface. calls records every local API call; respond(url, body) gives the answer.
+// The 39 tool names of the 0.14.x legacy surface (removed in 0.19.0, Dec 5 2026), frozen from mcp-legacy-tools.snapshot.mjs at
+// 394e43c. The service still names some of them in messages and continuations; the compact surface must rewrite every one.
+export const LEGACY_TOOL_NAMES = Object.freeze(["pcnx_status","pcnx_reports","pcnx_workflow_status","pcnx_workflow","pcnx_patients","pcnx_patient_documents","pcnx_document","pcnx_patient_profile","pcnx_patient_chart","pcnx_document_detail","pcnx_document_batch","pcnx_document_coverage","pcnx_authorization_review","pcnx_snapshot_changes","pcnx_patient_activity","pcnx_patient_cohort","pcnx_patient_loc","pcnx_patient_ids","pcnx_patient_data","pcnx_patient_overview","pcnx_patient_snapshots","pcnx_discover_report","pcnx_snapshots","pcnx_medications","pcnx_diagnoses","pcnx_source_readiness","pcnx_source_set","pcnx_refresh","pcnx_fetch","pcnx_live_report","pcnx_jobs","pcnx_eligibility","pcnx_inquire_month","pcnx_financial_eligibility","pcnx_job","pcnx_census","pcnx_authorizations","pcnx_export","pcnx_connect"]);
+
+// A connected compact surface. calls records every local API call; respond(url, body) gives the answer.
 export async function surface(toolset, respond = () => ({state: 'complete', rows: []})) {
   const calls = [];
   const api = async (url, body, opts) => { calls.push({url, body: body === undefined ? undefined : structuredClone(body)}); return structuredClone(await respond(url, body, opts)); };
@@ -60,4 +64,33 @@ export function arb(s, depth = 0) {
     }
     default: return fc.constant(undefined);
   }
+}
+
+// Dec 5 2026. Several integration tests drove the service through the legacy toolset, removed in 0.19.0. compactClient wraps
+// an MCP Client connected to the compact toolset so those tests keep their calls: a legacy tool name they use is sent as its
+// compact replacement (the same local request; the map follows mcp-compact.mjs and the removed INV-SURFACE-19 mapping), and the
+// one JSON text copy the compact toolset returns is parsed into structuredContent, which the legacy toolset used to fill.
+const LEGACY_AS_COMPACT = {
+  pcnx_patient_snapshots: a => ['pcnx_snapshots', a],
+  pcnx_patient_profile: a => ['pcnx_patient_chart', {parts: ['profile'], ...a}],
+  pcnx_patient_documents: a => ['pcnx_patient_chart', {parts: ['documents'], ...a}],
+  pcnx_patient_loc: a => ['pcnx_patient_chart', {parts: ['loc'], ...a}],
+  pcnx_patients: a => ['pcnx_patient_search', a],
+  pcnx_document: a => ['pcnx_printout', a],
+  pcnx_refresh: a => ['pcnx_report', {mode: 'refresh', ...a}],
+  pcnx_census: a => ['pcnx_query', {domain: 'census', ...a}],
+  pcnx_export: ({id, ...a}) => ['pcnx_job', {job_id: id, output: 'file', ...a}],
+  pcnx_jobs: ({ids, ...a}) => ['pcnx_job', {job_ids: ids, ...a}],
+  pcnx_source_readiness: a => ['pcnx_source_set', {...a, readiness: true}],
+};
+export function compactClient(client) {
+  const callTool = client.callTool.bind(client);
+  client.callTool = async ({name, arguments: args = {}}) => {
+    let [n, a] = LEGACY_AS_COMPACT[name] ? LEGACY_AS_COMPACT[name](args) : [name, args];
+    if (name === 'pcnx_job' && 'id' in a) { const {id, ...rest} = a; a = {job_id: id, ...rest}; }
+    const r = await callTool({name: n, arguments: a});
+    if (r.structuredContent !== undefined) throw new Error('the compact toolset returned structuredContent');
+    return r.isError ? r : {...r, structuredContent: JSON.parse(r.content[0].text)};
+  };
+  return client;
 }

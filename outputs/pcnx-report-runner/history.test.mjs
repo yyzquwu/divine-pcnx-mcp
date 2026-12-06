@@ -40,6 +40,8 @@ test('diagnosis date basis is mandatory and source aliases cannot accept the oth
  assert.equal(headerMatches('Submission Date, 01/01/2000 to 09/30/2026',{...f('diagnosis-history'),date_basis:'diagnosis-entry'}),true);
  assert.equal(headerMatches('Diagnosis Date, 01/01/2000 to 09/30/2026',{...f('diagnosis-history'),date_basis:'diagnosis-entry'}),false);
 });
+// Dec 5 2026: ran on the legacy toolset until 0.19.0 removed it; now the compact toolset: pcnx_refresh is pcnx_report mode refresh
+// and pcnx_medications / pcnx_diagnoses are pcnx_query domain medications / diagnoses (same local requests), one JSON text copy.
 test('history API/MCP refresh, narrow queries, empty source, atomic failure and restart preserve source rows and hashes',async t=>{
  const stateDir=await mkdtemp(path.join(tmpdir(),'pcnx-test-')),downloads=path.join(stateDir,'downloads');t.after(()=>rm(stateDir,{recursive:true,force:true}));await mkdir(downloads);
  let calls=0,active=0,peak=0,bad=false,empty=false;
@@ -51,13 +53,13 @@ test('history API/MCP refresh, narrow queries, empty source, atomic failure and 
  }};
  let app=await createServer({port:0,stateDir,downloads,runner});const client=new Client({name:'history-test',version:'1'});
  try{
-  await client.connect(new StdioClientTransport({command:process.execPath,args:[path.join(root,'mcp.mjs')],env:{...process.env,PCNX_TOOLSET:'legacy',PCNX_CONNECTION_FILE:path.join(stateDir,'private','connection.json')},stderr:'pipe'}));
-  const call=async(name,args={})=>{const r=await client.callTool({name,arguments:args});assert.ok(!r.isError,JSON.stringify(r));return r.structuredContent;};
-  const a=await call('pcnx_refresh',{...f('medication-history'),format:undefined,max_age_minutes:0}),b=await call('pcnx_refresh',{...f('diagnosis-history'),format:undefined,max_age_minutes:0});
+  await client.connect(new StdioClientTransport({command:process.execPath,args:[path.join(root,'mcp.mjs')],env:{...process.env,PCNX_TOOLSET:'compact',PCNX_CONNECTION_FILE:path.join(stateDir,'private','connection.json')},stderr:'pipe'}));
+  const call=async(name,args={})=>{const r=await client.callTool({name,arguments:args});assert.ok(!r.isError,JSON.stringify(r));return JSON.parse(r.content[0].text);};
+  const a=await call('pcnx_report',{mode:'refresh',...f('medication-history'),format:undefined,max_age_minutes:0}),b=await call('pcnx_report',{mode:'refresh',...f('diagnosis-history'),format:undefined,max_age_minutes:0});
   assert.equal((await app.queue.wait(a.id)).state,'complete');assert.equal((await app.queue.wait(b.id)).state,'complete');assert.equal(peak,1);
-  const mq=await call('pcnx_medications',{name:'Fictional Drug'}),dq=await call('pcnx_diagnoses',{patid:'00123',code:'F11.20',date_field:'diagnosis_date',date_to:'2026-06-30'});
+  const mq=await call('pcnx_query',{domain:'medications',name:'Fictional Drug'}),dq=await call('pcnx_query',{domain:'diagnoses',patid:'00123',code:'F11.20',date_field:'diagnosis_date',date_to:'2026-06-30'});
   assert.equal(mq.records,2);assert.equal(mq.unique_clients,1);assert.equal(mq.source_rows,1);assert.equal(dq.records,1);assert.equal(dq.rows[0].source['Submitted By'],'Fictional Clerk');assert.equal(dq.rows[0].practitioner,null);
-  assert.equal((await call('pcnx_medications',{limit:1})).next_offset,1);assert.equal((await call('pcnx_diagnoses',{patid:"' OR 1=1 --"})).records,0);
+  assert.equal((await call('pcnx_query',{domain:'medications',limit:1})).next_offset,1);assert.equal((await call('pcnx_query',{domain:'diagnoses',patid:"' OR 1=1 --"})).records,0);
   for(const v of [1,[],{sql:'SELECT 1'},{date_from:'2026-01-01'},{date_field:'made-up'},{date_field:'diagnosis_date',date_to:'2026-02-30'},{site:'Site A'},{limit:501}])assert.throws(()=>app.store.history('diagnosis-history',v));
   bad=true;const j=app.queue.submit(f('diagnosis-history'));assert.equal((await app.queue.wait(j.id)).state,'failed');assert.equal(app.store.history('diagnosis-history').snapshot.id,b.id);bad=false;
   await client.close();await app.close();app=await createServer({port:0,stateDir,downloads,runner});

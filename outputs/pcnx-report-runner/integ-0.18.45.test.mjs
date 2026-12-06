@@ -103,7 +103,7 @@ test('0.18.45 on one instance: status fields, reuse + caller tag, worker-local h
     if (pacificDay(Date.parse(old)) === pacificDay(Date.now())) { assert.equal(c.reused, true); assert.equal(c.reuse.allowed_by, 'report_policy'); assert.deepEqual(c.reuse.policy, { minutes: 360, same_day: true, source: 'default' }); assert.equal(x.ctl.calls, 1); }
     const reusers = x.app.store.stmt('SELECT requested_by FROM usage_events ORDER BY rowid').all().map(r => r.requested_by);
     assert.ok(reusers.includes('integ-second'));
-    // mode live / max_age 0 forces a fresh export.
+    // max_age_minutes 0 forces a fresh export (mode live no longer does by default: live_reuse defaults to "policy", Dec 5 2026).
     const fresh = (await x.call('/api/data/refresh', { ...census(), max_age_minutes: 0 })).data; assert.notEqual(fresh.id, a.id);
     await x.app.queue.wait(fresh.id);
 

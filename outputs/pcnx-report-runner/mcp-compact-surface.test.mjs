@@ -9,9 +9,11 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { buildServer, resolveToolset } from './mcp-server.mjs';
-import { legacyToolsSnapshot } from './mcp-legacy-tools.snapshot.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
+// Size of the removed 0.14.x legacy tools/list (JSON.stringify of mcp-legacy-tools.snapshot.mjs tools at 394e43c), frozen when the
+// legacy surface was removed in 0.19.0 (Dec 5 2026) so the compact size budget below keeps exactly the same bound.
+const LEGACY_LIST_CHARS = 48527;
 
 // Expected compact surface: name -> readOnlyHint. Dual-mode (saved read or live capture) tools are false.
 const COMPACT = {
@@ -55,34 +57,6 @@ async function listedTools(toolset) {
   try { return await client.listTools(); } finally { await client.close(); }
 }
 
-// Raw wire view: the exact tools/list JSON the server writes, compared with the pre-change capture.
-async function rawToolsList(toolset) {
-  const child = spawn(process.execPath, [path.join(root, 'mcp.mjs')], { env: env(toolset), stdio: ['pipe', 'pipe', 'ignore'] });
-  const replies = new Map();
-  let buffer = '';
-  child.stdout.on('data', chunk => {
-    buffer += chunk;
-    for (let i = buffer.indexOf('\n'); i >= 0; i = buffer.indexOf('\n')) {
-      const line = buffer.slice(0, i); buffer = buffer.slice(i + 1);
-      if (line.trim()) { const m = JSON.parse(line); if (m.id !== undefined) replies.set(m.id, m); }
-    }
-  });
-  const wait = async id => { for (let i = 0; i < 400 && !replies.has(id); i++) await new Promise(r => setTimeout(r, 10)); return replies.get(id); };
-  try {
-    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'surface-test', version: '1' } } }) + '\n');
-    await wait(1);
-    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
-    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) + '\n');
-    return (await wait(2)).result.tools;
-  } finally { child.kill(); }
-}
-
-test('legacy toolset is byte-identical to the 0.14.x tool list', async () => {
-  const tools = await rawToolsList('legacy');
-  assert.equal(tools.length, 39);
-  assert.equal(JSON.stringify(tools), JSON.stringify(legacyToolsSnapshot.tools));
-});
-
 test('compact is the default toolset and lists the 26-tool surface', async () => {
   const { tools } = await listedTools(undefined);
   assert.deepEqual(tools.map(t => t.name).sort(), Object.keys(COMPACT).sort());
@@ -91,12 +65,11 @@ test('compact is the default toolset and lists the 26-tool surface', async () =>
 
 test('compact descriptions stay short and the whole list is far below the legacy size', async () => {
   const compact = (await listedTools('compact')).tools;
-  const legacy = legacyToolsSnapshot.tools;
   for (const t of compact) assert.ok(t.description.length <= 300, `${t.name} description is ${t.description.length} chars`);
   const chars = list => JSON.stringify(list).length;
   // 0.18.45: 0.75 -> 0.866. The 0.18.44 list was within 94 characters of the old cap; 0.18.45 adds requested_by on the job tools,
   // pcnx_usage, pcnx_changes, pcnx_worklist, pcnx_match and the two plan/draft domains (40696 vs 47366 = 0.859, ~320 chars headroom).
-  assert.ok(chars(compact) < chars(legacy) * 0.866, `compact ${chars(compact)} vs legacy ${chars(legacy)}`);
+  assert.ok(chars(compact) < LEGACY_LIST_CHARS * 0.866, `compact ${chars(compact)} vs legacy ${LEGACY_LIST_CHARS}`);
 });
 
 test('every legacy tool is reachable from the compact surface', () => {
@@ -112,12 +85,27 @@ test('retired per-report names are not in the compact list', async () => {
   }
 });
 
-test('PCNX_TOOLSET accepts compact and legacy only', () => {
+test('PCNX_TOOLSET accepts compact or unset only; legacy (removed in 0.19.0) is refused with a plain message', () => {
   assert.equal(resolveToolset(undefined), 'compact');
   assert.equal(resolveToolset(''), 'compact');
-  assert.equal(resolveToolset(' Legacy '), 'legacy');
   assert.equal(resolveToolset('compact'), 'compact');
-  assert.throws(() => resolveToolset('full'), /PCNX_TOOLSET must be "compact" or "legacy"/);
+  assert.equal(resolveToolset(' Compact '), 'compact');
+  for (const v of ['legacy', ' Legacy ', 'LEGACY']) assert.throws(() => resolveToolset(v), /legacy tool set was removed in 0\.19\.0\. Unset PCNX_TOOLSET or set it to "compact"/);
+  assert.throws(() => resolveToolset('full'), /PCNX_TOOLSET must be "compact" or unset/);
+  assert.throws(() => buildServer({ api: async () => ({}), toolset: 'legacy' }), /removed in 0.19.0/);
+});
+
+test('Dec 5 2026: PCNX_TOOLSET=legacy stops the stdio server at start with one plain line and exit code 1', async () => {
+  for (const [value, text] of [
+    ['legacy', 'divine-pcnx MCP server not started: PCNX_TOOLSET=legacy is no longer available: the legacy tool set was removed in 0.19.0. Unset PCNX_TOOLSET or set it to "compact".'],
+    ['full', 'divine-pcnx MCP server not started: PCNX_TOOLSET must be "compact" or unset.'],
+  ]) {
+    const child = spawn(process.execPath, [path.join(root, 'mcp.mjs')], { env: env(value), stdio: ['pipe', 'pipe', 'pipe'] });
+    let out = '', err = '';
+    child.stdout.on('data', c => { out += c; }); child.stderr.on('data', c => { err += c; });
+    const code = await new Promise(r => child.on('exit', r));
+    assert.equal(code, 1, value); assert.equal(out, '', value); assert.equal(err.replace(/\r?\n$/, ''), text, value);
+  }
 });
 
 test('server version comes from package.json at runtime', async () => {

@@ -320,22 +320,23 @@ test('INV-QUEUE-37 | TESTED | the HTTP caller scope always yields a slug or "unk
   assert.equal(currentCaller(), UNKNOWN);
 });
 
-// Domain: readOnlyHint {true, false, absent} x name {pcnx_report, pcnx_connect, pcnx_workflow} x schema {true, false}
+// Domain: readOnlyHint {true, false, absent} x name {pcnx_report, pcnx_connect, pcnx_workflow}
 // x inputSchema {absent, plain, already has requested_by} x call label {absent, valid, invalid} x env label {absent,
-// valid} x client name {absent, valid} = 3*3*2*3*3*2*2 = 648 registrations and calls.
+// valid} x client name {absent, valid} = 3*3*3*3*2*2 = 324 registrations and calls. Dec 5 2026: the schema {true, false}
+// dimension went with tagServer's schema option, which only the legacy toolset (removed in 0.19.0) set to false.
 test('INV-QUEUE-38 | PROVED-EXHAUSTIVE | MCP tagging adds requested_by only to job-creating tools, strips it from the arguments the tool sees, and every API call carries a slug or "unknown" chosen in the documented order (argument, PCNX_REQUESTED_BY, client name)', async () => {
   let n = 0;
-  for (const [ro, name, schema, inSchema, arg, envLabel, client] of product([true, false, 'absent'], ['pcnx_report', 'pcnx_connect', 'pcnx_workflow'], [true, false],
+  for (const [ro, name, inSchema, arg, envLabel, client] of product([true, false, 'absent'], ['pcnx_report', 'pcnx_connect', 'pcnx_workflow'],
     ['absent', 'plain', 'has'], ['absent', 'Valid Label', '***'], ['absent', 'Env-Label'], ['absent', 'Client One'])) {
     n++;
     const registered = {}, calls = [];
     const server = {registerTool: (nm, cfg, cb) => { registered[nm] = {cfg, cb}; }, server: {getClientVersion: () => client === 'absent' ? undefined : {name: client}}};
-    const api = tagServer(server, (url, body, opts) => { calls.push(opts.requestedBy); return {}; }, {env: envLabel === 'absent' ? {} : {PCNX_REQUESTED_BY: envLabel}, schema});
+    const api = tagServer(server, (url, body, opts) => { calls.push(opts.requestedBy); return {}; }, {env: envLabel === 'absent' ? {} : {PCNX_REQUESTED_BY: envLabel}});
     const inputSchema = inSchema === 'absent' ? undefined : inSchema === 'plain' ? {report: 'x'} : {report: 'x', requested_by: 'own'};
     let seen;
     server.registerTool(name, {inputSchema, ...(ro === 'absent' ? {} : {annotations: {readOnlyHint: ro}})}, async v => { seen = v; await api('/x', {}); return {}; });
     const reg = registered[name];
-    const tagged = schema && ro === false && !['pcnx_connect', 'pcnx_workflow'].includes(name) && inSchema === 'plain';
+    const tagged = ro === false && !['pcnx_connect', 'pcnx_workflow'].includes(name) && inSchema === 'plain';
     assert.equal(!!reg.cfg.inputSchema?.requested_by && inSchema !== 'has', tagged);
     await reg.cb(arg === 'absent' ? {report: 'r'} : {report: 'r', requested_by: arg}, {});
     if (tagged) assert.ok(!('requested_by' in seen));
@@ -344,5 +345,5 @@ test('INV-QUEUE-38 | PROVED-EXHAUSTIVE | MCP tagging adds requested_by only to j
     assert.equal(calls[0], want);
     assert.ok(calls[0] === UNKNOWN || callerSlug(calls[0]) === calls[0]);
   }
-  assert.equal(n, 648);
+  assert.equal(n, 324);
 });

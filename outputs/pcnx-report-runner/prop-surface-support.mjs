@@ -31,7 +31,7 @@ export const recorded = fc.oneof({weight: 8, arbitrary: iso.map(mdyOf)}, {weight
 // Shuffle with a fast-check-provided permutation key list.
 export const permute = (xs, keys) => xs.map((x, i) => [keys[i % keys.length] + i / 1e6, x]).sort((a, b) => a[0] - b[0]).map(([, x]) => x);
 
-// A connected compact or legacy MCP surface with a recording API (like proof-surface-mcp-support.mjs `surface`, plus an
+// A connected compact MCP surface with a recording API (like proof-surface-mcp-support.mjs `surface`, plus an
 // injectable readFile for rendered previews). calls records every local API call with its options.
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {InMemoryTransport} from '@modelcontextprotocol/sdk/inMemory.js';

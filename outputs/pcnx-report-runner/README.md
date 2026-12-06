@@ -10,7 +10,7 @@ Installing, updating, rolling back and pruning releases are covered in the packa
 - It never answers a verification (MFA) prompt and never types a password during unattended routing. It never answers Yes/No, OK/Cancel or native browser prompts, except the two exact report-date warnings under "Report forms".
 - It never clicks Submit, Save, Sign, Finalize, New Record, Open Record, Post Inquiry or a clinical Submit. The only form it may discard is one it opened and verified in the same run.
 - It never closes, clicks or edits a window, tab, form or dialog it did not open. Such a surface is held for a person.
-- It never replays a job that may have clicked a report's Process button.
+- It never replays a billing job that may have clicked Process. A read-only report job runs again only under the two rules in "Queue": once after a restart, and once after `PCNX_TIMEOUT` or `PCNX_ERROR` when it ran outside the parallel browser workers, which can be after its Process click.
 - A missing row in saved data means unknown, never absent. No tool decides clinical status, enrollment, discharge, housing, eligibility or billing.
 
 ## Start and sign-in
@@ -34,13 +34,14 @@ Installing, updating, rolling back and pruning releases are covered in the packa
 - Read jobs (catalog exports, patient searches, chart captures, document previews and batches, printouts) run in parallel browser workers, each in its own browser context. `PCNX_BROWSER_WORKERS` is 1 to 4 (default 4; 1 is serial). Billing, the billing auth probe, report discovery, eligibility inquiries, Admission Client Search, connection recovery and shutdown run exclusively; later reads cannot pass a queued exclusive job.
 - Each job records `requested_by`: the `X-PCNX-Requested-By` header, a body `requested_by`, the tool argument `requested_by`, `PCNX_REQUESTED_BY`, or the MCP client name, else `unknown`. It is a label only.
 - Each job's `performance` holds step times in whole milliseconds (numbers only, never page text or patient data), for example `report_connect_ms`, `report_filters_ms` (itself split into `report_search_ms` for the catalog search, `report_form_ms` for opening the form and `report_entry_ms` for filling the filters), `report_render_ms`, `report_download_ms`, `task_page_ms` and `local_ingest_ms`. A job run in a parallel browser worker also records `worker_acquire_ms` (new browser context, Home load, session restore and Home proof) and `worker_release_ms` (closing it).
+- Automatic retry after a failure: a job that is not billing and does not run in a parallel browser worker (an exclusive job, or every job when `PCNX_BROWSER_WORKERS` is 1) runs once more after `PCNX_TIMEOUT` or `PCNX_ERROR`, before or after Process, and after a `FILTER_MISMATCH` raised while its form is still being filtered (before Process). A `PCNX_TIMEOUT` on `medication-history` or `diagnosis-history` is not repeated. That is two runs at most; a wait for the main PCNX window does not count as a run. A read in a parallel browser worker and a billing job are never repeated after a failure.
 - After a restart, a job that was running is re-queued once only if it is a catalog export or report discovery. Everything else, and any job already re-queued, ends `INTERRUPTED`; previous data is kept. A billing job ends `INTERRUPTED` under a review hold and is never replayed.
 
 ### Saved versus live
 
-- `pcnx_report` mode `auto` (`POST /api/data/fetch`) reuses an exact saved export up to `max_age_minutes` old (default 60), else exports. `refresh` (`POST /api/data/refresh`) only queues. `live` (`POST /api/data/live`) always exports (unless the owner turned on `live_reuse`, below). `max_age_minutes: 0` forces a fresh export.
-- A live request shares a job only with an identical job (from any request) that is still queued and has never started; the second caller gets the first job's id and the join is counted in usage. A job that has started, waits for sign-in or review after a start, or has finished is never joined by a live request, so live data is always exported after the request.
-- `live_reuse` in `config.json` (default `"off"`): with `"policy"`, a live request (`POST /api/data/live`, `pcnx_report` mode `live`) is answered like `auto` within the report's own policy window below: from the newest exact, validated saved CSV capture inside that window (same report, window, programs and date basis, no later failed or sign-in-waiting attempt, no identical job pending), else by exporting. The answer then says so exactly as an `auto` reuse does (`reused: true`, `read_mode: "saved_snapshot"`, `live_refresh_performed: false`, `reuse` with capture time, age and `allowed_by: "report_policy"`). Turning it on means a scheduled live pull can return data up to the report's window old: 3 hours for notes and services, 6 hours for census, authorization status and discharge reason (census and authorization status only from the same Pacific day), 12 hours (same day) for other catalog reports, or whatever `freshness_policy` sets. Fresh data then needs `max_age_minutes: 0` on `auto`/`refresh` (`/api/data/fetch`, `/api/data/refresh`). `/api/reports/export` and `/api/reports/download` are not affected. Absent or any other value is `"off"`: live always exports.
+- `pcnx_report` mode `auto` (`POST /api/data/fetch`) reuses an exact saved export up to `max_age_minutes` old (default 60), else exports. `refresh` (`POST /api/data/refresh`) only queues. `live` (`POST /api/data/live`) returns the newest exact capture when it is inside the report's own freshness window below, flagged as a reuse, and otherwise exports (`live_reuse`, below; `"off"` makes live always export). `max_age_minutes: 0` on `auto` or `refresh` never reuses a saved capture: it joins an identical export that is still pending, or starts a new one.
+- A live request shares a job only with an identical job (from any request) that is still queued and has never started; the second caller gets the first job's id and the join is counted in usage. A job that has started, waits for sign-in or review after a start, or has finished is never joined by a live request, so a live answer that is not a reuse is always exported after the request.
+- `live_reuse` in `config.json`: since 0.19.0 a missing key means `"policy"`, `"off"` turns reuse off, and any other value means `"off"` (fail safe). The installed `config.json` has no such key, so `"policy"` applies. With `"policy"`, a live request (`POST /api/data/live`, `pcnx_report` mode `live`) is answered like `auto` within the report's own policy window below: from the newest exact, validated saved CSV capture inside that window (same report, window, programs and date basis, no later failed or sign-in-waiting attempt, no identical job pending), else by exporting. The answer then says so exactly as an `auto` reuse does (`reused: true`, `read_mode: "saved_snapshot"`, `live_refresh_performed: false`, `reuse` with capture time, age and `allowed_by: "report_policy"`). So a scheduled live pull can return data up to the report's window old: 3 hours for notes and services, 6 hours for census, authorization status and discharge reason (census and authorization status only from the same Pacific day), 12 hours (same day) for other catalog reports, or whatever `freshness_policy` sets. Fresh data then needs `max_age_minutes: 0` on `auto`/`refresh` (`/api/data/fetch`, `/api/data/refresh`). `/api/reports/export` and `/api/reports/download` are not affected. With `"off"` (or any value other than `"policy"`) live always exports, as before 0.19.0. `GET /api/freshness` shows the mode in effect as `live_reuse`.
 - Reuse needs the same report, window, programs and date basis and a validated capture. A capture is also reused within the report's own policy (changeable with `freshness_policy`):
 
 | Report | Policy |
@@ -50,7 +51,7 @@ Installing, updating, rolling back and pruning releases are covered in the packa
 | `progress-note-status`, `provider-services-closed`, `provider-services-submitted` | 180 minutes |
 | every other catalog report | 720 minutes, same Pacific day |
 
-- Every reuse is stated in `reuse` (capture time, age, rule). `GET /api/freshness` lists the latest capture per report.
+- Every reuse is stated in `reuse` (capture time, age, rule). `GET /api/freshness` lists the latest capture per report and the `live_reuse` mode.
 - New note and service exports (`progress-note-status`, both provider-services reports) span at most 31 inclusive days (`EXPORT_WINDOW_TOO_LARGE`). For longer periods, auto mode and `pcnx_source_set` return non-overlapping saved, pending and missing windows; export only the missing ones. Other reports allow 3,660 days, census and diagnosis history 36,525.
 - Pending, failed and sign-in-waiting jobs have unknown rows and never fall back to older data. A failed refresh keeps the previous validated data.
 - Default census and authorization queries read the latest ALL-sites snapshot; narrower ones need `snapshot_id`. Queries never union snapshots.
@@ -183,16 +184,16 @@ Automatic reconnect is always on and gates all unattended routing (state `privat
 
 ## MCP tools
 
-`PCNX_TOOLSET` is `compact` (default, 32 tools) or `legacy` (39 older tools, for rollback); anything else stops the MCP server. Each tool call is one local HTTP request.
+The MCP server has one tool surface, `compact` (32 tools). `PCNX_TOOLSET` may be unset or `compact`. The 39-tool `legacy` set was removed in 0.19.0: `PCNX_TOOLSET=legacy`, like any other value, stops the MCP server at start with a one-line message to unset the variable or set it to `compact`. Each tool call is one local HTTP request.
 
-| Compact tool | Purpose (legacy equivalents) |
+| Compact tool | Purpose (pre-0.15 names it replaces, which the service may still mention; they are rewritten) |
 |---|---|
 | `pcnx_report` | Report rows, `mode` `auto`/`refresh`/`live` (`pcnx_fetch`, `pcnx_refresh`, `pcnx_live_report`) |
 | `pcnx_job` | `job_id` with `output` `rows` or `file`, or up to 50 `job_ids` (`pcnx_jobs`, `pcnx_export`) |
 | `pcnx_source_set` | Saved-data preflight; `readiness: true` for 1 to 10 requests (`pcnx_source_readiness`) |
 | `pcnx_query` | Saved records by `domain`: `census`, `authorizations`, `eligibility`, `financial_eligibility`, `medications`, `diagnoses`, `plan_reviews`, `draft_documents` |
 | `pcnx_snapshots` | Saved snapshots; with `patid`/`patids`, patient snapshots (`pcnx_patient_snapshots`) |
-| `pcnx_patient_search`, `pcnx_sage_client_lookup` | Patient search (`pcnx_patients`); Admission Client Search (compact only) |
+| `pcnx_patient_search`, `pcnx_sage_client_lookup` | Patient search (`pcnx_patients`); Admission Client Search |
 | `pcnx_patient_chart`, `pcnx_printout` | Chart parts (`pcnx_patient_profile`, `_documents`, `_loc`); printouts (`pcnx_document`) |
 | `pcnx_document_detail`, `pcnx_document_batch`, `pcnx_document_coverage` | Document previews and coverage |
 | `pcnx_patient_data`, `pcnx_patient_overview` | One patient's saved rows; domains `admissions`, `authorizations`, `coverage`, `financial-eligibility`, `services-closed`, `services-submitted`, `discharges`, `medications`, `diagnoses`, `progress-notes`, `plan-reviews`, `draft-documents`; `source_row_numbers` (1 to 50, needs `snapshot_id`) |
@@ -201,14 +202,14 @@ Automatic reconnect is always on and gates all unattended routing (state `privat
 | `pcnx_patient_ids` | Candidate saved IDs by leading-zero padding; never merged |
 | `pcnx_authorization_review` | Authorizations for 1 to 50 PATIDs against `as_of`, `days_ahead` 0 to 365 (30) |
 | `pcnx_snapshot_changes` | Two explicit snapshots of one domain; `allow_scope_difference` |
-| `pcnx_changes` | Changes since the previous capture per domain (compact only); admissions skips Length of Stay and Age unless `compare_all_columns` |
-| `pcnx_worklist` | `authorizations-ending`, `no-recent-service`, `plans-due`, `drafts-aging` (compact only); `rules` below |
-| `pcnx_match` | Up to 200 rows to saved IDs: exact, leading-zero, unique name+DOB, ambiguous, not found (compact only) |
-| `pcnx_usage` | Jobs, reuses, browser time, queue waits by day, caller and kind (compact only) |
-| `pcnx_billing_export`, `pcnx_billing_auth_probe` | Billing (compact only) |
+| `pcnx_changes` | Changes since the previous capture per domain; admissions skips Length of Stay and Age unless `compare_all_columns` |
+| `pcnx_worklist` | `authorizations-ending`, `no-recent-service`, `plans-due`, `drafts-aging`; `rules` below |
+| `pcnx_match` | Up to 200 rows to saved IDs: exact, leading-zero, unique name+DOB, ambiguous, not found |
+| `pcnx_usage` | Jobs, reuses, browser time, queue waits by day, caller and kind |
+| `pcnx_billing_export`, `pcnx_billing_auth_probe` | Billing |
 | `pcnx_status`, `pcnx_reports`, `pcnx_connect`, `pcnx_discover_report`, `pcnx_inquire_month`, `pcnx_workflow_status`, `pcnx_workflow` | Status, reference, live actions |
 
-- Compact results are one JSON copy; rows default to 25 (max 500); `fields` keeps named keys (`fields_not_found`). A parameter that does not fit the `mode`, `domain` or `parts` is `INVALID_REQUEST`. Legacy names in server messages are rewritten. On both toolsets an argument a tool does not define, at any level, is refused before any request is sent; the error names it (never its value) and lists the accepted arguments, and the tool lists publish `additionalProperties: false`. Record arguments keep open keys: the service checks `pins` and `pcnx_match` `snapshot_ids`; workflow window `filters` go to the Divine database unchecked.
+- Compact results are one JSON copy; rows default to 25 (max 500); `fields` keeps named keys (`fields_not_found`). A parameter that does not fit the `mode`, `domain` or `parts` is `INVALID_REQUEST`. Legacy names in server messages are rewritten. An argument a tool does not define, at any level, is refused before any request is sent; the error names it (never its value) and lists the accepted arguments, and the tool lists publish `additionalProperties: false`. Record arguments keep open keys: the service checks `pins` and `pcnx_match` `snapshot_ids`; workflow window `filters` go to the Divine database unchecked.
 - `pcnx_connect` (optional `billing_recovery`) is unattended, like `Connect-PCNX.ps1`; only the local page's Connect button is attended.
 - `pcnx_worklist` `rules: true` applies SAPC Provider Manual windows: authorization submission by level of care (non-residential 30 days ahead, latest on time 21 days before the end; residential and RBH 7 days), plan intervals by census level of care (OP/IOP/RS review 30, update 90; residential 15, 30). drafts-aging applies the progress-note rule by default (3 business days after service, Crisis 1 day) unless `days` or `rules: false` is given. Other defaults: `days` 30/30/14/7. Rule-placed items carry `listed_by`; every authorization item has `sapc_submission_window`.
 
@@ -271,7 +272,7 @@ CSV is the default; `-Format xlsx` for Excel; `-OutputPath` saves an extra copy.
 | `isolate_worker_holds` | boolean | | `true` | `false`: every retained worker window is a global hold |
 | `auto_close_harmless_windows` | boolean | | `true` | Close a worker's own harmless window |
 | `freshness_policy` | object | minutes 0 to 1440 | table above | `{"enabled", "default": {"minutes","same_day"}, "reports": {"<id>": n or {...}}}`; 0 or `enabled: false` disables policy reuse; errors in status `freshness` |
-| `live_reuse` | string | `"off"` or `"policy"` | `"off"` | `"policy"`: live requests reuse a saved capture inside the report's `freshness_policy` window (see Saved versus live); any other value is `"off"` |
+| `live_reuse` | string | `"off"` or `"policy"` | `"policy"` (key missing) | `"policy"`: live requests reuse a saved capture inside the report's `freshness_policy` window (see Saved versus live); `"off"` or any other value: live always exports |
 | `report_title_overrides` | object | 3 to 80 characters | none | Search title for `problem-list-reminder`, `documents-in-draft` |
 | `check_eft_max_checks` | integer | 1 to 150 | 100 | Checks per job (above 100 the job may run 120 minutes) |
 | `check_eft_group_size` | integer | 1 to 25 | 25 | Checks per group |
@@ -279,7 +280,7 @@ CSV is the default; `-Format xlsx` for Excel; `-OutputPath` saves an extra copy.
 
 | Environment variable | Meaning |
 |---|---|
-| `PCNX_TOOLSET` | `compact` (default) or `legacy` |
+| `PCNX_TOOLSET` | Unset or `compact`; any other value, including the removed `legacy`, stops the MCP server at start |
 | `PCNX_BROWSER_WORKERS` | Worker pool 1 to 4 (default 4) |
 | `PCNX_STATE_DIR`, `PCNX_DOWNLOADS_DIR` | State and downloads folders; must be fully qualified (drive, UNC or device path) or are refused |
 | `PCNX_CONNECTION_FILE` | Explicit `connection.json` for the MCP client, which then never starts the service |
@@ -332,6 +333,6 @@ Runtime order: Node `PCNX_NODE`, `$DIVINE_RUNTIME\node\bin\node.exe`, PATH, Code
 ## Development
 
 - `npm test` runs `node --test --test-concurrency=1 test.mjs *.test.mjs` serially with synthetic data. `prop.mjs` with `fast-check` supports property tests.
-- `mcp-compact-tools.snapshot.mjs` and `mcp-legacy-tools.snapshot.mjs` pin the tool surfaces (`mcp-compact-surface.test.mjs`).
+- `mcp-compact-tools.snapshot.mjs` pins the tool surface (`mcp-compact-schema.test.mjs`).
 - `Build-PCNX.ps1` packages the code with `README.md`, `package.json`, `package-lock.json`, `config.json` and `requirements-pdf.txt`; `Verify-PCNXPackage.ps1` checks each file against `manifest.json` (SHA-256); it runs under Windows PowerShell 5.1 and PowerShell 7, and `Update-PCNX.ps1` runs it on every download before changing anything. Update `manifest.json` when this file changes.
 - Browser fixtures cannot prove PCNX server behaviour; confirm it at rollout.

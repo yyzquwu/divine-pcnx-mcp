@@ -471,8 +471,9 @@ test('the discovery endpoint queues a billing and a title job through the queue 
   } finally { await app.close(); await rm(stateDir, { recursive: true, force: true }); }
 });
 
-test('both MCP toolsets expose the same discovery inputs and pass them through unchanged', async () => {
-  for (const toolset of ['compact', 'legacy']) {
+// Dec 5 2026: ran on both toolsets until 0.19.0 removed the legacy one.
+test('the MCP toolset exposes the discovery inputs and passes them through unchanged', async () => {
+  for (const toolset of ['compact']) {
     const calls = [], api = async (url, body) => { calls.push({ url, body }); return { id: '22222222-2222-4222-8222-222222222222', state: 'queued' }; };
     const server = buildServer({ api, readFile: async () => Buffer.alloc(0), toolset });
     const [ct, st] = InMemoryTransport.createLinkedPair(); await server.connect(st);
