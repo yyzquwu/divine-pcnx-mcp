@@ -18,7 +18,8 @@ test('locked Home routes through the exact unlock button without credential acce
       assert.equal(await page.getByRole('button',{name:'Login with Enterprise Credentials',exact:true}).count(),2);
       await assert.rejects(page.getByRole('button',{name:'Login with Enterprise Credentials',exact:true}).isVisible(),/strict mode/);
       const ready=()=>page.getByRole('button',{name:'Logout',exact:true}).isVisible();
-      const runner={page,ctx,isAuthenticated:ready,authStats:{},auth:{saved:true,vault:{load:()=>assert.fail('Credentials must not be read')}}};
+      // 'automatic' runs autoSignIn with the identifier pin, the only automatic route since the legacy loop was removed (Dec 5 2026).
+      const runner={page,ctx,isAuthenticated:ready,authStats:{},auth:{saved:true,cfg:{session_identifier_sha256:createHash('sha256').update('fixture@example.test').digest('hex')},vault:{load:()=>assert.fail('Credentials must not be read')}}};
       if(mode==='bootstrap')assert.equal((await bootstrapTaskSession(page,ready,{timeout:1200})).ready,true);
       else await autoSignIn(runner,{timeout:1200});
       assert.equal(await ready(),true);assert.deepEqual(await page.evaluate(()=>({wrong:!!window.wrong,unlocked:window.unlocked})),{wrong:false,unlocked:true});
