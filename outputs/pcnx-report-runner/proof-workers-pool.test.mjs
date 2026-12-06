@@ -24,19 +24,30 @@ test('INV-WORKERS-01 INV-WORKERS-02 INV-WORKERS-03 INV-WORKERS-04 INV-WORKERS-05
   console.log(`[INV-WORKERS-01..05] states ${res.states}, transitions ${res.transitions}, depth ${res.depth}`);
 });
 
-// DEFECT-WORKERS-01. A worker whose newPage failed and whose context close then failed is kept as 'cleanup_failed' with
-// r.page === null. resolveOne (browser-workers.mjs:219) and reviewAll (:242) both refuse a window with no open page unless
-// r.page is a closed page; r.page is null, so `!r.page?.isClosed()` is true and the window can never be released;
-// autoCloseHeld refuses cleanup_failed by design (:192). Only pool close() (service shutdown) removes it.
-test('INV-WORKERS-09 | COUNTEREXAMPLE | a set-aside worker whose page was never created can be released once its context is gone',{todo:'DEFECT-WORKERS-01'},async()=>{
+// DEFECT-WORKERS-01 (fixed Dec 3 2026). A worker whose newPage failed and whose context close then failed is kept as
+// 'cleanup_failed' with r.page === null. Before the fix resolveOne and reviewAll refused a window with no open page unless
+// r.page was a closed page object, so this window could never be released short of a restart. Now a window whose context
+// lists no open page leaves through the same closed-window path when its anchor page is closed or was never created.
+test('INV-WORKERS-09 | TESTED, fixed Dec 3 2026 | a set-aside worker whose page was never created can be released once its context is gone',async()=>{
   for(const mode of ['closed','home','outs'])assert.equal(await recover(['acq:a:nopage'],mode),null);
 });
-test('INV-WORKERS-09 pin | current behaviour: a cleanup_failed worker with no page stays held through every recovery path',async()=>{
-  for(const mode of ['closed','home','outs'])assert.match(await recover(['acq:a:nopage'],mode),/1 window\(s\) still held/);
+test('INV-WORKERS-09 pin | since the Dec 3 2026 fix: a cleanup_failed worker with no page is still set aside, and every recovery path releases it',async()=>{
+  for(const mode of ['closed','home','outs'])assert.equal(await recover(['acq:a:nopage'],mode),null,mode);
   const x=make();await perform(x,'acq:a:nopage');
   assert.deepEqual(observePool(x.w,x.world).held,[['a','cleanup_failed',false,'none',0]]);
   assert.equal(x.w.capacity(),LIMIT-1);
-  assert.equal(await teardown(['acq:a:nopage']),null,'only teardown releases it');
+  const ctx=x.w.held.get('a').ctx;
+  assert.equal(await x.w.resolveClosed(),1);assert.equal(ctx.closed,true,'released through the window\'s own close');
+  assert.equal(x.w.held.size,0);assert.equal(x.w.capacity(),LIMIT);
+  assert.equal(await teardown(['acq:a:nopage']),null,'teardown still releases it');
+});
+// The same exploration as INV-WORKERS-01..05 with the no-page outcome added, and in every state with no lease running the
+// three recovery paths and teardown are replayed (as proof-workers-recovery does for the other outcomes).
+test('INV-WORKERS-09 | PROVED-BOUNDED, fixed Dec 3 2026 | with a never-created page among the startup outcomes, every set-aside window can be recovered by each path and teardown closes every pool context (all sequences to depth 3)',async()=>{
+  const res=await run({outcomes:[...OUTCOMES,'nopage'],maxDepth:Number(process.env.PCNX_PROOF_WORKERS09_DEPTH)||3,checkRecovery:true});
+  assert.equal(res.counterexample,null,JSON.stringify(res.counterexample));
+  assert.equal(res.complete,true);
+  console.log(`[INV-WORKERS-09] states ${res.states}, transitions ${res.transitions}, depth ${res.depth}`);
 });
 
 // DEFECT-WORKERS-02 (fixed Dec 3 2026). close() used to await each window's close in a plain loop; one throw ended it:
@@ -290,15 +301,22 @@ function allowedDifference(op,before,inherited,rl,rf,sl,sf){
     const keys=before.held.map(h=>h[0]),relF=keys.filter(k=>!sf.held.some(h=>h[0]===k)),relL=keys.filter(k=>!sl.held.some(h=>h[0]===k));
     if(!relF.every(k=>relL.includes(k)))return null;
     const extra=relL.filter(k=>!relF.includes(k));
-    if(!extra.length)return null;
-    for(const k of extra){
-      const h=before.held.find(y=>y[0]===k);
-      if(noPageShape(before,h))continue;
-      if(name!=='review')return null;
+    // Eligible windows: the no-page windows themselves and, for review only (all-or-nothing: the frozen copy refused every
+    // window because of them), the windows today's review releases when no such window is present: every open page at
+    // clean Home, or no open page and a closed anchor page (the person closed the window).
+    const eligible=before.held.filter(h=>{
+      if(noPageShape(before,h))return true;
+      if(name!=='review')return false;
       const pages=ctxIn(before,h[3])?.pages.filter(p=>!p.closed)??[];
-      if(!pages.length||!pages.every(p=>p.surface==='home'&&p.authed&&p.url===HOME))return null;
+      return pages.length?pages.every(p=>p.surface==='home'&&p.authed&&p.url===HOME):/^p\d+:closed:/.test(h[4]);
+    });
+    if(!extra.every(k=>eligible.some(h=>h[0]===k)))return null;
+    // Extra close calls only of eligible windows (released, or tried and failed again) and of inherited-close contexts.
+    const tags=[...eligible.map(h=>h[3]),...inherited].filter(Boolean);
+    if(!extra.length){
+      const calls=extraCalls(sl,sf);
+      return same(rl,rf)&&same(withoutWorld(sl),withoutWorld(sf))&&same(sl.contexts,sf.contexts)&&calls?.length&&calls.every(t=>tags.includes(t))?'01':null;
     }
-    const tags=[...extra.map(k=>before.held.find(h=>h[0]===k)[3]).filter(Boolean),...inherited];
     return extraClosesOnly(sl,sf,tags)?'01':null;
   }
   if(name==='close'&&rf.error){
@@ -396,7 +414,7 @@ const concPlan=fc.record({
 });
 
 // Each recorded difference is reached by at least one history (the examples), so the guard is not vacuous about them.
-const GUARD_KINDS=['02','03'];
+const GUARD_KINDS=['01','02','03'];
 const GUARD_EXAMPLES=[
   [[['acq','a','surface'],['acq','b','surface'],['failClose',0],['close']]],
   [[['acq','a','nopage'],['resolveClosed']]],

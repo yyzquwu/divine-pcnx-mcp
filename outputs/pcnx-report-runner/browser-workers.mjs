@@ -34,6 +34,12 @@ async function teardownFence(pages){
  }catch{return false;}finally{clearTimeout(timer);}
 }
 
+// DEFECT-WORKERS-01 (Dec 3 2026): a retained window whose context lists no open page may leave through the closed-window
+// path when its anchor page is closed (as before) or was never created (newPage failed and the cleanup close failed, kept
+// as cleanup_failed with page null). Before, only a closed page object qualified, so that window stayed held until restart.
+// A window with any open page, or whose anchor page is still open, is never released by this rule.
+const anchorGone=page=>page==null||page.isClosed();
+
 export class BrowserWorkers {
   constructor(owner,limit=4,{autoClose=true}={}){this.owner=owner;this.limit=workerCount(limit);this.active=new Map();this.held=new Map();this.preparing=null;
     // 0.18.45: retained windows are keyed uniquely (a resumed job can be retained twice); outs are held windows taken
@@ -219,9 +225,9 @@ export class BrowserWorkers {
     const r=this.held.get(key);
     if(!r?.ctx||typeof r.ctx.pages!=='function'||typeof r.workerTeardownHome!=='function')return false;
     let pages;
-    try{pages=[...r.ctx.pages()];if(closedOnly&&pages.length||new Set(pages).size!==pages.length||pages.some(p=>p.isClosed())||!pages.length&&!r.page?.isClosed())return false;}catch{return false;}
+    try{pages=[...r.ctx.pages()];if(closedOnly&&pages.length||new Set(pages).size!==pages.length||pages.some(p=>p.isClosed())||!pages.length&&!anchorGone(r.page))return false;}catch{return false;}
     const ctx=r.ctx,page=r.page,x={id:key,r,ctx,page,pages};
-    const same=()=>{try{return this.held.get(key)===r&&r.ctx===ctx&&r.page===page&&ctx.pages().length===pages.length&&ctx.pages().every(p=>pages.includes(p)&&!p.isClosed())&&(pages.length>0||page?.isClosed());}catch{return false;}};
+    const same=()=>{try{return this.held.get(key)===r&&r.ctx===ctx&&r.page===page&&ctx.pages().length===pages.length&&ctx.pages().every(p=>pages.includes(p)&&!p.isClosed())&&(pages.length>0||anchorGone(page));}catch{return false;}};
     try{if(!await this.proveHeld(x,same)||!same())return false;}catch{return false;}
     if(pages.length&&(!await teardownFence(pages)||!same()||pages.some(p=>p.url()!==origin+'/#/home')))return false;
     try{await r.close({context:ctx});}catch{return false;}
@@ -242,11 +248,11 @@ export class BrowserWorkers {
     const captured=[];
     try{for(const [id,r] of this.held){
       if(!r?.ctx||typeof r.ctx.pages!=='function')return false;
-      const found=r.ctx.pages();if(!Array.isArray(found)||new Set(found).size!==found.length||found.some(p=>p.isClosed())||!found.length&&!r.page?.isClosed())return false;
+      const found=r.ctx.pages();if(!Array.isArray(found)||new Set(found).size!==found.length||found.some(p=>p.isClosed())||!found.length&&!anchorGone(r.page))return false;
       captured.push({id,r,ctx:r.ctx,page:r.page,pages:[...found]});
     }}catch{return false;}
     const pending=new Map(captured.map(x=>[x.id,x.r]));
-    const same=x=>{try{return !this.active.size&&this.held.size===pending.size&&[...this.held].every(([id,r])=>pending.get(id)===r)&&this.held.get(x.id)===x.r&&x.r.ctx===x.ctx&&x.r.page===x.page&&x.ctx.pages().length===x.pages.length&&x.ctx.pages().every(p=>x.pages.includes(p)&&!p.isClosed())&&(x.pages.length>0||x.page?.isClosed());}catch{return false;}};
+    const same=x=>{try{return !this.active.size&&this.held.size===pending.size&&[...this.held].every(([id,r])=>pending.get(id)===r)&&this.held.get(x.id)===x.r&&x.r.ctx===x.ctx&&x.r.page===x.page&&x.ctx.pages().length===x.pages.length&&x.ctx.pages().every(p=>x.pages.includes(p)&&!p.isClosed())&&(x.pages.length>0||anchorGone(x.page));}catch{return false;}};
     const prove=x=>this.proveHeld(x,same);
     for(const x of captured)if(!await prove(x))return false;
     for(const x of captured){
