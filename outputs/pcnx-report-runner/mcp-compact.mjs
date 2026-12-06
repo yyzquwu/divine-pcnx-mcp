@@ -94,7 +94,8 @@ export function registerCompact(server, { api, readFile }) {
     refresh: ['max_age_minutes', 'priority'],
     live: ['wait_ms', 'limit', 'fields'],
   };
-  add('pcnx_report', 'Report CSV rows. auto: reuse saved export ≤max_age_minutes (default 60) else export; refresh: queue only; live: always fresh. Note/service exports ≤31 days each. Page the same job with pcnx_job(output=rows, offset), never re-export for page 2. Archive needs database.state=published.', {
+  // Dec 5 2026: live reuses a capture inside the report's freshness window unless config.json live_reuse is "off" (freshness.mjs).
+  add('pcnx_report', 'Report CSV rows. auto: reuse ≤max_age_minutes (default 60) else export; refresh: queue only; live: reuse a capture inside the report\'s freshness window (reused:true) else export. Fresh: max_age_minutes 0. Note/service ≤31 days. Page: pcnx_job(output=rows, offset). Archive: database.state=published.', {
     mode: z.enum(['auto', 'refresh', 'live']).optional().describe('Default auto.'),
     ...reportFilters,
     max_age_minutes: z.number().int().min(0).max(1440).optional().describe('auto/refresh; default 60; 0 forces fresh.'),

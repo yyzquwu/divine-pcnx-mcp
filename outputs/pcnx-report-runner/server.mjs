@@ -29,7 +29,7 @@ import {startKeepAlive,keepAliveMinutes} from './keep-alive.mjs';
 import {holdPolicy,startHoldWatch} from './hold-policy.mjs';
 import {startLockRepair,lockRepairEnabled,exclusiveConnectSlot} from './lock-repair.mjs';
 import {withCaller,takeBodyCaller,CALLER_HEADER,currentCaller} from './caller.mjs';
-import {configureFreshness,freshnessGlance,freshnessConfig,configureLiveReuse,liveSnapshot} from './freshness.mjs';
+import {configureFreshness,freshnessGlance,freshnessConfig,configureLiveReuse,liveReuseMode,liveSnapshot} from './freshness.mjs';
 import {configureCheckGroups} from './billing-check-groups.mjs';
 import {configureTitleOverrides} from './report-title-overrides.mjs'; // workstream J
 import {ensureUsage,withCallers,usageReport,statusExtras,noteReuse} from './usage.mjs';
@@ -440,7 +440,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
         send(200,await comparisons.request(await readBody(req)));return;
       }
       if(req.method==='POST'&&u.pathname==='/api/usage'){send(200,usageReport(store,await readBody(req)));return;} // 0.18.45: metadata only
-      if(req.method==='GET'&&u.pathname==='/api/freshness'){send(200,{...freshnessGlance(store),freshness_policy:freshnessConfig()});return;} // 0.18.45
+      if(req.method==='GET'&&u.pathname==='/api/freshness'){send(200,{...freshnessGlance(store),freshness_policy:freshnessConfig(),live_reuse:liveReuseMode()});return;} // 0.18.45; live_reuse mode Dec 5 2026
       // Saved-data tools (pcnx_changes, pcnx_worklist, pcnx_match): read the store only; no job, browser or write.
       if(req.method==='POST'&&u.pathname==='/api/data/changes-since'){send(200,await comparisons.request(await readBody(req),'changes'));return;}
       if(req.method==='POST'&&u.pathname==='/api/data/worklist'){send(200,(await import('./worklists.mjs')).worklist(store,await readBody(req)));return;}

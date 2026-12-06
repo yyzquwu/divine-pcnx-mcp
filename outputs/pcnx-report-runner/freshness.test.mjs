@@ -11,7 +11,7 @@ import {Queue} from './queue.mjs';
 import {validate,provider,programs} from './report.mjs';
 import {createTestServer as createServer} from './test-vault.mjs';
 import {buildServer} from './mcp-server.mjs';
-import {configureFreshness,policyFor,savedSnapshot,pacificDay,pacificDayBounds,policyAllows,freshnessConfig,DEFAULT_POLICY} from './freshness.mjs';
+import {configureFreshness,configureLiveReuse,policyFor,savedSnapshot,pacificDay,pacificDayBounds,policyAllows,freshnessConfig,DEFAULT_POLICY} from './freshness.mjs';
 import {callerSlug,withCaller} from './caller.mjs';
 import {usageReport,ensureUsage,noteReuse,joinedBy} from './usage.mjs';
 import {fetchRequest} from './cached-fetch.mjs';
@@ -51,10 +51,13 @@ test('reuse within policy beats a smaller caller age and says so plainly',atNoon
   assert.equal(j.id,'cap');assert.equal(j.reused,true);assert.equal(s.jobs().length,1);
   assert.equal(j.reuse.allowed_by,'report_policy');assert.equal(j.reuse.snapshot_id,'cap');assert.ok(Math.abs(j.reuse.age_minutes-120)<1);
   assert.equal(j.reuse.requested_max_age_minutes,60);assert.deepEqual(j.reuse.policy,{minutes:360,same_day:true,source:'default'});
-  assert.match(j.reuse.message,/Reused the saved export captured .* \(1\d\d(\.\d)? minutes old\).*census freshness policy \(360 min, same Pacific day\).*mode live/);
+  // Dec 5 2026: live_reuse defaults to "policy", so mode live may return this same capture; the message names max_age_minutes 0
+  // only. With live_reuse "off" (end of this test) live always exports and the message still offers it, as before.
+  assert.match(j.reuse.message,/Reused the saved export captured .* \(1\d\d(\.\d)? minutes old\).*census freshness policy \(360 min, same Pacific day\)\. For fresh data use max_age_minutes 0\.$/);
   const caller=s.stmt("SELECT requested_by,kind,d FROM usage_events").all();assert.equal(caller.length,1);assert.equal(caller[0].requested_by,'codex-dash');assert.equal(JSON.parse(caller[0].d).allowed_by,'report_policy');
   // Inside the caller's own age the old rule applies and is named.
   assert.equal(q.submit(f(),180).reuse.allowed_by,'requested_max_age');
+  try{configureLiveReuse({live_reuse:'off'});assert.match(q.submit(f(),60).reuse.message,/census freshness policy \(360 min, same Pacific day\)\. For fresh data use mode live, or max_age_minutes 0\.$/);}finally{configureLiveReuse({});}
 })));
 
 test('max_age_minutes 0 and live force a fresh export; policy 0 restores the old rule',withStore(s=>{
