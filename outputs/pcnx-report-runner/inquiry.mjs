@@ -64,7 +64,7 @@ export async function inquire({PATID,month},r,dir){
  const file=path.join(dir,`${month}_${PATID}.json`),evidence={PATID,month,from_date:a,through_date:z,posted:false,request_submitted:false,started_at:new Date().toISOString()};
  const cached=await readFile(file,'utf8').then(JSON.parse).catch(()=>null);if(cached?.status!=='Needs review'&&cached?.request_scope_verified&&cached?.identity_verified&&cached?.coverage!=='Review response'&&cached.response_sha256===createHash('sha256').update(cached.raw_response||'').digest('hex'))return {...cached,cached:true};
  const anchor=r.page,context=r.ctx;
- let task,ownedForm,trace;
+ let task,ownedForm,submittedForm,trace;
  const noteError=err=>Object.assign(evidence,{status:'Needs review',error:String(err.message).split('\n')[0],error_detail:String(err.message),completed_at:new Date().toISOString()});
  try {
   task=await r.acquireTaskPage({reuseOnly:true});r.busy=true;
@@ -91,6 +91,24 @@ export async function inquire({PATID,month},r,dir){
    return true;
   },{url:formUrl,expected:pinned,button:discardHandle,search:clientHandle,click});
   if(!await ownedForm())throw Error('The 270 form controls changed');
+  // 0.18.57: after Process Request -> OK, PCNX re-renders the 270 form (new elements, cleared values), so the pinned
+  // controls above no longer match and the strict check cannot pass again (live Dec 4: response captured, Discard never
+  // clicked). After submission only, the inquiry's own form is recognised by its owned task page, the same form URL,
+  // exactly one 271 response textarea and one Client ID search box (the 270 form's markers), at most one submit
+  // button, no visible dialog and exactly one enabled, displayed Discard outside any dialog. All checks
+  // and the click run in one browser evaluation. Any mismatch leaves the page for review, as before.
+  submittedForm=async()=>ownedPage()&&p.url()===formUrl&&await discard.or(client).or(field).or(submits).or(dialogs).evaluateAll((nodes,{url,dialogSelector})=>{
+   if(location.href!==url||nodes.some(n=>n.matches(dialogSelector)))return false;
+   // The union is the visible Discard, the Client ID search box, the 271 textarea, submit buttons and visible dialogs.
+   const markers=nodes.filter(n=>n.matches('textarea')&&n.getAttribute('aria-label')==='271 Eligibility Benefit Response Data textarea');
+   const submits=nodes.filter(n=>n.matches('[id^="nxSubmitButton_"]'));
+   const buttons=nodes.filter(n=>!markers.includes(n)&&!submits.includes(n)&&n.matches('button,[role="button"],input[type="button"],input[type="submit"]'));
+   const searches=nodes.filter(n=>!markers.includes(n)&&!submits.includes(n)&&!buttons.includes(n));
+   if(markers.length!==1||submits.length>1||buttons.length!==1||searches.length!==1||!searches[0].matches('input,textarea,[role="textbox"],[role="combobox"]'))return false;
+   const [button]=buttons;
+   if(button.matches(':disabled,[aria-disabled="true"]')||!button.getClientRects().length||button.closest(dialogSelector))return false;
+   button.click();return true;
+  },{url:formUrl,dialogSelector:'[role="dialog"],[role="alertdialog"],dialog[open],.p-dialog,.p-dialog-mask,.p-confirm-dialog,.modal.show'});
   const transport=[];trace=q=>{const b=q.postData()||'',match=d=>[d,dateText(d),d.replaceAll('-','')].some(s=>b.includes(s));if(match(a)||match(z))transport.push({endpoint:new URL(q.url()).pathname,from_date_sent:match(a),through_date_sent:match(z),patient_id_sent:b.includes(PATID)});};p.on('request',trace);
   await client.fill(PATID);
   const hit=p.getByRole('row').filter({hasText:`(${PATID})`});await hit.waitFor({timeout:15000});if(await hit.count()!==1)throw Error('Ambiguous patient match');
@@ -132,9 +150,16 @@ export async function inquire({PATID,month},r,dir){
    if(task){
     if(trace)task.page.off('request',trace);
     try{
-     if(await ownedForm?.(true)){
-      await task.page.waitForURL(home,{timeout:15000});
-      await task.page.getByRole('textbox',{name:'What can I help you find?',exact:true}).waitFor({timeout:15000});
+     if(await ownedForm?.(true)||evidence.request_submitted&&await submittedForm?.()){
+      // Live Dec 4: PCNX goes straight back to Home after Discard, with no confirmation. Any dialog after the click is
+      // unexpected and is left for review without being clicked.
+      const tp=task.page,box=tp.getByRole('textbox',{name:'What can I help you find?',exact:true}),until=Date.now()+15000;
+      for(;;){
+       if(await tp.locator(DIALOG_SELECTOR).count())throw Error('A dialog appeared after Discard; it was left for review');
+       if(tp.url()===home&&await box.isVisible())break;
+       if(Date.now()>until)throw Error('Discard did not return to Home');
+       await tp.waitForTimeout(100);
+      }
      }else if(evidence.identity_verified){
       throw new ReportError('INQUIRY_REVIEW_REQUIRED','The verified inquiry could not confirm cleanup of its 270 form.',422);
      }
@@ -142,7 +167,10 @@ export async function inquire({PATID,month},r,dir){
     finally{await task.release({requiredHome:true});}
    }
   }catch(err){
-   noteError(err);
+   // 0.18.57: a verified response stays a verified result, so a retry in this job's folder reuses it from cache. The
+   // cleanup failure is recorded separately and the job still stops for review.
+   if(evidence.identity_verified&&evidence.request_scope_verified&&evidence.status!=='Needs review')Object.assign(evidence,{cleanup_status:'Needs review',cleanup_error:String(err.message).split('\n')[0],cleanup_failed_at:new Date().toISOString()});
+   else noteError(err);
    if(err instanceof ReportError)throw err;
    throw new ReportError('INQUIRY_REVIEW_REQUIRED','The 270 inquiry did not complete cleanup. Private evidence is retained.',422);
   }finally{
