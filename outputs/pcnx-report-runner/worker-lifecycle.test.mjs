@@ -15,6 +15,18 @@ const filters={report:'patient-documents',action:'lookup',query:'SYNTHETIC',form
 const tick=()=>new Promise(r=>setTimeout(r,10));
 const deferred=()=>{let resolve;return {promise:new Promise(r=>resolve=r),resolve};};
 async function until(fn){const end=Date.now()+10000;while(Date.now()<end&&!fn())await tick();assert.ok(fn());}
+// Dec 5 2026: app.close() that ends SHUTDOWN_INCOMPLETE keeps the HTTP server listening and the database and lease retained,
+// by design, until a later close completes. Under load (G7: other browser test files beside this one) Chrome's close outlasted
+// shutdownAbortMs, the after hook closed only the browsers, and the listening server kept this file's process alive until the
+// limiter killed it 40 minutes later. The hook now retries close (bounded) once the browsers are closed, and still fails with
+// the first error, so a slow close is reported, not hidden.
+async function releaseRetained(app){const end=Date.now()+60000;for(;;){try{await app.close();return;}catch(e){if(e?.code!=='SHUTDOWN_INCOMPLETE'||Date.now()>end)throw e;await new Promise(r=>setTimeout(r,250));}}}
+async function closeFixture(app,browsers){
+  let failure=null;try{await app.close();}catch(e){failure=e;}finally{for(const b of browsers())await b?.close();}
+  if(!failure)return;
+  if(failure.code==='SHUTDOWN_INCOMPLETE'){try{await releaseRetained(app);}catch(e){throw new AggregateError([failure,e],'app.close stayed incomplete after the browsers were closed');}}
+  throw failure;
+}
 async function fixture(t,{visible=false,...options}={}){
   const dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-worker-life-')),browser=await chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true});
   const route=r=>r.fulfill({contentType:'text/html',body:home});
@@ -24,7 +36,7 @@ async function fixture(t,{visible=false,...options}={}){
   const pw={chromium:{launch:async opts=>{assert.equal(opts.headless,false);launches++;if(!visible)return browser;workerBrowser=await chromium.launch(opts);configure(workerBrowser);return workerBrowser;}}};
   const r=new Runner(dir,pw);Object.assign(r,{ctx,page,browser,headless:true,auth:{cfg:{reuse_session:false,auto_sign_in:false,headless:true}}});r.open=async()=>r.status();
   const app=await createServer({port:0,stateDir:dir,downloads:dir,runner:r,browserWorkers:4,alertWebhook:'',...options});
-  t.after(async()=>{try{await app.close();}finally{await workerBrowser?.close();await browser.close();}});
+  t.after(()=>closeFixture(app,()=>[workerBrowser,browser]));
   return {app,r,page,browser,dir,workerBrowser:()=>workerBrowser,launches:()=>launches};
 }
 test('a headless anchor uses a real visible original worker window that can be reviewed and resumed',async t=>{

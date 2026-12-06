@@ -824,7 +824,9 @@ test('prune refuses, removing nothing, when the Claude Code registration names i
  const prune=['-Keep','1','-ReleasesRoot',releases,'-ClaudeConfigPath',cfg,'-CodexConfigPath',codexCfg];
  const dry=await ps(pruneScript,prune).then(()=>null,e=>e);
  assert.ok(dry,'the dry run must refuse');
- assert.match(dry.stderr+dry.stdout,/fully[\s|]+qualified path/);
+ // PowerShell 7 (the limiter sets PCNX_POWERSHELL to pwsh 7.6.9) colours an uncaught error with ANSI codes even into a pipe,
+ // and they fall between "fully" and "qualified" where the message wraps; strip them first, as the rollback test above does.
+ assert.match((dry.stderr+dry.stdout).replace(/\x1b\[[0-9;]*m/g,''),/fully[\s|]+qualified path/);
  const applied=await ps(pruneScript,[...prune,'-Apply']).then(()=>null,e=>e);
  assert.ok(applied,'-Apply must refuse');
  assert.equal(await exists(old),true);

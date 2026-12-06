@@ -59,7 +59,17 @@ test('embedded signed-plan PDF capture, MCP saved reading, and cleanup preserve 
    await p.locator('iframe').evaluate((e,src)=>e.src=src,src);await assert.rejects(captureEmbeddedPdf({content,verify:async()=>{},dir,id:randomUUID()}));
   }
   // The capture itself never initiates HTTP; the single remote frame load is browser navigation.
-  assert.equal(await p.evaluate(()=>captureRequests),0);await p.locator('iframe').evaluate(e=>e.srcdoc='<p>Unverified HTML</p>');await assert.rejects(captureEmbeddedPdf({content,verify:async()=>{},dir,id:randomUUID()}));await p.close();
+  assert.equal(await p.evaluate(()=>captureRequests),0);await p.close();
+  // Dec 5 2026: on this machine's Chrome 158.0.8127.108 (new headless) any srcdoc iframe in a page that has loaded the PDF
+  // viewer crashes the whole browser (exit 0x80000003), with no connector code involved (kf-pdf-repro4.mjs and kf-pdf-repro5.mjs
+  // in the pcnx-x100 tools); here it took this subtest and the next one down. A new page is not affected. The connector never
+  // sets srcdoc. So the srcdoc case runs on its own page: the same frame for the capture to judge (one iframe whose src is the
+  // same PDF data URL, plus a srcdoc), under the same aborted network and fetch trap. The refusal must come from the srcdoc
+  // check itself, not from the malformed bytes behind the src, and the capture still makes no request.
+  const q=await b.newPage();await q.route('**/*',r=>r.abort());await q.setContent('<div id="content"><iframe src="data:application/pdf;base64,AAAA" srcdoc="<p>Unverified HTML</p>"></iframe></div>');
+  await q.evaluate(()=>{window.captureRequests=0;window.fetch=()=>{window.captureRequests++;throw Error('Unexpected fetch');};});
+  await assert.rejects(captureEmbeddedPdf({content:q.locator('#content'),verify:async()=>{},dir,id:randomUUID()}),e=>e.code==='DOCUMENT_PREVIEW_UNSUPPORTED');
+  assert.equal(await q.evaluate(()=>captureRequests),0);await q.close();
  });
  await t.test('image-only PDF remains downloadable with explicit unavailable text',async()=>{
   const gen=await b.newPage();await gen.setContent('<canvas width="100" height="100"></canvas>');await gen.evaluate(()=>{const c=document.querySelector('canvas').getContext('2d');c.fillRect(0,0,90,90);});const bytes=await gen.pdf();await gen.close();const p=await setup(b,bytes),dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-embedded-image-'));try{
