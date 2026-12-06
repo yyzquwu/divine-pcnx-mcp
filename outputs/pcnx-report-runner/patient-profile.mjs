@@ -22,14 +22,16 @@ function demographic(cells,label){
  return {value:unique.length===1&&!absent(unique[0])?unique[0]:null,state:unique.length>1?'ambiguous':unique.length&&!absent(unique[0])?'recorded':'unknown',source_label:label,source_values:values};
 }
 const demographicLabels={dob:'date_of_birth','date of birth':'date_of_birth','birth date':'date_of_birth',age:'age',gender:'gender',sex:'sex'};
+// Dec 3 2026 (DEFECT-DOCS-07): own keys only, so a header attribute such as __proto__ or constructor is just an unknown label.
+const demographicKey=label=>Object.hasOwn(demographicLabels,label)?demographicLabels[label]:undefined;
 const labeledValue=/^(DOB|Date of Birth|Birth Date|Age|Gender|Sex)\s*:\s*(.*)$/i;
 function labeledDemographics(cells,semantics){
  const fields=Object.fromEntries([...new Set(Object.values(demographicLabels))].map(k=>[k,[]]));
- const add=(label,value,source)=>{const key=demographicLabels[label.toLowerCase().replace(/:$/,'').trim()];if(key){const m=clean(value).match(labeledValue);fields[key].push({label,value:m&&demographicLabels[m[1].toLowerCase()]===key?clean(m[2]):clean(value),source});}};
+ const add=(label,value,source)=>{const key=demographicKey(label.toLowerCase().replace(/:$/,'').trim());if(key){const m=clean(value).match(labeledValue);fields[key].push({label,value:m&&demographicKey(m[1].toLowerCase())===key?clean(m[2]):clean(value),source});}};
  for(const [i,text] of cells.entries()){const m=text.match(labeledValue);if(m)add(m[1],m[2],{cell:i,kind:'labeled_cell_text'});}
  for(const [i,cell] of (semantics?.cells||[]).entries())for(const [j,node] of [cell,...(cell.descendants||[])].entries())for(const [attr,text] of Object.entries(node.attributes||{})){
   const label=clean(text).replace(/:$/,'').trim(),m=clean(text).match(labeledValue);
-  if(demographicLabels[label.toLowerCase()])add(label,node.text,{cell:i,descendant:j?j-1:null,attribute:attr});else if(m)add(m[1],m[2],{cell:i,descendant:j?j-1:null,attribute:attr});
+  if(demographicKey(label.toLowerCase()))add(label,node.text,{cell:i,descendant:j?j-1:null,attribute:attr});else if(m)add(m[1],m[2],{cell:i,descendant:j?j-1:null,attribute:attr});
  }
  return Object.fromEntries(Object.entries(fields).map(([key,source_values])=>{
   const values=source_values.map(s=>absent(s.value)?null:key==='date_of_birth'?iso(s.value):key==='age'?/^\d{1,3}$/.test(s.value)?Number(s.value):null:s.value),unique=[...new Set(values)],unreadable=source_values.some((s,i)=>!absent(s.value)&&values[i]===null);
