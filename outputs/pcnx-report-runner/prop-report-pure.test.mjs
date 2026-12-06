@@ -31,7 +31,7 @@ const days = (a, b) => (Date.parse(b) - Date.parse(a)) / 86400000;
 // ---------------------------------------------------------------------------------------------------------------------------
 // B-DOC-213. Reference validator written from the README rules (unknown sites, reversed or over-long ranges, wrong bases and
 // extra parameters are rejected; ALL alone; BLANK only where allowed). date_basis is generated as a string or absent only: an
-// array basis is DEFECT-REPORT-01 (proof-report-validate.test.mjs INV-REPORT-07) and is not re-tested here.
+// array basis is DEFECT-REPORT-01 (fixed Dec 3 2026; proof-report-validate.test.mjs INV-REPORT-07) and is not re-tested here.
 function reference(v) {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
   if (Object.keys(v).some(k => !KEYS.includes(k))) return null;

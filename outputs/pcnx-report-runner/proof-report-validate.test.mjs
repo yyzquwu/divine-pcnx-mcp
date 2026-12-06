@@ -44,16 +44,16 @@ const anyRequest = fc.oneof(
 );
 
 // INV-REPORT-01. Argument (report.mjs:42-68): every step is total on JSON values. Line 43 rejects non-objects; 45 Object.keys of a
-// plain object; 46 reportById is Array.find with ===; 48 Object.hasOwn(obj, x) converts x with ToPropertyKey, which for JSON values
-// (string, number, boolean, null, array, plain object with Object.prototype.toString) cannot throw; 50-54 check typeof string before
+// plain object; 46 reportById is Array.find with ===; the basis check tests typeof string before Object.hasOwn (DEFECT-REPORT-01, Dec 3
+// 2026), so ToPropertyKey only ever sees a string; 50-54 check typeof string before
 // any string method; 55-59 compare validated strings and numbers; 60-64 check Array.isArray before length/includes/Set; 65-67 copy.
-// Every failure goes through fail() = ReportError. Outside JSON (a null-prototype object as date_basis) ToPropertyKey throws a
-// TypeError: pinned below; no HTTP or MCP caller can send such a value (both parse JSON).
+// Every failure goes through fail() = ReportError. Before Dec 3 2026 a null-prototype object as date_basis (outside JSON) made
+// ToPropertyKey throw a TypeError; the string check now refuses it first with INVALID_DATE_BASIS: pinned below.
 test('INV-REPORT-01 | PROVED-BY-ARGUMENT | validate is total on JSON values: it returns a request or throws a ReportError, never another error', () => {
   fc.assert(fc.property(anyRequest, x => { const o = outcome(JSON.parse(JSON.stringify(x ?? null))); return o.ok !== undefined || o.err instanceof ReportError; }));
 });
-test('INV-REPORT-01 note | a non-JSON null-prototype date_basis throws a TypeError (unreachable from JSON callers)', () => {
-  assert.throws(() => V({ report: 'authorization-status', start_date: '2026-01-01', end_date: '2026-01-02', programs: ['ALL'], date_basis: Object.create(null) }), TypeError);
+test('INV-REPORT-01 note | a non-JSON null-prototype date_basis is refused with INVALID_DATE_BASIS (before DEFECT-REPORT-01 was fixed it threw a TypeError; unreachable from JSON callers)', () => {
+  assert.throws(() => V({ report: 'authorization-status', start_date: '2026-01-01', end_date: '2026-01-02', programs: ['ALL'], date_basis: Object.create(null) }), e => e instanceof ReportError && e.code === 'INVALID_DATE_BASIS');
 });
 
 // INV-REPORT-02. Argument: reportById (catalog.mjs:14) is find(r => r.id === id); nothing normalises v.report, so only the exact
@@ -116,26 +116,91 @@ test('INV-REPORT-06 note | validate output keeps the caller\'s program order; on
   assert.equal(key(V(r)), key(V({ ...r, programs: [programs[0], programs[1]] })));
 });
 
-// INV-REPORT-07 COUNTEREXAMPLE (DEFECT-REPORT-01). report.mjs:48 tests Object.hasOwn(spec.date_bases, v.date_basis); hasOwn converts
-// the key with ToPropertyKey, so ['authorization-end'] (or [['next-update']]) passes, and line 67 returns the array unchanged.
+// INV-REPORT-07 (DEFECT-REPORT-01, fixed Dec 3 2026). report.mjs validate tested Object.hasOwn(spec.date_bases, v.date_basis);
+// hasOwn converts the key with ToPropertyKey, so ['authorization-end'] (or [['next-update']]) passed and was returned unchanged.
+// Now date_basis must be a string that is an own basis id; anything else is INVALID_DATE_BASIS with the same message as an
+// unknown basis string ("Choose <ids>.").
 const arrayBasis = { report: 'problem-list-reminder', start_date: '2026-11-01', end_date: '2026-11-30', programs: ['ALL'], date_basis: ['next-update'] };
-test('INV-REPORT-07 | COUNTEREXAMPLE | date_basis is canonical: only an exact basis id string is accepted, and equivalent requests get one store key', { todo: 'DEFECT-REPORT-01' }, () => {
+test('INV-REPORT-07 | PROVED-BY-ARGUMENT | date_basis is canonical: only an exact basis id string is accepted, and equivalent requests get one store key | DEFECT-REPORT-01 fixed Dec 3 2026', () => {
   fc.assert(fc.property(fc.constantFrom(...reports.filter(r => r.date_bases)), fc.integer({ min: 0, max: 2 }), (spec, depth) => {
     const basis = Object.keys(spec.date_bases)[0]; let wrapped = basis; for (let i = 0; i <= depth; i++) wrapped = [wrapped];
     const o = outcome({ report: spec.id, start_date: '2026-01-01', end_date: '2026-01-31', programs: ['ALL'], date_basis: wrapped });
     return o.err?.code === 'INVALID_DATE_BASIS';
   }));
 });
-test('DEFECT-REPORT-01 pin | an array date_basis is accepted, kept as an array, keyed apart from the string, and read as the other basis by strict-equality consumers', () => {
-  const a = V(arrayBasis), s = V({ ...arrayBasis, date_basis: 'next-update' });
-  assert.deepEqual(a.date_basis, ['next-update']);
-  assert.notEqual(key(a), key(s)); // a second job for the same export; no reuse of the string-keyed capture
-  // store rows.end_date (catalog-plans-drafts.mjs:50) uses f.date_basis === 'next-update': the array request is read on the Review column.
-  assert.deepEqual(rowColumns['problem-list-reminder'].end_date(a), ['Next Review Date']);
+test('DEFECT-REPORT-01 pin | an array date_basis is refused with INVALID_DATE_BASIS and the unknown-basis message; the string request is unchanged', () => {
+  const a = outcome(arrayBasis), u = outcome({ ...arrayBasis, date_basis: 'next-whatever' }), s = V({ ...arrayBasis, date_basis: 'next-update' });
+  assert.equal(a.err?.code, 'INVALID_DATE_BASIS');
+  assert.equal(a.err.status, 400);
+  assert.equal(a.err.message, u.err.message);
+  assert.equal(a.err.message, 'Choose next-review, next-update.');
+  assert.equal(s.date_basis, 'next-update');
   assert.deepEqual(rowColumns['problem-list-reminder'].end_date(s), ['Next Update Date']);
-  // diagnosis-history (report.mjs:886) picks its date_scope column with v.date_basis === 'diagnosis-date'.
-  const d = V({ report: 'diagnosis-history', start_date: '2026-01-01', end_date: '2026-01-31', programs: ['ALL'], date_basis: ['diagnosis-date'] });
-  assert.equal(d.date_basis === 'diagnosis-date', false);
+  for (const b of [[['diagnosis-date']], ['diagnosis-date', 'x'], {}, 1, true, null]) assert.equal(outcome({ report: 'diagnosis-history', start_date: '2026-01-01', end_date: '2026-01-31', programs: ['ALL'], date_basis: b }).err?.code, 'INVALID_DATE_BASIS', JSON.stringify(b));
+  assert.equal(V({ report: 'diagnosis-history', start_date: '2026-01-01', end_date: '2026-01-31', programs: ['ALL'], date_basis: 'diagnosis-date' }).date_basis, 'diagnosis-date');
+});
+
+// Guard for DEFECT-REPORT-01. Oracle: validate exactly as at commit 9ec381a, frozen below. For every request (valid ones from
+// validRequest and arbitrary JSON from anyRequest, each also with date_basis replaced by a string, a nested array of a real
+// basis id, or removed) the new validate gives the oracle's outcome (same value, or same error code, message and status),
+// except where the oracle let a non-string date_basis through its basis check: there the new outcome is INVALID_DATE_BASIS.
+const oldFail = (code, message, status) => { throw new ReportError(code, message, status); };
+const oldValidate = v => {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) oldFail('INVALID_REQUEST', 'Send a JSON object.');
+  const keys = ['report', 'start_date', 'end_date', 'programs', 'format', 'date_basis'];
+  if (Object.keys(v).some(k => !keys.includes(k))) oldFail('INVALID_REQUEST', 'An unsupported filter was supplied.');
+  const spec = reportById(v.report);
+  if (!spec) oldFail('UNSUPPORTED_REPORT', 'Choose a report returned by /api/reports.');
+  if (spec.date_bases ? !Object.hasOwn(spec.date_bases, v.date_basis) : v.date_basis !== undefined)
+    oldFail('INVALID_DATE_BASIS', spec.date_bases ? `Choose ${Object.keys(spec.date_bases).join(', ')}.` : 'This report has a fixed date basis; omit date_basis.');
+  for (const k of ['start_date', 'end_date']) {
+    const d = v[k];
+    if (typeof d !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(d) || !Number.isFinite(Date.parse(d)) || new Date(d).toISOString().slice(0, 10) !== d)
+      oldFail('INVALID_DATE', 'Use valid dates in YYYY-MM-DD format.');
+  }
+  if (v.start_date > v.end_date) oldFail('INVALID_RANGE', 'Start date must be on or before end date.');
+  if (spec.end === null && v.end_date > todayPacific()) oldFail('INVALID_DATE', 'This report has no end-date parameter; end_date is the as-of export date and cannot be in the future.');
+  if (spec.end_max_today && v.end_date > todayPacific()) oldFail('INVALID_DATE', 'This report shows current document state; end_date cannot be in the future.');
+  if ((Date.parse(v.end_date) - Date.parse(v.start_date)) / 86400000 >= spec.max_days)
+    oldFail('RANGE_TOO_LARGE', `This report supports at most ${spec.max_days} inclusive days per request.`);
+  if (!Array.isArray(v.programs) || !v.programs.length || v.programs.length > programs.length || new Set(v.programs).size !== v.programs.length)
+    oldFail('INVALID_PROGRAMS', 'Select ALL or one or more distinct program names.');
+  if (!isBlankProgramRequest(v.report, v.programs) && (v.programs.includes('ALL') ? v.programs.length !== 1 : v.programs.some(p => !programs.includes(p)))) // L: ['BLANK'] (program-scope.mjs)
+    oldFail('INVALID_PROGRAMS', 'Use ALL by itself, or exact program names returned by /api/reports.');
+  if (spec.agency_wide && (v.programs.length !== 1 || v.programs[0] !== 'ALL')) oldFail('INVALID_PROGRAMS', 'This report is agency-wide; use ALL.');
+  const format = v.format ?? 'csv';
+  if (!spec.formats.includes(format)) oldFail('UNSUPPORTED_FORMAT', 'Choose CSV or XLSX.');
+  return { report: v.report, start_date: v.start_date, end_date: v.end_date, programs: [...v.programs], format, ...(spec.date_bases ? { date_basis: v.date_basis } : {}) };
+};
+const OV = x => withFixedNow(NOW, () => oldValidate(x));
+const oldOutcome = x => { try { return { ok: OV(x) }; } catch (e) { return { err: e }; } };
+const coercedBasis = x => { // the old basis check passed a value that is not a string
+  if (!x || typeof x !== 'object' || Array.isArray(x) || Object.keys(x).some(k => !KEYS.includes(k))) return false;
+  const spec = reportById(x.report);
+  return !!spec?.date_bases && typeof x.date_basis !== 'string' && Object.hasOwn(spec.date_bases, x.date_basis);
+};
+const sameOutcome = (a, b, what) => {
+  if (a.ok !== undefined || b.ok !== undefined) { assert.deepStrictEqual(a.ok, b.ok, what); return; }
+  assert.equal(a.err?.code, b.err?.code, what); assert.equal(a.err?.message, b.err?.message, what); assert.equal(a.err?.status, b.err?.status, what);
+};
+test('DEFECT-REPORT-01 guard | TESTED | validate equals the frozen 9ec381a validate on every request except a non-string date_basis the old check coerced, which is now INVALID_DATE_BASIS', () => {
+  const basisVariant = fc.oneof(fc.constant('keep'), fc.constant('remove'), fc.constantFrom('authorization-end', 'next-update', 'diagnosis-date', 'next-review', 'x'), fc.constantFrom([['next-update']], ['authorization-start'], ['diagnosis-entry']));
+  let same = 0, refused = 0, validSame = 0;
+  fc.assert(fc.property(fc.oneof(validRequest, validRequest, anyRequest), basisVariant, (x, b) => {
+    let r = x;
+    if (b !== 'keep' && x && typeof x === 'object' && !Array.isArray(x)) { r = { ...x }; if (b === 'remove') delete r.date_basis; else r.date_basis = b; }
+    const o = oldOutcome(r), n = outcome(r);
+    if (coercedBasis(r)) { assert.equal(n.err?.code, 'INVALID_DATE_BASIS', JSON.stringify(r)); refused++; return; }
+    sameOutcome(n, o, JSON.stringify(r)); same++; if (o.ok) validSame++;
+  }), { numRuns: 6000 });
+  assert.ok(validSame > 1000 && refused > 50, JSON.stringify({ same, validSame, refused }));
+  // Every report, every basis id (or none), every format, ALL: exhaustive over the catalog.
+  let n = 0;
+  for (const spec of reports) for (const basis of spec.date_bases ? Object.keys(spec.date_bases) : [undefined]) for (const format of [undefined, null, 'csv', 'xlsx']) {
+    const r = { report: spec.id, start_date: '2026-11-01', end_date: '2026-11-30', programs: ['ALL'], ...(basis ? { date_basis: basis } : {}), ...(format !== undefined ? { format } : {}) };
+    sameOutcome(outcome(r), oldOutcome(r), JSON.stringify(r)); n++;
+  }
+  assert.ok(n >= reports.length * 4);
 });
 
 // INV-REPORT-08. Domain: start_date = end_date = 'YYYY-MM-DD' for YYYY in {0000, 1900, 2000, 2023, 2024, 2025, 2100, 9999} and every
