@@ -18,7 +18,7 @@ Installing, updating, rolling back and pruning releases are covered in the packa
 - Chrome is required. Start the service with `Start PCNX Reports.cmd` (opens the local page) or `.\Start.ps1 -NoOpen`. The MCP client (`node mcp.mjs`, registered as `divine-pcnx`) and the export scripts start it on demand. It runs until stopped or shutdown. New exports need this computer awake and online; saved data stays readable when PCNX is down.
 - Restart the idle service after changing `config.json` or the saved login. Reconnect the MCP client after changing its code or `PCNX_TOOLSET`; an open MCP process keeps the code it started with.
 - The dedicated session is separate from any in-app browser and runs headless unless `headless` is `false`.
-- The saved login and the session checkpoint are DPAPI-encrypted for the current Windows user (`login.dpapi`, `session.dpapi`). `Configure-Login.ps1` replaces the saved login. The checkpoint keeps cookies, local storage, IndexedDB and session storage of the PCNX, Netsmart and Microsoft sign-in origins only, is written by atomic replacement, and is not rewritten when unchanged.
+- The saved login and the session checkpoint are DPAPI-encrypted for the current Windows user (`login.dpapi`, `session.dpapi`). `Configure-Login.ps1` replaces the saved login. The connector never reads or types the saved login: with `auto_sign_in`, its presence only lets unattended routing start. The checkpoint keeps cookies, local storage, IndexedDB and session storage of the PCNX, Netsmart and Microsoft sign-in origins only, is written by atomic replacement, and is not rewritten when unchanged.
 - Unattended sign-in is routing only. On PCNX's Locked page it clicks **Login with Enterprise Credentials**, follows its own sign-in popups, chooses the Divine system, and clicks **Next** on the Netsmart ID step only when the prefilled ID's SHA-256 (trimmed, lower-cased) equals `session_identifier_sha256` in `config.json`. Without that key unattended routing is refused (`SESSION_IDENTIFIER_REQUIRED`).
 - When a prompt needs a person: click **Connect PCNX** on the local page (or run `Connect-PCNX.ps1`), finish the prompt in the PCNX window, and click Connect PCNX again. Waiting jobs resume with the same IDs. Never put passwords or codes in chat.
 - PCNX's "Enterprise authentication in progress..." overlay is part of sign-in. "Logging you in..." is left alone for 2 minutes.
@@ -253,7 +253,7 @@ CSV is the default; `-Format xlsx` for Excel; `-OutputPath` saves an extra copy.
 
 | Key | Type | Range | Default | Meaning |
 |---|---|---|---|---|
-| `auto_sign_in` | boolean | | `true` | Allow unattended sign-in with a saved login |
+| `auto_sign_in` | boolean | | `true` | With a saved login present, allow unattended routing to start (the login is never read or typed) |
 | `reuse_session` | boolean | | `true` | Restore and save the session checkpoint |
 | `headless` | boolean | | `true` | `false` keeps the window visible |
 | `private_directory` | path relative to the code | | `../../work/pcnx-runner/private` | Vault folder |

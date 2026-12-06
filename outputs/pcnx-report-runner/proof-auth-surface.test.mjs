@@ -1,7 +1,7 @@
 // Auth area, part 2: the sign-in surface decisions in auth.mjs that can be reached without a browser: the restart of
 // the connector's own sign-in (restartOwnSignIn), stale popup cleanup (closeStaleSignInPopups), the opening-overlay
 // settle that can lift a held sign-in error (settleOpeningOverlay), the diagnostic sanitizer (dialogShapeRecord), the
-// credential origin check, the saved-session routing stop states (autoSignIn -> routeTaskSession on challenge pages) and
+// refusal without an identifier pin, the saved-session routing stop states (autoSignIn -> routeTaskSession on challenge pages) and
 // static facts about where values are typed. Pages are scriptable Playwright-shaped fakes (proof-auth-support.mjs); the
 // functions under test are the real exports. The in-page functions (surfaceFence, signinErrorDialog, dialogShape) are
 // NOT exercised here: the fakes return their documented enums. See invariants-auth.md, "Not covered".
@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { fc, product } from './prop.mjs';
-import { restartOwnSignIn, closeStaleSignInPopups, staleSignInPopups, EXTRA_SIGNIN_HOSTS, signinOriginFor, settleOpeningOverlay, dialogShapeRecord, credentialOrigin, autoSignIn, SIGNIN_RESET_GAP_MS, LOGIN_TRANSITION_STUCK_MS } from './auth.mjs';
+import { restartOwnSignIn, closeStaleSignInPopups, staleSignInPopups, EXTRA_SIGNIN_HOSTS, signinOriginFor, settleOpeningOverlay, dialogShapeRecord, autoSignIn, SIGNIN_RESET_GAP_MS, LOGIN_TRANSITION_STUCK_MS } from './auth.mjs';
 import { CODES, isRefusal, PERSON_CODES, stopCodeFor } from './auto-reconnect.mjs';
 import { DIALOG_SELECTOR, ReportError } from './report.mjs';
 import { ENTERPRISE } from './billing-auth.mjs';
@@ -327,21 +327,6 @@ test('INV-AUTH-29 | TESTED | dialogShapeRecord is idempotent: sanitizing its own
   }));
 });
 
-// ---- the credential origin --------------------------------------------------------------------------------------
-// Argument: credentialOrigin (auth.mjs:9-11) is `new URL(url).origin === 'https://login.microsoftonline.com'`, false on a
-// parse error. WHATWG origin serialisation lowercases the host, drops the default port and userinfo, so the check is
-// exactly "scheme https, host login.microsoftonline.com, port 443 or none".
-test('INV-AUTH-30 | PROVED-BY-ARGUMENT | the saved credential is eligible only for the exact HTTPS origin login.microsoftonline.com: look-alike hosts, userinfo tricks, other ports, http, and unparsable URLs are refused', () => {
-  const tricky = ['https://login.microsoftonline.com.evil.test/', 'https://login.microsoftonline.com@evil.test/', 'https://evil.test/https://login.microsoftonline.com', 'http://login.microsoftonline.com/', 'https://login.microsoftonline.com:444/', 'https://login.microsoftonline.co/', 'https://xn--login-microsoftonline-com.test/', 'login.microsoftonline.com', '', 'javascript:alert(1)', 'https://auth.netsmartcloud.com/', HOME, 'https://login.microsoft.com/'];
-  for (const u of tricky) assert.equal(credentialOrigin(u), false, u);
-  for (const u of ['https://login.microsoftonline.com/', 'https://LOGIN.microsoftonline.COM/common?x=1', 'https://login.microsoftonline.com:443/a', 'https://user@login.microsoftonline.com/']) assert.equal(credentialOrigin(u), true, u);
-  fc.assert(fc.property(fc.webUrl({ withQueryParameters: true, withFragments: true }), fc.string(), (u, junk) => {
-    let expected; try { const x = new URL(u); expected = x.protocol === 'https:' && x.hostname === 'login.microsoftonline.com' && (x.port === '' || x.port === '443'); } catch { expected = false; }
-    assert.equal(credentialOrigin(u), expected);
-    assert.equal(credentialOrigin(junk), (() => { try { return new URL(junk).origin === 'https://login.microsoftonline.com'; } catch { return false; } })());
-  }), { numRuns: Math.min(2000, Math.max(50, Math.floor(Number(process.env.PCNX_PROP_RUNS ?? 200) / 4))) });
-});
-
 // ---- saved-session routing: every challenge stops it without typing ------------------------------------------------
 // Domain: the eight surface classes the router distinguishes on its owned page (Netsmart: verification text, password
 // box, Netsmart ID holding another identifier, Netsmart ID empty; Microsoft: verification text, email box, account
@@ -389,8 +374,9 @@ test('INV-AUTH-33 | PROVED-EXHAUSTIVE | with saved-session routing configured, a
   }
 });
 test('INV-AUTH-34 | PROVED-BY-ARGUMENT | with a guard installed and no pinned identifier, the legacy credential loop refuses before reading the vault or touching the page', async () => {
-  // auth.mjs:934-937: `if (guardFor(runner) || !routingExempt()) throw SESSION_IDENTIFIER_REQUIRED` precedes every vault
-  // and page access in signInRouted (the first is ready() at :941). This file never enables the test exemption.
+  // signInRouted: without a pin it sets the fixed message and throws SESSION_IDENTIFIER_REQUIRED, with no page or vault
+  // access (the legacy loop that used to follow the refusal was removed on Dec 5 2026). This file never enables the
+  // test exemption.
   const fs = memFs(), c = fakeClock(), g = await openGuard({ fs, c });
   const trap = new Proxy({}, { get() { throw new Error('touched'); } });
   const runner = { page: trap, ctx: trap, autoReconnect: g, auth: { saved: true, cfg: {}, vault: trap }, isAuthenticated: async () => false };
@@ -426,20 +412,18 @@ test('LEGACY-LOOP-REMOVED guard (production) | PROVED-BOUNDED | Dec 5 2026 | wit
 // These are arguments checked against the source text: function bodies are cut at the next top-level "}" line, which
 // matches this file's layout (each of these functions ends with a bare "}" in column 0).
 const body = name => { const i = SRC.search(new RegExp(`(?:async )?function ${name}\\(`)); assert.ok(i >= 0, name); return SRC.slice(i, SRC.indexOf('\n}\n', i) + 2); };
-test('INV-AUTH-35 | PROVED-BY-ARGUMENT | the unattended paths (routeTaskSession, settleOpeningOverlay, restartOwnSignIn, closeStaleSignInPopups, idpPrompt) never fill, type, press or read the vault; the only fills in auth.mjs are the three in the legacy loop (signInRouted)', () => {
-  for (const f of ['routeTaskSession', 'settleOpeningOverlay', 'restartOwnSignIn', 'closeStaleSignInPopups', 'idpPrompt']) {
+test('INV-AUTH-35 | PROVED-BY-ARGUMENT | the unattended paths (routeTaskSession, settleOpeningOverlay, restartOwnSignIn, closeStaleSignInPopups, idpPrompt) and the sign-in entry (autoSignIn, signInRouted) never fill, type, press or read the vault; since the legacy loop was removed (Dec 5 2026) auth.mjs has no fill and reads no saved login at all', () => {
+  for (const f of ['routeTaskSession', 'settleOpeningOverlay', 'restartOwnSignIn', 'closeStaleSignInPopups', 'idpPrompt', 'autoSignIn', 'signInRouted']) {
     const b = body(f);
     assert.ok(!/\.fill\(|\.type\(|\.press\(|keyboard|insertText|setInputFiles|vault|creds|\.password\b/.test(b), f);
   }
-  const fills = [...SRC.matchAll(/\.fill\(([^)]*)\)/g)].map(m => m[1]);
-  assert.deepEqual(fills, ['creds.username', 'creds.username', 'creds.password']);
-  const legacy = body('signInRouted');
-  assert.equal([...legacy.matchAll(/\.fill\(/g)].length, 3);
-  assert.equal([...SRC.matchAll(/creds\.password/g)].length, 2, 'the password is read once for a type check and once for the fill');
+  assert.deepEqual([...SRC.matchAll(/\.fill\(([^)]*)\)/g)].map(m => m[1]), []);
+  assert.equal(/creds|load\('login'\)/.test(SRC), false, 'no saved-login read anywhere in auth.mjs');
 });
 test('INV-AUTH-36 | PROVED-BY-ARGUMENT | no status message, log line or thrown message in the auth files can carry a credential: every authMessage is a fixed string or the reason template, there is no console output, and vault/worker errors are fixed strings', () => {
   const assigns = [...SRC.matchAll(/authMessage\s*=\s*('(?:[^'\\]|\\.)*'|`[^`]*`|[^;]*);/g)].map(m => m[1].trim());
-  assert.ok(assigns.length >= 10);
+  // At least the routed outcome, the routed stop template and the refusal (13 before the legacy loop was removed).
+  assert.ok(assigns.length >= 3);
   for (const a of assigns) assert.ok(/^'[^'${}]*'$/.test(a) || a === "''" || a === '`Saved-session routing stopped (${result.reason}). No password was entered.`', a);
   for (const f of ['auth.mjs', 'auto-reconnect.mjs', 'vault.mjs', 'vault-worker.mjs']) {
     const s = readFileSync(new URL('./' + f, import.meta.url), 'utf8');
@@ -449,7 +433,7 @@ test('INV-AUTH-36 | PROVED-BY-ARGUMENT | no status message, log line or thrown m
     const s = readFileSync(new URL('./' + f, import.meta.url), 'utf8');
     for (const m of s.matchAll(/(?:new )?Error\(([^)]*)\)/g)) assert.ok(m[1] === '' || m[1] === 'message' || /^'[^'${}]*'$/.test(m[1].trim()), `${f}: ${m[0]}`);
   }
-  // Error messages thrown by the legacy loop are fixed too.
+  // Error messages thrown by signInRouted are fixed too.
   for (const m of body('signInRouted').matchAll(/new Error\(([^)]*)\)/g)) assert.ok(/^'[^'${}]*'$/.test(m[1]) || m[1] === 'runner.authMessage', m[0]);
 });
 
