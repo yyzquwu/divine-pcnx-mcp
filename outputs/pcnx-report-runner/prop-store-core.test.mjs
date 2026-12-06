@@ -167,7 +167,7 @@ test('B-DOC-267 | mutating a returned query summary never changes a later answer
 
 // ------------------------------------------------------------------ B-DOC-265 migrations are all-or-nothing
 // A legacy database (markers removed) with 0-5 jobs whose keys are not canonical, and optionally one job whose legacy key makes
-// key() throw at any position in the scan. Expected: with the bad key, opening fails and every table is byte-identical to before
+// key() throw at any position in the scan (programs holding an element with no usable toString, so sorting it throws). Expected: with the bad key, opening fails and every table is byte-identical to before
 // (no key rewritten, no marker); without it, every key is canonical, both markers exist, and a second open changes nothing.
 test('B-DOC-265 | a start-up migration either rewrites every legacy key and records its markers, or, when it fails at any point of the scan, changes nothing at all', async t => {
   const {dir} = await scratch(t);
@@ -179,7 +179,7 @@ test('B-DOC-265 | a start-up migration either rewrites every legacy key and reco
     const raw = new DatabaseSync(file);
     const legacy = i => JSON.stringify({start_date: '2026-01-01', report: 'census', programs: [P2, P1], end_date: `2026-02-0${i + 1}`});
     for (let i = 0; i <= count; i++) {
-      if (badAt !== null && i === Math.min(badAt, count)) raw.prepare('INSERT INTO jobs VALUES (?,?,?,?)').run(`bad${i}`, '{"report":"census","programs":null}', 'complete', '{}');
+      if (badAt !== null && i === Math.min(badAt, count)) raw.prepare('INSERT INTO jobs VALUES (?,?,?,?)').run(`bad${i}`, '{"report":"census","programs":[{"toString":""},{}]}', 'complete', '{}'); // unsortable programs: key() throws (was programs:null until DEFECT-STORE-02, Dec 3 2026)
       if (i < count) raw.prepare('INSERT INTO jobs VALUES (?,?,?,?)').run(`j${i}`, legacy(i), 'complete', JSON.stringify({id: `j${i}`}));
     }
     raw.exec('DELETE FROM store_migrations');

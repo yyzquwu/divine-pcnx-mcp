@@ -6,7 +6,7 @@ import {fc,product,RUNS} from './prop.mjs';
 import {canon,nameKey,chartIdentityMatches,resolvePatient,validateDocuments} from './documents.mjs';
 import {verifyPrintout,describePrintout,pagePrintoutMetadata} from './document-printout.mjs';
 import {verifyRows,validateEpisodeChoice,asamColumns} from './chart-summary.mjs';
-import {parseEpisode,parseProfile,pageEpisodes} from './patient-profile.mjs';
+import {parseEpisode,parseProfile,pageEpisodes,headerSemanticsReadable} from './patient-profile.mjs';
 import {provider} from './report.mjs';
 import {captureDetail} from './document-detail.mjs';
 import {ALPHA,ORIGIN,entry,cellsFor,fakePage,roles} from './proof-docs-support.mjs';
@@ -342,6 +342,63 @@ test('INV-DOCS-16 | TESTED | a profile is identity-verified only when the header
   }),{numRuns:4000});
 });
 
+// Frozen oracle: parseEpisode/parseProfile and their helpers exactly as at commit 9ec381a (before DEFECT-DOCS-04/-07),
+// verbatim except for the dropped export keywords. Used by the DOCS-04/-07 guards: wherever the old parser returns, the
+// new one must return a deep-equal value.
+const oldProfile=(()=>{
+const clean=v=>typeof v==='string'?v.trim():'';
+const absent=v=>!v||/^(?:-+|None|Unknown|N\/A)$/i.test(v);
+const iso=s=>{
+ const m=s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);if(!m)return null;
+ const d=`${m[3]}-${m[1].padStart(2,'0')}-${m[2].padStart(2,'0')}`;
+ return Number.isFinite(Date.parse(d))&&new Date(d).toISOString().slice(0,10)===d?d:null;
+};
+function parseEpisode(option,index=0){
+ const o=typeof option==='string'?{label:option}:option||{},label=clean(o.label),m=label.match(/^Episode\s*#\s*(\d+)\s+Admit\s*:\s*(.*?)\s+Discharge\s*:\s*(.*?)\s+Program\s*:\s*(.*?)\s*$/),issues=[];
+ const admit=m?clean(m[2]):'',discharge=m?clean(m[3]):'',provider=m?clean(m[4]):'';
+ if(!m)issues.push('unrecognized_episode_label');
+ if(m&&!absent(admit)&&!iso(admit))issues.push('unreadable_admission_date');
+ if(m&&!absent(discharge)&&!iso(discharge))issues.push('unreadable_discharge_date');
+ if(iso(admit)&&iso(discharge)&&iso(admit)>iso(discharge))issues.push('discharge_before_admission');
+ return {episode_id:m?canon(m[1]):null,source_episode_id:m?.[1]||null,admission_date:iso(admit),discharge_date:iso(discharge),discharge_state:discharge==='None'?'none_recorded':iso(discharge)?'date_recorded':'unknown',provider:absent(provider)?null:provider,program:null,parsed:!!m&&issues.length===0,issues,source:{control:'Header Episode',option_index:index,label,value:o.value??null,selected:o.selected===true,provider_source_label:m?'Program':null,admission_text:admit||null,discharge_text:discharge||null}};
+}
+function demographic(cells,label){
+ const prefix=`${label}:`,values=cells.filter(s=>s.startsWith(prefix)).map(s=>s.slice(prefix.length).trim()),unique=[...new Set(values)];
+ return {value:unique.length===1&&!absent(unique[0])?unique[0]:null,state:unique.length>1?'ambiguous':unique.length&&!absent(unique[0])?'recorded':'unknown',source_label:label,source_values:values};
+}
+const demographicLabels={dob:'date_of_birth','date of birth':'date_of_birth','birth date':'date_of_birth',age:'age',gender:'gender',sex:'sex'};
+const labeledValue=/^(DOB|Date of Birth|Birth Date|Age|Gender|Sex)\s*:\s*(.*)$/i;
+function labeledDemographics(cells,semantics){
+ const fields=Object.fromEntries([...new Set(Object.values(demographicLabels))].map(k=>[k,[]]));
+ const add=(label,value,source)=>{const key=demographicLabels[label.toLowerCase().replace(/:$/,'').trim()];if(key){const m=clean(value).match(labeledValue);fields[key].push({label,value:m&&demographicLabels[m[1].toLowerCase()]===key?clean(m[2]):clean(value),source});}};
+ for(const [i,text] of cells.entries()){const m=text.match(labeledValue);if(m)add(m[1],m[2],{cell:i,kind:'labeled_cell_text'});}
+ for(const [i,cell] of (semantics?.cells||[]).entries())for(const [j,node] of [cell,...(cell.descendants||[])].entries())for(const [attr,text] of Object.entries(node.attributes||{})){
+  const label=clean(text).replace(/:$/,'').trim(),m=clean(text).match(labeledValue);
+  if(demographicLabels[label.toLowerCase()])add(label,node.text,{cell:i,descendant:j?j-1:null,attribute:attr});else if(m)add(m[1],m[2],{cell:i,descendant:j?j-1:null,attribute:attr});
+ }
+ return Object.fromEntries(Object.entries(fields).map(([key,source_values])=>{
+  const values=source_values.map(s=>absent(s.value)?null:key==='date_of_birth'?iso(s.value):key==='age'?/^\d{1,3}$/.test(s.value)?Number(s.value):null:s.value),unique=[...new Set(values)],unreadable=source_values.some((s,i)=>!absent(s.value)&&values[i]===null);
+  return [key,{value:unique.length===1&&!unreadable?unique[0]:null,state:unique.length>1?'ambiguous':unreadable?'unreadable':unique.length&&unique[0]!==null?'recorded':'unknown',source_values}];
+ }));
+}
+function parseProfile(raw,identity){
+ const header=clean(raw?.header),selected=clean(raw?.selected_client),options=Array.isArray(raw?.episode_options)?raw.episode_options.map(o=>typeof o==='string'?{label:o}:o):[],cells=Array.isArray(raw?.header_cells)?raw.header_cells.map(clean).filter(Boolean):[];
+ const h=header.match(/^(.+?)\s*\((\d{1,12})\)/),ids=[...header.matchAll(/\((\d+)\)/g)],s=selected.match(/^([\s\S]*?)\s+ID#:\s*(\d{1,12})(?!\d)/),selectedIds=[...selected.matchAll(/ID#:\s*(\d+)/g)],issues=[];
+ const expected=clean(identity?.patid),name=clean(identity?.name),headerVerified=!!h&&ids.length===1&&/^\d{1,12}$/.test(expected)&&canon(h[2])===canon(expected)&&!!name&&nameKey(h[1])===nameKey(name);
+ const selectedVerified=selected?!!s&&selectedIds.length===1&&canon(s[2])===canon(expected)&&nameKey(s[1])===nameKey(name):null;
+ const chosen=options.filter(o=>o?.selected===true),all=options.filter(o=>clean(o?.label)==='All Episodes'),scopeVerified=all.length===1&&chosen.length===1&&clean(chosen[0].label)==='All Episodes';
+ if(!headerVerified)issues.push('patient_header_mismatch');if(selectedVerified===false)issues.push('selected_client_mismatch');if(!scopeVerified)issues.push('all_episodes_not_verified');
+ const episodes=options.map((o,i)=>({o,i})).filter(({o})=>clean(o?.label)!=='All Episodes').map(({o,i})=>parseEpisode(o,i)),seen=new Map();
+ for(const e of episodes)if(e.episode_id)seen.set(e.episode_id,(seen.get(e.episode_id)||0)+1);
+ const duplicates=[...seen].filter(([,n])=>n>1).map(([id])=>id),providers=[...new Set(episodes.map(e=>e.provider).filter(Boolean))];
+ if(duplicates.length)issues.push('duplicate_episode_ids');if(episodes.some(e=>!e.parsed))issues.push('episode_label_review');if(!episodes.length)issues.push('no_episode_options');
+ const demographics={phone_number:demographic(cells,'Phone Number'),communication_preference:demographic(cells,'Communication Pref.'),...labeledDemographics(cells,raw?.header_semantics)};
+ if(Object.values(demographics).some(d=>d.state==='ambiguous'))issues.push('conflicting_labeled_demographics');
+ if(Object.values(demographics).some(d=>d.state==='unreadable'))issues.push('unreadable_labeled_demographics');
+ return {identity:{patid:headerVerified?canon(h[2]):null,source_patid:h?.[2]||null,name:headerVerified?clean(h[1]):null,header_verified:headerVerified,selected_client_verified:selectedVerified},identity_verified:headerVerified&&selectedVerified!==false,episode_scope:scopeVerified?'All Episodes':null,scope_verified:scopeVerified,state:issues.length?'needs_review':'verified_visible_profile',issues,demographics,episode_summary:{records:episodes.length,parsed_records:episodes.filter(e=>e.parsed).length,providers,multiple_providers:providers.length>1,duplicate_episode_ids:duplicates,discharge_none_recorded:episodes.filter(e=>e.discharge_state==='none_recorded').length,current_episode:null},episodes,source:{header,selected_client:selected||null,header_cells:cells,episode_control:'Header Episode',option_count:options.length,all_episodes_option_present:all.length>0,selected_options:chosen.map(o=>({label:clean(o.label),value:o.value??null}))},coverage:{longitudinal_completeness:false,scope:'Visible patient header and every captured Header Episode option.',limitations:['Header Episode Program labels identify the recorded provider text; they do not identify service-site programs or level of care.','Discharge: None is a source label, not proof of current enrollment, housing occupancy, coverage, or an active authorization.','Unlabeled header values are retained as source text and are not inferred to be date of birth, age, sex, or diagnosis.','Financial status, insurance coverage, clinical documents, and uncaptured episodes require their own evidence.']}};
+}
+return {parseProfile,parseEpisode};
+})();
 // INV-DOCS-17: parsing is total over the shapes the browser produces (readHeaderSemantics returns arrays of cells with
 // title / aria-label / data-field attributes). It is not: an attribute whose lower-cased text is __proto__ or
 // constructor (any case, optional trailing colon) is looked up in the plain object demographicLabels
@@ -352,21 +409,81 @@ const semanticRaw=()=>{
   return fc.record({header:fc.oneof(fc.string(),fc.constant(undefined)),selected_client:fc.oneof(fc.string(),fc.constant(null)),episode_options:fc.array(fc.oneof(fc.string(),fc.record({label:fc.string(),value:fc.string(),selected:fc.boolean()}))),header_cells:fc.array(fc.string()),header_semantics:fc.option(fc.record({cells:fc.array(fc.record({tag:fc.constant('td'),text:fc.string({maxLength:20}),attributes:fc.dictionary(fc.constantFrom('title','aria-label'),fc.string({maxLength:10})),descendants:fc.array(node,{maxLength:3})}),{maxLength:4})}),{nil:undefined})},{requiredKeys:[]});
 };
 const protoCell=title=>({header:'DOE, JOHN (000999)',episode_options:[{label:'All Episodes',selected:true}],header_semantics:{cells:[{tag:'td',text:'',attributes:{title},descendants:[]}]}});
-test('INV-DOCS-17 | COUNTEREXAMPLE | parseProfile and parseEpisode never throw on any input shaped like the browser output',{todo:'DEFECT-DOCS-07'},()=>{
+// Fixed Dec 3 2026 (DEFECT-DOCS-07): the label table is read through own keys only (demographicKey), so these labels are
+// unknown labels like any other.
+test('INV-DOCS-17 | TESTED | parseProfile and parseEpisode never throw on any input shaped like the browser output | DEFECT-DOCS-07 fixed Dec 3 2026',()=>{
   assert.doesNotThrow(()=>parseProfile(protoCell('__proto__'),{patid:'999',name:'DOE, JOHN'}));
   fc.assert(fc.property(semanticRaw(),fc.anything(),(r,id)=>{parseProfile(r,id);for(const o of r.episode_options||[])parseEpisode(o);}));
 });
-test('INV-DOCS-17 pin | current behaviour: a header attribute named like an Object.prototype member makes profile parsing throw',()=>{
-  for(const title of ['__proto__','constructor','Constructor:','CONSTRUCTOR','__PROTO__'])assert.throws(()=>parseProfile(protoCell(title),{patid:'999',name:'DOE, JOHN'}),TypeError,title);
-  for(const title of ['DOB','Age','Phone','',' ','toString','valueOf','hasOwnProperty'])assert.doesNotThrow(()=>parseProfile(protoCell(title),{patid:'999',name:'DOE, JOHN'}),title);
+test('INV-DOCS-17 pin | a header attribute named like an Object.prototype member is an unknown label: the profile equals the one for any other unknown label',()=>{
+  const id={patid:'999',name:'DOE, JOHN'},plain=parseProfile(protoCell('Unrelated'),id);
+  assert.deepEqual(plain.issues,['no_episode_options']); // protoCell lists only All Episodes; no demographic issue
+  for(const title of ['__proto__','constructor','Constructor:','CONSTRUCTOR','__PROTO__','__proto__:','toString','valueOf','hasOwnProperty','isprototypeof'])assert.deepStrictEqual(parseProfile(protoCell(title),id),plain,title);
+  for(const title of ['DOB','Age','Phone','',' '])assert.doesNotThrow(()=>parseProfile(protoCell(title),id),title);
+  // A real label next to the odd one is still read.
+  const raw={...protoCell('__proto__'),header_semantics:{cells:[{tag:'td',text:'01/02/1980',attributes:{title:'DOB'},descendants:[{tag:'span',text:'x',attributes:{title:'constructor'}}]}]}};
+  assert.equal(parseProfile(raw,id).demographics.date_of_birth.value,'1980-01-02');
 });
-test('INV-DOCS-17b | COUNTEREXAMPLE | parseProfile never throws on any JSON input',{todo:'DEFECT-DOCS-04'},()=>{
+
+// Guard for DEFECT-DOCS-04 and -07: ordinary profiles (realistic headers with trailing clinical text, Selected Client
+// variants, episode options, labelled cells with dates, ages, phone numbers, staff names and dosage lines, and browser-shaped
+// header semantics with title / aria-label / data-field labels on cells and descendants). Wherever the frozen 9ec381a parser
+// returns, the new parser returns a deep-equal value (every key, including demographics sources and issues).
+const LABEL_TEXT=fc.constantFrom('DOB','DOB:','Date of Birth','Date of Birth:','Birth Date','Age','Age:','Gender','Gender:','Sex','Sex:','dob','AGE','Phone Number','Communication Pref.','Client Name','Provider','Program','DOB: 01/02/1980','Age: 45','Sex: F','Gender: Female','Date of Birth: 1/2/1980','Birth Date: 02/30/1980','Age: 1000','Gender: -','SMITH, ANN LCSW #4521','Dose 10 mg (2x daily)','(213) 555-0100','');
+const CELL_TEXT=fc.oneof(fc.constantFrom('DOB: 01/02/1980','DOB: 1/2/1980','DOB: 02/30/1980','DOB: None','Date of Birth: 12/31/1999','Birth Date: 01/02/1980','Age: 45','Age: 045','Age: forty','Age: -','Gender: Female','Gender: Male','Sex: F','Sex: Unknown','Phone Number: 213-555-0100','Phone Number: (213) 555-0100','Phone Number: -','Communication Pref.: Phone','Communication Pref.: Text','Provider: SMITH, ANN LCSW #4521','Dose 10 mg (2x daily)','123 Main St. Apt 4','DOE, JOHN (000999)','Group B','N/A',''),fc.string({maxLength:12}));
+const NODE=fc.record({tag:fc.constantFrom('td','span','div','a'),text:CELL_TEXT,attributes:fc.dictionary(fc.constantFrom('title','aria-label','data-field'),LABEL_TEXT,{maxKeys:3})});
+const SEMANTICS=fc.oneof(fc.constant(undefined),fc.constant(null),fc.record({available:fc.boolean(),scope:fc.constantFrom('nearest_table','ancestor_2','verified_patient_demographic_table'),cells:fc.array(fc.record({tag:fc.constantFrom('td','th'),text:CELL_TEXT,attributes:fc.dictionary(fc.constantFrom('title','aria-label','data-field'),LABEL_TEXT,{maxKeys:3}),descendants:fc.array(NODE,{maxLength:3})}),{maxLength:5})},{requiredKeys:['cells']}),fc.record({available:fc.constant(false),reason:fc.constant('header_scope_too_broad'),cells:fc.constant([])}));
+const EPISODE=fc.oneof(fc.constantFrom(...OPTS),fc.record({label:fc.oneof(fc.constantFrom('All Episodes','Episode # 7 Admit: 1/2/2026 Discharge: None Program: DIVI 405 West Manchester Blvd, Ste A+4','Episode #8 Admit : 03/04/2020 Discharge : 02/01/2020 Program : PROVIDER B','Episode # 9 Admit: 13/45/2026 Discharge: Unknown Program: -'),fc.string({maxLength:10})),value:fc.string({maxLength:3}),selected:fc.boolean()}),fc.string({maxLength:10}));
+const profileArb=fc.record({header:fc.oneof(HEADER,headerArb),selected_client:selectedArb,episode_options:fc.oneof(fc.array(EPISODE,{maxLength:5}),fc.constant([{label:'All Episodes',value:'',selected:true},OPTS[1],OPTS[2]])),header_cells:fc.array(CELL_TEXT,{maxLength:8}),header_semantics:SEMANTICS},{requiredKeys:['header','episode_options']});
+const identityArb=fc.record({patid:fc.constantFrom('999','000999','555','0999'),name:HNAME});
+const guardProfile=(r,id)=>{let old;try{old=oldProfile.parseProfile(r,id);}catch{return 'old_threw';}assert.deepStrictEqual(parseProfile(r,id),old);return 'same';};
+test('DEFECT-DOCS-04/-07 guard | TESTED | for every ordinary profile the frozen 9ec381a parser accepts, the new parseProfile returns a deep-equal result',()=>{
+  const seen={same:0,old_threw:0};
+  fc.assert(fc.property(profileArb,identityArb,(r,id)=>{seen[guardProfile(r,id)]++;}),{numRuns:3000});
+  assert.equal(seen.old_threw,0); // the ordinary domain never hit the old crash
+  // The browser-shaped generator of INV-DOCS-17 too (it includes the prototype names, which crashed the old parser).
+  fc.assert(fc.property(semanticRaw(),identityArb,(r,id)=>{seen[guardProfile(r,id)]++;}),{numRuns:2000});
+  assert.ok(seen.same>4000,JSON.stringify(seen));
+});
+// Fixed Dec 3 2026 (DEFECT-DOCS-04): header_semantics shapes that made the old parser throw (headerSemanticsReadable false)
+// are ignored and the profile is needs_review with 'unreadable_header_semantics'.
+const MALFORMED_SEMANTICS=[{cells:'x'},{cells:[null]},{cells:1},{cells:true},{cells:{}},{cells:[{descendants:5}]},{cells:[{descendants:{}}]},{cells:[{descendants:[null]}]},{cells:[{},undefined]},{cells:[{descendants:true}]}];
+test('INV-DOCS-17b | TESTED | parseProfile never throws on any JSON input; malformed header semantics give needs_review | DEFECT-DOCS-04 fixed Dec 3 2026',()=>{
   assert.doesNotThrow(()=>parseProfile({header_semantics:{cells:'x'}},{}));
   assert.doesNotThrow(()=>parseProfile({header_semantics:{cells:[null]}},{}));
+  const json=fc.jsonValue({maxDepth:4});
+  const rawArb=fc.oneof(json,fc.record({header:json,selected_client:json,episode_options:json,header_cells:json,header_semantics:fc.oneof(json,fc.record({cells:fc.oneof(json,fc.array(fc.oneof(json,fc.record({text:json,attributes:json,descendants:fc.oneof(json,fc.array(json,{maxLength:3}))})),{maxLength:4}))}))},{requiredKeys:[]}));
+  fc.assert(fc.property(rawArb,json,(r,id)=>{
+    const p=parseProfile(r,id);
+    if(!headerSemanticsReadable(r?.header_semantics)){assert.equal(p.state,'needs_review');assert.ok(p.issues.includes('unreadable_header_semantics'));}
+    else assert.ok(!p.issues.includes('unreadable_header_semantics'));
+  }),{numRuns:3000});
 });
-test('INV-DOCS-17b pin | current behaviour: non-array or null semantic cells throw a TypeError',()=>{
-  assert.throws(()=>parseProfile({header_semantics:{cells:'x'}},{}),TypeError);
-  assert.throws(()=>parseProfile({header_semantics:{cells:[null]}},{}),TypeError);
+test('INV-DOCS-17b pin | non-array or null semantic cells (and non-iterable or null descendants) give needs_review, never a TypeError; the readable rest of the profile is kept',()=>{
+  const id={patid:'999',name:'DOE, JOHN'},base={header:'DOE, JOHN (000999)',episode_options:[{label:'All Episodes',selected:true},OPTS[1]],header_cells:['DOB: 01/02/1980']};
+  assert.equal(parseProfile(base,id).state,'verified_visible_profile');
+  for(const s of MALFORMED_SEMANTICS){
+    assert.equal(headerSemanticsReadable(s),false,JSON.stringify(s));
+    assert.throws(()=>oldProfile.parseProfile({...base,header_semantics:s},id),TypeError,JSON.stringify(s)); // the old crash
+    const p=parseProfile({...base,header_semantics:s},id);
+    assert.equal(p.state,'needs_review');assert.deepEqual(p.issues,['unreadable_header_semantics']);
+    assert.equal(p.identity_verified,true);assert.equal(p.demographics.date_of_birth.value,'1980-01-02');
+  }
+  for(const s of [undefined,null,{},{cells:null},{cells:''},{cells:0},{cells:[]},{cells:['x',1,{}]},{cells:[{descendants:'ab'}]},{cells:[{descendants:[]}]},{cells:[{descendants:['x',{}]}]}]){
+    assert.equal(headerSemanticsReadable(s),true,JSON.stringify(s));
+    assert.deepStrictEqual(parseProfile({...base,header_semantics:s},id),oldProfile.parseProfile({...base,header_semantics:s},id),JSON.stringify(s));
+  }
+});
+test('DEFECT-DOCS-04 guard | TESTED | headerSemanticsReadable is false exactly when the frozen 9ec381a parser throws on that header_semantics (JSON values, prototype names excluded)',()=>{
+  const json=fc.jsonValue({maxDepth:3}).filter(v=>!/__proto__|constructor/i.test(JSON.stringify(v)??''));
+  const semArb=fc.oneof(json,fc.record({cells:fc.oneof(json,fc.array(fc.oneof(json,fc.record({attributes:json,descendants:fc.oneof(json,fc.array(json,{maxLength:3}))})),{maxLength:4}))}));
+  let readable=0,unreadable=0;
+  fc.assert(fc.property(semArb,s=>{
+    let threw=false;try{oldProfile.parseProfile({header_semantics:s},{});}catch{threw=true;}
+    assert.equal(headerSemanticsReadable(s),!threw,JSON.stringify(s));
+    if(threw)unreadable++;else{readable++;assert.deepStrictEqual(parseProfile({header_semantics:s},{}),oldProfile.parseProfile({header_semantics:s},{}));}
+  }),{numRuns:4000});
+  assert.ok(readable>100&&unreadable>100,JSON.stringify({readable,unreadable}));
 });
 
 // INV-DOCS-18: demographics never invent a value. Every recorded value is the text after a label in one of the

@@ -45,7 +45,8 @@ export function validate(v) {
   if (Object.keys(v).some(k => !keys.includes(k))) fail('INVALID_REQUEST', 'An unsupported filter was supplied.');
   const spec = reportById(v.report);
   if (!spec) fail('UNSUPPORTED_REPORT', 'Choose a report returned by /api/reports.');
-  if (spec.date_bases ? !Object.hasOwn(spec.date_bases, v.date_basis) : v.date_basis !== undefined)
+  // Dec 3 2026 (DEFECT-REPORT-01): only a string that is an own basis id; Object.hasOwn alone accepted ['next-update'] (coerced).
+  if (spec.date_bases ? !(typeof v.date_basis === 'string' && Object.hasOwn(spec.date_bases, v.date_basis)) : v.date_basis !== undefined)
     fail('INVALID_DATE_BASIS', spec.date_bases ? `Choose ${Object.keys(spec.date_bases).join(', ')}.` : 'This report has a fixed date basis; omit date_basis.');
   for (const k of ['start_date', 'end_date']) {
     const d = v[k];

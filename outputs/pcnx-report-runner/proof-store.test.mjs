@@ -86,19 +86,69 @@ test('INV-STORE-03 | PROVED-EXHAUSTIVE | validated filters: equal requests in an
   assert.equal(byKey.size, 576);
 });
 
-// The raw key() accepts non-JSON values and a non-array programs value, which collide with different requests.
-// Every caller passes validate()/validateDocuments() output (strings and arrays of strings, programs always an array),
-// so these are unreachable today; the record exists so a new caller does not rely on key() for raw input.
-test('INV-STORE-04 | COUNTEREXAMPLE | key() on raw input: a programs string, undefined, NaN or -0 never collides with a different request', {todo: 'DEFECT-STORE-02 (latent; unreachable through validate)'}, () => {
+// The raw key() accepted a non-array programs value, which collided with a different request ('BA' spread to ['A','B']) or
+// threw (null). Fixed Dec 3 2026 (DEFECT-STORE-02, programs part): only an array (or other iterable object) is spread and
+// sorted; any other programs value is keyed as its JSON value. Every caller passes validate()/validateDocuments() output
+// (programs always an array), so none of this was reachable; saved jobs (11,674 with an array, 18 without programs) keep
+// their keys byte for byte (guard below).
+test('INV-STORE-04 | PROVED-BY-ARGUMENT | key() on raw input: a programs value that is not an array never collides with a different request and never throws | DEFECT-STORE-02 programs part fixed Dec 3 2026', () => {
+  // Argument: a non-iterable programs value is passed to JSON.stringify unchanged, and INV-STORE-02 shows JSON.stringify of the
+  // canonicalised object is injective on JSON values; a string or null can never print as an array.
   assert.notEqual(key({report: 'census', programs: 'AB'}), key({report: 'census', programs: ['A', 'B']}));
+  assert.notEqual(key({report: 'census', programs: 'BA'}), key({report: 'census', programs: ['A', 'B']}));
+  const progVal = fc.oneof(fc.string({maxLength: 4}), fc.constant(null), fc.integer(), fc.boolean(), fc.dictionary(fc.constantFrom('a', '0', 'length'), fc.string({maxLength: 2}), {maxKeys: 2}), fc.array(fc.string({maxLength: 3}), {maxLength: 4}));
+  const sameProgs = (a, b) => JSON.stringify(Array.isArray(a) ? ['A', [...a].sort()] : ['V', a]) === JSON.stringify(Array.isArray(b) ? ['A', [...b].sort()] : ['V', b]);
+  fc.assert(fc.property(progVal, progVal, (a, b) => {
+    let ka, kb; assert.doesNotThrow(() => { ka = key({report: 'census', programs: a}); kb = key({report: 'census', programs: b}); });
+    assert.equal(ka === kb, sameProgs(a, b), JSON.stringify([a, b]));
+  }), {numRuns: 3000});
+});
+// What is left of DEFECT-STORE-02: undefined members, NaN and -0. key() keys a request exactly as its JSON copy (the jobs and
+// batches tables store JSON, store.mjs re-keys stored rows from JSON at start-up, and queue.mjs compares key(filters) with
+// key() of a job read back from JSON), so an undefined member equals a missing one and NaN equals null by design: telling
+// them apart would make a request differ from its own saved copy, and refusing them would need proof that no filter builder
+// passes an optional member as undefined. Left open on purpose (see reports/fix-latent-data.md).
+test('INV-STORE-04b | OPEN DEFECT | key() on raw input: undefined, NaN or -0 never collides with a different request (left open: they key like their own JSON copy)', {todo: 'DEFECT-STORE-02 (undefined/NaN/-0 part; by design, see fix-latent-data.md)'}, () => {
   assert.notEqual(key({programs: ['ALL'], date_basis: undefined}), key({programs: ['ALL']}));
   assert.notEqual(key({programs: ['ALL'], n: NaN}), key({programs: ['ALL'], n: null}));
 });
-test('INV-STORE-04 pin | key() on raw input today: programs "AB" spreads to [A,B]; undefined drops; NaN prints null', () => {
-  assert.equal(key({report: 'census', programs: 'BA'}), key({report: 'census', programs: ['A', 'B']}));
+test('INV-STORE-04 pin | key() on raw input: programs "BA" is keyed as the string (not [A,B]) and null as null (no TypeError); undefined still drops and NaN still prints null', () => {
+  assert.notEqual(key({report: 'census', programs: 'BA'}), key({report: 'census', programs: ['A', 'B']}));
+  assert.equal(key({report: 'census', programs: 'BA'}), '{"programs":"BA","report":"census"}');
+  assert.equal(key({programs: null}), '{"programs":null}');
+  assert.notEqual(key({programs: null}), key({}));
+  assert.equal(key({programs: new Set(['B', 'A'])}), key({programs: ['A', 'B']})); // another iterable object is still spread, as before
   assert.equal(key({programs: ['ALL'], date_basis: undefined}), key({programs: ['ALL']}));
   assert.equal(key({programs: ['ALL'], n: NaN}), key({programs: ['ALL'], n: null}));
-  assert.throws(() => key({programs: null}), TypeError);
+});
+
+// Guard for DEFECT-STORE-02. Oracle: key() exactly as at commit 9ec381a, frozen here. Byte-identical keys over (a) the whole
+// validated domain of INV-STORE-03 (2,304 key computations), every catalog report x basis x format with ALL and with every
+// single packaged program, and (b) random filters with JSON values in every field, programs an array of any JSON values or
+// absent (the two shapes the 11,692 saved job requests have).
+const oldKey = f => JSON.stringify(Object.fromEntries(Object.keys(f).sort().map(k=>[k,k==='programs'?[...f[k]].sort():f[k]])));
+test('DEFECT-STORE-02 guard | PROVED-EXHAUSTIVE on the validated domain, TESTED on JSON filters | key() is byte-identical to the 9ec381a key() whenever programs is an array or absent', async () => {
+  const dates = ['2026-01-01', '2026-01-02', '2026-02-01'], three = packagedPrograms.slice(0, 3);
+  const variants = [['census', undefined], ...['authorization-end', 'authorization-start', 'authorization-entry'].map(b => ['authorization-status', b]), ...['next-review', 'next-update'].map(b => ['problem-list-reminder', b])];
+  const scopes = [['ALL'], ...[...subsets(three)].filter(s => s.length).flatMap(s => permutations(s))];
+  let n = 0;
+  for (const [[report, basis], [start, end], progs, format] of product(variants, [...product(dates, dates)], scopes, ['csv', 'xlsx'])) {
+    if (start > end) continue;
+    const f = validate({report, start_date: start, end_date: end, programs: progs, format, ...(basis ? {date_basis: basis} : {})});
+    for (const g of [f, shuffleKeys(f, Object.keys(f).map((_, i, a) => a.length - 1 - i))]) { assert.equal(key(g), oldKey(g)); n++; }
+  }
+  assert.equal(n, 2304);
+  const {reports} = await import('./catalog.mjs');
+  for (const spec of reports) for (const basis of spec.date_bases ? Object.keys(spec.date_bases) : [undefined]) for (const format of spec.formats) for (const progs of [['ALL'], ...packagedPrograms.map(p => [p])]) {
+    let f; try { f = validate({report: spec.id, start_date: '2026-11-01', end_date: '2026-11-02', programs: progs, format, ...(basis ? {date_basis: basis} : {})}); } catch { continue; }
+    assert.equal(key(f), oldKey(f)); assert.equal(key(JSON.parse(JSON.stringify(f))), oldKey(f)); n++;
+  }
+  assert.ok(n > 2304 + reports.length, String(n));
+  const val = fc.jsonValue({maxDepth: 2});
+  const fArb = fc.record({report: val, start_date: val, end_date: val, format: val, date_basis: val, document_ids: val, patid: val, programs: fc.array(val, {maxLength: 5})}, {requiredKeys: []});
+  // Same key, or the same error (an array element with no usable toString makes sort throw in both).
+  const keyOutcome = (k, f) => { try { return k(f); } catch (e) { return 'threw ' + e.name; } };
+  fc.assert(fc.property(fArb, f => { assert.equal(keyOutcome(key, f), keyOutcome(oldKey, f)); }), {numRuns: 4000});
 });
 
 // fresh() finds the latest attempt for a snapshot's report scope with SQL (json_extract on the stored key) rather than with
@@ -259,7 +309,10 @@ test('INV-STORE-11 | TESTED | a migration that fails leaves every table as it wa
   s.queueReview(true, {code: 'X'});
   s.close();
   const raw = new DatabaseSync(file);
-  raw.prepare('INSERT INTO jobs VALUES (?,?,?,?)').run('legacy-bad', '{"report":"census","programs":null}', 'complete', '{}');
+  // Fault injector: a stored key whose programs cannot be sorted (an element with a toString that is not a function) makes
+  // key() throw a TypeError inside the canonical-key migration. Until Dec 3 2026 this used programs:null, which key() threw
+  // on; DEFECT-STORE-02 keys that value as null instead.
+  raw.prepare('INSERT INTO jobs VALUES (?,?,?,?)').run('legacy-bad', '{"report":"census","programs":[{"toString":""},{}]}', 'complete', '{}');
   raw.exec("DELETE FROM store_migrations; ALTER TABLE queue_review_hold RENAME TO qrh_old; CREATE TABLE queue_review_hold (id INTEGER PRIMARY KEY CHECK(id=1)); INSERT INTO queue_review_hold(id) VALUES (1); DROP TABLE qrh_old;");
   const before = dump(raw), schema = raw.prepare('SELECT type,name,sql FROM sqlite_master ORDER BY name').all();
   raw.close();

@@ -71,7 +71,7 @@ test('INV-DATAIN-04 | PROVED-BY-ARGUMENT | damaged quoting is refused, never gue
   }));
 });
 
-// Argument (csv.mjs:22-25): FF FE selects Buffer utf16le decoding of the rest; anything else goes through a fatal UTF-8
+// Argument (csv.mjs decodeCsv): FF FE selects a fatal UTF-16LE TextDecoder (ignoreBOM) for the rest; anything else goes through a fatal UTF-8
 // TextDecoder, which drops one leading UTF-8 BOM. Both are exact inverses of encoding a well-formed string.
 test('INV-DATAIN-05 | PROVED-BY-ARGUMENT | decodeCsv returns exactly the text that was encoded, for UTF-8 (with or without BOM) and for UTF-16LE with BOM', () => {
   fc.assert(fc.property(fc.string({unit: 'grapheme', maxLength: 40}), fc.constantFrom('utf8', 'utf8bom', 'utf16le'), (s, enc) => {
@@ -89,15 +89,77 @@ test('INV-DATAIN-06 | PROVED-BY-ARGUMENT | decodeCsv refuses every byte string t
   }));
 });
 
-// DEFECT-DATAIN-01: the UTF-16LE branch is not fatal. An odd byte count (a download cut inside a code unit) and an unpaired
-// surrogate are accepted silently: the last byte is dropped or kept as a lone surrogate.
-test('INV-DATAIN-07 | COUNTEREXAMPLE | decodeCsv refuses UTF-16LE bytes that are not a complete, well-formed encoding (odd length or unpaired surrogate)', {todo: 'DEFECT-DATAIN-01'}, () => {
-  assert.throws(() => decodeCsv(Buffer.from([0xff, 0xfe, 0x41, 0x00, 0x42])));
-  assert.throws(() => decodeCsv(Buffer.from([0xff, 0xfe, 0x00, 0xd8, 0x41, 0x00])));
+// DEFECT-DATAIN-01 (fixed Dec 3 2026): the UTF-16LE branch was not fatal. An odd byte count (a download cut inside a code
+// unit) and an unpaired surrogate were accepted silently: the last byte was dropped or kept as a lone surrogate. The branch
+// now uses a fatal TextDecoder and throws the same TypeError the UTF-8 branch throws.
+const isDecodeError = e => e instanceof TypeError && e.code === 'ERR_ENCODING_INVALID_ENCODED_DATA';
+test('INV-DATAIN-07 | PROVED-BY-ARGUMENT | decodeCsv refuses UTF-16LE bytes that are not a complete, well-formed encoding (odd length or unpaired surrogate) | DEFECT-DATAIN-01 fixed Dec 3 2026', () => {
+  assert.throws(() => decodeCsv(Buffer.from([0xff, 0xfe, 0x41, 0x00, 0x42])), isDecodeError);
+  assert.throws(() => decodeCsv(Buffer.from([0xff, 0xfe, 0x00, 0xd8, 0x41, 0x00])), isDecodeError);
 });
-test('DEFECT-DATAIN-01 pin | decodeCsv currently accepts a truncated UTF-16LE file and drops the odd last byte', () => {
-  assert.equal(decodeCsv(Buffer.from([0xff, 0xfe, 0x41, 0x00, 0x42])), 'A');
-  assert.equal(decodeCsv(Buffer.from([0xff, 0xfe, 0x00, 0xd8, 0x41, 0x00])), '\ud800A');
+test('DEFECT-DATAIN-01 pin | decodeCsv refuses a truncated UTF-16LE file and a lone surrogate with the UTF-8 branch\'s error, and still decodes the well-formed prefix forms', () => {
+  assert.throws(() => decodeCsv(Buffer.from([0xff, 0xfe, 0x41, 0x00, 0x42])), isDecodeError);
+  assert.throws(() => decodeCsv(Buffer.from([0xff, 0xfe, 0x00, 0xd8, 0x41, 0x00])), isDecodeError);
+  assert.throws(() => decodeCsv(Buffer.from([0xff, 0xfe, 0x00, 0xdc])), isDecodeError); // lone low surrogate
+  assert.throws(() => decodeCsv(Buffer.from([0xff, 0xfe, 0x3d, 0xd8])), isDecodeError); // high surrogate at the end
+  assert.throws(() => decodeCsv(Buffer.from([0xff])), isDecodeError); // not FF FE: the UTF-8 branch, unchanged
+  assert.equal(decodeCsv(Buffer.from([0xff, 0xfe, 0x41, 0x00])), 'A');
+  assert.equal(decodeCsv(Buffer.from([0xff, 0xfe])), '');
+  assert.equal(decodeCsv(Buffer.from([0xff, 0xfe, 0x3d, 0xd8, 0x00, 0xde])), '\u{1F600}');
+  assert.equal(decodeCsv(Buffer.from([0xff, 0xfe, 0xff, 0xfe, 0x41, 0x00])), '﻿A'); // a second BOM stays text, as before
+  // The callers: readExport turns any inspectCsv error into INVALID_DOWNLOAD (502); store.ingest and billing detectFormat see
+  // the TypeError exactly as for ill-formed UTF-8 (prop-datain-csv / report tests cover those paths).
+});
+
+// Guard for DEFECT-DATAIN-01. Oracle: the decodeCsv of commit 9ec381a, frozen here. For every byte string, the new decodeCsv
+// returns the oracle's text exactly when the input does not start with FF FE (UTF-8 branch untouched: same text or same
+// TypeError), or starts with FF FE, has an even body and the oracle's text is well-formed UTF-16 (no lone surrogate);
+// otherwise it throws the decoding TypeError. Exhaustive over every one-code-unit body (65,536) and every pair of code units
+// from the surrogate and BOM boundaries; random over raw bytes, over well-formed Unicode text (astral, BOMs, CSV
+// punctuation) and over CSV tables encoded as UTF-16LE.
+const oldDecodeCsv = data => {
+  if (data[0] === 0xff && data[1] === 0xfe) return data.subarray(2).toString('utf16le');
+  return new TextDecoder('utf-8', {fatal: true}).decode(data);
+};
+const decodeOutcome = (f, b) => { try { return {text: f(b)}; } catch (e) { return {err: isDecodeError(e) ? 'decode' : String(e)}; } };
+const expectedNew = b => {
+  const o = decodeOutcome(oldDecodeCsv, b);
+  if (!(b[0] === 0xff && b[1] === 0xfe)) return o;
+  return (b.length - 2) % 2 === 0 && o.text.isWellFormed() ? o : {err: 'decode'};
+};
+const BOM16 = Buffer.from([0xff, 0xfe]);
+test('DEFECT-DATAIN-01 guard | PROVED-EXHAUSTIVE | every one-code-unit UTF-16LE body and every boundary pair: same text as before when well-formed, refused otherwise', () => {
+  let same = 0, refused = 0;
+  for (let u = 0; u < 0x10000; u++) {
+    const b = Buffer.concat([BOM16, Buffer.from([u & 0xff, u >> 8])]);
+    const got = decodeOutcome(decodeCsv, b), want = expectedNew(b);
+    assert.deepEqual(got, want, `unit ${u.toString(16)}`);
+    if (got.err) refused++; else same++;
+  }
+  assert.equal(refused, 0x800); // exactly the 2,048 lone surrogates
+  const edges = [0x0000, 0x0041, 0x00ff, 0xd7ff, 0xd800, 0xd801, 0xdbfe, 0xdbff, 0xdc00, 0xdc01, 0xdffe, 0xdfff, 0xe000, 0xfeff, 0xfffe, 0xffff];
+  for (const a of edges) for (const c of edges) {
+    const b = Buffer.concat([BOM16, Buffer.from([a & 0xff, a >> 8, c & 0xff, c >> 8])]);
+    assert.deepEqual(decodeOutcome(decodeCsv, b), expectedNew(b), `pair ${a.toString(16)} ${c.toString(16)}`);
+    for (const tail of [[0x41], [0x00], [0xd8]]) { const t = Buffer.concat([b, Buffer.from(tail)]); assert.deepEqual(decodeOutcome(decodeCsv, t), {err: 'decode'}); }
+  }
+  assert.ok(same > 60000);
+});
+test('DEFECT-DATAIN-01 guard | TESTED | random bytes (with and without FF FE), well-formed Unicode text and UTF-16LE CSV tables: the new decodeCsv equals the frozen oracle wherever the input is well-formed', () => {
+  fc.assert(fc.property(fc.uint8Array({maxLength: 40}), fc.boolean(), (a, bom) => {
+    const b = bom ? Buffer.concat([BOM16, Buffer.from(a)]) : Buffer.from(a);
+    assert.deepEqual(decodeOutcome(decodeCsv, b), expectedNew(b));
+  }), {numRuns: 3000});
+  const textArb = fc.oneof(fc.string({unit: 'grapheme', maxLength: 40}), fc.string({unit: fc.constantFrom('a', '"', ',', '\r', '\n', '﻿', '\u{1F600}', 'é', '\u0000', '￿', ' '), maxLength: 30}));
+  fc.assert(fc.property(textArb, s => {
+    const b = Buffer.concat([BOM16, Buffer.from(s, 'utf16le')]);
+    assert.equal(decodeCsv(b), oldDecodeCsv(b));
+    assert.equal(decodeCsv(b), s);
+  }), {numRuns: 3000});
+  fc.assert(fc.property(tableArb, optionArb, (t, o) => {
+    const text = serializeCsv(t, o), b = Buffer.concat([BOM16, Buffer.from(text, 'utf16le')]);
+    assert.equal(decodeCsv(b), oldDecodeCsv(b));
+  }), {numRuns: 1000});
 });
 
 // ---- inspectCsv ---------------------------------------------------------------------------------------------------
