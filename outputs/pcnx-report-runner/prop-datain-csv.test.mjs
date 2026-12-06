@@ -269,9 +269,9 @@ test('DEFECT-DATAIN-10 | TESTED, fixed Dec 3 2026 | on every measured report lay
     // Without a heading, the gap must be a non-blank row: a blank line alone between two runs of records is not a contradiction.
     const sep = heading === 'none' ? [['Other Activity']] : gap ? [['']] : [];
     const bytes = csvBytes([...t.title, t.head, ...ids.map(id => t.row(id, 'Sample')), ...sep, ...(head2 ? [head2] : []), ...others.map(id => t.row(id, 'Declined'))]), before = batchCount();
-    // Financial Eligibility: a row narrower than the "Audit Value" column (here the blank line) already made its audit check
-    // throw a TypeError before the fix (a neighbouring defect, reported, not changed); the file is refused either way.
-    const fe = report === 'financial-eligibility-change', why = e => rowsRefused(e) ? e.row_check.contradictions.some(c => c.check === 'record_after_non_record') : fe && e instanceof TypeError;
+    // Financial Eligibility: a row narrower than the "Audit Value" column (here the blank line) made its audit check throw a
+    // TypeError before Dec 5 2026; since FINDING-DATAIN-01 it is refused with the wrong-width message. Refused either way.
+    const fe = report === 'financial-eligibility-change', why = e => rowsRefused(e) ? e.row_check.contradictions.some(c => c.check === 'record_after_non_record') : fe && !(e instanceof TypeError) && e.message === FE_ROW_MESSAGE;
     assert.throws(() => inspectCsv(bytes, spec), why, `${report} ${heading}`);
     await assert.rejects(P.ingest(report, bytes), why);
     assert.equal(batchCount(), before);
@@ -585,7 +585,10 @@ function bodyBytes(x) {
 test('DEFECT-DATAIN-02 DEFECT-DATAIN-03 DEFECT-DATAIN-10 guard | TESTED | every export of a measured body shape (and every Problem List Reminder or Documents in Draft export with group rows between records) gets exactly the inspectCsv outcome it got before the fix, with and without the request', () => {
   let ok = 0, n = 0;
   fc.assert(fc.property(bodyArb, x => {
-    const bytes = bodyBytes(x), spec = reportById(x.report), then = outcomeOf(() => inspectCsvThen(bytes, spec));
+    // FINDING-DATAIN-01 (Dec 5 2026): the oracle's TypeError for a Financial Eligibility row narrower than its "Audit Value"
+    // column (a trailing blank row here) is now the wrong-width refusal; every other outcome is compared unchanged.
+    const bytes = bodyBytes(x), spec = reportById(x.report), raw = outcomeOf(() => inspectCsvThen(bytes, spec));
+    const then = x.report === 'financial-eligibility-change' && /^Cannot read properties of undefined/.test(raw.err ?? '') ? {err: FE_ROW_MESSAGE} : raw;
     assert.deepEqual(outcomeOf(() => inspectCsv(bytes, spec)), then);
     assert.deepEqual(outcomeOf(() => inspectCsv(bytes, spec, asRequest(x.report, x.req))), then);
     n++; if (then.ok) ok++;
@@ -669,4 +672,83 @@ test('DEFECT-DATAIN-02 DEFECT-DATAIN-03 | TESTED | store.ingest keeps its code, 
     await assert.rejects(full('progress-note-status', bytes), e => e.code === 'INVALID_DOWNLOAD' && e.status === 502 && e.message === 'PCNX did not return a recognizable CSV report.');
     assert.equal(batchCount(), before);
   }
+});
+
+// ==== FINDING-DATAIN-01: Financial Eligibility, a row narrower than the "Audit Value" column =================================
+// Before Dec 5 2026 the audit check read the action cell of every row below the header with normCell, so a row without that
+// cell (a blank line, a footer of one cell, a row cut short) threw a TypeError instead of a refusal. Now such a row is refused
+// with the message a row of the wrong width already got. The file stays refused; every file accepted before is accepted with
+// the same result (guard below, oracle inspectCsvThen).
+const FE_ROW_MESSAGE = 'Financial eligibility audit row has an invalid client identifier or width.';
+const FE = reportById('financial-eligibility-change');
+// What inspectCsvThen threw for such a row: the TypeError of normCell(undefined).
+const feNarrowThen = e => e instanceof TypeError && /Cannot read properties of undefined/.test(e.message);
+const outcomeKind = f => { try { return {ok: f()}; } catch (e) { return {err: e.message, typeError: e instanceof TypeError, rows: !!e.row_check}; } };
+// The oracle for inspectCsv at 394e43c without a request: inspectCsvThen (above) followed by the row checks added on Dec 3
+// (csvRowVerdict, not changed by this fix), which ran after every other check and refused with IMPORT_INVALID and a verdict.
+function inspectCsvAt394(data, spec) {
+  const r = inspectCsvThen(data, spec), v = csvRowVerdict(r.rows, r.header, spec, CSV_ROW_CHECKS);
+  if (v.contradicts) throw Object.assign(new Error(`row check ${v.contradictions[0].check}`), {row_check: v});
+  return r;
+}
+// Financial Eligibility exports as wide as can be imagined from the catalog's columns: the ten required columns and 0-3 more
+// in any order (so the action column can be anywhere), a title and noise rows above the header, 0-4 action rows (any action
+// word and letter case, wide clinical free text in the other cells, client names with credentials, numbers and commas),
+// non-action rows of the header's width (prior values, totals with a blank client), an empty-result marker, 0-2 trailing
+// blank rows, rows damaged as in B-DOC-099, and rows narrower than the action column anywhere below the header.
+const FE_REQUIRED = ['Client', 'Audit Value', 'Date of Change', 'Episode Number', 'Guarantor', 'Guarantor Plan', 'Plan Level Start Date', 'Plan Level End Date', 'Coverage Effective Date', 'Coverage Expiration Date'];
+const feCell = fc.oneof(hardCell(6), fc.constantFrom('Medi-Cal', 'DMC-ODS', '01/01/2026', '', '1', 'SAMPLE, STAFF LCSW #1234', '(555) 010-0000', 'Buprenorphine 8 mg/2 mg SL daily', '405 W Manchester Blvd, Ste A+4', 'Totals:', 'Records: 3'));
+const feExport = fc.record({
+  extra: fc.subarray(['Previous Guarantor', 'Comment', 'Program', 'Staff'], {maxLength: 3}), order: fc.array(fc.nat(), {minLength: 14, maxLength: 14}),
+  rows: fc.array(fc.record({kind: fc.constantFrom('action', 'action', 'action', 'action', 'prior', 'prior', 'totals'), id: idText, name: fc.constantFrom('Example, Alpha', 'SAMPLE, ANA M. (JR)', 'Doe, John 2nd'), word: fc.constantFrom('Add', 'Edit', 'Delete', 'Review', 'EDIT', 'review', 'Added', 'Prior'), cells: fc.array(feCell, {minLength: 16, maxLength: 16}),
+    damage: fc.constantFrom(...Array(12).fill('none'), 'dropLast', 'addCell', 'letterId', 'noParens')}), {maxLength: 4}),
+  narrow: fc.array(fc.record({at: fc.nat(), width: fc.nat(), cells: fc.array(fc.constantFrom('', 'Total Changes:', '3', 'Report End', 'Page 1 of 1', 'Example, Alpha (000999)', 'Add'), {minLength: 12, maxLength: 12})}), {maxLength: 2}),
+  noise: fc.array(fc.array(feCell, {minLength: 1, maxLength: 3}), {maxLength: 2}), marker: fc.constantFrom('no', 'no', 'no', 'no', 'no', 'yes'), trailing: fc.constantFrom(0, 0, 0, 0, 1, 2), opt: writerOptions
+});
+function feBytes(x, {narrow = true} = {}) {
+  const head = [...FE_REQUIRED, ...x.extra];
+  for (let i = head.length - 1; i > 0; i--) { const j = x.order[i] % (i + 1); [head[i], head[j]] = [head[j], head[i]]; }
+  const W = head.length, col = h => head.indexOf(h), action = col('Audit Value'), body = [];
+  for (const r of x.rows) {
+    const row = r.cells.slice(0, W);
+    row[col('Client')] = r.kind === 'totals' ? '' : `${r.name} (${r.id})`; row[col('Audit Value')] = r.kind === 'action' ? r.word : r.kind === 'totals' ? 'Totals:' : 'Prior Value';
+    if (r.kind === 'action') {
+      if (r.damage === 'dropLast') row.pop(); if (r.damage === 'addCell') row.push('extra');
+      if (r.damage === 'letterId') row[col('Client')] = `${r.name} (${r.id}a)`; if (r.damage === 'noParens') row[col('Client')] = `${r.name} ${r.id}`;
+    }
+    body.push(row);
+  }
+  if (x.marker === 'yes') body.push(['No Data Found for Selected Parameters']);
+  if (narrow) for (const n of x.narrow) body.splice(n.at % (body.length + 1), 0, n.cells.slice(0, 1 + n.width % Math.max(1, action)).slice(0, Math.max(1, action)));
+  for (let i = 0; i < x.trailing; i++) body.push(['']);
+  return {bytes: csvBytes([['SAPC Financial Eligibility Change Report'], ...x.noise, ['Changes for 01/01/2026 - 01/31/2026'], head, ...body], x.opt), action, narrowRows: body.filter(r => r.length <= action).length};
+}
+test('FINDING-DATAIN-01 | guard | every Financial Eligibility export accepted before the fix is accepted with the identical result, every refusal keeps its message (a row-check refusal stays a row-check refusal), and an export that ended in the narrow-row TypeError stays refused', t => {
+  let ok = 0, typeErrors = 0, n = 0;
+  fc.assert(fc.property(feExport, fc.constantFrom(false, false, true), (x, narrow) => {
+    const {bytes} = feBytes(x, {narrow}), then = outcomeKind(() => inspectCsvAt394(bytes, FE)), now = outcomeKind(() => inspectCsv(bytes, FE));
+    n++; if (then.ok) ok++;
+    // The narrow-row TypeError (the flip this fix intends, asserted by the TESTED test below): the file stays refused.
+    if (then.typeError) { typeErrors++; assert.ok(/Cannot read properties of undefined/.test(then.err), then.err); assert.ok(now.err !== undefined); }
+    else if (then.rows) { assert.equal(now.rows, true); assert.equal(now.typeError, false); }
+    else assert.deepEqual(now, then);
+  }), {numRuns: 600});
+  assert.ok(ok >= n * 0.25, `only ${ok} of ${n} accepted`); assert.ok(typeErrors >= n * 0.1, `only ${typeErrors} of ${n} reached the narrow-row case`); t.diagnostic(`${n} exports: ${ok} accepted before, ${typeErrors} ended in the narrow-row TypeError before`);
+});
+test('FINDING-DATAIN-01 | TESTED fixed Dec 5 2026 | a Financial Eligibility export with a row narrower than the "Audit Value" column below the header (a blank line, a one-cell footer, a row cut short; before, between or after the records) is refused by inspectCsv with the wrong-width message instead of a TypeError; readExport refuses it as before and nothing is saved', async () => {
+  await fc.assert(fc.asyncProperty(feExport.map(x => ({...x, marker: 'no', rows: x.rows.map(r => ({...r, damage: 'none'})), narrow: x.narrow.length ? x.narrow : [{at: 99, width: 0, cells: Array(12).fill('')}]})).filter(x => feBytes(x).narrowRows > 0), async x => {
+    const {bytes, narrowRows} = feBytes(x);
+    assert.ok(narrowRows > 0);
+    assert.throws(() => inspectCsvThen(bytes, FE), feNarrowThen);
+    assert.throws(() => inspectCsv(bytes, FE), e => !(e instanceof TypeError) && e.message === FE_ROW_MESSAGE);
+    const file = path.join(P.dir, `fe-narrow-${++fileNo}.csv.partial`); await writeFile(file, bytes);
+    await assert.rejects(readExport(file, 'csv', FE), e => e.code === 'INVALID_DOWNLOAD' && e.message === 'PCNX did not return a recognizable CSV report.');
+    const before = batchCount();
+    await assert.rejects(P.ingest('financial-eligibility-change', bytes), e => e.message === FE_ROW_MESSAGE);
+    assert.equal(batchCount(), before);
+  }), {numRuns: 80});
+  // The record's shape: records, then one blank line.
+  const t = TEMPLATES['financial-eligibility-change'], bytes = csvBytes([...t.title, t.head, t.row('000999', 'Sample'), ['']]);
+  assert.throws(() => inspectCsvThen(bytes, FE), feNarrowThen);
+  assert.throws(() => inspectCsv(bytes, FE), {message: FE_ROW_MESSAGE});
 });
