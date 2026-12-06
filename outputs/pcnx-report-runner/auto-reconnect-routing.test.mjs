@@ -269,7 +269,10 @@ for (const browserWorkers of [1, 2]) {
       assert.ok(await until(() => app.store.first(['waiting_sign_in'])));
       const j = app.store.job(id);
       assert.deepEqual([j.state, j.code, j.auto_reconnect_code], ['waiting_sign_in', 'SIGN_IN_REQUIRED', CODES.COOLDOWN]);
-      assert.match(j.message, /try again by itself/);
+      // Since 0.18.52 every sign-in wait other than a pending verification gets queue.mjs signInWaitMessage; the retry time
+      // is in pcnx_status, not in the job message (the same correction as the 0.18.53 candidate, 9691522).
+      assert.match(j.message, /automatic retry time/);
+      assert.match(j.message, /same request resumes once Home is verified/i);
       assert.equal(app.queue.pauseReason, 'sign_in');
       noRouting(x);
       const s = await get(app, '/api/status');
