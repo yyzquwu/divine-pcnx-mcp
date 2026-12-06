@@ -17,7 +17,7 @@ import os from 'node:os';
 import {sharedBrowser,releaseBrowser} from './browser-fixture.mjs';
 import {Runner,origin,validate} from './report.mjs';
 import {createServer} from './server.mjs';
-import {expireWaiting,SIGNIN_CLUSTER} from './hold-policy.mjs';
+import {expireWaiting,SIGNIN_CLUSTER,configureSigninCluster} from './hold-policy.mjs';
 import {flushSwitchEvidence,summarizeSwitchEvidence,SWITCH_EVIDENCE_FILE} from './switch-evidence.mjs';
 
 const SIGNED_IN='<div>AVPM | DIVI | Fictional provider</div><button>Logout</button><input aria-label="What can I help you find?">';
@@ -151,9 +151,13 @@ test('Dec 5 2026 stall | 0.19.0 difference: the first window returns to the pool
   assert.equal(app.queue.paused,false);assert.equal(app.queue.workerHoldGlobal,false);
 });
 
-test('Dec 5 2026 stall | SIGNIN_CLUSTER switched ON (test only) | TESTED: sign-in pause, the main window signs in by itself, the queue resumes',{timeout:120000},async t=>{
-  SIGNIN_CLUSTER.enabled=true;t.after(()=>{SIGNIN_CLUSTER.enabled=false;});
+test('Dec 5 2026 stall | signin_cluster_recovery true (test only) | TESTED: sign-in pause, the main window signs in by itself, the queue resumes',{timeout:120000},async t=>{
   const {app,w,signOutMain,status}=await world(t,{workerPages:['waiting_dialog','waiting_dialog','signed_out']});
+  // The service configured the switch from the repository's config.json (no key: off). Apply config.json
+  // signin_cluster_recovery:true the same way the service does at start.
+  assert.equal(SIGNIN_CLUSTER.enabled,false);
+  assert.equal(configureSigninCluster({signin_cluster_recovery:true}),true);t.after(()=>{configureSigninCluster({});});
+  assert.equal((await status()).hold_policy.signin_cluster_recovery,true);
   const trace=[];
   const a=await runJob(app,CENSUS);trace.push(['census',job(a),snapshot(app,w)]);
   const b=await runJob(app,AUTH_STATUS);trace.push(['authorization-status',job(b),snapshot(app,w)]);

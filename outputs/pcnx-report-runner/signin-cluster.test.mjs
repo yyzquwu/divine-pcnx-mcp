@@ -11,7 +11,7 @@ import {mkdtemp,readFile} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {fc} from './prop.mjs';
-import {settleWorkerHold,holdPolicy,MAIN_SURFACE_CODES,SIGNIN_CLUSTER,signinStartupWindow,popupClass} from './hold-policy.mjs';
+import {settleWorkerHold,holdPolicy,MAIN_SURFACE_CODES,SIGNIN_CLUSTER,signinStartupWindow,popupClass,configureSigninCluster} from './hold-policy.mjs';
 import {alertHold} from './queue.mjs';
 import {BrowserWorkers} from './browser-workers.mjs';
 import {configureSwitchEvidence,flushSwitchEvidence,summarizeSwitchEvidence,SWITCH_EVIDENCE_FILE,sanitizeSwitchEvidence,signinClusterFacts} from './switch-evidence.mjs';
@@ -131,7 +131,12 @@ const nearArb=fc.record({limit:fc.integer({min:2,max:4}),autoClose:bool,policy:f
 const anyArb=fc.oneof({weight:2,arbitrary:scenarioArb},{weight:1,arbitrary:nearArb});
 
 async function run(fn,s,opts){const log=[];const x=build(s,log,opts);await fn(x.queue,x.j,x.key,x.error);for(let i=0;i<5;i++)await tick();return {log,out:outcome(x)};}
-const withSwitch=async(on,fn)=>{const was=SIGNIN_CLUSTER.enabled;SIGNIN_CLUSTER.enabled=on;try{return await fn();}finally{SIGNIN_CLUSTER.enabled=was;}};
+// The switch is set only the way the service sets it: configureSigninCluster(config.json). Restored to the default after.
+const withSwitch=async(on,fn)=>{assert.equal(configureSigninCluster(on?{signin_cluster_recovery:true}:{}),on);try{return await fn();}finally{configureSigninCluster({});}};
+// Every config.json shape that must leave the rule off: key absent, false, and any value other than exactly true.
+const offConfigArb=fc.oneof(fc.constant(undefined),fc.constant(null),fc.constant({}),fc.constant('true'),fc.constant([true]),
+  fc.record({signin_cluster_recovery:fc.oneof(fc.constantFrom(false,'true','TRUE',1,0,null,'yes','on',[true],{value:true}),fc.anything().filter(v=>v!==true))}),
+  fc.record({signin_cluster_recovery:fc.constant(false),other:fc.anything()}));
 
 test('Dec 5 2026 stall | signinStartupWindow | TESTED: the recorded surface passes; each single contradiction fails',()=>{
   const popups={signin:1,blank:0,pcnx:0,other:0};
@@ -171,15 +176,50 @@ test('Dec 5 2026 stall | the incident, switch ON (test only) | TESTED: sign-in o
   assert.deepEqual(b.log.filter(e=>e[0]==='startHold'),[['startHold','sign_in','SIGN_IN_REQUIRED','job',false,null]]);
 });
 
-test('Dec 5 2026 stall | guard: switch OFF, evidence OFF | PROVED-BOUNDED: every effect equals the frozen settleWorkerHold',async t=>{
+test('Dec 5 2026 stall | guard: config signin_cluster_recovery absent, false or not exactly true; evidence OFF | PROVED-BOUNDED: every effect equals the frozen settleWorkerHold',async t=>{
   let fired=0;
-  await fc.assert(fc.asyncProperty(anyArb,async s=>{
-    const a=await run(frozenSettleWorkerHold,s),b=await run(settleWorkerHold,s);
-    assert.deepEqual(b,a);
-    assert.ok(!b.log.some(e=>typeof e==='string'&&e.startsWith('main:')),'no main page read with evidence off');
-    if(a.log.some(e=>e[0]==='save'&&e[1].includes('second_worker_within_window')))fired++;
-  }),{numRuns:1500});
+  try{
+    await fc.assert(fc.asyncProperty(anyArb,offConfigArb,fc.boolean(),async(s,cfg,earlierOn)=>{
+      // An earlier service (or test) in this process may have turned it on: configuring again must not inherit that.
+      if(earlierOn)configureSigninCluster({signin_cluster_recovery:true});
+      assert.equal(configureSigninCluster(cfg),false);assert.equal(SIGNIN_CLUSTER.enabled,false);
+      const a=await run(frozenSettleWorkerHold,s),b=await run(settleWorkerHold,s);
+      assert.deepEqual(b,a);
+      assert.ok(!b.log.some(e=>typeof e==='string'&&e.startsWith('main:')),'no main page read with evidence off');
+      if(a.log.some(e=>e[0]==='save'&&e[1].includes('second_worker_within_window')))fired++;
+    }),{numRuns:1500});
+  }finally{configureSigninCluster({});}
   t.diagnostic(`1500 runs; cluster rule reached ${fired} times`);assert.ok(fired>50,`cluster rule reached ${fired} times`);
+});
+
+test('Dec 5 2026 stall | configureSigninCluster | TESTED: on only for exactly true; every call sets it afresh',()=>{
+  try{
+    assert.equal(configureSigninCluster({signin_cluster_recovery:true}),true);assert.equal(SIGNIN_CLUSTER.enabled,true);
+    for(const cfg of [undefined,null,{},{signin_cluster_recovery:false},{signin_cluster_recovery:'true'},{signin_cluster_recovery:1},'x',42]){
+      configureSigninCluster({signin_cluster_recovery:true});
+      assert.equal(configureSigninCluster(cfg),false,JSON.stringify(cfg));assert.equal(SIGNIN_CLUSTER.enabled,false);
+    }
+    const hostile={get signin_cluster_recovery(){throw new Error('x');}};
+    configureSigninCluster({signin_cluster_recovery:true});assert.equal(configureSigninCluster(hostile),false);
+  }finally{configureSigninCluster({});}
+  assert.equal(SIGNIN_CLUSTER.enabled,false);
+});
+
+test('Dec 5 2026 stall | service status | TESTED: hold_policy.signin_cluster_recovery is the effective switch, last in the block; a new service resets it from config.json',async()=>{
+  const {createTestServer}=await import('./test-vault.mjs');
+  const root=await mkdtemp(path.join(os.tmpdir(),'signin-cluster-svc-'));
+  // An earlier setting in this process (as a previous service or test could leave it) is not inherited by a new service.
+  configureSigninCluster({signin_cluster_recovery:true});
+  const app=await createTestServer({port:0,stateDir:path.join(root,'state'),downloads:path.join(root,'downloads'),runner:{status:async()=>({state:'ready'}),close:async()=>{}},alertWebhook:'',browserWorkers:1});
+  try{
+    const status=async()=>(await fetch(app.base+'/api/status',{headers:{'X-PCNX-Token':app.token}})).json();
+    let st=await status();
+    // The repository's config.json has no signin_cluster_recovery key: off.
+    assert.equal(st.hold_policy.signin_cluster_recovery,false);assert.equal(SIGNIN_CLUSTER.enabled,false);
+    assert.equal(Object.keys(st.hold_policy).at(-1),'signin_cluster_recovery');
+    configureSigninCluster({signin_cluster_recovery:true});
+    st=await status();assert.equal(st.hold_policy.signin_cluster_recovery,true);
+  }finally{configureSigninCluster({});await app.close().catch(()=>{});}
 });
 
 test('Dec 5 2026 stall | guard: evidence ON vs OFF (switch OFF) | PROVED-BOUNDED: same effects; one main read and one record per cluster firing',async t=>{

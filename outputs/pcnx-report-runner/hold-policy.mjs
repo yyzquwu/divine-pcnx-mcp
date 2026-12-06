@@ -122,6 +122,12 @@ export function escalateStarved(queue,{now=Date.now()}={}){
 // PCNX pages, so it stays OFF; while off, nothing differs from before for any input. The facts it would rest on are recorded
 // as switch evidence (kind signin_cluster) every time the cluster rule fires.
 export const SIGNIN_CLUSTER={enabled:false};
+// config.json signin_cluster_recovery (boolean, default off): exactly true turns the rule on; absent, false or any other value
+// leaves it off. Every call sets the switch afresh (a later service or test never inherits an earlier setting). Returns it.
+export function configureSigninCluster(cfg){
+  let on=false;try{on=cfg?.signin_cluster_recovery===true;}catch{on=false;}
+  SIGNIN_CLUSTER.enabled=on;return on;
+}
 export const SIGNIN_POPUP_ORIGINS=Object.freeze(['https://auth.netsmartcloud.com','https://login.microsoftonline.com']);
 // Pure: one extra page of a worker window, classified from its URL string alone (no page read).
 export function popupClass(url){
