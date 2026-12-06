@@ -29,6 +29,8 @@ export const PRINTOUT_DESIGNATION_FORMS=Object.freeze([
  'line_name_parens',          // LAST, FIRST (digits) [Episode N | - Group Note | continued]
  'line_number_slash_name',    // digits / LAST, FIRST
  // 'line_name_dash_number',  // LAST, FIRST - digits: OFF; real accepted printouts carry free text of this shape
+ 'patid_label_clipped',       // Patient Name (PATID): / DOB: / NAME (digits / M/D/YYYY: a name line the form's field cut
+                              //   off, read as the requested patient only under printoutClippedHeadings (FINDING-DOCS-01)
 ]);
 export const PRINTOUT_DESIGNATION_FORMS_ALL=Object.freeze([...PRINTOUT_DESIGNATION_FORMS,'line_name_dash_number']);
 const NAME_ANY=String.raw`[A-Za-z](?:[A-Za-z .,'-]*[A-Za-z.])?`;
@@ -135,8 +137,34 @@ export function printoutServiceDates(text,form,enabled=PRINTOUT_DATE_FORMS){
  }
  return out.sort((a,b)=>a.at-b.at).map(({form,iso})=>({form,iso}));
 }
+// Clipped headings (FINDING-DOCS-01, Dec 5 2026). A heading prints as four lines: "Patient Name (PATID):", "DOB:",
+// "NAME (digits)" and the birth date. For a long name the form's field cuts the name line off: "NAME (digits" with no
+// closing bracket and the last digits missing. Such a line is read as the requested patient only when all hold:
+// (1) NAME equals the requested name under nameKey (as the Parameters Selected name is compared); (2) the printed
+// digits, at least 2, are the leading part of the requested number; (3) the next line is a date alone (M/D/YYYY);
+// (4) the printout has a "Parameters Selected:" line and every one reads "Patient: NAME (digits)" with the whole
+// requested number and the requested name. The layout must be exactly those four lines (each trimmed).
+// Pure: the text with each such name line completed to "NAME (requested number)", and how many were completed. Anything
+// else, a heading with a closing bracket included, is left as printed and decided as before.
+const CLIPPED_NAME_LINE=/^([^()]*?)[ \t]*\((\d+)$/,DATE_ALONE=/^\d{1,2}\/\d{1,2}\/\d{4}$/,PARAMS_PATIENT=/Parameters Selected:\s*Patient:\s*([^\n]*?)\s*\((\d+)\)/g;
+export function printoutClippedHeadings(text,identity){
+ const s=String(text??''),want=identity?.patid,name=identity?.name,none={text:s,clipped:0};
+ if(typeof want!=='string'||!/^\d+$/.test(want)||typeof name!=='string'||!/\p{L}/u.test(name))return none;
+ const marks=s.match(/Parameters Selected:/g)?.length??0,params=[...s.matchAll(PARAMS_PATIENT)];
+ if(!marks||params.length!==marks||!params.every(m=>canon(m[2])===want&&nameKey(m[1])===nameKey(name)))return none;
+ const lines=s.split('\n');let clipped=0;
+ for(let i=0;i+3<lines.length;i++){
+  if(lines[i].trim()!=='Patient Name (PATID):'||lines[i+1].trim()!=='DOB:'||!DATE_ALONE.test(lines[i+3].trim()))continue;
+  const m=lines[i+2].trim().match(CLIPPED_NAME_LINE);
+  if(!m||!/\p{L}/u.test(m[1])||nameKey(m[1])!==nameKey(name)||m[2].length<2||!want.startsWith(m[2]))continue;
+  lines[i+2]=lines[i+2].replace(/\s+$/,'')+want.slice(m[2].length)+')';clipped++;
+ }
+ return clipped?{text:lines.join('\n'),clipped}:none;
+}
 export function verifyPrintout(pages,v,identity,{forms=PRINTOUT_DESIGNATION_FORMS,dateForms=PRINTOUT_DATE_FORMS,inspection}={}){
- const text=pages.map(p=>p.text).join('\n'),rx=/Parameters Selected:\s*Patient:\s*([^\n]*?)\s*\((\d+)\),\s*Date Range:\s*(\d{1,2}\/\d{1,2}\/\d{4})\s*-\s*(\d{1,2}\/\d{1,2}\/\d{4})/g,params=[...text.matchAll(rx)];
+ // A clipped heading that printoutClippedHeadings reads as the requested patient is decided as the completed heading;
+ // clipped_headings_accepted says how many (identity then rests on the name, a partial number and the parameters line).
+ const printed=pages.map(p=>p.text).join('\n'),{text,clipped}=new Set(forms).has('patid_label_clipped')?printoutClippedHeadings(printed,identity):{text:printed,clipped:0},rx=/Parameters Selected:\s*Patient:\s*([^\n]*?)\s*\((\d+)\),\s*Date Range:\s*(\d{1,2}\/\d{1,2}\/\d{4})\s*-\s*(\d{1,2}\/\d{1,2}\/\d{4})/g,params=[...text.matchAll(rx)];
  const ids=[...text.matchAll(/Patient Name \(PATID\):[\s\S]{0,100}?\((\d+)\)/g)].map(m=>canon(m[1]));
  const providers=[...text.matchAll(/Provider:\s*([^\n]+)/g)].map(m=>m[1].trim());
  const on=new Set(forms),found=printoutDesignations(text,forms),labelIds=on.has('patid_label_number')?patidLabelNumbers(text,on):[];
@@ -154,7 +182,7 @@ export function verifyPrintout(pages,v,identity,{forms=PRINTOUT_DESIGNATION_FORM
  // A page with paint outside its text layer (pdfPageForms, DEFECT-DATAIN-14) was not fully inspected, so the printout is
  // neither identity- nor date-verified. Without inspection facts, or when they are unavailable, nothing changes.
  const unseen=inspection?.pages_recognised>0;
- return {identity_ok:identity_ok&&!unseen,dates_ok:!unseen&&ranges_ok&&dates.length>0&&dates.every(inRange)&&added.every(inRange),date_field:field,document_dates:[...new Set(dates)],parameters_verified:ranges_ok,empty_marker:/No Data Found for Selected Parameters/i.test(text),designation_counts:{labelled:found.filter(d=>d.tier===1).length,unlabelled:found.filter(d=>d.tier===2).length,labels_without_number:unnumbered,other_patient:mismatched},service_date_counts:{added_forms:added.length,added_out_of_range:added.filter(d=>!inRange(d)).length,unread:served.filter(d=>d.iso===null).length},...(inspection===undefined?{}:{page_inspection:inspection})};
+ return {identity_ok:identity_ok&&!unseen,dates_ok:!unseen&&ranges_ok&&dates.length>0&&dates.every(inRange)&&added.every(inRange),date_field:field,document_dates:[...new Set(dates)],parameters_verified:ranges_ok,empty_marker:/No Data Found for Selected Parameters/i.test(text),designation_counts:{labelled:found.filter(d=>d.tier===1).length,unlabelled:found.filter(d=>d.tier===2).length,labels_without_number:unnumbered,other_patient:mismatched},clipped_headings_accepted:clipped,service_date_counts:{added_forms:added.length,added_out_of_range:added.filter(d=>!inRange(d)).length,unread:served.filter(d=>d.iso===null).length},...(inspection===undefined?{}:{page_inspection:inspection})};
 }
 // Note fields (DEFECT-DOCS-10). The original reader took the text after the first "<Label>:" anywhere in the note
 // (exact letter case, also inside a longer label), and when nothing followed on that line, the next non-blank line

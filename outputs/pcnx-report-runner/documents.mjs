@@ -140,7 +140,7 @@ export async function documents(r,v,id,dir,update,store){
   }
   if(v.action==='printout'){
    const data=await (await import('./document-printout.mjs')).printout(r,v,id,dir,identity,update),file=path.join(dir,`${id}.json`),b=JSON.stringify(data,null,2);await writeFile(file,b);
-   return {snapshot_id:id,source_file:file,sha256:createHash('sha256').update(b).digest('hex'),identity,pdf:data.pdf,pages:data.pages.length,document_count:data.documents.length,document_identity_verified:data.document_identity_verified,document_dates_verified:data.document_dates_verified,generated_at:data.generated_at,coverage:data.coverage};
+   return {snapshot_id:id,source_file:file,sha256:createHash('sha256').update(b).digest('hex'),identity,pdf:data.pdf,pages:data.pages.length,document_count:data.documents.length,document_identity_verified:data.document_identity_verified,clipped_headings_accepted:data.verification?.clipped_headings_accepted??0,document_dates_verified:data.document_dates_verified,generated_at:data.generated_at,coverage:data.coverage};
   }
   guard(p);const data={url:p.url(),form:v.form||null,identity,...(chartSummary?{chart_summary:chartSummary}:{}),controls:await p.locator('body').ariaSnapshot(),generated_at:new Date().toISOString(),changed_clinical_records:false};
   await mkdir(dir,{recursive:true});const file=path.join(dir,`${id}.json`),b=JSON.stringify(data,null,2);await writeFile(file,b);
