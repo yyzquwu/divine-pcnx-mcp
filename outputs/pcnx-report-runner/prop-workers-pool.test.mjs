@@ -122,9 +122,9 @@ test('B-DOC-075 | once cancel() or close() has begun, every acquire (new, or in 
     for(let i=0;i<leases;i++)await w.acquire('l'+i);
     let ticks=0,stopped=null;
     if(inflight){
-      // cancel() at the at-th await of an in-flight acquire (close() mid-acquire is DEFECT-WORKERS-03, proof-workers-pool).
-      if(stop==='close')return;
-      world.tick=()=>{if(++ticks===at+1&&!stopped)stopped=w.cancel();return Promise.resolve();};
+      // cancel() or close() at the at-th await of an in-flight acquire (close() mid-acquire was skipped here until
+      // DEFECT-WORKERS-03 was fixed on Dec 3 2026).
+      world.tick=()=>{if(++ticks===at+1&&!stopped)stopped=w[stop]().catch(()=>{});return Promise.resolve();};
       const res=await coded(w.acquire('x'));
       world.tick=()=>Promise.resolve();
       if(!stopped)return;
@@ -137,7 +137,7 @@ test('B-DOC-075 | once cancel() or close() has begun, every acquire (new, or in 
     const contexts=world.contexts.length;
     for(const id of ['n1','n2']){const res=await coded(w.acquire(id));assert.equal(res.error?.code,'STOPPING');}
     assert.equal(world.contexts.length,contexts,'a stopping pool created a context');
-    if(stop==='cancel'||!inflight){const open=world.contexts.filter(c=>c!==owner.ctx&&!c.closed&&![...w.held.values()].some(r=>r.ctx===c));assert.equal(open.length,0,'worker context left open');}
+    {const open=world.contexts.filter(c=>c!==owner.ctx&&!c.closed&&![...w.held.values()].some(r=>r.ctx===c));assert.equal(open.length,0,'worker context left open');}
   }));
 });
 

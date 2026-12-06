@@ -99,30 +99,33 @@ test('INV-WORKERS-11 | TESTED | under every scheduler interleaving of concurrent
   }));
 });
 
-// DEFECT-WORKERS-03. close() during an in-flight acquire, after newContext but before the worker's own close override is
-// installed (browser-workers.mjs:132-145), calls Runner.prototype.close on the half-built worker: that sets r.ctx = null
-// without closing the context (report.mjs:956; the worker runner has no browser). acquire then fails on r.ctx.newPage and
-// its catch has no context to close, so the new context stays open. With a visible owner (production headless:false) the
-// worker context lives in the main browser.
-test('INV-WORKERS-12 | COUNTEREXAMPLE | teardown racing an in-flight acquire leaves no pool context open',{todo:'DEFECT-WORKERS-03'},async()=>{
+// DEFECT-WORKERS-03 (fixed Dec 3 2026). close() during an in-flight acquire, after newContext but before the worker's own
+// close override existed, called Runner.prototype.close on the half-built worker: that only set r.ctx = null (the worker
+// runner has no browser), so the new context stayed open, in the main browser when the owner is visible. The override is
+// now installed as soon as the context exists, so that close() closes the new context, which holds no page yet.
+test('INV-WORKERS-12 | TESTED, fixed Dec 3 2026 | teardown racing an in-flight acquire leaves no pool context open',async()=>{
   await fc.assert(fc.asyncProperty(fc.scheduler(),fc.integer({min:0,max:12}),async(s,closeAt)=>{
     const {world,owner}=await concurrent(s,[{id:'a',outcome:'ok',mode:'clean'}],{closeAt});
     assert.equal(world.contexts.filter(c=>c!==owner.ctx&&!c.closed).length,0);
   }),{numRuns:300});
 });
-test('INV-WORKERS-12 pin | current behaviour: close() between newContext and the close override leaks the worker context',async()=>{
+test('INV-WORKERS-12 pin | since the Dec 3 2026 fix: close() between newContext and installSessionStorage closes the new, empty worker context; the acquire still ends in an error',async()=>{
   const world=new World(),owner=world.owner(),w=new BrowserWorkers(owner,LIMIT,{autoClose:false});
-  // Hold addInitScript (installSessionStorage, browser-workers.mjs:141) until close() has run.
+  // Hold addInitScript (installSessionStorage, right after newContext) until close() has run.
   let releaseInit;const gate=new Promise(r=>{releaseInit=r;});
   const orig=world.context.bind(world);world.context=b=>{const c=orig(b);c.addInitScript=()=>gate;return c;};
   const pending=w.acquire('a').catch(e=>e);
   while(!world.contexts.some(c=>c.browser_===owner.browser&&c!==owner.ctx))await new Promise(r=>setImmediate(r));
   await new Promise(r=>setImmediate(r));
-  await w.close();releaseInit();
+  const ctx=world.contexts.find(c=>c.browser_===owner.browser&&c!==owner.ctx);
+  await w.close();
+  assert.equal(ctx.closed,true,'close() closed the worker context');assert.equal(ctx.pages_.length,0,'it held no page');
+  releaseInit();
   const e=await pending;
   assert.equal(e instanceof Error,true);
-  const leaked=world.contexts.filter(c=>c!==owner.ctx&&!c.closed);
-  assert.equal(leaked.length,1);assert.equal(leaked[0].browser_,owner.browser,'the leaked context is in the main browser');
+  assert.equal(world.contexts.filter(c=>c!==owner.ctx&&!c.closed).length,0);
+  assert.equal(owner.ctx.closed,false);assert.equal(owner.browser.closed,false);
+  assert.deepEqual(world.closeCalls,[ctx],'exactly one close: the worker context');
 });
 
 // INV-WORKERS-13: retained keys are unique. keep(id) (browser-workers.mjs:48) appends #<seq> only when the bare id is
@@ -263,11 +266,16 @@ const same=(a,b)=>{try{assert.deepStrictEqual(a,b);return true;}catch{return fal
 const ctxIn=(s,tag)=>s.contexts.find(c=>c.tag===tag);
 // A retained window of the recorded DEFECT-WORKERS-01 shape: no page object, and no open page in its context.
 const noPageShape=(s,h)=>h[4]==='none'&&(h[3]===null||!ctxIn(s,h[3]).pages.some(p=>!p.closed));
+// Close calls in the live run beyond the frozen run's (as a multiset); null when the live run lacks one of the frozen calls.
+function extraCalls(sl,sf){
+  const callsL=[...sl.closeCalls];
+  for(const c of sf.closeCalls){const i=callsL.indexOf(c);if(i<0)return null;callsL.splice(i,1);}
+  return callsL;
+}
 // The only extra close calls in the live run are of the given contexts, those are now closed, and nothing else differs.
 function extraClosesOnly(sl,sf,tags){
-  const callsL=[...sl.closeCalls];
-  for(const c of sf.closeCalls){const i=callsL.indexOf(c);if(i<0)return false;callsL.splice(i,1);}
-  if(!callsL.length||!callsL.every(c=>tags.includes(c)))return false;
+  const callsL=extraCalls(sl,sf);
+  if(!callsL?.length||!callsL.every(c=>tags.includes(c)))return false;
   if(sl.contexts.length!==sf.contexts.length)return false;
   const shut=c=>({...c,closed:true,pages:c.pages.map(p=>({...p,closed:true}))});
   return sl.contexts.every((c,i)=>same(c,sf.contexts[i])||tags.includes(c.tag)&&c.closed&&same(shut(c),shut(sf.contexts[i])));
@@ -306,7 +314,7 @@ function allowedDifference(op,before,inherited,rl,rf,sl,sf){
     // 03 in a sequential history: the frozen close only forgot these contexts; the live close closes them. If closing one
     // of them fails (a second failure armed on it), the live close reports that failure as any failed close does.
     if(!same(withoutWorld(sl),withoutWorld(sf)))return null;
-    if(rl.error){const calls=sl.closeCalls.filter(t=>!sf.closeCalls.includes(t));if(!calls.length||!calls.every(t=>inherited.includes(t)))return null;return '03';}
+    if(rl.error){const calls=extraCalls(sl,sf);if(!calls?.length||!calls.every(t=>inherited.includes(t)))return null;return '03';}
     return same(rl,rf)&&extraClosesOnly(sl,sf,inherited)?'03':null;
   }
   return null;
@@ -363,6 +371,24 @@ async function concurrentRun(Cls,{plan,stop,stopAt,choices}){
   const leaked=world.contexts.filter(c=>c!==owner.ctx&&!c.closed&&![...w.active.values()].some(sl=>sl.runner?.ctx===c)&&![...w.held.values()].some(r=>r?.ctx===c));
   return {results,snap:snap({w,world}),leaked:leaked.map(c=>({tag:c.tag,pages:c.pages_.filter(p=>!p.closed).length}))};
 }
+// The recorded race, as the live pool now ends it: the pool state is identical; the only extra close calls are of the
+// contexts the frozen copy leaked (which hold no page there); in the live run each is closed with every page in it (a
+// newPage the acquire issued while close() was closing it); and the in-flight acquire still ends in an uncoded error
+// (Playwright's own "Target closed" instead of a TypeError on the nulled context; the queue records any error of an
+// interrupted job as INTERRUPTED, queue.mjs, so the job outcome is the same).
+function raceDifferenceOk(l,f,tags){
+  if(!same(withoutWorld(l.snap),withoutWorld(f.snap))||l.results.length!==f.results.length)return false;
+  // Per job, not in finishing order: the close of the leaked context is one more await, so later steps may finish in
+  // another order with the same outcomes.
+  const uncodedAcquire=x=>x[1]==='acquire'&&x[2]===null;
+  const byJob=rs=>[...rs].sort((a,b)=>String(a[0]).localeCompare(String(b[0]))||JSON.stringify(a).localeCompare(JSON.stringify(b)));
+  const lr=byJob(l.results),fr=byJob(f.results);
+  if(!lr.every((x,i)=>same(x,fr[i])||uncodedAcquire(x)&&uncodedAcquire(fr[i])&&x[0]===fr[i][0]))return false;
+  const calls=extraCalls(l.snap,f.snap);
+  if(!calls?.length||!calls.every(t=>tags.includes(t)))return false;
+  if(l.snap.contexts.length!==f.snap.contexts.length)return false;
+  return l.snap.contexts.every((c,i)=>{const g=f.snap.contexts[i];return same(c,g)||tags.includes(c.tag)&&c.tag===g.tag&&c.closed&&c.pages.every(p=>p.closed)&&g.pages.length===0;});
+}
 const concPlan=fc.record({
   plan:fc.array(fc.record({id:fc.constantFrom('a','b','c'),outcome:fc.constantFrom('ok','surface','signout','notready','extra'),mode:fc.constantFrom('clean','unsafe','preserve')}),{minLength:1,maxLength:4}),
   stop:fc.constantFrom('none','none','close','cancel'),stopAt:fc.nat(14),
@@ -370,7 +396,7 @@ const concPlan=fc.record({
 });
 
 // Each recorded difference is reached by at least one history (the examples), so the guard is not vacuous about them.
-const GUARD_KINDS=['02'];
+const GUARD_KINDS=['02','03'];
 const GUARD_EXAMPLES=[
   [[['acq','a','surface'],['acq','b','surface'],['failClose',0],['close']]],
   [[['acq','a','nopage'],['resolveClosed']]],
@@ -398,7 +424,7 @@ test('Guard DEFECT-WORKERS-03 | TESTED against the frozen 571c1b8 copy | under t
     assert.ok(f.leaked.length,'differs without a frozen leak: '+JSON.stringify({c,l,f}));
     assert.ok(f.leaked.every(x=>x.pages===0),'a frozen leak held a page');
     const tags=f.leaked.map(x=>x.tag);
-    assert.ok(same(l.results,f.results)&&same(withoutWorld(l.snap),withoutWorld(f.snap))&&extraClosesOnly(l.snap,f.snap,tags),'the live pool changed more than closing the leaked contexts: '+JSON.stringify({c,l,f}));
+    assert.ok(raceDifferenceOk(l,f,tags),'the live pool changed more than closing the leaked contexts: '+JSON.stringify({c,l,f}));
     kinds.leak++;
   }),{numRuns:Number(process.env.PCNX_GUARD_CRUNS)||600});
   console.log('[guard concurrent] '+JSON.stringify(kinds));

@@ -130,6 +130,10 @@ export class BrowserWorkers {
       const browser=await this.reviewBrowser(seed);
       if(this.stopping)throw new ReportError('STOPPING','The worker pool is stopping.',503);
       r.ctx=await browser.newContext({acceptDownloads:true,storageState:seed.snapshot.storage_state});
+      // DEFECT-WORKERS-03 (Dec 3 2026): the worker's own close is installed as soon as its context exists. Before, a pool
+      // close() racing this acquire (during installSessionStorage) reached the inherited Runner.close, which only forgot the
+      // context (a worker runner has no browser to close), so the new, still empty context stayed open.
+      r.close=async({context=r.ctx}={})=>{if(r.ctx!==context)throw new ReportError('WORKER_REVIEW_REQUIRED','The worker context changed before teardown.',409);const page=r.page;await context?.close();if(r.ctx===context&&r.page===page){r.ctx=null;r.page=null;}};
       if(this.stopping)throw new ReportError('STOPPING','The worker pool is stopping.',503);
       r.ctx.setDefaultTimeout(25000);r.ctx.setDefaultNavigationTimeout(60000);
       // Provenance (0.18.45, review fix 3): owned means opened by the connector, as in auth.mjs routing: the anchor and task pages the
@@ -142,7 +146,6 @@ export class BrowserWorkers {
       r.canConnect=async()=>false;r.canAutoSignIn=async()=>false;r.saveSession=async()=>false;r.background=async()=>{};
       // A worker never launches a browser, reads credentials or updates the owner's session cache.
       r.open=async()=>{if(!await r.isAuthenticated())throw new ReportError('SIGN_IN_REQUIRED','A browser worker needs renewed authentication.',409);return r.status();};
-      r.close=async({context=r.ctx}={})=>{if(r.ctx!==context)throw new ReportError('WORKER_REVIEW_REQUIRED','The worker context changed before teardown.',409);const page=r.page;await context?.close();if(r.ctx===context&&r.page===page){r.ctx=null;r.page=null;}};
       r.page=await r.ctx.newPage();await r.page.goto(`${origin}/#/home`,{waitUntil:'domcontentloaded'});
       // Propagation: prepare() verified the owner at authenticated clean Home; this routes a new worker context.
       const restored=await r.bootstrapTaskSession(r.page,()=>r.isAuthenticated(),{propagate:true});
