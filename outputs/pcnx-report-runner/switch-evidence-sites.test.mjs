@@ -60,6 +60,8 @@ export const ACTIONS=[
   ...IDS.flatMap(id=>RELEASES.map(m=>`rel:${id}:${m}`)),
   ...IDS.flatMap(id=>['out','home','shut','tab','tabform','popup','autoclose','signout','route'].map(a=>`${a}:${id}`)),
   ...IDS.flatMap(id=>Object.keys(FORMS).map(f=>`forms:${id}:${f}`)),
+  // The same person actions on a window still leased to its job (active).
+  ...IDS.flatMap(id=>['aroute','atab','asignout','adialog'].map(a=>`${a}:${id}`)),
   'resolveOuts','resolveClosed','review','cancel','close'
 ];
 async function step(x,action){
@@ -77,6 +79,11 @@ async function step(x,action){
   if(op==='signout'){for(const p of r?.ctx?.pages?.()??[])p.authed=false;return !!r;}
   if(op==='route'){if(r?.page&&!r.page.closed)r.page.url_=origin+'/#/chart';return !!r;}
   if(op==='tab'||op==='tabform'){if(!r?.ctx||r.ctx.closed)return false;foreignPage(world,r.ctx,{surface:op==='tab'?'home':'form'});return true;}
+  if(op[0]==='a'&&['aroute','atab','asignout','adialog'].includes(op)){
+    const a=w.active.get(id)?.runner;if(!a?.page||a.page.closed)return false;
+    if(op==='aroute')a.page.url_=origin+'/#/chart';else if(op==='asignout')a.page.authed=false;else if(op==='adialog')a.page.surface='dialog';else foreignPage(world,a.ctx);
+    return true;
+  }
   if(op==='popup'){if(!r?.ctx||r.ctx.closed)return false;await r.ctx.newPage();return true;}
   if(op==='forms'){for(const p of r?.ctx?.pages_??[])p.forms=FORMS[arg];return !!r;}
   if(op==='autoclose'){const k=w.heldKey(id);return k===null?null:w.autoCloseHeld(k,{job:{filters:{report:'patient-documents',action:'index',patid:'000999'}},error:{code:'WORKER_REVIEW_REQUIRED'}});}
@@ -187,5 +194,30 @@ test('switch evidence | Clean Home | TESTED | what is recorded: the classifier\'
   for(const h of [['acq:a:ok','rel:a:preserve','home:a','popup:a','forms:a:typed','autoclose:a'],['acq:a:ok','rel:a:preserve','home:a','forms:a:save','out:a','resolveOuts']]){
     const off=await runHistory(h,false);
     assert.deepEqual(off.journal,[]);assert.ok(!off.calls.some(([,c])=>c==='evaluate:homeFormsInPage'));
+  }
+});
+
+test('switch evidence | shutdown abort (DEFECT-WORKERS-04) | GUARD: cancel() closes the same windows in the same order with evidence on and off; the only addition is one fence read per window at Home',async()=>{
+  const g=await guard({runs:400,seeded:[...SEEDED,['acq:a:ok','acq:b:ok','cancel','acq:a:ok'],['acq:a:surface','acq:b:ok','cancel']]});
+  assert.ok(g.kinds.careful_cancel>0,JSON.stringify(g));
+});
+test('switch evidence | shutdown abort | TESTED | what is recorded: the inventory in hand, the fence read, and whether CAREFUL_CANCEL would close (would_abort) or keep the window',async()=>{
+  const facts=async h=>summarizeSwitchEvidence((await runHistory(h,true)).journal).kinds.careful_cancel?.distinct.map(d=>[d.n,d.facts]);
+  const fenceReads=r=>r.calls.filter(([,c])=>c==='evaluate:fence').length;
+  // Two workers at clean Home: the careful rule would close both too.
+  assert.deepEqual(await facts(['acq:a:ok','acq:b:ok','cancel']),[[2,{pages:1,one_page:true,url_home:true,read:'ok',fence_home:true,fence_logout:true,fence_divine:true,fence_clear:true,in_time:true,would_abort:true}]]);
+  // A page that left Home, or a second page: kept by the careful rule, decided from the inventory alone (no read).
+  const routed=await runHistory(['acq:a:ok','aroute:a','cancel'],true);
+  assert.deepEqual(summarizeSwitchEvidence(routed.journal).kinds.careful_cancel.distinct.map(d=>d.facts),[{pages:1,one_page:true,url_home:false,read:'skipped',would_abort:false}]);
+  assert.equal(fenceReads(routed),0);
+  assert.deepEqual(await facts(['acq:a:ok','atab:a','cancel']),[[1,{pages:2,one_page:false,url_home:true,read:'skipped',would_abort:false}]]);
+  // At Home but signed out or behind a dialog: the fence read says so, and the careful rule would keep the window.
+  assert.deepEqual(await facts(['acq:a:ok','asignout:a','cancel']),[[1,{pages:1,one_page:true,url_home:true,read:'ok',fence_home:true,fence_logout:false,fence_divine:true,fence_clear:true,in_time:true,would_abort:false}]]);
+  assert.deepEqual(await facts(['acq:a:ok','adialog:a','cancel']),[[1,{pages:1,one_page:true,url_home:true,read:'ok',fence_home:true,fence_logout:true,fence_divine:true,fence_clear:false,in_time:true,would_abort:false}]]);
+  // Every window is still closed, in the same order, with or without the evidence.
+  for(const h of [['acq:a:ok','acq:b:ok','cancel'],['acq:a:ok','adialog:a','acq:b:ok','atab:b','cancel']]){
+    const on=await runHistory(h,true),off=await runHistory(h,false);
+    assert.deepEqual(on.windowActions,off.windowActions);assert.equal(off.windowActions.filter(([a])=>a==='close').length,2);
+    assert.equal(fenceReads(off),0);assert.deepEqual(off.journal,[]);
   }
 });
