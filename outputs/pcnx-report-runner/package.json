@@ -1,6 +1,6 @@
 {
   "name": "pcnx-report-runner",
-  "version": "0.18.52",
+  "version": "0.18.55",
   "private": true,
   "type": "module",
   "scripts": {

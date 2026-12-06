@@ -1,4 +1,4 @@
-import { Runner,dateText } from './report.mjs';
+import { DIALOG_SELECTOR,ReportError,dateText,origin } from './report.mjs';
 import { createHash } from 'node:crypto';
 import { writeFile,mkdir,readFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -55,16 +55,44 @@ export async function setInquiryDates(p,start,end,a,z,{settleMs=600,pollMs=75,ti
   throw Error('Inquiry date not retained after bounded stabilization');
  }finally{for(const [event,fn]of listeners)p.off?.(event,fn);}
 }
-export async function inquire({PATID,month},pw,dir){
+const home=`${origin}/#/home`;
+const submitSelector='[id^="nxSubmitButton_"]:visible';
+const foreignPage=(context,anchor,page)=>context.pages().some(p=>p!==anchor&&p!==page&&!p.isClosed());
+
+export async function inquire({PATID,month},r,dir){
  if(!/^\d+$/.test(PATID))throw Error('Invalid PATID');const {a,z}=dates(month);await mkdir(dir,{recursive:true});
- const file=path.join(dir,`${month}_${PATID}.json`),r=new Runner(dir,pw),evidence={PATID,month,from_date:a,through_date:z,posted:false,request_submitted:false,started_at:new Date().toISOString()};
- const cached=await readFile(file,'utf8').then(JSON.parse).catch(()=>null);if(cached?.request_scope_verified&&cached?.identity_verified&&cached?.coverage!=='Review response'&&cached.response_sha256===createHash('sha256').update(cached.raw_response||'').digest('hex'))return {...cached,cached:true};
+ const file=path.join(dir,`${month}_${PATID}.json`),evidence={PATID,month,from_date:a,through_date:z,posted:false,request_submitted:false,started_at:new Date().toISOString()};
+ const cached=await readFile(file,'utf8').then(JSON.parse).catch(()=>null);if(cached?.status!=='Needs review'&&cached?.request_scope_verified&&cached?.identity_verified&&cached?.coverage!=='Review response'&&cached.response_sha256===createHash('sha256').update(cached.raw_response||'').digest('hex'))return {...cached,cached:true};
+ const anchor=r.page,context=r.ctx;
+ let task,ownedForm,trace;
+ const noteError=err=>Object.assign(evidence,{status:'Needs review',error:String(err.message).split('\n')[0],error_detail:String(err.message),completed_at:new Date().toISOString()});
  try {
-  if((await r.open({interactive:false})).state!=='ready')throw Error('PCNX sign-in needed');const p=r.page;
+  task=await r.acquireTaskPage({reuseOnly:true});r.busy=true;
+  const p=task.page,dialogs=p.locator(DIALOG_SELECTOR),submits=p.locator(submitSelector);
+  const discard=p.getByRole('button',{name:'Discard',exact:true}).and(p.locator(':visible'));
+  const client=p.getByRole('textbox',{name:'Client ID search',exact:true});
+  const field=p.getByRole('textbox',{name:'271 Eligibility Benefit Response Data textarea',exact:true});
+  const ownedPage=()=>r.page===p&&r.ctx===context&&!foreignPage(context,anchor,p);
   await p.getByRole('textbox',{name:'What can I help you find?',exact:true}).fill('Real Time');
-  const form=p.getByRole('row').filter({hasText:'Real Time Inquiry (270) Request'});await form.waitFor({timeout:15000});await form.getByText('Real Time Inquiry (270) Request',{exact:true}).click();await p.getByRole('button',{name:'Discard',exact:true}).waitFor();
-  const transport=[];p.on('request',q=>{const b=q.postData()||'',match=d=>[d,dateText(d),d.replaceAll('-','')].some(s=>b.includes(s));if(match(a)||match(z))transport.push({endpoint:new URL(q.url()).pathname,from_date_sent:match(a),through_date_sent:match(z),patient_id_sent:b.includes(PATID)});});
-  const client=p.getByRole('textbox',{name:'Client ID search',exact:true});await client.fill(PATID);
+  const form=p.getByRole('row').filter({hasText:'Real Time Inquiry (270) Request'});await form.waitFor({timeout:15000});
+  if(!ownedPage()||p.url()!==home||await dialogs.count()||await submits.count()||await discard.count())throw Error('Inquiry search left clean Home');
+  await form.getByText('Real Time Inquiry (270) Request',{exact:true}).click();
+  await discard.waitFor();await client.waitFor();
+  if(!ownedPage()||new URL(p.url()).origin!==origin||await dialogs.count()||await submits.count()>1)throw Error('The 270 form could not be verified');
+  const formUrl=p.url(),discardHandle=await discard.elementHandle(),clientHandle=await client.elementHandle();
+  const formControls=discard.or(client).or(submits),pinned=await formControls.elementHandles();
+  // Recheck the opened form and, during cleanup, click its pinned Discard in one browser evaluation.
+  ownedForm=async(click=false)=>ownedPage()&&p.url()===formUrl&&await formControls.or(dialogs).evaluateAll((nodes,{url,expected,button,search,click})=>{
+   if(location.href!==url||nodes.length!==expected.length||nodes.some(el=>!expected.includes(el))||!nodes.includes(search)||!nodes.includes(button))return false;
+   if(click){
+    if(button.matches(':disabled,[aria-disabled="true"]'))return false;
+    button.click();
+   }
+   return true;
+  },{url:formUrl,expected:pinned,button:discardHandle,search:clientHandle,click});
+  if(!await ownedForm())throw Error('The 270 form controls changed');
+  const transport=[];trace=q=>{const b=q.postData()||'',match=d=>[d,dateText(d),d.replaceAll('-','')].some(s=>b.includes(s));if(match(a)||match(z))transport.push({endpoint:new URL(q.url()).pathname,from_date_sent:match(a),through_date_sent:match(z),patient_id_sent:b.includes(PATID)});};p.on('request',trace);
+  await client.fill(PATID);
   const hit=p.getByRole('row').filter({hasText:`(${PATID})`});await hit.waitFor({timeout:15000});if(await hit.count()!==1)throw Error('Ambiguous patient match');
   const row=await hit.innerText(),dob=row.match(/\b\d{2}\/\d{2}\/\d{4}\b/)?.[0];if(!dob)throw Error('Patient DOB missing from search');evidence.selected_patient_dob=dob;
   await hit.click();await p.getByRole('row').filter({hasText:'Client Name'}).waitFor({state:'hidden'});
@@ -79,19 +107,48 @@ export async function inquire({PATID,month},pw,dir){
   if(!await p.getByRole('radio').isChecked())throw Error('Generic inquiry type missing');
   const start=p.getByRole('textbox',{name:/^From Date/}),end=p.getByRole('textbox',{name:/Through Date/});
   await setInquiryDates(p,start,end,a,z);
-  const field=p.getByRole('textbox',{name:'271 Eligibility Benefit Response Data textarea',exact:true});if((await field.inputValue()).trim())throw Error('Stale response exists before request');
+  if((await field.inputValue()).trim())throw Error('Stale response exists before request');
   if(!(await client.inputValue()).includes(`(${PATID})`))throw Error('Patient changed before request');
   evidence.guarantor=(await dropdown('Guarantor').innerText()).trim();evidence.pre_submission_fields={patient_matches:(await client.inputValue()).includes(`(${PATID})`),from:await start.inputValue(),through:await end.inputValue()};evidence.request_fields_verified_before_submission=evidence.pre_submission_fields.patient_matches&&evidence.pre_submission_fields.from===dateText(a)&&evidence.pre_submission_fields.through===dateText(z);if(!evidence.request_fields_verified_before_submission)throw Error('Patient or dates changed before request');await writeFile(file,JSON.stringify(evidence,null,2));
-  const go=p.getByRole('button').filter({hasText:/^\s*Process Request\s*$/});if(await go.count()!==1)throw Error('Request action ambiguous');await go.click();evidence.request_submitted=true;
-  await p.getByRole('button',{name:'OK',exact:true}).waitFor({timeout:60000});if(!(await p.locator('body').innerText()).includes('Compile complete.'))throw Error('Unexpected inquiry message; inspect source');
-  await p.getByRole('button',{name:'OK',exact:true}).click();
+  const go=p.getByRole('button').filter({hasText:/^\s*Process Request\s*$/});if(await go.count()!==1||!await ownedForm())throw Error('Request action ambiguous');await go.click();evidence.request_submitted=true;
+  const ok=p.getByRole('button',{name:'OK',exact:true}),complete=p.getByText('Compile complete.',{exact:true}).and(p.locator(':visible'));
+  await ok.waitFor({timeout:60000});
+  if(!ownedPage()||p.url()!==formUrl||!await dialogs.or(ok).or(complete).evaluateAll((nodes,url)=>{
+   const buttons=nodes.filter(n=>n.matches('button,[role="button"]')),messages=nodes.filter(n=>n.textContent.trim()==='Compile complete.'&&!n.matches('button,[role="button"]'));
+   if(location.href!==url||buttons.length!==1||messages.length!==1||nodes.length<3)return false;
+   const [button]=buttons,[message]=messages;
+   if(button.matches(':disabled,[aria-disabled="true"]')||!nodes.filter(n=>n!==button&&n!==message).every(n=>n.contains(button)&&n.contains(message)))return false;
+   button.click();return true;
+  },formUrl))throw Error('Unexpected inquiry message; inspect source');
   await p.waitForFunction(()=>Array.from(document.querySelectorAll('textarea')).some(e=>e.getAttribute('aria-label')==='271 Eligibility Benefit Response Data textarea'&&e.value.trim()),null,{timeout:60000});
   evidence.raw_response=await field.inputValue();evidence.response_request_values={patient_matches:(await client.inputValue()).includes(`(${PATID})`),from:await start.inputValue(),through:await end.inputValue()};
   evidence.request_fields_verified_after_response=evidence.response_request_values.patient_matches&&evidence.response_request_values.from===dateText(a)&&evidence.response_request_values.through===dateText(z);
   evidence.request_transport_scope=transport;evidence.request_scope_verified=scope(transport,evidence.request_fields_verified_before_submission);evidence.scope_evidence='Patient and dates read immediately before submission; both date-change events sent to PCNX; response DOB matched. PCNX clears form values after response.';
   if(!evidence.request_scope_verified)throw Error('Request date scope not confirmed in transport');
   Object.assign(evidence,response(evidence.raw_response,dob),{completed_at:new Date().toISOString(),status:'Response captured and identity/date checked'});
- } catch(err){Object.assign(evidence,{status:'Needs review',error:String(err.message).split('\n')[0],error_detail:String(err.message),completed_at:new Date().toISOString()});}
- finally {await r.close();await writeFile(file,JSON.stringify(evidence,null,2));}
+ } catch(err){noteError(err);if(!task)throw err;}
+ finally {
+  try{
+   if(task){
+    if(trace)task.page.off('request',trace);
+    try{
+     if(await ownedForm?.(true)){
+      await task.page.waitForURL(home,{timeout:15000});
+      await task.page.getByRole('textbox',{name:'What can I help you find?',exact:true}).waitFor({timeout:15000});
+     }else if(evidence.identity_verified){
+      throw new ReportError('INQUIRY_REVIEW_REQUIRED','The verified inquiry could not confirm cleanup of its 270 form.',422);
+     }
+    }
+    finally{await task.release({requiredHome:true});}
+   }
+  }catch(err){
+   noteError(err);
+   if(err instanceof ReportError)throw err;
+   throw new ReportError('INQUIRY_REVIEW_REQUIRED','The 270 inquiry did not complete cleanup. Private evidence is retained.',422);
+  }finally{
+   if(task)r.busy=false;
+   await writeFile(file,JSON.stringify(evidence,null,2));
+  }
+ }
  return evidence;
 }
