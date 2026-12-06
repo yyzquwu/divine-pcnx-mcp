@@ -20,7 +20,11 @@ except ModuleNotFoundError as e:
 else:
  f.TOOLS.mupdf_display_errors(False);f.TOOLS.mupdf_display_warnings(False)
  d,read = f.open(sys.argv[1]),lambda p: p.get_text()
-limit=200
+# FINDING-PDF-02: the document readers (--inspect) read up to 1,500 pages (PRINTOUT_PAGE_LIMIT in pdf-inspection.mjs); billing
+# (the file alone) keeps 200. The longest real printout has 825 pages. 1,500 pages heavier than real ones are read and fully
+# inspected in about 11 s with 7.9 MB of output (callers allow 30 s and 24 MiB; the inspection budget below is 15 s); at
+# 2,000 the inspection reached its budget. document-pdf.mjs keeps its own 200-page limit for embedded previews.
+limit=1500 if inspecting else 200
 if len(d)>limit:
  e=ValueError(f'Printout exceeds {limit}-page limit');e.pcnx_pdf_error={'reason':'page_limit','pages':len(d),'limit':limit}
  raise e

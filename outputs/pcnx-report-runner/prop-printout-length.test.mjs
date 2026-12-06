@@ -7,13 +7,14 @@ import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {existsSync} from 'node:fs';
-import {mkdtemp, rm, writeFile} from 'node:fs/promises';
+import {mkdtemp, rm, writeFile, readFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {fc} from './prop.mjs';
-import {readPdfError, pdfReaderFailure, PRINTOUT_PAGE_LIMIT} from './pdf-inspection.mjs';
-import {readPrintoutPdf} from './document-printout.mjs';
+import {readPdfError, pdfReaderFailure, readPdfInspection, pdfPageForms, PRINTOUT_PAGE_LIMIT} from './pdf-inspection.mjs';
+import {readPrintoutPdf, verifyPrintout, describePrintout, pagePrintoutMetadata} from './document-printout.mjs';
+import {captureEmbeddedPdf} from './document-pdf.mjs';
 import {ReportError} from './report.mjs';
 
 const run = promisify(execFile);
@@ -43,12 +44,12 @@ def logo(w, h, c):
     q.draw_rect(q.rect, color=None, fill=c); q.insert_text((3, h * 0.6), "LOGO", fontsize=max(5, h / 3))
     return q.get_pixmap(dpi=96)
 L1, L2 = logo(120, 40, (0.8, 0.8, 1)), logo(90, 30, (1, 0.9, 0.7))
+font = pymupdf.Font("helv")
 d = pymupdf.open(); W, H = 612, 792
 for i in range(n):
     p = d.new_page(width=W, height=H)
-    p.insert_image(pymupdf.Rect(36, 14, 156, 54), pixmap=L1); p.insert_image(pymupdf.Rect(486, 14, 576, 44), pixmap=L2)
-    p.draw_rect(pymupdf.Rect(36, 60, W - 36, 74), color=None, fill=(0.9, 0.9, 0.9)); p.insert_text((40, 71), "PROGRESS NOTE PRINTOUT", fontsize=8)
-    p.draw_rect(pymupdf.Rect(36, 76, W - 36, 90), color=None, fill=(0.15, 0.15, 0.25)); p.insert_text((40, 87), "Patient Name (PATID): EXAMPLE,ALPHA (000999)", fontsize=8, color=(1, 1, 1))
+    if i == 0: X1 = p.insert_image(pymupdf.Rect(36, 14, 156, 54), pixmap=L1); X2 = p.insert_image(pymupdf.Rect(486, 14, 576, 44), pixmap=L2)
+    else: p.insert_image(pymupdf.Rect(36, 14, 156, 54), xref=X1); p.insert_image(pymupdf.Rect(486, 14, 576, 44), xref=X2)
     head = []
     if i == 0: head += ["Parameters Selected: Patient: EXAMPLE,ALPHA (000999), Date Range: 7/1/2026 - 12/31/2026", "Provider: DIVINE HEALTHCARE SERVICES, INC."]
     if i % 2 == 0:
@@ -56,15 +57,28 @@ for i in range(n):
                  "Note Type: Progress Note", "Service Start Time: 04:00 PM", "Service End Time: 05:30 PM", "Provider Name: SMITH, JANE, LCSW"]
     else:
         head += ["Final - Electronically Signed: 07/08/2026; 09:00 AM Date/Time: SYNTHETIC STAFF 07/08/2026 09:00 AM"]
+    sh = p.new_shape()
+    sh.draw_rect(pymupdf.Rect(36, 60, W - 36, 74)); sh.finish(color=None, fill=(0.9, 0.9, 0.9))
+    sh.draw_rect(pymupdf.Rect(36, 76, W - 36, 90)); sh.finish(color=None, fill=(0.15, 0.15, 0.25))
     y = 102
     for k in range(per):
-        p.insert_text((40, y), head[k] if k < len(head) else BODY[(i + k) % len(BODY)], fontsize=7)
-        if k % 4 == 0: p.draw_line((40, y + 2), (W - 40, y + 2), color=(0, 0, 0), width=0.3)
-        if k % 6 == 0: p.draw_rect(pymupdf.Rect(36, y - 8, W - 36, y + 3), color=(0, 0, 0), width=0.5)
+        if k % 4 == 0: sh.draw_line((40, y + 2), (W - 40, y + 2)); sh.finish(color=(0, 0, 0), width=0.3)
+        if k % 6 == 0: sh.draw_rect(pymupdf.Rect(36, y - 8, W - 36, y + 3)); sh.finish(color=(0, 0, 0), width=0.5)
         y += 11.4
-    p.draw_rect(pymupdf.Rect(36, 98, W - 36, y), color=(0, 0, 0), width=1)
-    p.insert_text((40, H - 20), f"Page {i + 1} of {n}", fontsize=7)
-d.save(out, garbage=3, deflate=True)`;
+    sh.draw_rect(pymupdf.Rect(36, 98, W - 36, y)); sh.finish(color=(0, 0, 0), width=1)
+    sh.commit()
+    tw = pymupdf.TextWriter(p.rect)
+    tw.append((40, 71), "PROGRESS NOTE PRINTOUT", font=font, fontsize=8)
+    tw.write_text(p)
+    tw = pymupdf.TextWriter(p.rect, color=(1, 1, 1))
+    tw.append((40, 87), "Patient Name (PATID): EXAMPLE,ALPHA (000999)", font=font, fontsize=8)
+    tw.write_text(p)
+    tw = pymupdf.TextWriter(p.rect); y = 102
+    for k in range(per):
+        tw.append((40, y), head[k] if k < len(head) else BODY[(i + k) % len(BODY)], font=font, fontsize=7); y += 11.4
+    tw.append((40, H - 20), f"Page {i + 1} of {n}", font=font, fontsize=7)
+    tw.write_text(p)
+d.save(out, deflate=True, garbage=1)`;
 // Runs pdf_text.py with the import of PyMuPDF made to fail as on a broken install (a missing dependency of PyMuPDF).
 const BROKEN = script => `import sys, runpy, importlib.abc
 class Block(importlib.abc.MetaPathFinder):
@@ -73,7 +87,7 @@ class Block(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, Block())
 sys.argv = [${JSON.stringify(script)}, *sys.argv[1:]]
 runpy.run_path(sys.argv[0], run_name='__main__')`;
-const SIZES = [3, PRINTOUT_PAGE_LIMIT + 1];
+const SIZES = [3, 201, 825, PRINTOUT_PAGE_LIMIT, PRINTOUT_PAGE_LIMIT + 1];
 let dir, files = {}, broken;
 before(async () => {
   if (!PY) return;
@@ -150,3 +164,56 @@ test('FINDING-PDF-01 | TESTED | pdfReaderFailure is total and names every exit s
   for (const s of ['', 'PCNX_PDF_ERROR={bad', 'PCNX_PDF_ERROR=[1]', 'PCNX_PDF_ERROR=7', null, 7]) assert.equal(readPdfError(s), null);
 });
 
+// ==== FINDING-PDF-02 ======================================================================================================
+// The printout reader (pdf_text.py with --inspect) reads up to PRINTOUT_PAGE_LIMIT pages, inside the callers' bounds.
+test('FINDING-PDF-02 | TESTED fixed Dec 5 2026 | synthetic printouts of 201, 825 and the limit\'s pages are read completely by the printout reader, inside its 30 s and 24 MiB bounds, and verified and split into notes; one page more is refused with a named code that says to narrow the date range', {skip}, async t => {
+  for (const n of [201, 825, PRINTOUT_PAGE_LIMIT]) {
+    const t0 = performance.now(), stdout = await readPrintoutPdf(files[n], {python: PY}), seconds = (performance.now() - t0) / 1000;
+    const pages = JSON.parse(stdout.split('\n').find(s => s.startsWith('PCNX_PDF_JSON=')).slice(14)), facts = readPdfInspection(stdout);
+    assert.deepEqual(pages.map(p => p.page), Array.from({length: n}, (_, i) => i + 1));
+    assert.ok(Buffer.byteLength(stdout) < 24 * 1024 * 1024 / 2, `${n}: output ${Buffer.byteLength(stdout)} bytes`);
+    assert.ok(seconds < 30, `${n}: ${seconds} s`);
+    const inspection = pdfPageForms(facts, pages.length);
+    assert.ok(inspection.inspected === true || inspection.reason === 'time_budget', `${n}: ${JSON.stringify(facts?.reason)}`);
+    assert.equal(inspection.pages_recognised, 0);
+    const t1 = performance.now(), v = verifyPrintout(pages, V, ID, {inspection}), docs = describePrintout(pages, V.form, 'a'.repeat(64)), checkSeconds = (performance.now() - t1) / 1000;
+    assert.deepEqual([v.identity_ok, v.dates_ok], [true, true], String(n));
+    assert.equal(docs.length, Math.ceil(n / 2)); assert.equal(docs.at(-1).last_page, n);
+    const page = pagePrintoutMetadata({pages, documents: docs, form: V.form}, {limit: 100, offset: n - 100});
+    assert.equal(page.document_metadata_scope.last_page, n);
+    t.diagnostic(`${n} pages: read ${seconds.toFixed(2)} s, output ${(Buffer.byteLength(stdout) / 1048576).toFixed(2)} MB, inspected ${inspection.inspected}, checks ${checkSeconds.toFixed(2)} s`);
+  }
+  await assert.rejects(readPrintoutPdf(files[PRINTOUT_PAGE_LIMIT + 1], {python: PY}), e => e.code === 'PRINTOUT_PAGE_LIMIT' && /Narrow the date range/.test(e.message));
+});
+// GUARD (billing): called with the file alone, as billing calls it, the reader keeps its 200-page limit: 201 and 825 pages
+// are refused exactly as before (no result line, the same message, exit status 1), and 3 pages give a result.
+test('FINDING-PDF-02 | guard: called with the file alone (billing\'s call) the reader still refuses more than 200 pages exactly as before and prints no failure line', {skip}, async () => {
+  for (const n of [201, 825, PRINTOUT_PAGE_LIMIT + 1]) {
+    const r = await settle(run(PY, ['-I', SCRIPT, files[n]], {windowsHide: true, timeout: 120000, maxBuffer: 1 << 26}));
+    assert.equal(r.e?.code, 1, String(n)); assert.equal(r.e.stdout, '', String(n));
+    assert.match(r.e.stderr, /ValueError: Printout exceeds 200-page limit\s*$/, String(n));
+  }
+  const ok = await run(PY, ['-I', SCRIPT, files[3]], {windowsHide: true, timeout: 120000});
+  assert.match(ok.stdout, /^PCNX_PDF_JSON=\[/); assert.equal(ok.stdout.split('\n').filter(Boolean).length, 1);
+});
+// GUARD (embedded document previews, document-pdf.mjs): a preview of more than 200 pages is refused with the same code and
+// message as before (then the reader refused it; now the preview reader keeps its own 200-page limit), and a short preview is
+// read as before. The page is a minimal fake of one embedded data-URL PDF frame (no browser).
+function previewContent(bytes) {
+  const src = 'data:application/pdf;base64,' + bytes.toString('base64'), origin = 'https://example.invalid';
+  const h = {evaluate: async (fn, arg) => arg === undefined ? {tag: 'IFRAME', src, srcdoc: false, origin} : true, dispose: async () => {}};
+  const frames = {count: async () => 1, isVisible: async () => true, elementHandle: async () => h, evaluate: async () => true, getAttribute: async () => src};
+  return {locator: () => frames};
+}
+test('FINDING-PDF-02 | guard: an embedded document preview of more than 200 pages is still refused with DOCUMENT_PDF_TEXT_UNAVAILABLE and its message; a 3-page preview is read', {skip}, async () => {
+  const saved = process.env.PCNX_PYTHON; process.env.PCNX_PYTHON = PY;
+  try {
+    for (const n of [201, 825]) {
+      const r = await settle(captureEmbeddedPdf({content: previewContent(await readFile(files[n])), verify: async () => {}, dir: path.join(dir, `preview-${n}`), id: '00000000-0000-4000-8000-00000000000' + (n % 10)}));
+      assert.equal(r.e?.code, 'DOCUMENT_PDF_TEXT_UNAVAILABLE', String(n));
+      assert.equal(r.e.message, 'The private preview PDF was retained, but its page structure could not be verified.');
+    }
+    const ok = await captureEmbeddedPdf({content: previewContent(await readFile(files[3])), verify: async () => {}, dir: path.join(dir, 'preview-3'), id: '00000000-0000-4000-8000-000000000003'});
+    assert.equal(ok.preview_pdf.pages, 3); assert.equal(ok.source_extraction.page_count, 3);
+  } finally { if (saved === undefined) delete process.env.PCNX_PYTHON; else process.env.PCNX_PYTHON = saved; }
+});

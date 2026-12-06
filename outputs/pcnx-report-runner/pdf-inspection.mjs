@@ -53,8 +53,9 @@ export function readPdfError(stdout){
  if(line===undefined)return null;
  try{const x=JSON.parse(line.slice('PCNX_PDF_ERROR='.length));return x&&typeof x==='object'&&!Array.isArray(x)?x:null;}catch{return null;}
 }
-// The most pages the printout reader reads (pdf_text.py with --inspect; billing, which passes the file alone, keeps 200).
-export const PRINTOUT_PAGE_LIMIT=200;
+// FINDING-PDF-02: the most pages the printout reader reads (pdf_text.py with --inspect; billing, which passes the file alone,
+// keeps 200; embedded previews keep 200 in document-pdf.mjs). Must equal the limit in pdf_text.py.
+export const PRINTOUT_PAGE_LIMIT=1500;
 // FINDING-PDF-01. Pure: the named outcome {code, status, message} for a failed run of pdf_text.py by the printout reader,
 // or null to keep today's outcome. e is the execFile error. Only an exit status (a number in e.code, which used to become the
 // job's code as a bare number) is translated; a named code (ENOENT, ERR_CHILD_PROCESS_STDIO_MAXBUFFER, ...) and a time-out

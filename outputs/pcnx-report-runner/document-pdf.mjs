@@ -11,7 +11,7 @@ import {isWebnow,captureWebnow} from './document-webnow.mjs';
 import {envPath} from './paths.mjs';
 import {readPdfInspection,pdfPageForms} from './pdf-inspection.mjs';
 
-const hash=b=>createHash('sha256').update(b).digest('hex'),max=20*1024*1024;
+const hash=b=>createHash('sha256').update(b).digest('hex'),max=20*1024*1024,PREVIEW_PAGE_LIMIT=200;
 const fail=(code,message)=>{throw new ReportError(code,message,422);};
 const valid=b=>b.length>=100&&b.length<=max&&b.subarray(0,5).toString()==='%PDF-';
 const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
@@ -74,7 +74,10 @@ export async function captureEmbeddedPdf({content,verify,dir,id}){
   await mkdir(dir,{recursive:true});const file=path.resolve(dir,`${id}.preview.pdf`);await writeFile(file,b,{flag:'wx'});
   const py=pdfPython();
   let pages,facts=null;
-  try{const {stdout}=await promisify(execFile)(py,[fileURLToPath(new URL('./pdf_text.py',import.meta.url)),file,'--inspect'],{windowsHide:true,timeout:30000,maxBuffer:24*1024*1024});pages=JSON.parse(stdout.split('\n').find(s=>s.startsWith('PCNX_PDF_JSON='))?.slice(14)||'null');facts=readPdfInspection(stdout);}
+  try{const {stdout}=await promisify(execFile)(py,[fileURLToPath(new URL('./pdf_text.py',import.meta.url)),file,'--inspect'],{windowsHide:true,timeout:30000,maxBuffer:24*1024*1024});pages=JSON.parse(stdout.split('\n').find(s=>s.startsWith('PCNX_PDF_JSON='))?.slice(14)||'null');facts=readPdfInspection(stdout);
+   // FINDING-PDF-02 (Dec 5 2026): pdf_text.py --inspect now reads up to 1,500 pages for printouts; an embedded preview keeps
+   // its 200-page limit and the refusal it had when the reader refused it (same code and message, below).
+   if(Array.isArray(pages)&&pages.length>PREVIEW_PAGE_LIMIT)throw new Error('preview page limit');}
   catch{fail('DOCUMENT_PDF_TEXT_UNAVAILABLE','The private preview PDF was retained, but its page structure could not be verified.');}
   if(!Array.isArray(pages)||!pages.length||pages.length>200||pages.some((p,i)=>p?.page!==i+1||typeof p.text!=='string')||pages.reduce((n,p)=>n+Buffer.byteLength(p.text),0)>2000000)fail('DOCUMENT_PDF_INVALID','The preview PDF page structure or text size is unsupported.');
   await verify();await binding.check();if(hash(await binding.bytes())!==sha)fail('DOCUMENT_SOURCE_CHANGED','Embedded PDF changed before acceptance.');
