@@ -27,7 +27,7 @@ import {BillingKernel} from './billing-kernel.mjs';
 import {authTelemetry} from './billing-auth.mjs';
 import {BrowserWorkers,workerCount} from './browser-workers.mjs';
 import {startKeepAlive,keepAliveMinutes} from './keep-alive.mjs';
-import {holdPolicy,startHoldWatch} from './hold-policy.mjs';
+import {holdPolicy,startHoldWatch,configureSigninCluster,SIGNIN_CLUSTER} from './hold-policy.mjs';
 import {startLockRepair,lockRepairEnabled,exclusiveConnectSlot} from './lock-repair.mjs';
 import {withCaller,takeBodyCaller,CALLER_HEADER,currentCaller} from './caller.mjs';
 import {configureFreshness,freshnessGlance,freshnessConfig,configureLiveReuse,liveReuseMode,liveSnapshot} from './freshness.mjs';
@@ -76,6 +76,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   configureCheckGroups(reconnectConfig); // workstream I: config.json check_eft_max_checks / check_eft_group_size (billing-check-groups.mjs)
   configureTitleOverrides(reconnectConfig); // workstream J: config.json report_title_overrides (report-title-overrides.mjs)
   stopEvidence=configureSwitchEvidence({dir:privateDir,enabled:reconnectConfig?.switch_evidence}); // Dec 5 2026: config.json switch_evidence (switch-evidence.mjs), counts only
+  configureSigninCluster(reconnectConfig); // Dec 5 2026 stall: config.json signin_cluster_recovery (hold-policy.mjs), off unless exactly true
   uninstallReconnect=installAutoReconnect(reconnect);
   if(runner&&typeof runner==='object'&&!runner.autoReconnect)runner.autoReconnect=reconnect;
   const queue = new Queue(store, runner, downloads, runInquiry, {workers,alerts,policy:holdPolicy(reconnectConfig)});
@@ -510,7 +511,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
       if (req.method === 'GET' && u.pathname === '/api/status') {
         const status = await browserStatus();
         const current = store.first(['running']);
-          send(200, { ...status, version, session_reuse_idle:true, browser_workers:workers?.status()??{limit:1,active:queue.active.size,review_required:0,isolation:'serial'},current_jobs:[...queue.active.keys()], billing_auth:authTelemetry(current?.performance?.auth || (store.queueHold()?.job_id ? store.job(store.queueHold().job_id)?.performance?.auth : null) || runner.billingAuthTelemetry), database_archive:archive?.status()??{enabled:false}, ...pauseStatus(), queued: store.count(['queued']), hold: holdStatus(), ...(queue.paused && !reviewPaused() && status.state === 'ready' ? { message: 'Signed in. Return to clean Home; the existing queue resumes automatically after verification.' } : {}), ...(current ? { current_job: current.id, message: current.message,...(!queue.paused?{state:'running'}:{}) } : {}), auto_reconnect: reconnect.snapshot(), keep_alive: {...keepAlive.state}, hold_policy: {...queue.policy, ...holdWatch.state}, lock_repair: {...lockRepair.state}, ...statusExtras(store,[...queue.active.keys()]), ...(reconnectMessage(status.state, current) ? { message: reconnectMessage(status.state, current) } : {}) }); return;
+          send(200, { ...status, version, session_reuse_idle:true, browser_workers:workers?.status()??{limit:1,active:queue.active.size,review_required:0,isolation:'serial'},current_jobs:[...queue.active.keys()], billing_auth:authTelemetry(current?.performance?.auth || (store.queueHold()?.job_id ? store.job(store.queueHold().job_id)?.performance?.auth : null) || runner.billingAuthTelemetry), database_archive:archive?.status()??{enabled:false}, ...pauseStatus(), queued: store.count(['queued']), hold: holdStatus(), ...(queue.paused && !reviewPaused() && status.state === 'ready' ? { message: 'Signed in. Return to clean Home; the existing queue resumes automatically after verification.' } : {}), ...(current ? { current_job: current.id, message: current.message,...(!queue.paused?{state:'running'}:{}) } : {}), auto_reconnect: reconnect.snapshot(), keep_alive: {...keepAlive.state}, hold_policy: {...queue.policy, ...holdWatch.state, signin_cluster_recovery: SIGNIN_CLUSTER.enabled===true}, lock_repair: {...lockRepair.state}, ...statusExtras(store,[...queue.active.keys()]), ...(reconnectMessage(status.state, current) ? { message: reconnectMessage(status.state, current) } : {}) }); return;
       }
       if (req.method === 'POST' && u.pathname === '/api/session/reuse') {
         const input = await readBody(req);
