@@ -48,7 +48,7 @@ export const SWITCH_EVIDENCE_SCHEMA=Object.freeze({
   careful_cancel:Object.freeze({pages:INT,one_page:BOOL,url_home:BOOL,read:list(['ok','unreadable','closed','late','skipped']),fence_home:BOOL,fence_logout:BOOL,fence_divine:BOOL,fence_clear:BOOL,in_time:BOOL,would_abort:BOOL}),
   // DEFECT-WORKERS-06, review and out-resolution (BrowserWorkers.resolveOne / reviewAll): one per retained window examined.
   keep_person_tabs:Object.freeze({site:list(['resolve_out','resolve_closed','review']),pages:INT,person_pages:INT,provable:BOOL,would_keep:BOOL}),
-  // DEFECT-AUTH-03, sign-in host checks (auth.mjs closeStaleSignInPopups, routeTaskSession): one per own popup checked.
+  // DEFECT-AUTH-03, sign-in host checks (auth.mjs closeStaleSignInPopups, and the end of a routed sign-in pass): one per own popup checked.
   signin_host:Object.freeze({effect:list(['popup_cleanup','identity_unresolved']),host_class:list(['accepted_today',...EVIDENCE_SIGNIN_HOSTS,'blank','other']),today:list(['examine_prompt','leave_open','identity_unresolved','timeout'])}),
 });
 
