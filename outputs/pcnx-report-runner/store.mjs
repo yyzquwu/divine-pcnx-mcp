@@ -11,7 +11,11 @@ import {chartRequestId} from './document-preflight.mjs';
 import {derivedValue, fallbackSql, registerReadFunctions} from './derived-columns.mjs';
 
 export const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
-export const key = f => JSON.stringify(Object.fromEntries(Object.keys(f).sort().map(k=>[k,k==='programs'?[...f[k]].sort():f[k]])));
+// Dec 3 2026 (DEFECT-STORE-02): programs is spread and sorted only when it is an array (or another iterable object); any other
+// value (a string, null, a number, a plain object) is keyed as its own JSON value, so programs:'BA' no longer keys like
+// ['A','B'] and programs:null no longer throws. Keys of array programs (every validated request) are byte-identical.
+const programsKey = p => p !== null && typeof p === 'object' && typeof p[Symbol.iterator] === 'function' ? [...p].sort() : p;
+export const key = f => JSON.stringify(Object.fromEntries(Object.keys(f).sort().map(k=>[k,k==='programs'?programsKey(f[k]):f[k]])));
 const scopeCols = "json_extract(k,'$.report'),json_extract(k,'$.programs'),COALESCE(json_extract(k,'$.date_basis'),'')";
 const scopeWhere = "json_extract(k,'$.report')=? AND json_extract(k,'$.programs')=? AND COALESCE(json_extract(k,'$.date_basis'),'')=?";
 const states = v => Array.isArray(v) ? v : [v];
