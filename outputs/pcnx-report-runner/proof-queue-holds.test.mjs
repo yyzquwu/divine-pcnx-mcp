@@ -1,6 +1,6 @@
 // Invariants of holds, restart recovery, priorities, wait and exclusive (queue.mjs, hold-policy.mjs), on the REAL
 // Queue, Store (in-memory SQLite) and BrowserWorkers, with synthetic collaborators. Ids INV-QUEUE-12..24.
-import test, {after} from 'node:test';
+import test, {after, mock} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync, mkdirSync} from 'node:fs';
 import path from 'node:path';
@@ -8,7 +8,7 @@ import {randomUUID} from 'node:crypto';
 import {fc, product, subsets} from './prop.mjs';
 import {Store} from './store.mjs';
 import {Queue, alertHold, requeueable} from './queue.mjs';
-import {holdPolicy, HOLD_DEFAULTS, expireWaiting, escalateStarved, settleWorkerHold, startHoldWatch} from './hold-policy.mjs';
+import {holdPolicy, HOLD_DEFAULTS, expireWaiting, escalateStarved, settleWorkerHold, startHoldWatch, behindWindowsMs} from './hold-policy.mjs';
 import {BrowserWorkers} from './browser-workers.mjs';
 import {reports} from './catalog.mjs';
 import {billingReportIds} from './billing-expected.mjs';
@@ -382,39 +382,288 @@ test('INV-QUEUE-24 | TESTED | without browser workers at most one job is ever ac
   store.close();
 });
 
-// DEFECT-QUEUE-01. escalateStarved's rule (hold-policy.mjs:54-55): exclusive work "deferred behind an out-of-pool
-// window for longer than worker_hold_window_minutes" escalates to the global review hold. The deferral stamp is set
-// once (queue.mjs:136, only when absent) and cleared only when the job starts (queue.mjs:147). If the first window
-// returns to the pool while a long read is still active, the exclusive job waits behind that read (queue.mjs:137)
-// with its old stamp; when a later read's window is set aside, the old stamp makes the job look starved at once.
-// Minimal reproduction: window 1 out for 2 minutes, then a 40-minute read, then window 2 out for 1 minute.
-async function staleDeferral() {
-  const store = new Store(':memory:'), MIN_ = 60000;
-  const w = new BrowserWorkers({}, 4, {autoClose: false});
-  const T = Date.now();
-  w.keep('w1', {}, 'preserved'); w.markOut('w1', {job_id: 'w1', code: 'WORKER_REVIEW_REQUIRED', report: 'census', since: iso(T - 42 * MIN_)});
-  const q = new Queue(store, idle, dir, async () => {}, {workers: w});
-  const J = q.submit({report: 'historical-eligibility', start_date: '2026-11-01', end_date: '2026-11-02', programs: ['ALL']});
-  await settle(5);
-  assert.ok(store.job(J.id).deferred_since, 'deferred behind window 1');
-  store.save({...store.job(J.id), deferred_since: iso(T - 42 * MIN_)});          // deferred 42 minutes ago (clock moved)
-  w.forget('w1');                                                                // window 1 back in the pool after 2 minutes
-  q.active.set('long-read', {parallel: true}); q.pump(); await settle(5);        // ...but a read is running: J waits behind it
-  assert.equal(store.job(J.id).state, 'queued');
-  q.active.delete('long-read');                                                  // 40 minutes later the read ends, its window is set aside
-  w.keep('w2', {}, 'preserved'); w.markOut('w2', {job_id: 'w2', code: 'WORKER_REVIEW_REQUIRED', report: 'census', since: iso(T - MIN_)});
-  q.pump(); await settle(5);
-  const escalated = escalateStarved(q, {now: T});                                // J has been behind window 2 for 1 minute
-  const out = {escalated, paused: q.paused, reason: q.pauseReason, stamp: store.job(J.id).deferred_since, T};
-  q.closing = true; store.close();
-  return out;
+// DEFECT-QUEUE-01 (fixed Dec 3 2026). escalateStarved's rule (hold-policy.mjs): exclusive work deferred behind
+// out-of-pool windows for longer than worker_hold_window_minutes escalates to the global review hold. The deferral
+// stamp is set once (queue.mjs pump, only when absent) and cleared only when the job starts. Before the fix the
+// stamp was also the escalation clock: if the first window returned to the pool while a long read was still active,
+// the exclusive job waited behind that read with its old stamp, and when a later read's window was set aside, the
+// old stamp made the job look starved at once. Now the stamp is kept exactly as before (saved records, the
+// hold_wait_max_hours bound), and the escalation clock leaves out every stretch in which the queue saw no retained
+// window (noteOuts, memory only).
+// Recorded scenario: window 1 out for 2 minutes, then a 40-minute read, then window 2 set aside; mocked clock.
+
+// Today's escalation decision (hold-policy.mjs at 92c33ea), frozen as the oracle. Byte-for-byte the old body.
+function escalateStarvedToday(queue, {now = Date.now()} = {}) {
+  const w = queue.workers, policy = queue.policy ?? holdPolicy();
+  if (!w?.outsLocal?.() || queue.workerHoldGlobal || queue.closing) return false;
+  const limit = policy.worker_hold_window_minutes * 60000;
+  const j = queue.store.jobs(['queued']).find(x => x.deferred_since && now - Date.parse(x.deferred_since) > limit);
+  if (!j) return false;
+  queue.workerHoldGlobal = true;
+  j.worker_hold = {scope: 'global', reason: 'exclusive_starved', since: new Date(now).toISOString()};
+  j.message = 'Waiting: exclusive PCNX work waited longer than the worker hold window behind a retained worker window, so the queue is held for review. Return every retained worker window to Home, then use Connect PCNX.';
+  queue.store.save(j);
+  queue.startHold('report_review', {code: 'WORKER_REVIEW_REQUIRED', job: j});
+  return true;
 }
-test('INV-QUEUE-39 | COUNTEREXAMPLE | exclusive work escalates to the global review hold only after it has waited longer than worker_hold_window_minutes behind retained worker windows', {todo: 'DEFECT-QUEUE-01'}, async () => {
-  const r = await staleDeferral();
-  assert.equal(r.escalated, false, 'escalated after 1 minute behind the current window (3 minutes behind windows in all)');
+// Read-only: would today's rule escalate in this state, and which job would it name?
+function todayPick(queue, now) {
+  const w = queue.workers, limit = (queue.policy ?? holdPolicy()).worker_hold_window_minutes * 60000;
+  if (!w?.outsLocal?.() || queue.workerHoldGlobal || queue.closing) return null;
+  return queue.store.jobs(['queued']).find(x => x.deferred_since && now - Date.parse(x.deferred_since) > limit) ?? null;
+}
+const withClock = async (start, fn) => { mock.timers.enable({apis: ['Date'], now: start}); try { return await fn(); } finally { mock.timers.reset(); } };
+const at = ms => mock.timers.setTime(ms);
+const MIN = 60000;
+
+async function staleDeferral(fn) {
+  const T0 = Date.parse('2026-12-03T17:00:00.000Z');
+  return withClock(T0, async () => {
+    const store = new Store(':memory:');
+    const w = new BrowserWorkers({}, 4, {autoClose: false});
+    w.keep('w1', {}, 'preserved'); w.markOut('w1', {job_id: 'w1', code: 'WORKER_REVIEW_REQUIRED', report: 'census', since: iso(T0)});
+    const q = new Queue(store, idle, dir, async () => {}, {workers: w});
+    const J = q.submit({report: 'historical-eligibility', start_date: '2026-11-01', end_date: '2026-11-02', programs: ['ALL']});
+    await settle(5);
+    assert.equal(store.job(J.id).deferred_since, iso(T0), 'deferred behind window 1');
+    at(T0 + 2 * MIN); w.forget('w1');                                              // window 1 back in the pool after 2 minutes
+    q.active.set('long-read', {parallel: true}); q.pump(); await settle(5);        // ...but a read is running: J waits behind it
+    assert.equal(store.job(J.id).state, 'queued');
+    for (let m = 3; m < 42; m++) { at(T0 + m * MIN); assert.equal(escalateStarved(q, {now: Date.now()}), false); } // watch ticks meanwhile
+    at(T0 + 42 * MIN); q.active.delete('long-read');                              // 40 minutes later the read ends, its window is set aside
+    w.keep('w2', {}, 'preserved'); w.markOut('w2', {job_id: 'w2', code: 'WORKER_REVIEW_REQUIRED', report: 'census', since: iso(T0 + 42 * MIN)});
+    q.pump(); await settle(5);
+    try { return await fn({q, store, w, J, T0}); } finally { q.closing = true; store.close(); }
+  });
+}
+test('INV-QUEUE-39 | TESTED | fixed Dec 3 2026 | exclusive work escalates to the global review hold only after it has waited longer than worker_hold_window_minutes behind retained worker windows', async () => {
+  await staleDeferral(async ({q, store, J, T0}) => {
+    at(T0 + 43 * MIN);
+    assert.equal(escalateStarved(q, {now: Date.now()}), false, 'behind windows 3 minutes in all (2 + 1)');
+    assert.equal(q.paused, false); assert.equal(store.queueHold(), null);
+    at(T0 + 70 * MIN);                                                             // 2 + 28 = 30 minutes: not longer than the window
+    assert.equal(escalateStarved(q, {now: Date.now()}), false);
+    at(T0 + 70 * MIN + 1);                                                         // 30 minutes and 1 ms behind windows
+    assert.equal(escalateStarved(q, {now: Date.now()}), true);
+    assert.equal(q.pauseReason, 'report_review'); assert.equal(q.workerHoldGlobal, true); assert.equal(q.holdAutoRelease, false);
+    assert.equal(store.queueHold().code, 'WORKER_REVIEW_REQUIRED');
+    assert.equal(store.job(J.id).worker_hold.reason, 'exclusive_starved'); assert.equal(store.job(J.id).deferred_since, iso(T0));
+  });
 });
-test('DEFECT-QUEUE-01 pin | current behaviour: a deferral stamp from an earlier, already resolved window escalates the queue to a global review hold the moment a later window is set aside', async () => {
-  const r = await staleDeferral();
-  assert.equal(r.escalated, true); assert.equal(r.paused, true); assert.equal(r.reason, 'report_review');
-  assert.equal(Date.parse(r.stamp), r.T - 42 * 60000, 'the stamp was never refreshed');
+test('DEFECT-QUEUE-01 pin | fixed Dec 3 2026: a deferral stamp from an earlier, already resolved window no longer escalates the moment a later window is set aside; the stamp itself is saved unchanged, as before', async () => {
+  await staleDeferral(async ({q, store, J, T0}) => {
+    at(T0 + 43 * MIN);
+    assert.ok(todayPick(q, Date.now()), 'the frozen pre-fix rule would escalate here');
+    assert.equal(escalateStarved(q, {now: Date.now()}), false);
+    assert.equal(q.paused, false); assert.equal(q.pauseReason, null); assert.equal(q.workerHoldGlobal, false);
+    assert.equal(store.job(J.id).deferred_since, iso(T0), 'the stamp is never refreshed (saved record as before)');
+    assert.equal(store.job(J.id).worker_hold, undefined);
+  });
+});
+
+// The other side: a job that stays behind retained windows without a break escalates at exactly today's tick.
+// Domain: window {5, 30, 240} min x tick offsets around the limit {-15 s, -1 ms, 0, +1 ms, +15 s} x whether a
+// restart happened while the window stayed out (the stamp is then read from the saved record) = 30 cases.
+test('INV-QUEUE-39 liveness | PROVED-EXHAUSTIVE | exclusive work behind retained windows without a break escalates at the same tick as before the fix', async () => {
+  let cases = 0;
+  for (const [minutes, off, restart] of product([5, 30, 240], [-15000, -1, 0, 1, 15000], [false, true])) {
+    const T0 = Date.parse('2026-12-03T17:00:00.000Z'), L = minutes * MIN;
+    await withClock(T0, async () => {
+      const store = new Store(':memory:'), policy = holdPolicy({worker_hold_window_minutes: minutes});
+      let w = new BrowserWorkers({}, 4, {autoClose: false});
+      w.keep('w1', {}, 'preserved'); w.markOut('w1', {job_id: 'w1', code: 'WORKER_REVIEW_REQUIRED', report: 'census', since: iso(T0)});
+      let q = new Queue(store, idle, dir, async () => {}, {workers: w, policy});
+      const J = q.submit({report: 'historical-eligibility', start_date: '2026-11-01', end_date: '2026-11-02', programs: ['ALL']});
+      await settle(5);
+      for (let t = T0 + 15000; t < T0 + L + off; t += 15000) { at(t); assert.equal(escalateStarved(q, {now: t}), false); }
+      if (restart) {                     // a restart whose first observation already sees a retained window again
+        q.closing = true; delete store.reviewHold; store.stmts.clear();
+        w = new BrowserWorkers({}, 4, {autoClose: false});
+        w.keep('w9', {}, 'preserved'); w.markOut('w9', {job_id: 'w9', code: 'WORKER_REVIEW_REQUIRED', report: 'census', since: iso(Date.now())});
+        q = new Queue(store, idle, dir, async () => {}, {workers: w, policy}); q.pump(); await settle(5);
+        assert.equal(store.job(J.id).deferred_since, iso(T0), 'the saved stamp is read back unchanged');
+      }
+      at(T0 + L + off);
+      const today = !!todayPick(q, Date.now());
+      assert.equal(escalateStarved(q, {now: Date.now()}), today, JSON.stringify({minutes, off, restart}));
+      assert.equal(today, off > 0);
+      q.closing = true; store.close(); cases++;
+    });
+  }
+  assert.equal(cases, 30);
+});
+
+// The pure clock over a break list (hold-policy.mjs behindWindowsMs), against a direct integration of a step
+// function. Domain: up to 6 breaks anywhere in a 3-hour span, overlapping or not, any stamp and any now; 2000 runs.
+test('INV-QUEUE-39 clock | TESTED | behindWindowsMs equals the time from the stamp to now outside every break, never exceeds the stamp age, and equals it with no break', () => {
+  fc.assert(fc.property(
+    fc.array(fc.record({start: fc.integer({min: 0, max: 180}), len: fc.integer({min: 0, max: 60})}), {maxLength: 6}),
+    fc.integer({min: 0, max: 180}), fc.integer({min: 0, max: 240}),
+    (raw, s, n) => {
+      const breaks = raw.map(b => ({start: b.start * MIN, end: (b.start + b.len) * MIN})), base = Date.parse('2026-12-03T00:00:00.000Z');
+      const shifted = breaks.map(b => ({start: base + b.start, end: base + b.end}));
+      const got = behindWindowsMs(iso(base + s * MIN), shifted, base + n * MIN);
+      let expect = 0; for (let m = s; m < n; m++) if (!breaks.some(b => b.start <= m * MIN && (m + 1) * MIN <= b.end)) expect += MIN;
+      assert.equal(got, n >= s ? expect : (n - s) * MIN);
+      assert.ok(got <= (n - s) * MIN);
+      assert.equal(behindWindowsMs(iso(base + s * MIN), [], base + n * MIN), (n - s) * MIN);
+    }), {numRuns: Number(process.env.PCNX_PROP_RUNS ?? 2000)});
+});
+
+// Guard. The real Queue and Store with BrowserWorkers whose only fakes are the browser (acquire returns a synthetic
+// runner, release keeps or frees it, as the real release does without pages). Two worlds run the same generated
+// event sequence on a mocked clock: world A uses the fixed escalateStarved, world B the frozen copy of today's.
+// Events: an exclusive request (historical eligibility) or a parallel read (census) arrives; a running read ends,
+// normally or with its window set aside (then settled by the real settleWorkerHold: local out, or today's global hold
+// for a second window); the exclusive job ends; a person returns one set-aside window (then the queue pumps, as after
+// resolveOuts); a person returns every window and uses Connect PCNX; the service restarts (windows are gone, saved
+// jobs reload); time passes (15 s to 45 min). After every event both worlds run a watch tick (expireWaiting then
+// escalation). Checked after every event: until world B escalates where A does not, the two worlds are identical
+// (every saved job, statuses, messages, pause state, the saved hold, hold statistics, windows held and out, alert lines);
+// A never escalates at a tick where B does not; and A escalates exactly when the pre-fix rule names a job and some named
+// candidate has been behind retained windows longer than the window, by an independent integration of the outs timeline
+// (a restart forgets the timeline before it, so earlier time counts from the stamp as today).
+class FakeBrowserWorkers extends BrowserWorkers {
+  constructor(world, limit) { super({}, limit, {autoClose: false}); this.world = world; }
+  async acquire(id) {
+    if (this.active.has(id) || this.active.size >= this.capacity()) throw new ReportError('BUSY', 'All browser workers are occupied.', 409);
+    const r = {id, status: async () => ({state: 'ready'}), close: async () => {}, run: f => this.world.gate(id, 'read')};
+    this.active.set(id, {runner: r}); return r;
+  }
+  async release(id, {preserve = false, interrupted = false} = {}) {
+    const slot = this.active.get(id); if (!slot) return;
+    try { if (!interrupted && preserve) { this.keep(id, slot.runner, 'preserved'); return false; } return true; } finally { this.active.delete(id); }
+  }
+}
+class World {
+  constructor(name, escalate, store) {
+    this.name = name; this.escalate = escalate; this.store = store; this.ids = []; this.gates = new Map(); this.epoch = 0;
+    this.alertFile = path.join(dir, `alerts-${name}-${randomUUID()}.jsonl`);
+    this.timeline = []; this.open();
+  }
+  open() {
+    this.epoch++; this.gates = new Map(); this.timeline = [];
+    this.workers = new FakeBrowserWorkers(this, 3);
+    const main = {status: async () => ({state: 'ready'}), close: async () => {}, canConnect: async () => true};
+    this.q = new Queue(this.store, main, dir, (f, id) => this.gate(id, 'excl'), {workers: this.workers, alerts: {file: this.alertFile}});
+    const q = this.q; setImmediate(() => q.pump());
+  }
+  gate(id, kind) { return new Promise((resolve, reject) => this.gates.set(id, {kind, resolve, reject})); }
+  restart() { this.q.closing = true; delete this.store.reviewHold; this.store.stmts.clear(); this.open(); }
+  note(now) { this.timeline.push({t: now, out: !!this.workers.outsLocal()}); }
+  // Independent model of the escalation clock: integrate the outs step function from the stamp; before this
+  // process's first observation the time counts as behind windows (the break record is memory only).
+  behind(since, now) {
+    const s = Date.parse(since), tl = this.timeline;
+    if (!tl.length || now <= s) return now - s;
+    let total = Math.max(0, Math.min(now, tl[0].t) - s);
+    for (let i = 0; i < tl.length; i++) {
+      const a = Math.max(tl[i].t, s), b = Math.min(i + 1 < tl.length ? tl[i + 1].t : now, now);
+      if (tl[i].out && b > a) total += b - a;
+    }
+    return total;
+  }
+  snapshot() {
+    const map = new Map(this.ids.map((id, i) => [id, `#${i}`]));
+    const swap = v => typeof v === 'string' ? v.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, m => map.get(m) ?? '#?')
+      : Array.isArray(v) ? v.map(swap) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).filter(([k]) => !k.endsWith('_ms')).map(([k, x]) => [swap(k), swap(x)])) : v;
+    let alerts = ''; try { alerts = readFileSync(this.alertFile, 'utf8'); } catch {}
+    const q = this.q, w = this.workers;
+    return swap({jobs: this.store.jobs(), hold: this.store.queueHold(), paused: q.paused, reason: q.pauseReason, global: q.workerHoldGlobal,
+      autoRelease: q.holdAutoRelease, stats: q.holdStats, held: [...w.held.keys()], outs: [...w.outs], active: [...q.active.keys()], alerts});
+  }
+}
+const pad = n => String(n).padStart(2, '0');
+async function apply(world, e, n) {
+  const q = world.q, w = world.workers;
+  const running = kind => [...world.gates].filter(([, g]) => g.kind === kind);
+  if (e.t === 'wait') {/* the caller moved the shared clock */}
+  else if (e.t === 'excl' || e.t === 'read') {
+    const f = e.t === 'excl' ? {report: 'historical-eligibility', start_date: `2026-${pad(1 + Math.floor(n / 28))}-${pad(1 + n % 28)}`, end_date: '2026-12-31', programs: ['ALL']}
+      : censusFilters(`r${n}`);
+    try { const j = q.submit(f, 0, {priority: e.priority}); if (!world.ids.includes(j.id)) world.ids.push(j.id); } catch (err) { world.lastError = err.code; }
+  } else if (e.t === 'endRead' || e.t === 'endExcl') {
+    const list = running(e.t === 'endRead' ? 'read' : 'excl');
+    if (list.length) {
+      const [id, g] = list[e.k % list.length]; world.gates.delete(id);
+      if (e.aside) g.reject(Object.assign(new ReportError('WORKER_REVIEW_REQUIRED', 'synthetic window review', 409), {worker_review_required: true}));
+      else g.resolve(e.t === 'endRead' ? {name: 'synthetic.xlsx'} : {verified: true});
+    }
+  } else if (e.t === 'readAside') {          // a read arrives and its window is set aside as soon as it runs
+    try { const j = q.submit(censusFilters(`r${n}`)); if (!world.ids.includes(j.id)) world.ids.push(j.id); await settle(10);
+      const g = world.gates.get(j.id); if (g) { world.gates.delete(j.id); g.reject(Object.assign(new ReportError('WORKER_REVIEW_REQUIRED', 'synthetic window review', 409), {worker_review_required: true})); } }
+    catch (err) { world.lastError = err.code; }
+  } else if (e.t === 'return') {
+    const outs = [...w.outs.keys()];
+    if (outs.length) { w.forget(outs[e.k % outs.length]); setImmediate(() => q.pump()); }
+  } else if (e.t === 'connect') {
+    for (const k of [...w.held.keys()]) w.forget(k);
+    if (q.paused) try { q.resume({reviewed: true}); } catch (err) { world.lastError = err.code; }
+    setImmediate(() => q.pump());
+  } else if (e.t === 'restart') world.restart();
+  await settle(30);
+  world.note(Date.now());
+}
+const eventArb = fc.oneof(
+  {weight: 4, arbitrary: fc.record({t: fc.constant('wait'), ms: fc.oneof(fc.integer({min: 15000, max: 45 * MIN}), fc.constantFrom(15000, MIN, 2 * MIN, 29 * MIN, 30 * MIN, 31 * MIN))})},
+  {weight: 2, arbitrary: fc.record({t: fc.constant('excl'), priority: fc.constantFrom('interactive', 'operational', 'backfill')})},
+  {weight: 3, arbitrary: fc.record({t: fc.constant('read'), priority: fc.constantFrom('interactive', 'operational', 'backfill')})},
+  {weight: 4, arbitrary: fc.record({t: fc.constant('endRead'), k: fc.nat(5), aside: fc.boolean()})},
+  {weight: 1, arbitrary: fc.record({t: fc.constant('endExcl'), k: fc.constant(0), aside: fc.constant(false)})},
+  {weight: 2, arbitrary: fc.record({t: fc.constant('return'), k: fc.nat(5)})},
+  {weight: 2, arbitrary: fc.constant({t: 'readAside'})},
+  {weight: 1, arbitrary: fc.constant({t: 'connect'})},
+  {weight: 1, arbitrary: fc.constant({t: 'restart'})});
+// spec false: only the guard (passes on the unfixed queue too). spec true: also the exact rule for world A.
+async function sequences(spec) {
+  const tally = {runs: 0, events: 0, ticks: 0, todayEscalations: 0, bothSameTick: 0, removed: 0, laterEscalations: 0, deferred: 0, breaksOverStamp: 0};
+  // Half the sequences open with the recorded situation: a read running, another read's window set aside, an
+  // exclusive request deferred behind it, and that window returned while the first read is still running.
+  const opening = [{t: 'read', priority: 'interactive'}, {t: 'readAside'}, {t: 'excl', priority: 'interactive'}, {t: 'return', k: 0}];
+  const sequenceArb = fc.tuple(fc.boolean(), fc.array(eventArb, {minLength: 4, maxLength: 40})).map(([o, tail]) => o ? [...opening, ...tail] : tail);
+  await fc.assert(fc.asyncProperty(sequenceArb, async events => {
+    const T0 = Date.parse('2026-12-03T17:00:00.000Z');
+    await withClock(T0, async () => {
+      const A = new World('A', escalateStarved, new Store(':memory:')), B = new World('B', escalateStarvedToday, new Store(':memory:'));
+      await settle(5); A.note(Date.now()); B.note(Date.now());
+      let lockstep = true; tally.runs++;
+      try {
+        for (let n = 0; n < events.length; n++) {
+          const e = events[n]; tally.events++;
+          if (e.t === 'wait') at(Date.now() + e.ms);                                 // one clock for both worlds
+          await apply(A, e, n); if (lockstep) await apply(B, e, n);
+          // One watch tick in each world (hold-policy.mjs startHoldWatch: expireWaiting, then escalation).
+          const now = Date.now(); tally.ticks++;
+          expireWaiting(A.q, {now}); if (lockstep) expireWaiting(B.q, {now});
+          const limit = A.q.policy.worker_hold_window_minutes * MIN;
+          const pickA = todayPick(A.q, now);
+          const expectA = !!pickA && A.store.jobs(['queued']).some(x => x.deferred_since && now - Date.parse(x.deferred_since) > limit && A.behind(x.deferred_since, now) > limit);
+          if (A.store.jobs(['queued']).some(x => x.deferred_since)) tally.deferred++;
+          if (pickA && !expectA) tally.breaksOverStamp++;
+          const didA = A.escalate(A.q, {now});
+          if (spec) assert.equal(didA, expectA, `A at event ${n}`);
+          if (didA) assert.equal(A.store.job(pickA.id).worker_hold?.reason, 'exclusive_starved', 'A names the job today names');
+          if (lockstep) {
+            const didB = B.escalate(B.q, {now});
+            if (didB) tally.todayEscalations++;
+            if (didA) assert.equal(didB, true, 'A escalated at a tick where today does not');
+            if (didA && didB) tally.bothSameTick++;
+            if (didB && !didA) { tally.removed++; lockstep = false; }
+            else { await settle(5); assert.deepEqual(A.snapshot(), B.snapshot(), `worlds differ after event ${n} ${JSON.stringify(e)}`); }
+          } else if (didA) tally.laterEscalations++;
+          await settle(5); A.note(Date.now()); if (lockstep) B.note(Date.now());
+        }
+      } finally { A.q.closing = true; B.q.closing = true; A.store.close(); B.store.close(); }
+    });
+  }), {numRuns: Number(process.env.PCNX_PROP_RUNS ?? 300)});
+  console.log(`INV-QUEUE-39 ${spec ? 'rule' : 'guard'} tally ` + JSON.stringify(tally));
+  return tally;
+}
+test('INV-QUEUE-39 guard | TESTED | fixed Dec 3 2026 | over generated queue event sequences the fixed queue never escalates earlier than today or at a tick where today does not, names the same job when it does, and does everything else identically', async () => {
+  const tally = await sequences(false);
+  assert.ok(tally.todayEscalations > 0 && tally.bothSameTick > 0, JSON.stringify(tally));
+});
+test('INV-QUEUE-39 rule | TESTED | fixed Dec 3 2026 | over the same generated sequences the fixed queue escalates exactly when the pre-fix rule names a job and a named candidate has been behind retained windows longer than the window (independent integration of the outs timeline)', async () => {
+  const tally = await sequences(true);
+  assert.ok(tally.removed > 0 && tally.bothSameTick > 0 && tally.breaksOverStamp > 0, JSON.stringify(tally));
 });

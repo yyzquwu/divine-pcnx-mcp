@@ -51,13 +51,53 @@ export function expireWaiting(queue,{now=Date.now()}={}){
   return expired;
 }
 
-// Review fix 5: exclusive work (billing, discovery, eligibility, Admission Client Search) deferred behind an out-of-pool
-// window for longer than worker_hold_window_minutes escalates to the global review hold instead of waiting silently.
+// DEFECT-QUEUE-01 (fixed Dec 3 2026): the escalation clock below counts only time spent behind retained worker windows.
+// The deferral stamp (deferred_since) is kept exactly as before: saved with the job, set once, cleared when the job
+// starts, and still the start of the hold_wait_max_hours bound. noteOuts records, in memory only, each stretch in which
+// the queue saw no retained window (a "break": from the first observation that saw none to the next one that saw one
+// again). Queue.pump and escalateStarved observe, so every change of the retained windows the queue makes is followed
+// by an observation. A break is taken off the job's wait; nothing else reads it.
+// Direction: breaks only subtract, so escalation happens at the same tick as before or not at that tick; with no break
+// since the stamp it is the same tick. A missed observation or a dropped break counts that time as behind windows,
+// as before. After a restart the time before the first observation counts from the stamp, as before.
+export const OUT_BREAKS_KEEP_MS=73*3600000,OUT_BREAKS_MAX=1000;
+export function noteOuts(queue,now=Date.now()){
+  try{
+    const w=queue.workers;if(!w||!Number.isFinite(now))return;
+    const out=!!w.outsLocal?.(),b=queue.outBreaks??=[],last=b[b.length-1];
+    if(!out){if(last?.open){last.start=Math.min(last.start,now);last.end=Math.max(last.end,now);}else b.push({start:now,end:now,open:true});}
+    else if(last?.open){last.end=Math.max(last.end,now);last.open=false;}
+    while(b.length>OUT_BREAKS_MAX||b.length&&!b[0].open&&b[0].end<now-OUT_BREAKS_KEEP_MS)b.shift();
+  }catch{/* a missed observation: that time counts as behind windows, as before */}
+}
+// Pure: milliseconds from the stamp to now outside every break (breaks may overlap). Equals now-stamp with no break and
+// never exceeds it; NaN for an unreadable stamp (the old comparison is then false too).
+export function behindWindowsMs(since,breaks,now){
+  const s=Date.parse(since);if(!Number.isFinite(s))return NaN;
+  if(!(now>s))return now-s;
+  const parts=(breaks??[]).map(b=>[Math.max(b.start,s),Math.min(b.end,now)]).filter(([a,z])=>z>a).sort((x,y)=>x[0]-y[0]);
+  let off=0,cur=-Infinity;
+  for(const [a,z] of parts){const from=Math.max(a,cur);if(z>from)off+=z-from;cur=Math.max(cur,z);}
+  return now-s-off;
+}
+// Pure decision (queued jobs, break list, time and window in; a job or null out; no clock, store or browser): the job the
+// pre-fix rule names (the first queued job whose stamp is older than the window), returned only when one of the jobs that
+// rule accepts has also been behind retained windows for longer than the window. So the named job, when there is one, is
+// the same as before the fix.
+export function starvedJob(queued,breaks,now,limit){
+  const late=(queued??[]).filter(x=>x?.deferred_since&&now-Date.parse(x.deferred_since)>limit);
+  return late.length&&late.some(x=>behindWindowsMs(x.deferred_since,breaks,now)>limit)?late[0]:null;
+}
+
+// Review fix 5: exclusive work (billing, discovery, eligibility, Admission Client Search) that has spent longer than
+// worker_hold_window_minutes in all behind out-of-pool windows escalates to the global review hold instead of waiting
+// silently (DEFECT-QUEUE-01 above: time with no retained window does not count).
 export function escalateStarved(queue,{now=Date.now()}={}){
+  noteOuts(queue,now);
   const w=queue.workers,policy=queue.policy??holdPolicy();
   if(!w?.outsLocal?.()||queue.workerHoldGlobal||queue.closing)return false;
   const limit=policy.worker_hold_window_minutes*60000;
-  const j=queue.store.jobs(['queued']).find(x=>x.deferred_since&&now-Date.parse(x.deferred_since)>limit);
+  const j=starvedJob(queue.store.jobs(['queued']),queue.outBreaks,now,limit);
   if(!j)return false;
   queue.workerHoldGlobal=true;
   j.worker_hold={scope:'global',reason:'exclusive_starved',since:new Date(now).toISOString()};
