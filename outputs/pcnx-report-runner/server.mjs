@@ -11,6 +11,7 @@ import { publicBillingExports, billingReportIds } from './billing-expected.mjs';
 import { Store } from './store.mjs';
 import { Queue, alertHold, signInWaitMessage } from './queue.mjs';
 import { AutoReconnect, installAutoReconnect, CODES as RECONNECT, explicitRequest, isRefusal } from './auto-reconnect.mjs';
+import { configureSwitchEvidence } from './switch-evidence.mjs';
 import {restartOwnSignIn} from './auth.mjs';
 import { inquire, dates } from './inquiry.mjs';
 import {documents} from './documents.mjs';
@@ -41,7 +42,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   const capacity=workerCount(browserWorkers);
   for(const ms of [shutdownGraceMs,shutdownAbortMs])if(!Number.isSafeInteger(ms)||ms<0||ms>300000)throw new ReportError('INVALID_CONFIG','Shutdown time limits must be integers from 0 to 300000 milliseconds.');
   // Bind FIRST: duplicate launches cannot touch state, reconstruct jobs or recover browsers.
-  let handler, lease, closing, uninstallReconnect = () => {};
+  let handler, lease, closing, uninstallReconnect = () => {}, stopEvidence = async () => {};
   // 0.18.45: each request carries its caller label (X-PCNX-Requested-By, or a body requested_by) to queue.submit.
   const server = http.createServer((req,res) => handler ? withCaller(req.headers[CALLER_HEADER],()=>handler(req,res)) : (res.writeHead(503),res.end()));
   await new Promise((resolve,reject) => { server.once('error',reject);server.listen(port,'127.0.0.1',resolve); });
@@ -74,6 +75,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   configureFreshness(reconnectConfig);configureLiveReuse(reconnectConfig);ensureUsage(store); // 0.18.45: config.json freshness_policy; usage_events table
   configureCheckGroups(reconnectConfig); // workstream I: config.json check_eft_max_checks / check_eft_group_size (billing-check-groups.mjs)
   configureTitleOverrides(reconnectConfig); // workstream J: config.json report_title_overrides (report-title-overrides.mjs)
+  stopEvidence=configureSwitchEvidence({dir:privateDir,enabled:reconnectConfig?.switch_evidence}); // Dec 5 2026: config.json switch_evidence (switch-evidence.mjs), counts only
   uninstallReconnect=installAutoReconnect(reconnect);
   if(runner&&typeof runner==='object'&&!runner.autoReconnect)runner.autoReconnect=reconnect;
   const queue = new Queue(store, runner, downloads, runInquiry, {workers,alerts,policy:holdPolicy(reconnectConfig)});
@@ -750,12 +752,12 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
       if(!await drain(shutdownAbortMs))throw new ReportError('SHUTDOWN_INCOMPLETE','Browser shutdown did not settle in time. The service remains closed to new work and retains its database and ownership lease.',503);
     }
     browserCloseWork ||= Promise.resolve().then(async()=>{await workers?.close();await runner.close();}).catch(e=>{browserCloseWork=null;throw e;});
-    await boundedClose(()=>browserCloseWork);await workflows?.close();await comparisons.close();server.closeAllConnections();await new Promise(r=>server.close(r));await archive?.close();store.close();await lease.release();uninstallReconnect();
+    await boundedClose(()=>browserCloseWork);await workflows?.close();await comparisons.close();server.closeAllConnections();await new Promise(r=>server.close(r));await archive?.close();store.close();await lease.release();uninstallReconnect();await stopEvidence();
   })().catch(e=>{closing=null;throw e;}) };
   setImmediate(() => queue.pump());
   scheduleRecover();
   return app;
-  } catch(e) { uninstallReconnect();server.closeAllConnections();await new Promise(r=>server.close(r));await lease?.release();throw e; }
+  } catch(e) { uninstallReconnect();void stopEvidence();server.closeAllConnections();await new Promise(r=>server.close(r));await lease?.release();throw e; }
 }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   // Unset or empty variables keep the createServer defaults. A relative value stops the server before it binds.

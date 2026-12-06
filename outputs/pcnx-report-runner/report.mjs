@@ -21,6 +21,7 @@ import {readCatalogHeader,readControlDefaults,dateShapes,headerVerdict} from './
 import {withTitleOverride} from './report-title-overrides.mjs'; // workstream J
 import {runStarted,viewerWaitState} from './report-viewer-wait.mjs'; // workstream J: blank-viewer diagnosis
 import {isBlankProgramRequest,BLANK_PROGRAMS,blankProgramSelection} from './program-scope.mjs';
+import {switchEvidenceOn,recordSwitchEvidence,homeTeardownFacts} from './switch-evidence.mjs';
 // 0.18.45: tags a main-window surface met before a job opened anything (hold-policy.mjs uses the same codes).
 const mainSurface=e=>{if(e&&typeof e==='object'&&['UNEXPECTED_OPEN_FORM','WORKER_REVIEW_REQUIRED','REPORT_DATE_REVIEW_REQUIRED'].includes(e.code))e.main_surface=true;return e;};
 
@@ -256,7 +257,11 @@ export function homeBlocking(counts,switches=HOME_BLOCKER_SWITCHES){
 async function homeProof(r,{timeoutMs=3000,allowedPages}={},auth,clearAuth=async()=>true,switches=null){
     const p=r.page,ctx=r.ctx;
     const on=switches?HOME_BLOCKER_FORMS.filter(f=>switches[f]===true):[],enabled=Object.fromEntries(on.map(f=>[f,true]));
-    const content=async()=>!homeBlocking(homeFormCounts(await p.evaluate(homeFormsInPage)),enabled).length;
+    // Dec 5 2026 (switch evidence, DEFECT-REPORT-06): on the retained-worker proof only (switches given) and with switch_evidence
+    // on, the Home-content counts are read once where the stricter proof would read them, never awaited by the proof, and
+    // recorded with today's state once both are known. With a form switched on, its own first read is used instead.
+    const evidence=switches!==null&&switchEvidenceOn();let evidenceRead,settled=false;
+    const content=async()=>{const read=p.evaluate(homeFormsInPage);if(evidence&&!evidenceRead)evidenceRead=Promise.resolve(read);return !homeBlocking(homeFormCounts(await read),enabled).length;};
     const budget=Number.isSafeInteger(timeoutMs)&&timeoutMs>=50&&timeoutMs<=3000?timeoutMs:3000,started=performance.now();
     const pages=allowedPages===undefined?[p]:Array.isArray(allowedPages)?[...allowedPages]:allowedPages;
     const owned=()=>!!p&&!!ctx&&!p.isClosed()&&r.page===p&&r.ctx===ctx&&p.url()===`${origin}/#/home`&&Array.isArray(pages)&&pages.includes(p)&&new Set(pages).size===pages.length&&ctx.pages().every(q=>pages.includes(q))&&pages.every(q=>q.isClosed()||ctx.pages().includes(q));
@@ -265,14 +270,16 @@ async function homeProof(r,{timeoutMs=3000,allowedPages}={},auth,clearAuth=async
     try{result=await Promise.race([(async()=>{
       if(!owned())return 'ownership_or_route';
       if(!await clear())return 'dialog_or_form';
+      if(evidence&&!on.length&&!settled){try{evidenceRead=Promise.resolve(p.evaluate(homeFormsInPage));}catch(e){evidenceRead=Promise.reject(e);}evidenceRead.catch(()=>{});}
       if(on.length&&!await content())return 'home_content';
       if(!await auth(p))return 'authentication';
       if(!owned()||!await clear()||on.length&&!await content()||!owned())return 'surface_changed';
       return 'verified';
     })(),new Promise(resolve=>{timer=setTimeout(()=>resolve('timed_out'),budget);})]);}
-    catch{result='unavailable';}finally{clearTimeout(timer);}
+    catch{result='unavailable';}finally{clearTimeout(timer);settled=true;}
     const elapsed=Math.max(0,performance.now()-started);
     if(result==='verified'&&elapsed>=budget)result='timed_out';
+    if(evidenceRead){const today=result;evidenceRead.then(raw=>{const c=homeFormCounts(raw);return homeTeardownFacts(c,c?'ok':'unreadable',today);},()=>{let closed=false;try{closed=p.isClosed();}catch{}return homeTeardownFacts(null,closed?'closed':'unreadable',today);}).then(facts=>recordSwitchEvidence('home_teardown',facts),()=>{});}
     r.homeCheck={state:result,duration_ms:Math.min(60000,Math.round(elapsed)),budget_ms:budget};
     return result==='verified';
   }

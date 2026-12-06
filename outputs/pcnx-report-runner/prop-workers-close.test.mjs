@@ -193,6 +193,8 @@ function statePage(st,log){
     locator:sel=>({count:async()=>{log.push(`locator:${sel}`);return st.dlg;},evaluateAll:async()=>{log.push('evaluateAll');return st.shape;}})};
   return p;
 }
+// Dec 5 2026: with no form switched on the observer is called when its (never awaited) count read settles.
+const settle=async()=>{for(let i=0;i<5;i++)await new Promise(r=>setImmediate(r));};
 const outcome=async f=>{try{return {value:await f()};}catch(e){return {error:String(e?.message??e)};}};
 const ctxArb=fc.record({job:fc.constantFrom(...JOBS),error:fc.constantFrom(...ERRORS),anchor:fc.boolean(),task:fc.boolean()});
 
@@ -210,7 +212,7 @@ test('DEFECT-WORKERS-07 guard | PROVED-BOUNDED | with every Home-content switch 
     assert.deepEqual(offLog,oldLog);
     // An observer changes no verdict (it may add the one count read on a page that passes today's Home evidence).
     const seen=[];
-    assert.deepEqual(await outcome(()=>pageKind(statePage(st,allOff),{...c,observe:o=>seen.push(o)})),want);
+    assert.deepEqual(await outcome(()=>pageKind(statePage(st,allOff),{...c,observe:o=>seen.push(o)})),want);await settle();
     runs++;if(want.value==='home_clean')home++;if(want.value==='unknown'&&st.probe.hash==='#/home')blocked++;
     assert.ok(seen.length<=1);
     for(const o of seen){
@@ -291,7 +293,7 @@ test('DEFECT-WORKERS-07 switched on | PROVED-BOUNDED | a page with today\'s Home
   await fc.assert(fc.asyncProperty(fc.subarray([...HOME_BLOCKER_FORMS]),formsArb,async(on,forms)=>{
     const switches=Object.fromEntries(HOME_BLOCKER_FORMS.map(f=>[f,on.includes(f)]));
     const p=formsPage({forms});const seen=[];
-    const kind=await pageKind(p,{anchor:true,job:JOB,switches,observe:o=>seen.push(o)});
+    const kind=await pageKind(p,{anchor:true,job:JOB,switches,observe:o=>seen.push(o)});await settle();
     const counts=homeFormCounts(forms==='throw'?null:forms);
     const blocked=on.length>0&&(!counts||on.some(f=>counts[f]>0));
     assert.equal(kind,blocked?'unknown':'home_clean',JSON.stringify({on,forms}));
@@ -306,10 +308,10 @@ test('DEFECT-WORKERS-07 switched on | PROVED-BOUNDED | a page with today\'s Home
 });
 test('DEFECT-WORKERS-07 observation | TESTED | the observer receives counts and form names only, never text, and the verdict is unchanged with every switch off',async()=>{
   const seen=[];
-  assert.equal(await pageKind(formsPage({forms:{typed_text:2,save_control:1,frame:3}}),{anchor:true,job:JOB,observe:o=>seen.push(o)}),'home_clean');
+  assert.equal(await pageKind(formsPage({forms:{typed_text:2,save_control:1,frame:3}}),{anchor:true,job:JOB,observe:o=>seen.push(o)}),'home_clean');await settle();
   assert.deepEqual(seen,[{home_clean:true,seen:{typed_text:2,save_control:1,frame:3},blocking:[]}]);
   const kinds=[];const w=formsWorker({typed_text:1,save_control:0,frame:0});
-  assert.deepEqual(await autoClose(w.r,{job:JOB,owner:{reportReviewResolved:async()=>true},observe:o=>kinds.push(o)}),{closed:true,verified:true,rule:'blank_popup'});
+  assert.deepEqual(await autoClose(w.r,{job:JOB,owner:{reportReviewResolved:async()=>true},observe:o=>kinds.push(o)}),{closed:true,verified:true,rule:'blank_popup'});await settle();
   assert.deepEqual(kinds,[{home_clean:true,seen:{typed_text:1,save_control:0,frame:0},blocking:[]}]);
   // A throwing observer changes nothing.
   assert.equal(await pageKind(formsPage({forms:NONE}),{anchor:true,job:JOB,observe:()=>{throw new Error('observer');}}),'home_clean');

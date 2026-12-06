@@ -5,6 +5,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {AsyncResource} from 'node:async_hooks';
 import {gateRoute,routingAttempt,routingScope,guardFor,routingExempt,noteRoutingFailure} from './auto-reconnect.mjs';
 import {DIALOG_SELECTOR,ReportError} from './report.mjs';
+import {switchEvidenceOn,recordSwitchEvidence} from './switch-evidence.mjs';
 
 export const credentialOrigin = url => {
   try { return new URL(url).origin === 'https://login.microsoftonline.com'; } catch { return false; }
@@ -712,7 +713,10 @@ async function routeTaskSession(page,ready,{timeout=45000,identifierHash='',canC
     // sign-in origin showing nothing this router recognizes (Nov 12 11:15Z). That page may be a verification step in wording
     // not matched above; another pass would reach Next again and could send another prompt. It is a person-only,
     // watch-only state, not an ordinary timeout.
-    if(result.reason==='timeout'&&(result.diagnostics.identifier_continuations||0)>0&&[...owned].some(q=>q!==page&&!q.isClosed()&&signinOriginFor(q.url(),'identity_unresolved',signinHosts)))result.reason='identity_unresolved';
+    const hostCheck=result.reason==='timeout'&&(result.diagnostics.identifier_continuations||0)>0;
+    if(hostCheck&&[...owned].some(q=>q!==page&&!q.isClosed()&&signinOriginFor(q.url(),'identity_unresolved',signinHosts)))result.reason='identity_unresolved';
+    // Dec 5 2026 (switch evidence, DEFECT-AUTH-03): the host class of each own open popup at this check and what it decided.
+    if(hostCheck&&switchEvidenceOn())noteSigninHosts([...owned].filter(q=>q!==page),'identity_unresolved',result.reason);
   }catch(e){result.reason='bootstrap_unavailable';if(!result.diagnostics.unavailable)unavailable(e===deliveryError?'delivery_error':'exception',e===deliveryError?lastKind:null);result.diagnostics.failure=/Timeout/i.test(e?.name)?'timeout':/strict mode/i.test(e?.message)?'ambiguous_control':/closed/i.test(e?.message)?'closed':/Execution context|Cannot find context|Frame was detached/i.test(e?.message)?'navigation':'other';
     if(e===deliveryError&&capability.fenced&&capability.actions>0&&await provenAfterDeliveryError()){result.ready=true;result.reason='authenticated';result.clean=true;result.diagnostics.delivery_error_recovered=true;}
   }
@@ -762,6 +766,20 @@ export function signinOriginFor(url,effect,hosts=EXTRA_SIGNIN_HOSTS){
   let origin;try{origin=new URL(url).origin;}catch{return false;}
   return !!hosts&&Object.hasOwn(hosts,origin)&&hosts[origin]?.[effect]===true;
 }
+// Dec 5 2026 (switch evidence, DEFECT-AUTH-03). Pure: the class of a popup URL for the sign-in host checks: 'accepted_today'
+// (the Netsmart or login.microsoftonline.com origin), the key of the matching EXTRA_SIGNIN_HOSTS entry, 'blank', or 'other'
+// (never the name of an unlisted host).
+export function signinHostClass(url){
+  try{
+    if(url==='about:blank')return 'blank';
+    if(IDP_ORIGINS.includes(sessionOrigin(url)))return 'accepted_today';
+    const o=new URL(url).origin;return Object.hasOwn(EXTRA_SIGNIN_HOSTS,o)?o:'other';
+  }catch{return 'other';}
+}
+// Records one signin_host line per URL (or open popup); reads nothing from a page. Never throws.
+function noteSigninHosts(items,effect,today){
+  try{for(const q of items){const url=typeof q==='string'?q:q.isClosed()?null:q.url();if(url!==null)recordSwitchEvidence('signin_host',{effect,host_class:signinHostClass(url),today});}}catch{/* evidence never reaches sign-in */}
+}
 // 0.18.45 (h2): true when the popup shows something only a person may answer: a verification prompt, a password, email
 // or one-time-code box, an account picker or "Stay signed in?", a rejection, or a Netsmart ID box that is empty or holds
 // anything but the pinned identifier. The pinned, already-filled Netsmart ID page (routing's own Next step) is not a
@@ -796,7 +814,9 @@ export async function closeStaleSignInPopups(runner,{detail=false,signinHosts=EX
   const hash=runner.auth?.cfg?.session_identifier_sha256||'';
   for(const p of staleSignInPopups(runner)){
     let url;try{url=p.url();}catch{out.left++;continue;}
-    if(url!=='about:blank'&&!signinOriginFor(url,'popup_cleanup',signinHosts)){out.left++;continue;}
+    const signin=url==='about:blank'||signinOriginFor(url,'popup_cleanup',signinHosts);
+    if(url!=='about:blank'&&switchEvidenceOn())noteSigninHosts([url],'popup_cleanup',signin?'examine_prompt':'leave_open');
+    if(!signin){out.left++;continue;}
     try{if(url!=='about:blank'&&await idpPrompt(p,hash)){out.left++;continue;}}catch{out.left++;continue;} // unreadable is left alone
     try{await p.close();if(p.isClosed())out.closed++;else out.left++;}catch{out.left++;/* left open; the next retry refuses again */}
   }

@@ -4,6 +4,7 @@ import {reportById} from './catalog.mjs';
 import {autoClose} from './harmless-close.mjs';
 import {settleOpeningOverlay} from './auth.mjs';
 import {reportCode,reportSurface} from './report-diagnostics.mjs';
+import {switchEvidenceOn,recordSwitchEvidence,homeClassifyFacts,carefulCancelFacts} from './switch-evidence.mjs';
 // 0.18.45: a main-session surface found while preparing a wave is not this job's doing (hold-policy.mjs mainSurface).
 const MAIN_SURFACE=new Set(['UNEXPECTED_OPEN_FORM','WORKER_REVIEW_REQUIRED','REPORT_DATE_REVIEW_REQUIRED']);
 // Careful rules (Dec 3 2026), each behind its own switch and OFF by default: off, the pool does exactly what it did before
@@ -25,6 +26,47 @@ export async function connectorOwnsAll(r,pages){
   }catch{return false;}
 }
 
+// Dec 5 2026 (switch evidence, DEFECT-WORKERS-04): what CAREFUL_CANCEL would decide for a window the shutdown abort is about to
+// close. Synchronous and never throws: the inventory (pages, the anchor alone, its URL) is in hand; only when it would not
+// already keep the window, one read-only fence read is issued and recorded when it settles (it may lose to the close: 'closed').
+// The full careful proof (proveHeld) is not run; the fence read covers its page checks except the authenticated-session read.
+function cancelEvidence(r){
+  try{
+    const ctx=r?.ctx,page=r?.page;if(!ctx||typeof ctx.pages!=='function')return;
+    const pages=ctx.pages(),n=Array.isArray(pages)?pages.length:0;
+    const onePage=n===1&&!!page&&pages[0]===page&&!page.isClosed();
+    let urlHome=false;try{urlHome=!!page&&!page.isClosed()&&page.url()===origin+'/#/home';}catch{}
+    if(!onePage||!urlHome){recordSwitchEvidence('careful_cancel',carefulCancelFacts({pages:n,onePage,urlHome,read:'skipped'}));return;}
+    const started=performance.now();let read;
+    try{read=Promise.resolve(page.evaluate(FENCE_READ,{href:origin+'/#/home'}));}catch(e){read=Promise.reject(e);}
+    read.then(fence=>{const ok=!!fence&&typeof fence==='object',inTime=performance.now()-started<CAREFUL_CANCEL.proofMs;return carefulCancelFacts({pages:n,onePage,urlHome,fence:ok?fence:null,read:ok?(inTime?'ok':'late'):'unreadable',inTime});},
+      ()=>{let closed=false;try{closed=page.isClosed();}catch{}return carefulCancelFacts({pages:n,onePage,urlHome,read:closed?'closed':'unreadable'});})
+      .then(facts=>recordSwitchEvidence('careful_cancel',facts),()=>{});
+  }catch{/* evidence never reaches the shutdown */}
+}
+
+// Dec 5 2026 (switch evidence, DEFECT-WORKERS-06): what KEEP_PERSON_TABS would decide for a retained window being examined.
+// connectorOwnsAll's provenance rule on a COPY of the ownership record (connectorOwnsAll itself adds proven popups to
+// r.ownedPages, which would change later classifications), run in the background and never awaited. No page is read: the
+// only calls are Page.opener(), which Playwright answers from its own records. Never throws.
+export async function personTabFacts(r,pages,site){
+    let facts;
+    try{
+      const list=Array.isArray(pages)?[...pages]:[],owned=r?.ownedPages;
+      if(!(owned instanceof Set))facts={site,pages:list.length,person_pages:list.length,provable:false,would_keep:true};
+      else{
+        const mine=new Set(owned);
+        for(let depth=0;depth<8;depth++){let added=false;for(const q of list){if(mine.has(q)||q.isClosed())continue;const parent=await Promise.resolve().then(()=>q.opener()).catch(()=>null);if(parent&&mine.has(parent)){mine.add(q);added=true;}}if(!added)break;}
+        const person=list.filter(p=>!mine.has(p)).length;
+        facts={site,pages:list.length,person_pages:person,provable:true,would_keep:person>0};
+      }
+    }catch{facts={site,provable:false,would_keep:true};}
+    return facts;
+}
+function personTabEvidence(r,pages,site){
+  try{personTabFacts(r,pages,site).then(facts=>recordSwitchEvidence('keep_person_tabs',facts),()=>{});}catch{/* evidence never reaches the review */}
+}
+
 export function workerCount(value=4){
   if(!/^[1-4]$/.test(String(value)))throw new ReportError('INVALID_CONFIG','PCNX_BROWSER_WORKERS must be an integer from 1 to 4.');
   return Number(value);
@@ -32,11 +74,8 @@ export function workerCount(value=4){
 // Billing, discovery and eligibility inquiries retain exclusive browser ownership.
 export const parallelRead=f=>f?.report==='patient-documents'&&f.action!=='sage_lookup'||!!reportById(f?.report);
 
-// An additive, read-only final DOM fence. Native Home/auth proofs remain mandatory.
-async function teardownFence(pages){
- const start=performance.now();let timer;
- try{
-  const proof=await Promise.race([Promise.all(pages.map(p=>p.evaluate(({href})=>{
+// The final fence's in-page read (unchanged; named Dec 5 2026 so the shutdown-abort evidence below makes the same read).
+const FENCE_READ=({href})=>{
    const visible=e=>{
     if(!e.isConnected)return false;const s=getComputedStyle(e);
     if(s.display==='contents')return [...e.childNodes].some(n=>{if(n.nodeType===1)return visible(n);if(n.nodeType!==3)return false;const range=document.createRange();range.selectNode(n);const r=range.getBoundingClientRect();return r.width>0&&r.height>0;});
@@ -47,7 +86,12 @@ async function teardownFence(pages){
    const buttons=[...document.querySelectorAll('button,[role="button"],input[type="button"],input[type="submit"]')].filter(visible);
    const controls='[role="dialog"],[role="alertdialog"],dialog[open],.p-dialog,.p-dialog-mask,.p-confirm-dialog,.modal.show,[id^="nxSubmitButton_"],input[type="password"],input[autocomplete="one-time-code"]';
    return {home:location.href===href,logout:buttons.some(e=>!e.closest('[aria-hidden="true"],[inert]')&&name(e)==='Logout'),divine:/AVPM\s*\|\s*DIVI\s*\|/.test(document.body?.innerText||''),clear:!document.querySelector('dialog[open]')&&![...document.querySelectorAll(controls)].some(visible)&&!buttons.some(e=>['Discard','Login with Enterprise Credentials'].includes(name(e)))};
-  },{href:origin+'/#/home'}))),new Promise(resolve=>{timer=setTimeout(()=>resolve(null),3000);})]);
+  };
+// An additive, read-only final DOM fence. Native Home/auth proofs remain mandatory.
+async function teardownFence(pages){
+ const start=performance.now();let timer;
+ try{
+  const proof=await Promise.race([Promise.all(pages.map(p=>p.evaluate(FENCE_READ,{href:origin+'/#/home'}))),new Promise(resolve=>{timer=setTimeout(()=>resolve(null),3000);})]);
   return performance.now()-start<3000&&Array.isArray(proof)&&proof.length===pages.length&&proof.every(x=>x&&Object.keys(x).length===4&&['home','logout','divine','clear'].every(k=>x[k]===true));
  }catch{return false;}finally{clearTimeout(timer);}
 }
@@ -219,7 +263,10 @@ export class BrowserWorkers {
     if(['cleanup_failed','close_failed'].includes(this.reasons.get(key)))return {closed:false,reason:'close_path_failed'};
     return this.serial(async()=>{
       if(this.held.get(key)!==r)return {closed:false,reason:'changed'};
-      const res=await autoClose(r,{job,error,owner:this.owner});
+      // Dec 5 2026 (switch evidence, DEFECT-WORKERS-07): with switch_evidence on, the classifier's existing observer counts
+      // what each Home page holds and what the stricter clean Home would say (one count read per Home page). Verdict unchanged.
+      const observe=switchEvidenceOn()?o=>recordSwitchEvidence('home_classify',homeClassifyFacts(o)):undefined;
+      const res=await autoClose(r,observe?{job,error,owner:this.owner,observe}:{job,error,owner:this.owner});
       if(res.closed){
         this.forget(key);this.autoClosed++;
         this.autoCloseLast={at:new Date().toISOString(),rule:res.rule,code:error?.code??null,report:job?.filters?.report??null,home_verified:!!res.verified};
@@ -246,6 +293,7 @@ export class BrowserWorkers {
     try{pages=[...r.ctx.pages()];if(closedOnly&&pages.length||new Set(pages).size!==pages.length||pages.some(p=>p.isClosed())||!pages.length&&!anchorGone(r.page))return false;}catch{return false;}
     const ctx=r.ctx,page=r.page,x={id:key,r,ctx,page,pages};
     if(KEEP_PERSON_TABS.enabled&&!await connectorOwnsAll(r,pages))return false;
+    if(!KEEP_PERSON_TABS.enabled&&switchEvidenceOn())personTabEvidence(r,pages,closedOnly?'resolve_closed':'resolve_out');
     const same=()=>{try{return this.held.get(key)===r&&r.ctx===ctx&&r.page===page&&ctx.pages().length===pages.length&&ctx.pages().every(p=>pages.includes(p)&&!p.isClosed())&&(pages.length>0||anchorGone(page));}catch{return false;}};
     try{if(!await this.proveHeld(x,same)||!same())return false;}catch{return false;}
     if(pages.length&&(!await teardownFence(pages)||!same()||pages.some(p=>p.url()!==origin+'/#/home')))return false;
@@ -271,6 +319,7 @@ export class BrowserWorkers {
       captured.push({id,r,ctx:r.ctx,page:r.page,pages:[...found]});
     }}catch{return false;}
     if(KEEP_PERSON_TABS.enabled)for(const x of captured)if(!await connectorOwnsAll(x.r,x.pages))return false;
+    if(!KEEP_PERSON_TABS.enabled&&switchEvidenceOn())for(const x of captured)personTabEvidence(x.r,x.pages,'review');
     const pending=new Map(captured.map(x=>[x.id,x.r]));
     const same=x=>{try{return !this.active.size&&this.held.size===pending.size&&[...this.held].every(([id,r])=>pending.get(id)===r)&&this.held.get(x.id)===x.r&&x.r.ctx===x.ctx&&x.r.page===x.page&&x.ctx.pages().length===x.pages.length&&x.ctx.pages().every(p=>x.pages.includes(p)&&!p.isClosed())&&(x.pages.length>0||anchorGone(x.page));}catch{return false;}};
     const prove=x=>this.proveHeld(x,same);
@@ -290,7 +339,9 @@ export class BrowserWorkers {
   async showReview(){for(const r of this.held.values())for(const p of r.ctx?.pages()||[])if(!p.isClosed())await p.bringToFront();}
   async cancel(){
     this.stopping=true;
-    if(!CAREFUL_CANCEL.enabled){for(const slot of this.active.values())await slot.runner?.ctx?.close();return;}
+    // Dec 5 2026 (switch evidence): with switch_evidence on, each window is first noted (inventory in hand, plus one fence read
+    // that is never awaited), then closed exactly as before.
+    if(!CAREFUL_CANCEL.enabled){for(const slot of this.active.values()){if(switchEvidenceOn())cancelEvidence(slot.runner);await slot.runner?.ctx?.close();}return;}
     // DEFECT-WORKERS-04 (switch CAREFUL_CANCEL, off by default): close only the workers proved, within the budget, to be
     // one page at clean authenticated Home; every other window stays open. All proofs run at once, so a page that never
     // answers costs at most CAREFUL_CANCEL.proofMs and the abort stays bounded.
