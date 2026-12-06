@@ -6,9 +6,8 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {createTestServer as createServer} from './test-vault.mjs';
 import {Runner,origin} from './report.mjs';
-import {autoSignIn} from './auth.mjs';
 
-// A synthetic Microsoft password page driven through the real Runner and autoSignIn. The password field records every fill,
+// A synthetic Microsoft password page driven through the real Runner and server. The password field records every fill,
 // and the Sign in click can fail after the password was typed, as a real timeout would.
 function passwordPage({clickFault = true, fillFault = false} = {}) {
   const st = {fills: [], clicks: 0, home: false, clickFault, fillFault, body: 'Enter password'};
@@ -29,76 +28,8 @@ function runnerFor(page, {headless = true} = {}) {
   return r;
 }
 
-test('an ambiguous failure after the password was typed is never followed by another automatic password entry', async t => {
-  const logged = t.mock.method(console, 'error', () => {});
-  const {st, page} = passwordPage();
-  const r = runnerFor(page);
-  await assert.rejects(r.open({interactive: false}), e => e.code === 'SIGN_IN_REQUIRED');
-  assert.deepEqual(st.fills, ['synthetic-password']); assert.equal((await r.status()).auth_session.credential_outcome_unknown, true);
-  for (let n = 0; n < 3; n++) {
-    const s = await r.open({interactive: false});
-    assert.equal(s.state, 'sign_in_required'); assert.match(r.authMessage, /outcome is unknown/); assert.doesNotMatch(r.authMessage, /Signing in/);
-  }
-  assert.equal(st.fills.length, 1, 'no second password entry'); assert.equal(st.clicks, 1);
-  assert.equal(logged.mock.calls.length, 1); assert.doesNotMatch(logged.mock.calls[0].arguments[0], /SECRET|synthetic|https?:/i);
-});
-
-test('a failure while typing the password also counts as submitted', async t => {
-  t.mock.method(console, 'error', () => {});
-  const {st, page} = passwordPage({fillFault: true});
-  const r = runnerFor(page);
-  await assert.rejects(r.open({interactive: false}), e => e.code === 'SIGN_IN_REQUIRED');
-  await r.open({interactive: false}); await r.open({interactive: false});
-  assert.equal(st.fills.length, 1);
-});
-
-test('the same holds when the click returns normally but the outcome is never confirmed', async () => {
-  const {st, page} = passwordPage({clickFault: false});
-  const r = runnerFor(page);
-  await autoSignIn(r, {timeout: 300});
-  assert.equal(st.fills.length, 1); assert.ok(r.passwordSubmission);
-  await autoSignIn(r, {timeout: 300});
-  assert.equal(st.fills.length, 1, 'a second invocation does not reset the guard'); assert.match(r.authMessage, /outcome is unknown/);
-});
-
-test('a delayed Microsoft rejection after the unknown outcome is recognized and still sends nothing', async t => {
-  t.mock.method(console, 'error', () => {});
-  const {st, page} = passwordPage();
-  const r = runnerFor(page);
-  await assert.rejects(r.open({interactive: false}), e => e.code === 'SIGN_IN_REQUIRED');
-  st.body = 'Your account or password is incorrect.';
-  assert.equal((await r.open({interactive: false})).state, 'sign_in_required');
-  assert.match(r.authMessage, /rejected the saved login/); assert.equal(st.fills.length, 1);
-});
-
-test('a delayed successful sign-in clears the unknown outcome, and a later lock may be signed in again', async t => {
-  t.mock.method(console, 'error', () => {});
-  const {st, page} = passwordPage();
-  const r = runnerFor(page);
-  await assert.rejects(r.open({interactive: false}), e => e.code === 'SIGN_IN_REQUIRED');
-  st.home = true;
-  assert.equal((await r.open({interactive: false})).state, 'ready');
-  assert.equal(r.passwordSubmission, null); assert.equal((await r.status()).auth_session.credential_outcome_unknown, false);
-  st.home = false; st.clickFault = false;
-  await autoSignIn(r, {timeout: 300});
-  assert.equal(st.fills.length, 2, 'a provably clean lock can be signed in again');
-});
-
-test("only a person's Connect PCNX may enter the saved password again", async t => {
-  t.mock.method(console, 'error', () => {});
-  const {st, page} = passwordPage();
-  const r = runnerFor(page, {headless: false});
-  await assert.rejects(r.open({interactive: false}), e => e.code === 'SIGN_IN_REQUIRED');
-  await r.open({interactive: false});
-  assert.equal(st.fills.length, 1);
-  await assert.rejects(r.open({interactive: true}), e => e.code === 'SIGN_IN_REQUIRED');
-  assert.equal(st.fills.length, 2, 'the person-initiated attempt tried once');
-  await r.open({interactive: false});
-  assert.equal(st.fills.length, 2, 'and automatic attempts are blocked again afterwards');
-});
-
-// 0.18.45 (H): what the server really does. createServer always installs the auto-reconnect guard, so the legacy credential
-// loop above (reachable only ungated, in tests) is refused before any vault read or page action. Replaces the 0.18.43 test
+// 0.18.45 (H): what the server really does. createServer always installs the auto-reconnect guard, so without the identifier pin
+// the sign-in entry is refused before any vault read or page action (the ungated legacy loop was removed Dec 5 2026). Replaces the 0.18.43 test
 // "automatic recovery makes one password entry, then stops for a person", which failed on the untouched 0.18.44 baseline
 // for exactly this reason (SESSION_IDENTIFIER_REQUIRED, zero entries): under the guard there is no password entry at all.
 test('under the server guard no path types a password: without the identifier pin the legacy loop is refused, nothing retries it', async t => {
@@ -141,12 +72,4 @@ test('live configuration: scheduled retries over hours meet a password page and 
     }
     assert.deepEqual([st.fills.length, st.clicks, loads, r.passwordSubmission ?? null], [0, 0, 0, null], 'six scheduled retries: nothing typed, nothing read, nothing submitted');
   } finally { await rm(dir, {recursive: true, force: true}); }
-});
-test('the ungated legacy bound still holds under repeated scheduled-style retries: one entry, then only a person', async t => {
-  t.mock.method(console, 'error', () => {});
-  const {st, page} = passwordPage();
-  const r = runnerFor(page);
-  await assert.rejects(r.open({interactive: false}), e => e.code === 'SIGN_IN_REQUIRED');
-  for (let n = 0; n < 20; n++) await r.connect({interactive: false}).catch(() => {});
-  assert.equal(st.fills.length, 1, 'twenty automatic retries never typed it again'); assert.ok(r.passwordSubmission);
 });

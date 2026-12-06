@@ -3,15 +3,11 @@ import {sessionState,sessionOrigin} from './session.mjs';
 import {ENTERPRISE, DIVINE} from './billing-auth.mjs';
 import {createHash,randomUUID} from 'node:crypto';
 import {AsyncResource} from 'node:async_hooks';
-import {gateRoute,routingAttempt,routingScope,guardFor,routingExempt,noteRoutingFailure} from './auto-reconnect.mjs';
+import {gateRoute,routingAttempt,routingScope,guardFor,noteRoutingFailure} from './auto-reconnect.mjs';
 import {DIALOG_SELECTOR,ReportError} from './report.mjs';
 import {switchEvidenceOn,recordSwitchEvidence} from './switch-evidence.mjs';
 
-export const credentialOrigin = url => {
-  try { return new URL(url).origin === 'https://login.microsoftonline.com'; } catch { return false; }
-};
 const visible = loc => loc.isVisible().catch(() => false);
-const originClass = s => s === 'https://lasapcpcnx.netsmartcloud.com' ? 'pcnx' : s === 'https://auth.netsmartcloud.com' ? 'netsmart' : s === 'https://login.microsoftonline.com' ? 'microsoft' : 'other';
 const pause = () => new Promise(r => setTimeout(r, 100));
 // 0.18.45 (h2): Okta / Netsmart verification wording added (Okta Verify, push notifications, security questions).
 const MFA_TEXT = /Approve sign.in request|Verify your identity|Enter (the )?code|Check your.*app|Open your Authenticator|Okta Verify|push notification|Send push|Push sent|verify it.?s you|Verify with |security question|one.time (pass)?code/i;
@@ -963,128 +959,9 @@ async function signInRouted(runner,options) {
     else{runner.authPending=result.reason==='mfa_required'||result.reason==='identity_unresolved';runner.authMessage=`Saved-session routing stopped (${result.reason}). No password was entered.`;}
     return;
   }
-  // The legacy credential loop has no per-action capability. Production refuses it before
-  // any page action or vault access; hash-pinned saved-session routing is a deployment prerequisite.
-  if (guardFor(runner) || !routingExempt()) {
-    runner.authMessage='Saved-session routing requires session_identifier_sha256. Configure the verified identifier pin before unattended operation; sign in manually and use Connect PCNX for attended recovery.';
-    throw Object.assign(new Error(runner.authMessage), { code:'SESSION_IDENTIFIER_REQUIRED' });
-  }
-  // Where an unexpected exception stopped: a step name and origin class only, read by Runner.signIn for its sanitized log line.
-  const t=runner.authTrace={step:'ready_check',origin:'none'};
-  const ready=async()=>runner.isAuthenticated?runner.isAuthenticated():((await runner.status()).state==='ready');
-  if(await ready()){runner.authPending=false;runner.authMessage='';return;}
-  let creds;
-  const credential=async()=>{
-    if(!auth.saved)return null;
-    if(!creds){t.step='credential_load';creds=await auth.vault.load('login');if(!creds||typeof creds.username!=='string'||typeof creds.password!=='string')throw new Error('Invalid saved login.');runner.noteAuth?.('credential_fallback');}
-    return creds;
-  };
-  let netsmartSent = false, emailSent = false, passwordSent = false, systemChosen = false;
-  const owned=new Set([runner.page]),listeners=new Map(),enterprise=new Map();
-  const track=p=>{if(listeners.has(p))return;owned.add(p);const listener=q=>track(q);listeners.set(p,listener);p.on('popup',listener);};
-  track(runner.page);
-  const bump=key=>{if(runner.authStats)runner.authStats[key]=(runner.authStats[key]||0)+1;};
-  // A saved password that may already have been submitted (set before it is typed, cleared only by a verified sign-in or a
-  // person's Connect PCNX) is never typed again by an automatic attempt, whatever happened after the click. Routing and
-  // verification detection stay available; every credential step stops here instead.
-  const outcomeUnknown=()=>{
-    if(!runner.passwordSubmission)return false;
-    runner.authMessage='A saved login was already submitted and its outcome is unknown. No credential is sent again automatically; check the PCNX window or use Connect PCNX.';
-    return true;
-  };
-  const needLogin=()=>{runner.authMessage='Saved credentials are unavailable. Complete normal verification in the PCNX sign-in window.';};
-  runner.authMessage = 'Signing in with the encrypted local configuration...';
-  try {
-    const until = Date.now() + timeout;
-    while (Date.now() < until && runner.ctx && !runner.page.isClosed()) {
-      t.step='ready_check';
-      if (await ready()) { runner.authPending=false;runner.authMessage = ''; return; }
-      t.step='find_pages';
-      for(let depth=0;depth<8;depth++){
-        let added=false;for(const p of runner.ctx.pages())if(!owned.has(p)&&owned.has(await p.opener().catch(()=>null))){track(p);added=true;}if(!added)break;
-      }
-      if(owned.size>10){runner.authMessage='Sign-in opened too many pages. Review the dedicated PCNX session.';return;}
-      const pages=[...owned].filter(p=>!p.isClosed()),external=pages.filter(p=>['https://auth.netsmartcloud.com','https://login.microsoftonline.com'].includes(sessionOrigin(p.url())));
-      for (const p of [...external,...pages.filter(p=>!external.includes(p))]) {
-        try {
-        const url = p.url();
-        const source=sessionOrigin(url);
-        t.origin=originClass(source);t.step='page_scan';
-        if (source==='https://lasapcpcnx.netsmartcloud.com'||source==='https://auth.netsmartcloud.com') {
-          if (!systemChosen && await visible(p.locator('#niam-system-code-header'))) {
-            t.step='provider_select';
-            const choice = p.getByText(DIVINE).last();
-            if (!(await visible(choice))) await p.getByRole('button', { name: 'dropdown trigger', exact: true }).click();
-            await choice.waitFor({ state: 'visible', timeout: 10000 });
-            systemChosen = true;bump('provider_actions');await choice.click();
-          }
-        }
-        if (source==='https://lasapcpcnx.netsmartcloud.com') {
-          const button = await enterpriseButton(p),prior=enterprise.get(p)||{count:0,at:0};
-          if (!external.length&&!(p===runner.page&&pages.some(q=>q!==p))&&prior.count<2&&Date.now()-prior.at>=1500&&await visible(button)&&await button.isEnabled()) {
-            t.step='enterprise_click';enterprise.set(p,{count:prior.count+1,at:Date.now()});
-            await button.click({timeout:5000});
-            bump('enterprise_actions');
-          }
-          continue;
-        }
-        // Netsmart's account-discovery step receives only the identifier, never the password.
-        if (sessionOrigin(url) === 'https://auth.netsmartcloud.com') {
-          const id = p.getByRole('textbox', { name: 'Netsmart ID', exact: false });
-          if (!netsmartSent && await visible(id)) {
-            if(outcomeUnknown())return;
-            if(!await credential()){needLogin();return;}
-            t.step='netsmart_id';await id.fill(creds.username); netsmartSent = true;
-            await p.getByRole('button', { name: 'Next', exact: true }).click();
-          }
-          continue;
-        }
-        // Only Microsoft's exact HTTPS sign-in origin can receive the saved credential.
-        if (!credentialOrigin(url)) continue;
-        t.step='microsoft_page';
-        const body = await p.locator('body').innerText();
-        if (/password is incorrect|incorrect password|account.*locked|too many.*attempts/i.test(body)) {
-          runner.authMessage = 'Microsoft rejected the saved login. Update it using Configure-Login.ps1; no automatic retry was made.'; return;
-        }
-        if (/Approve sign.in request|Verify your identity|Enter (the )?code|Check your.*app|Open your Authenticator/i.test(body)) {
-          if(!runner.authPending)runner.noteAuth?.('mfa_required');runner.authPending=true;
-          runner.authMessage = 'Microsoft verification is required. Use Connect PCNX to show the verification window; completion resumes work automatically.'; return;
-        }
-        const email = p.locator('input[type="email"]:visible');
-        const password = p.locator('input[type="password"]:visible');
-        if (!emailSent && await email.count() === 1) {
-          if(outcomeUnknown())return;
-          if(!await credential()){needLogin();return;}
-          t.step='microsoft_email';await email.fill(creds.username);
-          emailSent = true;
-          await p.getByRole('button', { name: 'Next', exact: true }).click();
-          continue;
-        }
-        if (!passwordSent && await password.count() === 1) {
-          if(outcomeUnknown())return;
-          if(!await credential()){needLogin();return;}
-          runner.passwordSubmission={at:Date.now()};
-          t.step='microsoft_password';await password.fill(creds.password);
-          passwordSent = true;
-          await p.getByRole('button', { name: 'Sign in', exact: true }).click();
-          continue;
-        }
-        if (/Stay signed in\?/i.test(body)) {
-          const yes = p.getByRole('button', { name: 'Yes', exact: true });
-          if (await visible(yes)) { t.step='stay_signed_in';await yes.click(); continue; }
-        }
-        t.step='account_pick';
-        if (!creds&&auth.saved&&await p.getByRole('button').count()&&/Pick an account|Choose an account/i.test(body))await credential();
-        if (creds&&!runner.passwordSubmission&&await visible(p.getByRole('button', { name: creds.username, exact: true }))) {
-          t.step='account_pick';await p.getByRole('button', { name: creds.username, exact: true }).click(); continue;
-        }
-        }catch(e){if(p!==runner.page&&p.isClosed())continue;throw e;}
-      }
-      await pause();
-    }
-    runner.authMessage = 'Automatic sign-in needs verification. Use Connect PCNX to show the sign-in window; completion resumes queued work automatically.';
-  } catch (e) {
-    // Never leave a pending sign-in message behind when sign-in exits by exception; Runner.signIn turns this into a sign-in hold.
-    runner.authMessage = 'Automatic sign-in stopped unexpectedly; it will retry automatically.';throw e;
-  } finally { creds = null;for(const [p,listener]of listeners)p.off('popup',listener); }
+  // Without the identifier pin there is no unattended sign-in. The legacy saved-password loop that used to follow this
+  // refusal (reachable only ungated, with the test exemption) was removed on Dec 5 2026; nothing reads the saved login now.
+  // Refused before any page action or saved-data read; hash-pinned saved-session routing is a deployment prerequisite.
+  runner.authMessage='Saved-session routing requires session_identifier_sha256. Configure the verified identifier pin before unattended operation; sign in manually and use Connect PCNX for attended recovery.';
+  throw Object.assign(new Error(runner.authMessage), { code:'SESSION_IDENTIFIER_REQUIRED' });
 }
