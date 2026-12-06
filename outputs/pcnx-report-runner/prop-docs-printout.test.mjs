@@ -15,7 +15,7 @@ import assert from 'node:assert/strict';
 import {fc} from './prop.mjs';
 import {verifyPrintout,describePrintout,pagePrintoutMetadata,printoutDesignations,PRINTOUT_DESIGNATION_FORMS,PRINTOUT_DESIGNATION_FORMS_ALL,
   printoutServiceDates,PRINTOUT_DATE_FORMS,PRINTOUT_DATE_FORMS_ALL,printoutNoteField,PRINTOUT_NOTE_FIELD_RULES,PRINTOUT_NOTE_FIELD_RULES_ALL,
-  printoutNoteStarts,PRINTOUT_NOTE_SPLIT_FORMS} from './document-printout.mjs';
+  printoutNoteStarts,PRINTOUT_NOTE_SPLIT_FORMS,printoutClippedHeadings} from './document-printout.mjs';
 import {provider,ReportError} from './report.mjs';
 import {canon,nameKey} from './documents.mjs';
 
@@ -734,4 +734,206 @@ test('B-DOC-119 | a note is marked Final exactly when its own span holds a dated
     assert.equal(m.status,fin?'Final':draft?'Draft':null);
     assert.equal(m.finalized_date,fin?'2026-10-05':null);assert.equal(m.finalized_by,fin?'SYNTHETIC':null);assert.equal(m.finalized_time,fin?'09:00 AM':null);
   }),{examples:[[['generic'],[]],[['heading','finalUndated'],[]]]});
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// FINDING-DOCS-01 (Dec 5 2026): a heading whose name line the form's field cut off. Real headings print as four lines:
+// "Patient Name (PATID):" / "DOB:" / "LAST, FIRST (digits)" / the birth date. For one patient with a long name the
+// field cut the name line short: "LAST, FIRST (digits" with no closing bracket and the last digits missing (measured:
+// 121 headings in 7 printouts, all refused before this fix). Such a heading is now read as the requested patient only
+// when (1) the printed name equals the requested name under nameKey, (2) the printed digits, at least 2, are the
+// leading part of the requested number, (3) the next line is a date alone, and (4) the printout has a "Parameters
+// Selected:" line and every one carries the whole requested number and the requested name; the line is then decided
+// as the completed heading would be. Anything else is decided exactly as before.
+// Oracle: verifyPrintout as it was at 691866d, frozen verbatim apart from dropping "export" (printoutDesignations,
+// printoutServiceDates and PRINTOUT_DATE_FORMS are the module's own; this fix does not change them).
+const verifyPrintout691=(()=>{
+const iso=s=>{const [m,d,y]=s.split('/');return `${y}-${m.padStart(2,'0')}-${d.padStart(2,'0')}`;};
+const PRINTOUT_DESIGNATION_FORMS=Object.freeze(['patid_label_number','patid_label_name','patid_label_spaced','patid_label_number_first','patid_label_bare_number',
+ 'patient_label','client_label','mrn_label','id_label','line_name_parens','line_number_slash_name']);
+const NAME_ANY=String.raw`[A-Za-z](?:[A-Za-z .,'-]*[A-Za-z.])?`;
+const DASH='[-–—]';
+const rxs=(...a)=>a.map(s=>new RegExp(s));
+const PATID_FORMS={
+ patid_label_name:rxs(String.raw`^(?:DOB:[ \t]*(?:\d{1,2}/\d{1,2}/\d{4}[ \t]*)?)?(${NAME_ANY})[ \t]*\((\d+)\)`),
+ patid_label_spaced:rxs(String.raw`^(?:(${NAME_ANY})[ \t]*)?\((?:[ \t]+(\d+)[ \t]*|(\d+)[ \t]+)\)`),
+ patid_label_number_first:rxs(String.raw`^\(?[ \t]*(\d+)[ \t]*\)?(?:[ \t]*(?:[/#]|${DASH})?[ \t]*(${NAME_ANY}))?$`),
+ patid_label_bare_number:rxs(String.raw`^(${NAME_ANY})[ \t]*(?:#|${DASH})?[ \t]*(\d{3,})$`)};
+const PATID_LABEL=/Patient Name \(PATID\):/g;
+function patidLabelNumbers(text,on){
+ const at=[...text.matchAll(PATID_LABEL)].map(m=>m.index);
+ return at.map((i,k)=>{const win=text.slice(i,at[k+1]??text.length),p=win.match(/^Patient Name \(PATID\):[\s\S]{0,100}?\((\d+)\)/);
+  if(p)return p[1];const rest=win.split('\n')[0].slice('Patient Name (PATID):'.length).trim();
+  return rest&&Object.entries(PATID_FORMS).filter(([f])=>on.has(f)).map(([,[rx]])=>rest.match(rx)?.slice(1).find(x=>/^\d+$/.test(x??''))).find(Boolean)||null;});
+}
+function verifyPrintout(pages,v,identity,{forms=PRINTOUT_DESIGNATION_FORMS,dateForms=PRINTOUT_DATE_FORMS,inspection}={}){
+ const text=pages.map(p=>p.text).join('\n'),rx=/Parameters Selected:\s*Patient:\s*([^\n]*?)\s*\((\d+)\),\s*Date Range:\s*(\d{1,2}\/\d{1,2}\/\d{4})\s*-\s*(\d{1,2}\/\d{1,2}\/\d{4})/g,params=[...text.matchAll(rx)];
+ const ids=[...text.matchAll(/Patient Name \(PATID\):[\s\S]{0,100}?\((\d+)\)/g)].map(m=>canon(m[1]));
+ const providers=[...text.matchAll(/Provider:\s*([^\n]+)/g)].map(m=>m[1].trim());
+ const on=new Set(forms),found=printoutDesignations(text,forms),labelIds=on.has('patid_label_number')?patidLabelNumbers(text,on):[];
+ const other=d=>canon(d.patid)!==identity.patid||d.name!==null&&nameKey(d.name)!==nameKey(identity.name);
+ const before=params.length>0&&params.every(m=>canon(m[2])===identity.patid&&nameKey(m[1])===nameKey(identity.name))&&ids.length>0&&ids.every(p=>p===identity.patid)&&providers.length>0&&providers.every(s=>s===provider)&&text.includes(v.form.toUpperCase());
+ const unnumbered=labelIds.filter(x=>x===null).length,mismatched=before?found.filter(other).length+labelIds.filter(x=>x!==null&&canon(x)!==identity.patid).length:null;
+ const identity_ok=before&&unnumbered===0&&mismatched===0;
+ const ranges_ok=params.length>0&&params.every(m=>iso(m[3])===v.start_date&&iso(m[4])===v.end_date);
+ const field=v.form==='Progress Note Printout'?'Date of Service':'Medication Review Date',served=printoutServiceDates(text,v.form,dateForms),inRange=d=>d>=v.start_date&&d<=v.end_date;
+ const dates=served.filter(d=>d.form==='exact'&&d.iso!==null).map(d=>d.iso),added=served.filter(d=>d.form!=='exact'&&d.iso!==null).map(d=>d.iso);
+ const unseen=inspection?.pages_recognised>0;
+ return {identity_ok:identity_ok&&!unseen,dates_ok:!unseen&&ranges_ok&&dates.length>0&&dates.every(inRange)&&added.every(inRange),date_field:field,document_dates:[...new Set(dates)],parameters_verified:ranges_ok,empty_marker:/No Data Found for Selected Parameters/i.test(text),designation_counts:{labelled:found.filter(d=>d.tier===1).length,unlabelled:found.filter(d=>d.tier===2).length,labels_without_number:unnumbered,other_patient:mismatched},service_date_counts:{added_forms:added.length,added_out_of_range:added.filter(d=>!inRange(d)).length,unread:served.filter(d=>d.iso===null).length},...(inspection===undefined?{}:{page_inspection:inspection})};
+}
+return verifyPrintout;
+})();
+// Today's answer with the one additive field: what the fixed verifier must return wherever no heading is read in clipped form.
+const asBefore=(pages,v,identity,opts)=>({...verifyPrintout691(pages,v,identity,opts),clipped_headings_accepted:0});
+// Invented patients: a short name and a long one (the real clipped line is 33 characters), each with every spelling
+// nameKey treats as the same name. Numbers are obviously synthetic.
+const CLIP_PATIENTS=[{patid:'999999',name:'DOE, JOHN',spellings:['DOE, JOHN','DOE,JOHN','JOHN DOE','Doe, John','DOE,  JOHN']},
+  {patid:'9990999',name:'SAMPLEFORD-EXAMPLE, JOHNATHAN',spellings:['SAMPLEFORD-EXAMPLE, JOHNATHAN','SAMPLEFORD-EXAMPLE,JOHNATHAN','Sampleford-Example, Johnathan','JOHNATHAN SAMPLEFORD-EXAMPLE']}];
+const who=p=>({patid:p.patid,name:p.name});
+const BIRTH_DATES=['01/02/1980','1/2/1980','12/31/1975','7/04/2001'];
+const nameLineOf=(name,id,cut)=>cut===null?`${name} (${id})`:`${name} (${id.slice(0,cut)}`;
+// A note-start page in the real heading layout; cut = how many digits the clipped name line keeps (null: not clipped).
+function clipPage({form=PN,p=CLIP_PATIENTS[0],spell=0,cut=null,day=5,dob=BIRTH_DATES[0],body=[],pname=p.name,pid=p.patid,nameLine}={}){
+  const name=p.spellings[spell%p.spellings.length];
+  return [form.toUpperCase(),params(pname,pid),`Provider: ${provider}`,'Patient Name (PATID):','DOB:',nameLine??nameLineOf(name,p.patid,cut),dob,`${FIELD[form]}: ${mdy(10,day)}`,...body].join('\n');
+}
+// A printout of 1-5 notes for one invented patient, each note-start page followed by 0-2 continuation pages.
+const clipPrintoutArb=(lines,cutArb)=>fc.record({form:fc.constantFrom(PN,MED),pk:fc.nat(CLIP_PATIENTS.length-1),
+  notes:fc.array(fc.record({spell:fc.nat(),cut:cutArb,day:fc.integer({min:1,max:31}),dob:fc.constantFrom(...BIRTH_DATES),
+    body:fc.array(fc.constantFrom(...lines),{minLength:1,maxLength:4}),cont:fc.array(fc.array(fc.constantFrom(...lines),{minLength:1,maxLength:3}),{maxLength:2})}),{minLength:1,maxLength:5})})
+  .map(({form,pk,notes})=>{const p=CLIP_PATIENTS[pk],pages=[],full=[];
+    for(const n of notes){pages.push(clipPage({form,p,...n}));full.push(clipPage({form,p,...n,cut:null}));for(const c of n.cont){pages.push(c.join('\n'));full.push(c.join('\n'));}}
+    return {form,p,pages,full,clipped:notes.filter(n=>n.cut!==null).length};});
+// Lines that look like part of a clipped heading but are not one in the recognised layout (no label, no "DOB:" line,
+// the heading on one line, or free text ending in "(digits").
+const CLIP_NEAR=['DOE, JOHN (999','Attended Relapse Prevention Group (2','Phone: (555','Call back at (555','Dose increased to (20',
+  'DOB:\nDOE, JOHN (999\n01/02/1980','Patient Name (PATID): DOE, JOHN (999','Patient Name (PATID): DOB: DOE,JOHN (999 1/2/1980',
+  'Patient Name (PATID):\nDOE, JOHN (999\n01/02/1980','Patient Name (PATID):\nDOB: 01/02/1980\nDOE, JOHN (999\n01/02/1980',
+  'SAMPLEFORD-EXAMPLE, JOHNATHAN (999','Group: ANGER MANAGEMENT (8'];
+const CLIP_FORM_SETS=[undefined,{forms:PRINTOUT_DESIGNATION_FORMS_ALL},{forms:PRINTOUT_DESIGNATION_FORMS.filter(f=>f!=='patid_label_clipped')},{forms:[]},{forms:['patid_label_clipped']}];
+const INSPECTIONS=[undefined,{pages_recognised:0},{pages_recognised:1}];
+
+test('FINDING-DOCS-01 B-DOC-119 | guard: on every generated printout with no clipped heading in the recognised layout (the wide free-text list, staff names with numbers, the patient\'s own designation in every form, both heading layouts, both forms, many pages and notes, look-alike "(digits" lines, any form switches and page-inspection facts), verifyPrintout equals the frozen 691866d verifyPrintout in the verdict and every field, with clipped_headings_accepted 0',t=>{
+  let accepted=0,total=0;
+  const check=(pages,v,identity,k)=>{const opts=CLIP_FORM_SETS[k%CLIP_FORM_SETS.length],inspection=INSPECTIONS[Math.floor(k/CLIP_FORM_SETS.length)%INSPECTIONS.length];
+    const o={...opts,...(inspection===undefined?{}:{inspection})},r=verifyPrintout(pages,v,identity,o),b=asBefore(pages,v,identity,o);
+    total++;if(b.identity_ok)accepted++;
+    assert.deepEqual(r,b,pages.map(p=>p.text).join('\n---\n'));};
+  // The existing wide guard domain (requested patient DOE, JOHN 000999; three-line and one-line headings).
+  fc.assert(fc.property(guardPrintoutArb,fc.nat(),({form,texts},k)=>check(asPages(texts),REQ(form),ME,k)),{numRuns:400});
+  // The real four-line heading layout (birth date on its own line), for both invented patients, with the wide
+  // free-text list and look-alike lines in the body.
+  const lines=[...GUARD_LINES,...CLIP_NEAR,...CLIP_NEAR];
+  fc.assert(fc.property(clipPrintoutArb(lines,fc.constant(null)),fc.nat(),({form,p,pages},k)=>check(asPages(pages),REQ(form),who(p),k)),{numRuns:400});
+  fc.assert(fc.property(clipPrintoutArb(ORDINARY,fc.constant(null)),fc.nat(),({form,p,pages},k)=>check(asPages(pages),REQ(form),who(p),k)),{numRuns:200});
+  assert.ok(accepted>=total*0.3,`${accepted} of ${total} accepted by the oracle`);
+  t.diagnostic(`${accepted} of ${total} generated printouts accepted by the oracle`);
+});
+
+test('FINDING-DOCS-01 B-DOC-119 | TESTED, fixed Dec 5 2026 | a printout whose headings are the requested patient with the name line clipped ("LAST, FIRST (digits", any spelling of the name, 2 or more leading digits, the birth date on the next line) and whose every Parameters Selected line names the requested patient and whole number is identity- and date-verified, and verifyPrintout returns exactly what the frozen verifier returns for the same printout with the headings printed whole, plus the number of clipped headings',()=>{
+  const cut=fc.option(fc.integer({min:2,max:7}),{nil:null,freq:3});
+  fc.assert(fc.property(clipPrintoutArb(ORDINARY,cut).filter(x=>x.clipped>0),fc.nat(INSPECTIONS.length-2),({form,p,pages,full,clipped},k)=>{
+    const opts=INSPECTIONS[k]?{inspection:INSPECTIONS[k]}:undefined,r=verifyPrintout(asPages(pages),REQ(form),who(p),opts);
+    assert.equal(r.identity_ok,true);assert.equal(r.dates_ok,true);assert.equal(r.clipped_headings_accepted,clipped);
+    assert.equal(verifyPrintout691(asPages(pages),REQ(form),who(p),opts).identity_ok,false,'refused before the fix');
+    assert.deepEqual(r,{...verifyPrintout691(asPages(full),REQ(form),who(p),opts),clipped_headings_accepted:clipped});
+  }),{examples:[[{form:PN,p:CLIP_PATIENTS[1],pages:[clipPage({p:CLIP_PATIENTS[1],cut:4,body:['Heart Rate: 72']})],full:[clipPage({p:CLIP_PATIENTS[1],body:['Heart Rate: 72']})],clipped:1},0]]});
+  // The same equality over the wide free-text list (the verdict then follows the whole-heading printout either way).
+  fc.assert(fc.property(clipPrintoutArb(GUARD_LINES,cut).filter(x=>x.clipped>0),({form,p,pages,full,clipped})=>{
+    assert.deepEqual(verifyPrintout(asPages(pages),REQ(form),who(p)),{...verifyPrintout691(asPages(full),REQ(form),who(p)),clipped_headings_accepted:clipped});
+  }),{numRuns:400});
+});
+
+// One way to break each condition (or the layout) on one clipped heading of an otherwise right printout.
+const OTHER_NAMES=['ROE, JANE','DOE, JANE','DOE, JOH','DOE','JOHN','DOE, JOHN JR','DOE, JOHNNY','SMITH, ALEX','SAMPLEFORD-EXAMPLE, JOHN','SAMPLEFORD, JOHNATHAN'];
+const NOT_LEADING=['998','12','9899','099','0999','99998','555','000999','9991','1999'];
+const NOT_A_DATE=['','Date of Service: 10/05/2026','01/02/1980 (age 46)','1980-01-02','Jan 2, 1980','01/02/80','Program: Alpha Outpatient','DOB: 01/02/1980','999)','(continued)'];
+const AFTER_DIGITS=[' x','-',' -','.','x',' continued',' 1980',' 0',' (',' )'];
+const BREAKS={
+  other_name:(n,k)=>({nameLine:`${OTHER_NAMES[k%OTHER_NAMES.length]} (${n.p.patid.slice(0,n.cut)}`}),
+  digits_not_leading:(n,k)=>({nameLine:`${n.name} (${NOT_LEADING[k%NOT_LEADING.length]}`}),
+  one_digit:n=>({nameLine:`${n.name} (${n.p.patid.slice(0,1)}`}),
+  no_digits:n=>({nameLine:`${n.name} (`}),
+  not_a_date:(n,k)=>({dob:NOT_A_DATE[k%NOT_A_DATE.length]}),
+  text_after_digits:(n,k)=>({nameLine:`${n.name} (${n.p.patid.slice(0,n.cut)}${AFTER_DIGITS[k%AFTER_DIGITS.length]}`}),
+  no_dob_label:()=>({dropDob:true}),
+};
+const PARAM_BREAKS={
+  no_parameters_line:pages=>pages.map(t=>t.split('\n').filter(l=>!l.startsWith('Parameters Selected:')).join('\n')),
+  parameters_other_patient:(pages,p,k)=>{const [n,i]=[['ROE, JANE','555555'],['DOE, JANE',p.patid],[p.name,'999998'],[p.name,p.patid.slice(0,3)]][k%4];
+    const at=pages.findIndex(t=>t.includes('Parameters Selected:'));return pages.map((t,j)=>j===at?t.replace(/^Parameters Selected:.*$/m,params(n,i)):t);},
+  parameters_line_unread:(pages,p,k)=>{const extra=['Parameters Selected: see page 1','Parameters Selected:',`Parameters Selected: Patient: ${p.name}`,`Parameters Selected: Patient: ${p.name} (${p.patid.slice(0,3)}`][k%4];
+    return [pages[0].replace(/^(Parameters Selected:.*)$/m,`$1\n${extra}`),...pages.slice(1)];},
+};
+const breakArb=fc.record({pk:fc.nat(CLIP_PATIENTS.length-1),form:fc.constantFrom(PN,MED),n:fc.integer({min:1,max:4}),at:fc.nat(),spell:fc.nat(),cut:fc.integer({min:2,max:6}),
+  kind:fc.constantFrom(...Object.keys(BREAKS),...Object.keys(PARAM_BREAKS),'switch_off'),k:fc.nat(),others:fc.constantFrom('whole','clipped'),
+  body:fc.array(fc.constantFrom(...ORDINARY),{minLength:1,maxLength:3})});
+// Builds the broken printout: n notes of the requested patient; the note at "at" carries the broken clipped heading (or,
+// for a parameters break or the switch, an intact clipped heading); the others are whole or intact clipped headings.
+function brokenPrintout({pk,form,n,at,spell,cut,kind,k,others,body}){
+  const p=CLIP_PATIENTS[pk],name=p.spellings[spell%p.spellings.length],bad=at%n,pages=[];
+  for(let j=0;j<n;j++){
+    let page;
+    if(j===bad&&BREAKS[kind]){const b=BREAKS[kind]({p,name,cut},k);page=clipPage({form,p,spell,cut,body,...b});if(b.dropDob)page=page.replace('\nDOB:\n','\n');}
+    else page=clipPage({form,p,spell,cut:j===bad||others==='clipped'?cut:null,body,day:1+j});
+    pages.push(page);
+  }
+  return {form,p,pages:PARAM_BREAKS[kind]?PARAM_BREAKS[kind](pages,p,k):pages,opts:kind==='switch_off'?{forms:PRINTOUT_DESIGNATION_FORMS.filter(f=>f!=='patid_label_clipped')}:undefined,
+    lone:others==='whole'||!!PARAM_BREAKS[kind]||kind==='switch_off'};
+}
+test('FINDING-DOCS-01 B-DOC-119 | TESTED, fixed Dec 5 2026 | a clipped heading stays refused, decided exactly as before, when it names another patient (or a leading part of the name), its digits are not a leading part of the requested number, it keeps fewer than 2 digits, text follows the digits, the next line is not a date alone, the "DOB:" line is missing, there is no Parameters Selected line, one names another patient or a partial number, one cannot be read, or the form is switched off',()=>{
+  fc.assert(fc.property(breakArb,b=>{
+    const {form,p,pages,opts,lone}=brokenPrintout(b),r=verifyPrintout(asPages(pages),REQ(form),who(p),opts),text=pages.join('\n---\n');
+    assert.equal(r.identity_ok,false,text);
+    // With no other clipped heading in the printout, or when the parameters lines or the switch stop every clipped heading,
+    // the answer is today's answer, field for field.
+    if(lone)assert.deepEqual(r,asBefore(asPages(pages),REQ(form),who(p),opts),text);
+    else assert.equal(r.clipped_headings_accepted,b.n-1,text);
+  }),{numRuns:1500,examples:[[{pk:0,form:PN,n:1,at:0,spell:0,cut:3,kind:'other_name',k:0,others:'whole',body:['Heart Rate: 72']}]]});
+});
+
+test('FINDING-DOCS-01 pin | Dec 5 2026: which clipped headings are read as the requested patient and which stay refused',()=>{
+  const p=CLIP_PATIENTS[1],ID=who(p),run=(page,opts)=>verifyPrintout(asPages([page]),REQ(PN),ID,opts);
+  const page=(nameLine,dob='01/02/1980')=>clipPage({p,nameLine,dob,body:['Heart Rate: 72']});
+  // Accepted: the measured shape (3 digits missing), more or fewer missing, the whole number with the bracket missing,
+  // trailing spaces, another spelling of the same name.
+  for(const line of ['SAMPLEFORD-EXAMPLE, JOHNATHAN (9990','SAMPLEFORD-EXAMPLE, JOHNATHAN (99','SAMPLEFORD-EXAMPLE, JOHNATHAN (999099',
+    'SAMPLEFORD-EXAMPLE, JOHNATHAN (9990999','SAMPLEFORD-EXAMPLE, JOHNATHAN (9990  ','SAMPLEFORD-EXAMPLE,JOHNATHAN(9990','Sampleford-Example, Johnathan (9990']){
+    const r=run(page(line));
+    assert.deepEqual([line,r.identity_ok,r.dates_ok,r.clipped_headings_accepted],[line,true,true,1]);
+    assert.deepEqual([line,run(page(line),{forms:PRINTOUT_DESIGNATION_FORMS.filter(f=>f!=='patid_label_clipped')}).identity_ok],[line,false]);
+  }
+  // Refused as before.
+  for(const [line,dob] of [['ROE, JANE (9990'],['SAMPLEFORD-EXAMPLE, JOHN (9990'],['SAMPLEFORD-EXAMPLE, JOHNATH (9990'],['SAMPLEFORD-EXAMPLE, JOHNATHAN (9991'],
+    ['SAMPLEFORD-EXAMPLE, JOHNATHAN (09990'],['SAMPLEFORD-EXAMPLE, JOHNATHAN (9'],['SAMPLEFORD-EXAMPLE, JOHNATHAN ('],['SAMPLEFORD-EXAMPLE, JOHNATHAN (9990 x'],
+    ['SAMPLEFORD-EXAMPLE, JOHNATHAN (9990-'],['SAMPLEFORD-EXAMPLE, JOHNATHAN (99909990'],['SAMPLEFORD-EXAMPLE, JOHNATHAN (9990','Date of Service: 10/05/2026'],
+    ['SAMPLEFORD-EXAMPLE, JOHNATHAN (9990','1980-01-02'],['SAMPLEFORD-EXAMPLE, JOHNATHAN (9990','01/02/1980 (age 46)']]){
+    const r=run(page(line,dob));
+    assert.deepEqual([line,dob,r.identity_ok,r.clipped_headings_accepted],[line,dob,false,0]);
+    assert.deepEqual(r,asBefore(asPages([page(line,dob)]),REQ(PN),ID));
+  }
+  const good=page('SAMPLEFORD-EXAMPLE, JOHNATHAN (9990');
+  // No Parameters Selected line, one naming another patient or a partial number, or one that cannot be read.
+  for(const t of [good.replace(/^Parameters Selected:.*\n/m,''),good.replace(/^Parameters Selected:.*$/m,params('ROE, JANE','555555')),
+    good.replace(/^Parameters Selected:.*$/m,params(p.name,'999')),good.replace(/^(Parameters Selected:.*)$/m,'$1\nParameters Selected: see page 1')]){
+    const r=run(t);assert.deepEqual([r.identity_ok,r.clipped_headings_accepted],[false,0]);assert.deepEqual(r,asBefore(asPages([t]),REQ(PN),ID));
+  }
+  // The heading's "DOB:" line missing, or the heading on one line.
+  for(const t of [good.replace('\nDOB:\n','\n'),good.replace('Patient Name (PATID):\nDOB:\nSAMPLEFORD-EXAMPLE, JOHNATHAN (9990\n01/02/1980','Patient Name (PATID): DOB: SAMPLEFORD-EXAMPLE, JOHNATHAN (9990 01/02/1980')]){
+    const r=run(t);assert.deepEqual([r.identity_ok,r.clipped_headings_accepted],[false,0]);assert.deepEqual(r,asBefore(asPages([t]),REQ(PN),ID));
+  }
+  // A mix: the requested patient's whole headings and another patient's clipped heading.
+  const mix=[clipPage({p,body:['Heart Rate: 72']}),clipPage({p,nameLine:'ROE, JANE (5555',day:6,body:['Heart Rate: 72']}),clipPage({p,day:7,body:['Heart Rate: 72']})];
+  assert.deepEqual([verifyPrintout(asPages(mix),REQ(PN),ID).identity_ok,verifyPrintout(asPages(mix),REQ(PN),ID).clipped_headings_accepted],[false,0]);
+  assert.deepEqual(verifyPrintout(asPages(mix),REQ(PN),ID),asBefore(asPages(mix),REQ(PN),ID));
+  // A mix of the requested patient's clipped heading and another patient's: one is read, the printout stays refused.
+  const mix2=[good,clipPage({p,nameLine:'ROE, JANE (9990',day:6,body:['Heart Rate: 72']})];
+  assert.deepEqual([verifyPrintout(asPages(mix2),REQ(PN),ID).identity_ok,verifyPrintout(asPages(mix2),REQ(PN),ID).clipped_headings_accepted],[false,1]);
+  // The completed heading is read like any whole heading: its name line becomes a tier 2 designation, no label lacks a number.
+  assert.deepEqual(run(good).designation_counts,{labelled:0,unlabelled:1,labels_without_number:0,other_patient:0});
+  assert.deepEqual(asBefore(asPages([good]),REQ(PN),ID).designation_counts,{labelled:0,unlabelled:0,labels_without_number:1,other_patient:null});
+  // printoutClippedHeadings: the completed text and the count; the text is unchanged when nothing is read.
+  assert.deepEqual(printoutClippedHeadings(good,ID),{text:clipPage({p,body:['Heart Rate: 72']}),clipped:1});
+  assert.deepEqual(printoutClippedHeadings(page('ROE, JANE (9990'),ID),{text:page('ROE, JANE (9990'),clipped:0});
+  assert.ok(PRINTOUT_DESIGNATION_FORMS.includes('patid_label_clipped')&&PRINTOUT_DESIGNATION_FORMS_ALL.includes('patid_label_clipped'));
 });
