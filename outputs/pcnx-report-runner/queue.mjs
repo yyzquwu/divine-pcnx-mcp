@@ -8,13 +8,16 @@ import {reportFailure} from './report-diagnostics.mjs';
 import {billingReportIds} from './billing-expected.mjs';
 import {lifetimeError} from './billing-lifetime.mjs';
 import {parallelRead} from './browser-workers.mjs';
-import {holdPolicy,settleWorkerHold,MAX_SURFACE_REQUEUES} from './hold-policy.mjs';
+import {holdPolicy,settleWorkerHold,noteOuts,MAX_SURFACE_REQUEUES} from './hold-policy.mjs';
 import {savedSnapshot} from './freshness.mjs';
 import {callerSlug,currentCaller} from './caller.mjs';
 import {noteReuse,noteJoin,withCallers} from './usage.mjs';
+import {key} from './store.mjs';
+import {DOCUMENT_ACTIONS} from './documents.mjs';
 
 const BILLING_REPORTS = new Set([...billingReportIds,'billing-auth-probe']);
-export const signInWaitMessage = 'This request is waiting for PCNX Home. Check pcnx_status for the automatic retry time or any sign-in step that needs you. The same request resumes once Home is verified.';
+export const unsupportedDocumentAction='This saved document request uses an action this version does not support. Nothing was opened in PCNX. Submit a new request.';
+export const signInWaitMessage ='This request is waiting for PCNX Home. Check pcnx_status for the automatic retry time or any sign-in step that needs you. The same request resumes once Home is verified.';
 // 0.18.0: billing exports and the probe run on the shared session (billing-export.mjs); the isolated stack is not on this path.
 const defaultBilling = async (...args) => {const m=await import('./billing-export.mjs');return args[1].report==='billing-auth-probe'?m.probeBillingAuth(...args):m.exportBilling(...args);};
 // Process may have been clicked: such a billing attempt is never replayed, after a restart or a sign-in interruption.
@@ -31,6 +34,19 @@ const mayHaveProcessed = j => !!(j.process_started||j.process_outcome_unknown||j
 const READ_ONLY_QUEUE_REPORTS = new Set(['report-discovery']);
 const NEVER_REQUEUE_REPORTS = new Set(['historical-eligibility', 'patient-documents']);
 export const requeueable = j => !(j.requeues >= 1) && !NEVER_REQUEUE_REPORTS.has(j.filters?.report) && (READ_ONLY_QUEUE_REPORTS.has(j.filters?.report) || reportById(j.filters?.report) !== undefined);
+
+// DEFECT-QUEUE-02 (by design, decided Dec 5 2026): a sign-in failure inside one parallel worker window still pauses the
+// whole queue as a sign-in hold (the main session's proof is invalidated, so nothing new starts on a session that may be
+// expiring). The hold now says why: the waiting job carries hold_origin "worker", the failure's code and the step
+// (worker_startup: the worker's own session start in acquire; worker_task: during the job in its window). Built only from
+// the error already in hand; no page is read. Absent for every other sign-in hold. Pure: same input, same answer.
+// It clears like any sign-in hold (server.mjs tickRecover): the non-interactive Connect reloads the marked main page at
+// clean Home (report.mjs open), Home is verified and the queue resumes, with no click and no sign-in reservation.
+export const HOLD_ORIGIN_FIELDS=Object.freeze(['hold_origin','hold_origin_code','hold_origin_step']);
+export function workerHoldOrigin({parallel,worker,error}){
+  if(!parallel||error?.code!=='SIGN_IN_REQUIRED'||!(worker||error.worker_auth_failed))return null;
+  return {hold_origin:'worker',hold_origin_code:error.code,hold_origin_step:worker?'worker_task':'worker_startup'};
+}
 
 // Alerts carry only an event, a code, the hold start time and the report name. No patient data, filters or
 // job results. Delivery never throws: the JSONL line is best-effort, and the webhook is fire-and-forget with a
@@ -52,7 +68,10 @@ export class Queue {
     this.active=new Map();this.workers=workers;
     // 0.18.45 (hold-policy.mjs): bounded waits, worker-local holds and the owner's harmless-window allow-list.
     this.policy=policy??holdPolicy();this.workerHoldGlobal=false;this.holdAutoRelease=false;
-    this.holdStats={expired:0,last_expired_at:null,surface_requeues:0,auto_closed:0,auto_released:0,last_auto_release_at:null,returned_to_pool:0};
+    this.outBreaks=[]; // DEFECT-QUEUE-01: memory-only stretches with no retained window (hold-policy.mjs noteOuts)
+    // DEFECT-QUEUE-03 (partial, Dec 5 2026): the counters are memory only and start at zero with each Queue (each start of
+    // the service); counters_since states since when they count. Status shows them under hold_policy (server.mjs).
+    this.holdStats={expired:0,last_expired_at:null,surface_requeues:0,auto_closed:0,auto_released:0,last_auto_release_at:null,returned_to_pool:0,counters_since:new Date().toISOString()};
     Object.assign(this, { store, runner, dir, inquiry, alerts, busy: false, paused: false, closing: false });
     for (const j of store.jobs(['running'])) {
       if(BILLING_REPORTS.has(j.filters?.report)){
@@ -91,12 +110,12 @@ export class Queue {
   startHold(reason,{code,job,since=new Date().toISOString(),autoRelease=false}={}){
     if(this.pauseReason==='report_review'&&reason!=='report_review')return true;
     const fresh=this.pauseReason!==reason,report=job?.filters?.report??null;
-    // 0.18.45: only a review hold that began, and stayed, as a main-window surface may release on verified clean Home.
+    // Auto-release is opt-in for a proved main-window surface or a recoverable cluster of owned workers.
     // Review fix 1: never on top of a sign-in pause (evaluated before pauseReason changes): sign-in keeps its own release.
     if(reason==='report_review')this.holdAutoRelease=fresh?(!!autoRelease&&this.pauseReason!=='sign_in'):this.holdAutoRelease&&!!autoRelease;
     this.paused=true;this.pauseReason=reason;
     let saved=true;
-    if(reason==='report_review'){try{this.store.queueReview?.(true,{hold_since:since,code,job_id:job?.id??null,report});}catch{saved=false;}}
+    if(reason==='report_review'){try{this.store.queueReview?.(true,{hold_since:since,code,job_id:job?.id??null,report});}catch{saved=false;this.holdAutoRelease=false;}}
     if(fresh)alertHold(this.alerts,{event:'pcnx_hold_started',code,since,report});
     return saved;
   }
@@ -105,7 +124,9 @@ export class Queue {
     if(!['interactive','operational','backfill'].includes(priority))throw new ReportError('INVALID_REQUEST','Choose interactive, operational or backfill priority.');
     // 0.18.45: the caller label is stored, never keyed; saved reuse follows the per-report freshness policy (freshness.mjs).
     const by=callerSlug(requested_by)??currentCaller();
-    const pending=coalesce&&this.store.pending(filters),saved=!pending&&savedSnapshot(this.store,filters,maxAge),existing=pending||saved?.job;
+    // coalesce 'unstarted' (live requests): join an identical job only while it is queued and no attempt of it has started.
+    // A job re-queued after a start (restart, sign-in or review hold, browser hold) keeps started_at and is never joined.
+    const pending=coalesce==='unstarted'?this.unstarted(filters):coalesce&&this.store.pending(filters),saved=!pending&&savedSnapshot(this.store,filters,maxAge),existing=pending||saved?.job;
     if (existing) {
       const rank={interactive:0,operational:1,backfill:2};
       if(existing.state==='queued'&&rank[priority]<rank[existing.priority??'interactive']){existing.priority=priority;this.store.save(existing);}
@@ -118,7 +139,9 @@ export class Queue {
     setImmediate(() => this.pump());
     return j;
   }
+  unstarted(filters){const k=key(filters);return this.store.jobs(['queued']).find(j=>key(j.filters)===k&&!j.started_at&&!(j.attempts>0));}
   async pump() {
+    noteOuts(this); // DEFECT-QUEUE-01: observe the retained windows (memory only; nothing in this queue reads it but escalateStarved)
     if (this._exclusive || this.paused || this.closing) return;
     if(this.runner.billingLifetime?.unresolved()){this.startHold('report_review',{code:'BILLING_SESSION_CLOSE_FAILED',job:{filters:{report:'eob-summary'}}});return;}
     // Aged work wins FIFO after five minutes, bounding starvation while a new
@@ -152,16 +175,20 @@ export class Queue {
         delete j.report_failure;
         const at=new Date().toISOString();Object.assign(j, { state: 'running', message: 'Connecting to PCNX', attempts: j.attempts + 1,started_at:j.started_at||at,last_started_at:at,performance:{attempt:j.attempts+1} }); this.store.save(j);
         try {
+          // DEFECT-WORKERS-05 (Dec 5 2026): a saved patient-documents job whose action this version does not run is refused
+          // here, before any browser work, with the submit route's code (documents.mjs DOCUMENT_ACTIONS, validateDocuments).
+          if(j.filters?.report==='patient-documents'&&!DOCUMENT_ACTIONS.includes(j.filters.action))throw new ReportError('INVALID_REQUEST',unsupportedDocumentAction);
           if(parallel&&!worker){
             await this.preflight?.(j.filters);
             checkInterrupt();
-            if(!this.paused&&!this.closing)worker=await this.workers.acquire(j.id);
+            // Timing only (job-timing.mjs): the worker's new context, Home load, session bootstrap and Home proof.
+            if(!this.paused&&!this.closing){const at=performance.now();try{worker=await this.workers.acquire(j.id);}finally{j.performance={...j.performance,worker_acquire_ms:Math.round(performance.now()-at)};}}
             checkInterrupt();
             if(this.paused||this.closing){Object.assign(j,{state:'queued',message:'Waiting for the current browser hold to clear.'});this.store.save(j);break;}
           }
           const runner=worker||this.runner;
           // Billing makes the same check (and background Connect) itself in sharedPage, like Runner.run, before any owned page opens.
-          if (!BILLING_REPORTS.has(j.filters.report) && (await runner.status()).state !== 'ready' && !(await (runner.canConnect?.() ?? runner.canAutoSignIn?.()))) throw new ReportError('SIGN_IN_REQUIRED','PCNX sign-in is required.',409);
+          if (j.filters.report !== 'historical-eligibility' && !BILLING_REPORTS.has(j.filters.report) && (await runner.status()).state !== 'ready' && !(await (runner.canConnect?.() ?? runner.canAutoSignIn?.()))) throw new ReportError('SIGN_IN_REQUIRED','PCNX sign-in is required.',409);
           if (j.filters.report === 'report-discovery') {
             j.result = await (await import('./discovery.mjs')).discover(this.runner,j.filters.target,j.filters.title,{diagnoseLabels:j.filters.diagnose_labels===true});
             checkInterrupt();
@@ -190,7 +217,7 @@ export class Queue {
           }
           if (j.filters.report === 'historical-eligibility') {
             j.message = 'Checking historical coverage without posting to the chart'; this.store.save(j);
-            await this.runner.close(); j.result = await this.inquiry(j.filters,j.id);
+            j.result = await this.inquiry(j.filters,j.id,this.runner);
             checkInterrupt();
             Object.assign(j,{state:'complete',message:'Historical coverage response verified. Enrollment and billing qualification remain separate.',finished_at:new Date().toISOString()}); this.store.save(j); break;
           }
@@ -214,7 +241,8 @@ export class Queue {
             if(BILLING_REPORTS.has(j.filters.report)){j.process_outcome_unknown=true;this.startHold('report_review',{code:'INTERRUPTED',job:j});}
             this.store.save(j);break;
           }
-          if(parallel&&e.code==='SIGN_IN_REQUIRED'&&(worker||e.worker_auth_failed))this.workers.invalidateAuth();
+          const origin=workerHoldOrigin({parallel,worker:!!worker,error:e});
+          if(origin)this.workers.invalidateAuth();
           if(e.auth_telemetry)j.performance={...j.performance,...jobTiming({auth:e.auth_telemetry})};
           if(e.quarantine)j.quarantine=e.quarantine;
           if(e.report_failure)j.report_failure=reportFailure({...e.report_failure,attempt:j.attempts});
@@ -231,6 +259,7 @@ export class Queue {
               ? 'Check the verification prompt in the dedicated PCNX window. This request resumes when PCNX Home is verified.'
               : signInWaitMessage;
             Object.assign(j, {state:'waiting_sign_in',code:e.code,hold_since:since,message,...(e.auto_reconnect_code?{auto_reconnect_code:e.auto_reconnect_code}:{})});
+            for(const k of HOLD_ORIGIN_FIELDS)delete j[k];if(origin)Object.assign(j,origin);
             this.startHold('sign_in',{code:e.code,job:j,since});
           }
           // 0.18.45: a surface already on the main PCNX window, met before this request opened anything, is a wait under
@@ -255,7 +284,14 @@ export class Queue {
       try{
         let key=null;
         if(worker){
+          const releaseAt=performance.now();
           const released=await this.workers.release(j.id,{interrupted:!!interrupted(),preserve:deferHold||!!j.result?.review_required||!!j.result?.cleanup_warning||lastError?.code==='REPORT_DATE_REVIEW_REQUIRED'});
+          // Timing only: recorded on the job before anyone waiting on it is notified. Another writer may have changed
+          // the stored record while the release was awaited (a wait expiring under the hold watch, for instance), so
+          // the number is added to the record as it is stored now, never by writing this attempt's copy over it.
+          // A failed write (a store closed by shutdown) never changes what follows.
+          const releaseMs=Math.round(performance.now()-releaseAt);j.performance={...j.performance,worker_release_ms:releaseMs};
+          try{const stored=this.store.job(j.id);if(stored){stored.performance={...stored.performance,worker_release_ms:releaseMs};this.store.save(stored);}}catch{}
           if(!released&&!interrupted())key=this.workers.heldKey?.(j.id)??j.id;
         }else if(deferHold&&!interrupted())key=this.workers.heldKey(j.id);
         if(key!==null){
@@ -274,7 +310,7 @@ export class Queue {
     if(this.pauseReason==='report_review'&&!reviewed)throw new ReportError('REPORT_DATE_REVIEW_REQUIRED','Return the owned PCNX window to authenticated Home after reviewing the date warning before resuming.',409);
     for (const j of this.store.jobs(['waiting_sign_in'])) {
       if(BILLING_REPORTS.has(j.filters?.report)&&mayHaveProcessed(j)){this.store.save({...j,state:'failed',code:'INTERRUPTED',message:'A billing attempt that may have clicked Process never resumes. Submit a new request if needed.',finished_at:new Date().toISOString()});continue;}
-      delete j.code; delete j.hold_since; delete j.auto_reconnect_code; this.store.save({ ...j, state: 'queued', message: 'Sign-in complete; queued for export' });
+      delete j.code; delete j.hold_since; delete j.auto_reconnect_code; for(const k of HOLD_ORIGIN_FIELDS)delete j[k]; this.store.save({ ...j, state: 'queued', message: 'Sign-in complete; queued for export' });
     }
     this.store.queueReview?.(false);this.pauseReason=null;this.paused = false;this.workerHoldGlobal=false;this.holdAutoRelease=false; setImmediate(() => this.pump());
   }

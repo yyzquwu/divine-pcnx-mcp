@@ -30,6 +30,79 @@ export function setServer(doc, entry) {
   return doc;
 }
 
+// DEFECT-SCRIPTS-08 / DEFECT-SURFACE-01 (Dec 3 2026). The file is rewritten as JSON.stringify(JSON.parse(text), null, 2), which
+// keeps every value of ordinary JSON but not everything a hand edit can write. inexactContent(text) returns null when that
+// rewrite keeps every value and key order of text (whitespace, escapes and number spelling such as 1.0 or 1E2 may change, as
+// before), else the first reason it would not:
+//   a number JavaScript cannot hold exactly (an integer beyond 2^53 that would change, -0, 1e400, a decimal that would round),
+//   a key repeated in one object (all but the last value would be dropped),
+//   integer-like keys that JavaScript would move ahead of the other keys,
+//   bytes that are not valid UTF-8 (they would be replaced).
+// The divine-pcnx entry inside the top-level mcpServers is replaced anyway, so its value is not checked. Pure; text is the
+// file's text with any byte order mark removed, and must already be valid JSON. The caller refuses before writing anything.
+const NUMBER = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+const decimalKey = s => { // the exact decimal value of a JSON number literal, as sign + digits + exponent
+  const m = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(s), frac = m[3] ?? '';
+  let digits = (m[2] + frac).replace(/^0+/, ''), exp = Number(m[4] ?? 0) - frac.length;
+  if (!digits) return '0';
+  const zeros = digits.length - digits.replace(/0+$/, '').length;
+  digits = digits.slice(0, digits.length - zeros); exp += zeros;
+  return `${m[1]}${digits}e${exp}`;
+};
+export function numberKept(literal) {
+  const v = Number(literal);
+  return Number.isFinite(v) && !Object.is(v, -0) && decimalKey(literal) === decimalKey(String(v));
+}
+export function inexactContent(text) {
+  const stack = []; // {object, keys, seen, key, expectKey, free, servers}
+  let i = 0;
+  const top = () => stack[stack.length - 1];
+  const freeHere = () => { const p = top(); return !!p && (p.free || (p.servers && p.key === SERVER)); };
+  while (i < text.length) {
+    const c = text[i];
+    if (c === ' ' || c === '\t' || c === '\n' || c === '\r') { i++; continue; }
+    if (c === '{' || c === '[') {
+      const p = top();
+      stack.push({object: c === '{', keys: [], seen: new Set(), key: null, expectKey: c === '{', free: freeHere(), servers: stack.length === 1 && p.object && p.key === 'mcpServers'});
+      i++; continue;
+    }
+    if (c === '}' || c === ']') {
+      const o = stack.pop();
+      if (o.object && !o.free) {
+        const probe = {};
+        for (const k of o.keys) Object.defineProperty(probe, k, {value: 0, enumerable: true, configurable: true, writable: true});
+        const order = Object.keys(probe);
+        if (order.some((k, n) => k !== o.keys[n])) return `integer-like keys (${JSON.stringify(order.find((k, n) => k !== o.keys[n]))}) would move ahead of the other keys`;
+      }
+      i++; continue;
+    }
+    if (c === ',') { const p = top(); if (p.object) p.expectKey = true; i++; continue; }
+    if (c === ':') { i++; continue; }
+    if (c === '"') {
+      const start = i++;
+      while (text[i] !== '"') i += text[i] === '\\' ? 2 : 1;
+      i++;
+      const p = top();
+      if (p?.object && p.expectKey) {
+        const k = JSON.parse(text.slice(start, i));
+        p.key = k; p.expectKey = false;
+        if (p.seen.has(k)) { if (!p.free && !(p.servers && k === SERVER)) return `the key ${JSON.stringify(k)} appears more than once in one object`; }
+        else { p.seen.add(k); p.keys.push(k); }
+      }
+      continue;
+    }
+    if (c === '-' || (c >= '0' && c <= '9')) {
+      NUMBER.lastIndex = i;
+      const literal = NUMBER.exec(text)[0];
+      i += literal.length;
+      if (!freeHere() && !numberKept(literal)) return `the number ${literal} would be written as ${JSON.stringify(Number(literal))}`;
+      continue;
+    }
+    i += c === 'n' || c === 't' ? 4 : 5; // null, true, false
+  }
+  return null;
+}
+
 const stamp = () => new Date().toISOString().replace(/[-:.]/g, '');
 
 // Bytes plus the fingerprint used to detect a concurrent writer. Null when the file is absent.
@@ -50,8 +123,13 @@ const sameSnapshot = (a, b) => (a === null || b === null) ? a === b : a.sha === 
 export async function setServerFile(file, entry, { beforeReplace } = {}) {
   for (let attempt = 1; ; attempt++) {
     const before = await snapshot(file);
-    const doc = before === null ? {} : JSON.parse(stripBom(before.buf.toString('utf8')));
+    const text = before === null ? null : before.buf.toString('utf8');
+    const doc = text === null ? {} : JSON.parse(stripBom(text));
     setServer(doc, entry);
+    if (text !== null) {
+      const why = !Buffer.from(text, 'utf8').equals(before.buf) ? 'it is not valid UTF-8' : inexactContent(stripBom(text));
+      if (why) throw new Error(`${file} was not changed: it cannot be rewritten without altering another entry (${why}). Correct that entry by hand, or let Claude Code rewrite the file, and retry.`);
+    }
     if (beforeReplace) await beforeReplace({ file, attempt });
     const current = await snapshot(file);
     if (!sameSnapshot(before, current)) {

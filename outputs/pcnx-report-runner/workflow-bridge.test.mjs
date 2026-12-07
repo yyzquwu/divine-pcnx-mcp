@@ -6,7 +6,7 @@ import {mkdtemp,mkdir,rm,writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {tmpdir} from 'node:os';
 import {WorkflowBridge,workflowRequest,openWorkflows,WORKFLOW_RESUME_ANSWER_MS} from './workflow-bridge.mjs';
-import {createServer} from './server.mjs';
+import {createTestServer as createServer} from './test-vault.mjs';
 import {createClient,WORKFLOW_CLIENT_TIMEOUT_MS} from './client.mjs';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -68,13 +68,15 @@ test('authenticated workflow endpoint uses bridge and does not create connector/
     assert.equal((await (await fetch(app.base+'/api/workflows/status',{headers})).json()).enabled,true);
   }finally{await app.close();}
 });
-test('real MCP preserves structured/text contracts for new source-set and workflow tools',async()=>{
+// Dec 5 2026: ran on the legacy toolset (two copies: text and structuredContent) until 0.19.0 removed it; now the compact toolset,
+// which answers in one JSON text copy. Same service calls and assertions on the answers.
+test('real MCP (compact toolset) answers the source-set and workflow tools in one JSON text copy',async()=>{
   const stateDir=await mkdtemp(path.join(tmpdir(),'pcnx-workflow-mcp-')),downloads=path.join(stateDir,'downloads');await mkdir(downloads);const requests=[];
   const app=await createServer({port:0,stateDir,downloads,runner:{status:async()=>({state:'ready'}),close:async()=>{}},workflowBridge:{status:()=>({enabled:true,worker:'ready'}),request:async v=>{requests.push(v);return {run_id:'42',status:v.action==='read'?'complete':'pending'};},close:async()=>{}}});
-  const c=new Client({name:'workflow-synthetic',version:'1'}),transport=new StdioClientTransport({command:process.execPath,args:[fileURLToPath(new URL('./mcp.mjs',import.meta.url))],env:{...process.env,PCNX_TOOLSET:'legacy',PCNX_CONNECTION_FILE:path.join(stateDir,'private','connection.json')},stderr:'pipe'});
+  const c=new Client({name:'workflow-synthetic',version:'1'}),transport=new StdioClientTransport({command:process.execPath,args:[fileURLToPath(new URL('./mcp.mjs',import.meta.url))],env:{...process.env,PCNX_TOOLSET:'compact',PCNX_CONNECTION_FILE:path.join(stateDir,'private','connection.json')},stderr:'pipe'});
   try{
-    await c.connect(transport);const catalog=await c.listTools();assert.equal(catalog.tools.length,39);assert.equal(catalog.tools.find(t=>t.name==='pcnx_source_set').annotations.readOnlyHint,true);
-    const call=async(name,args={})=>{const r=await c.callTool({name,arguments:args});if(!r.isError)assert.deepEqual(JSON.parse(r.content[0].text),r.structuredContent);return r;};
+    await c.connect(transport);const catalog=await c.listTools();assert.equal(catalog.tools.length,32);assert.equal(catalog.tools.find(t=>t.name==='pcnx_source_set').annotations.readOnlyHint,true);
+    const call=async(name,args={})=>{const r=await c.callTool({name,arguments:args});assert.equal(r.structuredContent,undefined);assert.equal(r.content.length,1);return {...r,structuredContent:r.isError?undefined:JSON.parse(r.content[0].text)};};
     assert.equal((await call('pcnx_workflow_status')).structuredContent.enabled,true);
     const parameters={workflow:'daily-counselor',as_of:'2026-10-20',period:{start:'2026-10-01',end:'2026-10-20'}};
     assert.equal((await call('pcnx_workflow',{action:'start',key:'daily-synthetic',parameters})).structuredContent.run_id,'42');
@@ -277,8 +279,8 @@ test('a maintenance refusal without a usable retry-after keeps its code, omits t
   }finally{await f.bridge.close();}
 });
 
-test('a maintenance refusal reaches each MCP toolset as a coded error with retry-after, and the worker is not restarted',async()=>{
-  for(const toolset of ['compact','legacy']){
+test('a maintenance refusal reaches the MCP toolset as a coded error with retry-after, and the worker is not restarted',async()=>{
+  for(const toolset of ['compact']){ // Dec 5 2026: the legacy toolset was removed in 0.19.0
     const stateDir=await mkdtemp(path.join(tmpdir(),'pcnx-workflow-maint-')),downloads=path.join(stateDir,'downloads');await mkdir(downloads);
     const f=fixture({timeoutMs:60000,resumeCapMs:5000});
     const app=await createServer({port:0,stateDir,downloads,runner:{status:async()=>({state:'ready'}),close:async()=>{}},workflowBridge:f.bridge,workflowAnswerMs:40});

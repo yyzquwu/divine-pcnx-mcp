@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { createServer } from './server.mjs';
+import {createTestServer as createServer} from './test-vault.mjs';
 import { buildServer } from './mcp-server.mjs';
 import { createClient } from './client.mjs';
 import { provider, ReportError } from './report.mjs';
@@ -84,8 +84,8 @@ test('0.18.45 on one instance: status fields, reuse + caller tag, worker-local h
     // 1. Status carries every workstream's new fields.
     const st = (await x.call('/api/status')).data;
     assert.equal(st.version, version);
-    assert.deepEqual({ ...st.hold_policy, expired: undefined, last_expired_at: undefined, surface_requeues: undefined, auto_closed: undefined, auto_released: undefined, last_auto_release_at: undefined, returned_to_pool: undefined },
-      { hold_wait_max_hours: 12, worker_hold_window_minutes: 30, auto_close_harmless_windows: true, isolate_worker_holds: true, expired: undefined, last_expired_at: undefined, surface_requeues: undefined, auto_closed: undefined, auto_released: undefined, last_auto_release_at: undefined, returned_to_pool: undefined });
+    assert.deepEqual({ ...st.hold_policy, expired: undefined, last_expired_at: undefined, surface_requeues: undefined, auto_closed: undefined, auto_released: undefined, last_auto_release_at: undefined, returned_to_pool: undefined, counters_since: undefined },
+      { hold_wait_max_hours: 12, worker_hold_window_minutes: 30, auto_close_harmless_windows: true, isolate_worker_holds: true, expired: undefined, last_expired_at: undefined, surface_requeues: undefined, auto_closed: undefined, auto_released: undefined, last_auto_release_at: undefined, returned_to_pool: undefined, counters_since: undefined, signin_cluster_recovery: false });
     assert.equal(st.hold_policy.expired, 0); assert.ok(st.lock_repair && typeof st.lock_repair === 'object');
     assert.ok(Array.isArray(st.freshness.reports)); assert.deepEqual(st.freshness.policy_errors, []); assert.deepEqual(st.active_job_callers, {});
     assert.equal(st.hold, null);
@@ -103,7 +103,7 @@ test('0.18.45 on one instance: status fields, reuse + caller tag, worker-local h
     if (pacificDay(Date.parse(old)) === pacificDay(Date.now())) { assert.equal(c.reused, true); assert.equal(c.reuse.allowed_by, 'report_policy'); assert.deepEqual(c.reuse.policy, { minutes: 360, same_day: true, source: 'default' }); assert.equal(x.ctl.calls, 1); }
     const reusers = x.app.store.stmt('SELECT requested_by FROM usage_events ORDER BY rowid').all().map(r => r.requested_by);
     assert.ok(reusers.includes('integ-second'));
-    // mode live / max_age 0 forces a fresh export.
+    // max_age_minutes 0 forces a fresh export (mode live no longer does by default: live_reuse defaults to "policy", Dec 5 2026).
     const fresh = (await x.call('/api/data/refresh', { ...census(), max_age_minutes: 0 })).data; assert.notEqual(fresh.id, a.id);
     await x.app.queue.wait(fresh.id);
 

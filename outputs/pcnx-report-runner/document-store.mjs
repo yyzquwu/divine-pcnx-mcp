@@ -7,13 +7,22 @@ import {canon,nameKey} from './documents.mjs';
 import {snapshotBulk} from './snapshot-bulk.mjs';
 import {checkSnapshotAge} from './document-preflight.mjs';
 import {checkSnapshotCompact,compactSnapshots} from './snapshot-compact.mjs';
-import {validateSageRequest,sageIdentityMatch,sageDob,sageCriteria} from './sage-client-search.mjs';
+import {validateSageRequest,sageIdentityMatch,sageMatchAgrees,sageDob,sageCriteria} from './sage-client-search.mjs';
 const evidence=async file=>{try{return await readFile(file);}catch{throw new ReportError('SOURCE_UNAVAILABLE','Saved source evidence could not be read.',404);}};
 const obj=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
 const uuid=v=>typeof v==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(v);
 const digest=v=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v);
 const reference=(parent,id)=>uuid(parent)&&typeof id==='string'&&id.startsWith(parent+':')&&/^\d{1,8}$/.test(id.slice(37));
 const invalid=()=>{throw new ReportError('SOURCE_CHANGED','Saved document structure is invalid.',409);};
+// DEFECT-DOCS-06 (Dec 3 2026): a name-only request (filters.query) is rechecked against the saved identity the way
+// filters.expected_name is: a nonblank string with the same name key as the saved name. It refuses only a saved name that
+// differs; a saved identity with no name has nothing to contradict and is decided by the other checks, as before.
+// Pure; used by all three readers.
+export function queryNameMatches(query,identity){
+ if(typeof query!=='string'||!query.trim())return false;
+ if(!obj(identity)||identity.name===undefined)return true;
+ return typeof identity.name==='string'&&nameKey(query)===nameKey(identity.name);
+}
 function sameIdentity(a,b){
  if(a==null)return;
  if(!obj(a)||!obj(b)||typeof a.patid!=='string'||!/^\d{1,12}$/.test(a.patid)||typeof b.patid!=='string'||!/^\d{1,12}$/.test(b.patid)||canon(a.patid)!==canon(b.patid)||a.name!==undefined&&(typeof a.name!=='string'||!a.name.trim()||typeof b.name!=='string'||nameKey(a.name)!==nameKey(b.name)))throw new ReportError('IDENTITY_MISMATCH','Saved source identity differs from its recorded patient identity.',409);
@@ -31,6 +40,27 @@ export async function documentFile(dir,id,source){
   if(actual!==path.join(base,id+'.json')||saved!==actual)no();
   return actual;
  }catch(e){if(e instanceof ReportError)throw e;throw new ReportError('SOURCE_UNAVAILABLE','Saved document evidence could not be read.',404);}
+}
+
+// DEFECT-DOCS-05 (Dec 3 2026): is the printout PDF recorded in a saved printout (pdf.source_file) the file
+// <dir>/<snapshot id>.pdf? Yes when its text resolves to that path (the only rule before Dec 3, unchanged) or, as
+// documentFile and verifySavedPdf decide for the JSON and the preview PDF, when its name is exactly <id>.pdf, its folder
+// resolves to the real folder of dir, and it resolves to the same real file as <dir>/<id>.pdf, which is itself that
+// folder's <id>.pdf. Anything else is no, including a path that cannot be resolved (refused as SOURCE_CHANGED, as
+// before). Reads file-system metadata only (realpath), never the bytes; the hash check stays with the caller.
+// Returns {accepted, rule}: rule 'same_text' (accepted before Dec 3 too), 'same_real_file' (new), or null.
+export async function printoutPdfMatch(source,dir,id){
+ const no={accepted:false,rule:null};
+ if(typeof source!=='string')return no;
+ const pdf=path.join(dir,`${id}.pdf`),s=path.resolve(source);
+ if(s===path.resolve(pdf))return {accepted:true,rule:'same_text'};
+ if(typeof id!=='string'||!/^[-a-f0-9]{36}$/.test(id)||path.basename(s)!==`${id}.pdf`)return no;
+ try{
+  const [base,parent]=await Promise.all([realpath(dir),realpath(path.dirname(s))]);
+  if(parent!==base)return no;
+  const [actual,saved]=await Promise.all([realpath(pdf),realpath(s)]);
+  return actual===path.join(base,`${id}.pdf`)&&saved===actual?{accepted:true,rule:'same_real_file'}:no;
+ }catch{return no;}
 }
 
 export async function readDocuments(store,dir,v){
@@ -58,7 +88,9 @@ export async function readDocuments(store,dir,v){
  if(action==='sage_lookup'){
   const request=validateSageRequest(d.request),expected=validateSageRequest(Object.fromEntries(['action','last_name','first_name','dob'].filter(k=>j.filters[k]!==undefined).map(k=>[k,j.filters[k]])));
   if(d.criteria!==undefined&&JSON.stringify(d.criteria)!==JSON.stringify(sageCriteria(request)))invalid();
-  if(JSON.stringify(request)!==JSON.stringify(expected)||d.method!=='Admission (Outpatient) > Client Search'||d.read_only_surface_verified!==true||d.changed_clinical_records!==false||d.identity!=null||d.identity_verified!==false||!Array.isArray(d.candidates)||d.candidates.some(c=>typeof c.name!=='string'||!c.name.trim()||typeof c.source_patid!=='string'||!/^\d{1,12}$/.test(c.source_patid)||!/[1-9]/.test(c.source_patid)||c.patid!==canon(c.source_patid)||c.dob!==sageDob(c.source_dob))||JSON.stringify(d.identity_match)!==JSON.stringify(sageIdentityMatch(request,d.candidates,d.coverage?.visible_results_exhausted===true)))invalid();
+  if(JSON.stringify(request)!==JSON.stringify(expected)||d.method!=='Admission (Outpatient) > Client Search'||d.read_only_surface_verified!==true||d.changed_clinical_records!==false||d.identity!=null||d.identity_verified!==false||!Array.isArray(d.candidates)||d.candidates.some(c=>typeof c.name!=='string'||!c.name.trim()||typeof c.source_patid!=='string'||!/^\d{1,12}$/.test(c.source_patid)||!/[1-9]/.test(c.source_patid)||c.patid!==canon(c.source_patid)||c.dob!==sageDob(c.source_dob))||!sageMatchAgrees(d.identity_match,sageIdentityMatch(request,d.candidates,d.coverage?.visible_results_exhausted===true)))invalid();
+  // A lookup saved before Dec 3 2026 is served with the fields added since (recomputed from its verified rows).
+  d.identity_match=sageIdentityMatch(request,d.candidates,d.coverage?.visible_results_exhausted===true);
  }
  if(!['lookup','sage_lookup','discover'].includes(action)&&!obj(d.identity))throw new ReportError('IDENTITY_MISMATCH','Saved patient identity is missing or invalid.',409);
  if(!['lookup','sage_lookup','discover'].includes(action)&&d.identity_verified!==undefined&&d.identity_verified!==true)throw new ReportError('IDENTITY_MISMATCH','Saved patient identity was not verified.',409);
@@ -66,6 +98,7 @@ export async function readDocuments(store,dir,v){
  sameIdentity(j.result.identity,d.identity);
  if(!needsSelection&&j.filters.patid)sameIdentity({patid:j.filters.patid,...(j.filters.expected_name?{name:j.filters.expected_name}:{})},d.identity);
  if(!needsSelection&&j.filters.expected_name)sameIdentity({patid:d.identity?.patid,name:j.filters.expected_name},d.identity);
+ if(!needsSelection&&j.filters.query!==undefined&&d.identity!=null&&!queryNameMatches(j.filters.query,d.identity))throw new ReportError('IDENTITY_MISMATCH','Saved source identity differs from its recorded patient identity.',409);
  for(const part of ['profile','document','chart_summary'])sameIdentity(d[part]?.identity,d.identity);
  if(action==='document'){
   if(!reference(j.filters.index_snapshot_id,j.filters.document_id)||d.index_snapshot_id!==j.filters.index_snapshot_id||d.document_id!==j.filters.document_id||!digest(d.parent_sha256))invalid();
@@ -96,7 +129,7 @@ export async function readDocuments(store,dir,v){
  if(Object.keys(filters).length&&!d.entries)throw new ReportError('INVALID_QUERY','Document metadata filters require a saved document index.');
  if(d.entries)rows=rows.filter(r=>Object.entries(filters).every(([k,value])=>String(r[k]??'').toLowerCase()===value.toLowerCase()));
  if(action==='printout'&&!d.pdf)invalid();
- if(d.pdf){const pdf=path.join(dir,`${v.snapshot_id}.pdf`);if(typeof d.pdf.source_file!=='string'||path.resolve(d.pdf.source_file)!==path.resolve(pdf)||createHash('sha256').update(await evidence(pdf)).digest('hex')!==d.pdf.sha256)throw new ReportError('SOURCE_CHANGED','Original PDF failed its path/hash check.',409);}
+ if(d.pdf){const pdf=path.join(dir,`${v.snapshot_id}.pdf`);if(!(await printoutPdfMatch(d.pdf.source_file,dir,v.snapshot_id)).accepted||createHash('sha256').update(await evidence(pdf)).digest('hex')!==d.pdf.sha256)throw new ReportError('SOURCE_CHANGED','Original PDF failed its path/hash check.',409);}
  if(!Array.isArray(rows))throw new ReportError('NO_SNAPSHOT','This snapshot contains control discovery only.',404);
  const pageRows=rows.slice(offset,offset+limit);
  const {controls,entries,pages,candidates,components,items,...source}=d;

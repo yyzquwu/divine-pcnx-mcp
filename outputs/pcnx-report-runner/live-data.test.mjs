@@ -5,8 +5,9 @@ import {tmpdir} from 'node:os';
 import {request} from 'node:http';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {createServer} from './server.mjs';
+import {createTestServer as createServer} from './test-vault.mjs';
 import {createClient} from './client.mjs';
+import {configureLiveReuse} from './freshness.mjs';
 import {Queue} from './queue.mjs';
 import {provider,ReportError} from './report.mjs';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
@@ -43,7 +44,11 @@ test('refresh defaults to reuse; explicit zero requests new source data',async()
 
 test('concurrent live calls each export fresh data and page their own validated snapshot',async()=>{
   const f=await fixture();f.ctl.delay=60;try{
-    const [a,b]=await Promise.all([f.call('/api/data/live',{...filters,wait_ms:8000,limit:1}),f.call('/api/data/live',{...filters,wait_ms:8000,limit:1})]);
+    // change live (Dec 3 2026): a live call that arrives while an identical job has not started yet shares that job, so the
+    // second call is sent once the first export has started; the two calls still overlap and must not share.
+    const first=f.call('/api/data/live',{...filters,wait_ms:8000,limit:1});
+    for(let i=0;i<400&&f.ctl.calls<1;i++)await sleep(5);
+    const [a,b]=await Promise.all([first,f.call('/api/data/live',{...filters,wait_ms:8000,limit:1})]);
     assert.equal(a.status,200);assert.equal(b.status,200);assert.notEqual(a.data.id,b.data.id);assert.equal(f.ctl.calls,2);
     for(const {data:d} of [a,b]){assert.equal(d.records,3);assert.equal(d.unique_clients,2);assert.equal(d.rows.length,1);assert.equal(d.rows[0]['Patient ID'],'00123');assert.equal(d.next_offset,1);assert.equal(d.snapshot.id,d.id);assert.equal(d.snapshot.sha256.length,64);assert.equal(d.live_refresh_performed,true);assert.deepEqual(d.source_row_numbers,[1]);}
     assert.notEqual(a.data.snapshot.sha256,b.data.snapshot.sha256);
@@ -60,8 +65,10 @@ test('bounded waiting returns unknown pending rows then completion for the same 
   }finally{await f.app.close();}
 });
 
+// Dec 5 2026: live_reuse now defaults to "policy", which would answer the second live call from the first capture. This test
+// is about the export path (a failed or sign-in-waiting live export never falls back), so it runs with live_reuse "off".
 test('failed/sign-in jobs never fall back to earlier data and client errors retain the job ID',async()=>{
-  const f=await fixture();try{
+  const f=await fixture();configureLiveReuse({live_reuse:'off'});try{
     const old=await f.call('/api/data/live',{...filters,wait_ms:8000});f.ctl.fail=true;
     const fail=await f.call('/api/data/live',{...filters,wait_ms:8000});assert.equal(fail.status,502);assert.equal(fail.data.rows,null);assert.equal(fail.data.records,null);assert.notEqual(fail.data.id,old.data.id);assert.equal(fail.data.code,'DOWNLOAD_FAILED');
     const api=createClient({read:async()=>JSON.stringify({base:f.app.base,token:f.app.token})});
@@ -125,16 +132,40 @@ test('queue completion waiting avoids periodic SQLite reads and releases all lis
   const stopped=q.wait('a');q.closing=true;await assert.rejects(stopped,e=>e.code==='STOPPING');assert.equal(q.waiters.size,0);
 });
 
+// Dec 5 2026: ran on the legacy toolset until 0.19.0 removed it; now the compact toolset: pcnx_live_report / pcnx_refresh /
+// pcnx_fetch are pcnx_report modes live / refresh / auto, and pcnx_job rows=true is pcnx_job output rows. The legacy schema
+// default (max_age_minutes 60 in the published schema) has no compact counterpart: compact applies 60 in code, so the test
+// checks the tool is listed and the refresh reuses the job, as before.
 test('MCP exposes cached defaults, live report rows and bounded job paging; errors retain job IDs',async()=>{
-  const f=await fixture(),c=new Client({name:'live-api-test',version:'1'}),transport=new StdioClientTransport({command:process.execPath,args:[path.join(root,'mcp.mjs')],env:{...process.env,PCNX_TOOLSET:'legacy',PCNX_CONNECTION_FILE:path.join(f.stateDir,'private','connection.json')},stderr:'pipe'});
+  // Dec 5 2026: runs with live_reuse "off" (the default is now "policy"); the last live call must export and fail.
+  const f=await fixture(),c=new Client({name:'live-api-test',version:'1'});configureLiveReuse({live_reuse:'off'});const transport=new StdioClientTransport({command:process.execPath,args:[path.join(root,'mcp.mjs')],env:{...process.env,PCNX_TOOLSET:'compact',PCNX_CONNECTION_FILE:path.join(f.stateDir,'private','connection.json')},stderr:'pipe'});
   try{
-    await c.connect(transport);const {tools}=await c.listTools();assert.equal(tools.length,39);assert.equal(tools.find(t=>t.name==='pcnx_refresh').inputSchema.properties.max_age_minutes.default,60);
-    const call=async(name,args)=>{const r=await c.callTool({name,arguments:args});assert.ok(!r.isError,JSON.stringify(r));return r.structuredContent;};
-    const a=await call('pcnx_live_report',{...filters,limit:1});assert.equal(a.state,'complete');assert.equal(a.rows[0]['Patient ID'],'00123');
-    const b=await call('pcnx_job',{id:a.id,rows:true,wait_ms:8000,offset:1,limit:2});assert.equal(b.rows.length,2);assert.equal(b.snapshot.id,a.id);assert.equal(f.ctl.calls,1);
-    const next=await call('pcnx_refresh',filters);await f.app.queue.wait(next.id);assert.equal(next.id,a.id);assert.equal(f.ctl.calls,1);
-    const cached=await call('pcnx_fetch',{...filters,limit:1});assert.equal(cached.reused,true);assert.equal(cached.rows.length,1);assert.equal(f.ctl.calls,1);
-    assert.equal((await c.callTool({name:'pcnx_job',arguments:{id:a.id,offset:1}})).isError,true);
-    f.ctl.fail=true;const r=await c.callTool({name:'pcnx_live_report',arguments:filters});assert.equal(r.isError,true);const err=JSON.parse(r.content[0].text);assert.equal(err.code,'DOWNLOAD_FAILED');assert.equal(f.app.store.job(err.job_id).state,'failed');
+    await c.connect(transport);const {tools}=await c.listTools();assert.equal(tools.length,32);assert.ok(tools.find(t=>t.name==='pcnx_report').inputSchema.properties.max_age_minutes);
+    const call=async(name,args)=>{const r=await c.callTool({name,arguments:args});assert.ok(!r.isError,JSON.stringify(r));return JSON.parse(r.content[0].text);};
+    const a=await call('pcnx_report',{mode:'live',...filters,limit:1});assert.equal(a.state,'complete');assert.equal(a.rows[0]['Patient ID'],'00123');
+    const b=await call('pcnx_job',{job_id:a.id,output:'rows',wait_ms:8000,offset:1,limit:2});assert.equal(b.rows.length,2);assert.equal(b.snapshot.id,a.id);assert.equal(f.ctl.calls,1);
+    const next=await call('pcnx_report',{mode:'refresh',...filters});await f.app.queue.wait(next.id);assert.equal(next.id,a.id);assert.equal(f.ctl.calls,1);
+    const cached=await call('pcnx_report',{mode:'auto',...filters,limit:1});assert.equal(cached.reused,true);assert.equal(cached.rows.length,1);assert.equal(f.ctl.calls,1);
+    assert.equal((await c.callTool({name:'pcnx_job',arguments:{job_id:a.id,offset:1}})).isError,true);
+    f.ctl.fail=true;const r=await c.callTool({name:'pcnx_report',arguments:{mode:'live',...filters}});assert.equal(r.isError,true);const err=JSON.parse(r.content[0].text);assert.equal(err.code,'DOWNLOAD_FAILED');assert.equal(f.app.store.job(err.job_id).state,'failed');
   }finally{await c.close();await f.app.close();}
+});
+
+// Dec 5 2026 (owner decision): with no live_reuse key in config.json (the installed config has none) live_reuse is "policy". A
+// live request inside the report's freshness window returns the newest exact capture flagged as a reuse; max_age_minutes 0 on
+// auto or refresh still exports; GET /api/freshness shows the mode; "off" restores one export per live request.
+test('Dec 5 2026: with no live_reuse key a repeated live request returns the capture as a flagged reuse, max_age_minutes 0 still exports, and /api/freshness shows the mode',async()=>{
+  const f=await fixture();try{
+    assert.equal((await f.call('/api/freshness')).data.live_reuse,'policy');
+    const a=await f.call('/api/data/live',{...filters,wait_ms:8000});assert.equal(a.data.state,'complete');assert.equal(a.data.read_mode,'new_export');assert.equal(f.ctl.calls,1);
+    const b=await f.call('/api/data/live',{...filters,wait_ms:8000});
+    assert.equal(f.ctl.calls,1,'no second export');assert.equal(b.data.id,a.data.id);assert.equal(b.data.reused,true);assert.equal(b.data.read_mode,'saved_snapshot');assert.equal(b.data.live_refresh_performed,false);
+    assert.equal(b.data.reuse.allowed_by,'report_policy');assert.equal(b.data.reuse.requested_max_age_minutes,0);assert.deepEqual(b.data.rows,a.data.rows);
+    assert.match(b.data.reuse.message,/because live_reuse is "policy" \(the default; config\.json has no live_reuse\)\. For fresh data use max_age_minutes 0 \(mode auto or refresh\)\.$/);
+    const c=await f.call('/api/data/fetch',{...filters,max_age_minutes:0,wait_ms:8000});assert.equal(f.ctl.calls,2);assert.notEqual(c.data.id,a.data.id);assert.notEqual(c.data.reused,true);
+    const r=await f.call('/api/data/refresh',{...filters,max_age_minutes:0});await f.app.queue.wait(r.data.id);assert.equal(f.ctl.calls,3);assert.notEqual(r.data.id,c.data.id);
+    const d=await f.call('/api/data/live',{...filters,wait_ms:8000});assert.equal(f.ctl.calls,3);assert.equal(d.data.id,r.data.id,'the newest capture');assert.equal(d.data.reused,true);
+    configureLiveReuse({live_reuse:'off'});assert.equal((await f.call('/api/freshness')).data.live_reuse,'off');
+    const e=await f.call('/api/data/live',{...filters,wait_ms:8000});assert.equal(f.ctl.calls,4);assert.notEqual(e.data.reused,true);assert.equal(e.data.read_mode,'new_export');
+  }finally{await f.app.close();}
 });

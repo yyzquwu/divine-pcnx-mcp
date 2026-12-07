@@ -12,9 +12,8 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { buildServer } from './mcp-server.mjs';
 import { Runner, origin } from './report.mjs';
 import { lockedHome } from './idle-session.mjs';
-import { createServer } from './server.mjs';
+import {createTestServer as createServer} from './test-vault.mjs';
 import { autoSignIn, bootstrapTaskSession } from './auth.mjs';
-import { routeBillingSignIn } from './billing-auth.mjs';
 import { AutoReconnect, CODES, installAutoReconnect, currentAutoReconnect, gateRoute, routingAttempt, noteRoutingFailure, REFUSED } from './auto-reconnect.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
@@ -175,28 +174,6 @@ test('finding 2: finishVerification never routes, reserves or latches, on any pa
   assert.equal(x.r.authPending, true);
   x.st.signed = true;
   assert.equal((await x.r.finishVerification()).state, 'ready'); assert.equal(x.r.authPending, false, 'a finished sign-in is still observed');
-});
-test('finding 4: the retired billing router refuses inside a live reservation, and clicks nothing', async () => {
-  const g = await guardIn(await tempDir()); let clicks = 0, signed = false, before = 0;
-  const p = { isClosed: () => false, opener: async () => null, on() {}, off() {}, evaluate: async (fn, arg) => { if (arg.action) { clicks++; signed = true; return { outcome: 'clicked' }; } return { route: 'pcnx_home', local_login: !signed, enterprise: !signed, chooser: false }; } };
-  const r = { autoReconnect: g, page: p, ctx: { pages: () => [p] }, isAuthenticated: async () => signed };
-  await assert.rejects(routingAttempt(r, { verify: async () => signed }, () => routeBillingSignIn(r, { timeout: 800, beforeEnterprise: async () => { before++; return true; } })), refused(CODES.STOPPED));
-  assert.equal(clicks, 0); assert.equal(before, 0);
-});
-test('finding 4: the retired routingOnly path refuses before reserving, so it can neither spend budget nor latch', async () => {
-  const g = await guardIn(await tempDir());
-  const p = { isClosed: () => false, opener: async () => null, on() {}, off() {}, evaluate: async () => assert.fail('must not touch the page') };
-  const r = { autoReconnect: g, page: p, ctx: { pages: () => [p] }, auth: { cfg: {} }, isAuthenticated: async () => true };
-  await assert.rejects(autoSignIn(r, { routingOnly: true, timeout: 400 }), refused(CODES.STOPPED));
-  assert.equal(g.stopped, false); assert.equal(g.snapshot().attempts_today, 0); assert.equal(g.state.last_outcome, null);
-});
-test('finding 4: production does not reach the retired router: nothing outside tests imports billing-session.mjs', async () => {
-  for (const f of (await readdir(root)).filter(f => /\.(mjs|cjs|js|ps1)$/.test(f) && !/\.test\.mjs$/.test(f) && f !== 'billing-session.mjs')) {
-    assert.equal(/billing-session\.mjs|acquireBillingPage/.test(await readFile(path.join(root, f), 'utf8')), false, f);
-  }
-  const callers = [];
-  for (const f of (await readdir(root)).filter(f => f.endsWith('.mjs') && !/\.test\.mjs$/.test(f))) if (/routingOnly:\s*true/.test(await readFile(path.join(root, f), 'utf8'))) callers.push(f);
-  assert.deepEqual(callers, ['billing-session.mjs']);
 });
 test('finding 6: attended actions stop when the generation changes, and the authority cannot open a second scope', async () => {
   const g = await guardIn(await tempDir()), r = { autoReconnect: g }, a = g.beginAttended(); let actions = 0;

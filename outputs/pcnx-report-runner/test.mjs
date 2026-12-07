@@ -7,7 +7,6 @@ import http from 'node:http';
 import { validate, selectedMatches, verifyFile, headerMatches, programs, ReportError } from './report.mjs';
 import { createServer } from './server.mjs';
 import { Vault } from './vault.mjs';
-import { credentialOrigin } from './auth.mjs';
 import { parseCsv, inspectCsv, dateScope } from './csv.mjs';
 import { reports, reportById } from './catalog.mjs';
 
@@ -15,11 +14,6 @@ const good = { report: 'progress-note-status', start_date: '2026-09-01', end_dat
 const tempDirs = [];
 after(() => Promise.all(tempDirs.map(d => rm(d, { recursive: true, force: true }))));
 const tempDir = async prefix => { const d = await mkdtemp(path.join(tmpdir(), 'pcnx-test-' + prefix)); tempDirs.push(d); return d; };
-test('stored credentials are only sent to the exact Microsoft HTTPS login origin', () => {
-  assert.equal(credentialOrigin('https://login.microsoftonline.com/tenant/oauth2/authorize'), true);
-  for (const url of ['http://login.microsoftonline.com', 'https://login.microsoftonline.com.example.com', 'https://example.com/?next=https://login.microsoftonline.com', 'not-a-url'])
-    assert.equal(credentialOrigin(url), false);
-});
 test('Windows vault encrypts and restores data without writing plaintext', { skip: process.platform !== 'win32' }, async () => {
   const dir = await tempDir('vault-');
   const v = new Vault(path.join(dir, 'private'));

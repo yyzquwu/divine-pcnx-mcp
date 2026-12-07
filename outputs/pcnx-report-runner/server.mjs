@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { randomBytes, randomUUID, timingSafeEqual, createHash } from 'node:crypto';
+import { randomBytes, timingSafeEqual, createHash } from 'node:crypto';
 import { readFile, writeFile, stat } from 'node:fs/promises';
 import { createReadStream, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -11,9 +11,10 @@ import { publicBillingExports, billingReportIds } from './billing-expected.mjs';
 import { Store } from './store.mjs';
 import { Queue, alertHold, signInWaitMessage } from './queue.mjs';
 import { AutoReconnect, installAutoReconnect, CODES as RECONNECT, explicitRequest, isRefusal } from './auto-reconnect.mjs';
+import { configureSwitchEvidence } from './switch-evidence.mjs';
 import {restartOwnSignIn} from './auth.mjs';
 import { inquire, dates } from './inquiry.mjs';
-import {documents,validateDocuments} from './documents.mjs';
+import {documents} from './documents.mjs';
 import {readDocuments} from './document-store.mjs';
 import {dataOptions,liveRequest,jobData} from './live-data.mjs';
 import {openArchive} from './archive-bridge.mjs';
@@ -26,22 +27,22 @@ import {BillingKernel} from './billing-kernel.mjs';
 import {authTelemetry} from './billing-auth.mjs';
 import {BrowserWorkers,workerCount} from './browser-workers.mjs';
 import {startKeepAlive,keepAliveMinutes} from './keep-alive.mjs';
-import {holdPolicy,startHoldWatch} from './hold-policy.mjs';
+import {holdPolicy,startHoldWatch,configureSigninCluster,SIGNIN_CLUSTER} from './hold-policy.mjs';
 import {startLockRepair,lockRepairEnabled,exclusiveConnectSlot} from './lock-repair.mjs';
-import {withCaller,takeBodyCaller,CALLER_HEADER} from './caller.mjs';
-import {configureFreshness,freshnessGlance,freshnessConfig} from './freshness.mjs';
+import {withCaller,takeBodyCaller,CALLER_HEADER,currentCaller} from './caller.mjs';
+import {configureFreshness,freshnessGlance,freshnessConfig,configureLiveReuse,liveReuseMode,liveSnapshot} from './freshness.mjs';
 import {configureCheckGroups} from './billing-check-groups.mjs';
 import {configureTitleOverrides} from './report-title-overrides.mjs'; // workstream J
-import {ensureUsage,withCallers,usageReport,statusExtras} from './usage.mjs';
+import {ensureUsage,withCallers,usageReport,statusExtras,noteReuse} from './usage.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 // package.json is the single version source; the MCP worker reads the same file.
 const version = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')).version;
-export async function createServer({ port = 4127, stateDir = path.resolve(root, '../../work/pcnx-runner'), downloads = path.join(root, 'downloads'), runner, inquiry, workflowBridge, token = randomBytes(32).toString('hex'), alertWebhook = process.env.PCNX_ALERT_WEBHOOK, workflowAnswerMs = WORKFLOW_RESUME_ANSWER_MS, onStop, autoRecoverDelays = [60000, 300000, 900000], autoRecoverPollMs = 15000, autoRecoverHourly = 6, ownershipKernel = new BillingKernel(), browserWorkers = process.env.PCNX_BROWSER_WORKERS || 4, shutdownGraceMs = 30000, shutdownAbortMs = 15000, autoReconnect } = {}) {
+export async function createServer({ port = 4127, stateDir = path.resolve(root, '../../work/pcnx-runner'), downloads = path.join(root, 'downloads'), runner, inquiry, workflowBridge, token = randomBytes(32).toString('hex'), alertWebhook = process.env.PCNX_ALERT_WEBHOOK, workflowAnswerMs = WORKFLOW_RESUME_ANSWER_MS, onStop, autoRecoverDelays = [60000, 300000, 900000], autoRecoverPollMs = 15000, autoRecoverHourly = 6, ownershipKernel = new BillingKernel(), browserWorkers = process.env.PCNX_BROWSER_WORKERS || 4, shutdownGraceMs = 30000, shutdownAbortMs = 15000, statusProbeMs = 4000, autoReconnect, vault } = {}) {
   const capacity=workerCount(browserWorkers);
   for(const ms of [shutdownGraceMs,shutdownAbortMs])if(!Number.isSafeInteger(ms)||ms<0||ms>300000)throw new ReportError('INVALID_CONFIG','Shutdown time limits must be integers from 0 to 300000 milliseconds.');
   // Bind FIRST: duplicate launches cannot touch state, reconstruct jobs or recover browsers.
-  let handler, lease, closing, uninstallReconnect = () => {};
+  let handler, lease, closing, uninstallReconnect = () => {}, stopEvidence = async () => {};
   // 0.18.45: each request carries its caller label (X-PCNX-Requested-By, or a body requested_by) to queue.submit.
   const server = http.createServer((req,res) => handler ? withCaller(req.headers[CALLER_HEADER],()=>handler(req,res)) : (res.writeHead(503),res.end()));
   await new Promise((resolve,reject) => { server.once('error',reject);server.listen(port,'127.0.0.1',resolve); });
@@ -50,14 +51,14 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   runner ||= new Runner(downloads);
   runner.billingOwnership = {kernel:ownershipKernel,owner:lease.owner,valid:lease.valid};
   const privateDir = path.join(stateDir, 'private');
-  await new Vault(privateDir).secure();
+  // Programmatic test seam only: the production entry point below never passes it, so production runs new Vault(...).secure().
+  await (vault ?? new Vault(privateDir)).secure();
   const store = new Store(path.join(privateDir, 'reports.sqlite'));
   const archive = await openArchive(store,privateDir);
   const workflows = workflowBridge ?? await openWorkflows(privateDir);
   const comparisons = new ComparisonWorker(path.join(privateDir,'reports.sqlite'));
-  const runInquiry = inquiry || (async (f,id) => {
-    const dir=path.join(privateDir,'inquiries',id),r=await inquire({PATID:f.patid,month:f.month},undefined,dir);
-    if (r.error?.includes('sign-in')) throw new ReportError('SIGN_IN_REQUIRED','PCNX sign-in is required.',409);
+  const runInquiry = inquiry || (async (f,id,mainRunner) => {
+    const dir=path.join(privateDir,'inquiries',id),r=await inquire({PATID:f.patid,month:f.month},mainRunner,dir);
     if (!r.request_scope_verified || !r.identity_verified || !['Active Medicaid','Inactive Medicaid'].includes(r.coverage)) throw new ReportError('INQUIRY_REVIEW_REQUIRED','Historical inquiry could not be verified. Private evidence is retained; no count or chart change was made.',422);
     const file=path.join(dir,`${f.month}_${f.patid}.json`);
     return {patid:f.patid,month:f.month,coverage:r.coverage,other_payer:r.other_payer,county_code:r.county_code,aid_code:r.aid_code,agency_episode_covers_month_end:r.agency_episode_covers_month_end,request_scope_verified:true,identity_verified:true,posted:false,source_file:file,sha256:createHash('sha256').update(await readFile(file)).digest('hex'),completed_at:r.completed_at};
@@ -71,9 +72,11 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   // main runner. Its stop alert uses the existing alerts.jsonl writer (and webhook).
   let reconnectConfig={};try{reconnectConfig=await readConfig();}catch{/* defaults */}
   const reconnect=autoReconnect??await AutoReconnect.open({dir:privateDir,config:reconnectConfig,alert:payload=>alertHold(alerts,payload)});
-  configureFreshness(reconnectConfig);ensureUsage(store); // 0.18.45: config.json freshness_policy; usage_events table
+  configureFreshness(reconnectConfig);configureLiveReuse(reconnectConfig);ensureUsage(store); // 0.18.45: config.json freshness_policy; usage_events table
   configureCheckGroups(reconnectConfig); // workstream I: config.json check_eft_max_checks / check_eft_group_size (billing-check-groups.mjs)
   configureTitleOverrides(reconnectConfig); // workstream J: config.json report_title_overrides (report-title-overrides.mjs)
+  stopEvidence=configureSwitchEvidence({dir:privateDir,enabled:reconnectConfig?.switch_evidence}); // Dec 5 2026: config.json switch_evidence (switch-evidence.mjs), counts only
+  configureSigninCluster(reconnectConfig); // Dec 5 2026 stall: config.json signin_cluster_recovery (hold-policy.mjs), off unless exactly true
   uninstallReconnect=installAutoReconnect(reconnect);
   if(runner&&typeof runner==='object'&&!runner.autoReconnect)runner.autoReconnect=reconnect;
   const queue = new Queue(store, runner, downloads, runInquiry, {workers,alerts,policy:holdPolicy(reconnectConfig)});
@@ -97,9 +100,24 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
     if(store.queueHold()?.code==='REPORT_DATE_REVIEW_REQUIRED')return 'Review the report date warning in the dedicated PCNX window and return to Home before using Connect PCNX to resume queued reports.';
     return 'PCNX browser review is required. Review the dedicated PCNX window and return to clean authenticated Home before connecting again.';
   };
+  const statusProbes=new Map();
+  const browserStatus=async()=>{
+    const reviewing=reviewPaused();
+    if(!statusProbes.has(reviewing)){
+      statusProbes.set(reviewing,Promise.resolve().then(()=>reviewing?runner.reportReviewStatus?.():runner.status())
+        .then(value=>({value}),()=>({browser_status:'unavailable'})).finally(()=>statusProbes.delete(reviewing)));
+    }
+    let timer,observed;
+    try{observed=await Promise.race([statusProbes.get(reviewing),new Promise(resolve=>{
+      timer=setTimeout(()=>resolve({browser_status:'timed_out'}),statusProbeMs);
+    })]);}finally{clearTimeout(timer);}
+    const {value,...diagnostic}=reviewing===reviewPaused()?observed:{browser_status:'changed'};
+    if(reviewPaused())return {state:'report_review_required',message:reviewMessage(),...(value?{report_review_surface:value}:diagnostic)};
+    return value??{state:'status_unavailable',message:'PCNX browser status could not be verified. Queue and hold status are available.',...diagnostic};
+  };
   const nextSteps={report_review:'Open the visible PCNX window, resolve the dialog without discarding forms, return to Home, then call pcnx_connect.',sign_in:'In the dedicated PCNX window, complete sign-in and any verification prompt, then return to Home. The existing queue resumes automatically after clean authenticated Home is verified; use pcnx_connect if the window is not visible.',dialog_open:'A PCNX dialog is open on the signed-in dedicated page. Do not discard or submit anything: open the visible PCNX window, resolve the dialog, return to Home, then call pcnx_connect.'};
   // Hold details are durable: report-date holds are stored with the hold row, sign-in holds on the waiting job.
-  const holdStatus=()=>{
+  const holdStatusBase=()=>{
     const p=pauseStatus();if(!p.paused_for_report_review&&!p.paused_for_sign_in)return null;
     const review=p.paused_for_report_review,meta=review?(store.queueHold()??{}):{},waiting=review?undefined:store.first(['waiting_sign_in']);
     const dialogOpen = runner.modalHint && runner.modalHint !== 'login';
@@ -113,6 +131,13 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
       // 0.18.45 (H): recovery never ends. stopped is always null (kept for readers); waiting names a state only a person
       // can finish (no routing while it lasts, observation continues); next_at is the next attempt.
       ...(review?{}:{auto_recovery:{attempts:recovery.attempts,max:null,next_at:!recovery.next_at||recovery.waiting==='verification_required'?null:new Date(recovery.next_at).toISOString(),stopped:null,waiting:recovery.waiting,observing_home:!queue.closing,home_check_ms:autoRecoverPollMs,last:recovery.last,last_restart:recovery.restart??null}})};
+  };
+  // DEFECT-QUEUE-02 (Dec 5 2026): a sign-in hold raised by one worker window's sign-in failure says so (queue.mjs
+  // workerHoldOrigin), from the same waiting job the hold's code comes from. Added last; absent for every other hold.
+  const holdStatus=()=>{
+    const h=holdStatusBase();if(h?.reason!=='sign_in')return h;
+    const w=store.first(['waiting_sign_in']);
+    return w?.hold_origin==='worker'?{...h,origin:'worker',origin_code:w.hold_origin_code??null,origin_step:w.hold_origin_step??null}:h;
   };
   // 0.18.45 (H): while a sign-in failure streak or a person-only prompt is waiting, status says so plainly (not over a
   // ready or running session, and not over a review hold's own message).
@@ -360,9 +385,17 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
         : requested === null || requested === job.result.name ? { name: job.result.name, format: job.result.format, charset: job.result.charset } : undefined;
       if (!entry) throw new ReportError(requested === null && job.result.files?.length ? 'FILE_NAME_REQUIRED' : 'NOT_FOUND', requested === null && job.result.files?.length ? 'This job has several files. Add ?name= with a file name from its result.' : 'No such file in this job.', requested === null && job.result.files?.length ? 400 : 404);
       const file = path.join(downloads, entry.name);
-      const info = await stat(file);
+      // DEFECT-SURFACE-08 (fixed Dec 3 2026): when the job recorded a SHA-256 for this file, the file is read once, hashed and
+      // sent from that same buffer, so a replaced file is refused (409 SOURCE_CHANGED) and none of its bytes are sent. A job
+      // with no well-formed digest for the file (older jobs, entries recorded without one) is streamed exactly as before.
+      const recorded = Array.isArray(job.result.files) ? entry.sha256 : job.result.sha256;
+      const digest = typeof recorded === 'string' && /^[a-f0-9]{64}$/i.test(recorded) ? recorded.toLowerCase() : null;
+      const bytes = digest ? await readFile(file) : null;
+      if (bytes && createHash('sha256').update(bytes).digest('hex') !== digest) throw new ReportError('SOURCE_CHANGED', 'The saved file no longer matches this job.', 409);
+      const size = bytes ? bytes.length : (await stat(file)).size;
       if (job.result.warnings?.length && !Array.isArray(job.result.files)) res.setHeader('X-PCNX-Date-Scope-Review', 'required');
-      res.writeHead(200, { 'Content-Type': entry.format === 'csv' ? `text/csv; charset=${entry.charset || 'utf-8'}` : fileTypes[entry.format] ?? fileTypes.xlsx, 'Content-Length': info.size, 'Content-Disposition': `attachment; filename="${entry.name}"`, 'X-PCNX-Job': job.id });
+      res.writeHead(200, { 'Content-Type': entry.format === 'csv' ? `text/csv; charset=${entry.charset || 'utf-8'}` : fileTypes[entry.format] ?? fileTypes.xlsx, 'Content-Length': size, 'Content-Disposition': `attachment; filename="${entry.name}"`, 'X-PCNX-Job': job.id });
+      if (bytes) { res.end(bytes); return; }
       createReadStream(file).on('error', () => res.destroy()).pipe(res);
     };
     res.setHeader('Cache-Control', 'no-store');
@@ -417,7 +450,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
         send(200,await comparisons.request(await readBody(req)));return;
       }
       if(req.method==='POST'&&u.pathname==='/api/usage'){send(200,usageReport(store,await readBody(req)));return;} // 0.18.45: metadata only
-      if(req.method==='GET'&&u.pathname==='/api/freshness'){send(200,{...freshnessGlance(store),freshness_policy:freshnessConfig()});return;} // 0.18.45
+      if(req.method==='GET'&&u.pathname==='/api/freshness'){send(200,{...freshnessGlance(store),freshness_policy:freshnessConfig(),live_reuse:liveReuseMode()});return;} // 0.18.45; live_reuse mode Dec 5 2026
       // Saved-data tools (pcnx_changes, pcnx_worklist, pcnx_match): read the store only; no job, browser or write.
       if(req.method==='POST'&&u.pathname==='/api/data/changes-since'){send(200,await comparisons.request(await readBody(req),'changes'));return;}
       if(req.method==='POST'&&u.pathname==='/api/data/worklist'){send(200,(await import('./worklists.mjs')).worklist(store,await readBody(req)));return;}
@@ -476,9 +509,9 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
         send(200,store.history(u.pathname.endsWith('/medications')?'medication-history':'diagnosis-history',await readBody(req)));return;
       }
       if (req.method === 'GET' && u.pathname === '/api/status') {
-        const status = reviewPaused()?{state:'report_review_required',message:reviewMessage(),...(runner.reportReviewStatus?{report_review_surface:await runner.reportReviewStatus()}: {})}:await runner.status();
+        const status = await browserStatus();
         const current = store.first(['running']);
-          send(200, { ...status, version, session_reuse_idle:true, browser_workers:workers?.status()??{limit:1,active:queue.active.size,review_required:0,isolation:'serial'},current_jobs:[...queue.active.keys()], billing_auth:authTelemetry(current?.performance?.auth || (store.queueHold()?.job_id ? store.job(store.queueHold().job_id)?.performance?.auth : null) || runner.billingAuthTelemetry), database_archive:archive?.status()??{enabled:false}, ...pauseStatus(), queued: store.count(['queued']), hold: holdStatus(), ...(queue.paused && !reviewPaused() && status.state === 'ready' ? { message: 'Signed in. Return to clean Home; the existing queue resumes automatically after verification.' } : {}), ...(current ? { current_job: current.id, message: current.message,...(!queue.paused?{state:'running'}:{}) } : {}), auto_reconnect: reconnect.snapshot(), keep_alive: {...keepAlive.state}, hold_policy: {...queue.policy, ...holdWatch.state}, lock_repair: {...lockRepair.state}, ...statusExtras(store,[...queue.active.keys()]), ...(reconnectMessage(status.state, current) ? { message: reconnectMessage(status.state, current) } : {}) }); return;
+          send(200, { ...status, version, session_reuse_idle:true, browser_workers:workers?.status()??{limit:1,active:queue.active.size,review_required:0,isolation:'serial'},current_jobs:[...queue.active.keys()], billing_auth:authTelemetry(current?.performance?.auth || (store.queueHold()?.job_id ? store.job(store.queueHold().job_id)?.performance?.auth : null) || runner.billingAuthTelemetry), database_archive:archive?.status()??{enabled:false}, ...pauseStatus(), queued: store.count(['queued']), hold: holdStatus(), ...(queue.paused && !reviewPaused() && status.state === 'ready' ? { message: 'Signed in. Return to clean Home; the existing queue resumes automatically after verification.' } : {}), ...(current ? { current_job: current.id, message: current.message,...(!queue.paused?{state:'running'}:{}) } : {}), auto_reconnect: reconnect.snapshot(), keep_alive: {...keepAlive.state}, hold_policy: {...queue.policy, ...holdWatch.state, signin_cluster_recovery: SIGNIN_CLUSTER.enabled===true}, lock_repair: {...lockRepair.state}, ...statusExtras(store,[...queue.active.keys()]), ...(reconnectMessage(status.state, current) ? { message: reconnectMessage(status.state, current) } : {}) }); return;
       }
       if (req.method === 'POST' && u.pathname === '/api/session/reuse') {
         const input = await readBody(req);
@@ -626,7 +659,9 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
         if(!res.destroyed)sendData(fetched(store,j.id,f.options,!!f.saved||j.reused,f.reuse??j.reuse));return;
       }
       if(req.method==='POST'&&u.pathname==='/api/data/live'){
-        const {filters,options}=liveRequest(await readBody(req)),job=queue.submit(filters,0,{coalesce:false});
+        const {filters,options}=liveRequest(await readBody(req)),hit=liveSnapshot(store,filters); // null when live_reuse is "off" (a missing key means "policy" since Dec 5 2026)
+        if(hit){noteReuse(store,filters,hit.reuse,currentCaller());acceptedId=hit.job.id;if(!res.destroyed)sendData(fetched(store,hit.job.id,options,true,hit.reuse));return;}
+        const job=queue.submit(filters,0,{coalesce:'unstarted'}); // joins only a never-started identical job
         acceptedId=job.id;
         await waitJob(job.id,options.wait_ms);
         if(!res.destroyed)sendData(jobData(store,job.id,options,true));return;
@@ -659,7 +694,10 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
         }
         return;
       }
-      const match = u.pathname.match(/^\/api\/jobs\/([a-f0-9-]{36})(\/download|\/export|\/data)?$/);
+      // Dec 3 2026 (DEFECT-SURFACE-05): the ID part accepts upper-case hex too (the MCP schemas accept any-case UUIDs), so such an
+      // ID reaches the route and gets "Job not found"; the store lookup below stays exact (no case folding), and the suffixes
+      // stay case-sensitive.
+      const match = u.pathname.match(/^\/api\/jobs\/([a-fA-F0-9-]{36})(\/download|\/export|\/data)?$/);
       if (req.method === 'GET' && match) {
         const job = store.job(match[1]);
         if (!job) throw new ReportError('NOT_FOUND', 'Job not found. Completed files remain in downloads after a restart.', 404);
@@ -669,7 +707,16 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
           if(!match[2]&&(Object.hasOwn(args,'limit')||Object.hasOwn(args,'offset')))throw new ReportError('INVALID_REQUEST','Row paging requires the data endpoint.');
           if(match[2]&&job.filters.format!=='csv')throw new ReportError('UNSUPPORTED_RESULT','This endpoint reads validated CSV report rows.',400);
           await waitJob(job.id,options.wait_ms);if(res.destroyed)return;
-          if(match[2])sendData(jobData(store,job.id,options));else send(200,withCallers(store,store.job(job.id)));return;
+          if(match[2])sendData(jobData(store,job.id,options));
+          else{
+            const current=store.job(job.id);
+            // Dec 3 2026 (DEFECT-SURFACE-07): every terminal state that is not success (jobs-read.mjs: complete, failed, cancelled).
+            if((current.state==='failed'||current.state==='cancelled')&&current.filters?.report==='patient-documents'){
+              current.filters=Object.fromEntries(Object.entries(current.filters).filter(([key])=>['report','action','form','format','start_date','end_date'].includes(key)));
+            }
+            send(200,withCallers(store,current));
+          }
+          return;
         }
         if (job.filters.format === 'json') throw new ReportError('NOT_DOWNLOAD','Read this result through the job endpoint.',400);
         if (job.state !== 'complete') throw new ReportError('NOT_READY', 'The export has not completed.', 409);
@@ -706,12 +753,12 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
       if(!await drain(shutdownAbortMs))throw new ReportError('SHUTDOWN_INCOMPLETE','Browser shutdown did not settle in time. The service remains closed to new work and retains its database and ownership lease.',503);
     }
     browserCloseWork ||= Promise.resolve().then(async()=>{await workers?.close();await runner.close();}).catch(e=>{browserCloseWork=null;throw e;});
-    await boundedClose(()=>browserCloseWork);await workflows?.close();await comparisons.close();server.closeAllConnections();await new Promise(r=>server.close(r));await archive?.close();store.close();await lease.release();uninstallReconnect();
+    await boundedClose(()=>browserCloseWork);await workflows?.close();await comparisons.close();server.closeAllConnections();await new Promise(r=>server.close(r));await archive?.close();store.close();await lease.release();uninstallReconnect();await stopEvidence();
   })().catch(e=>{closing=null;throw e;}) };
   setImmediate(() => queue.pump());
   scheduleRecover();
   return app;
-  } catch(e) { uninstallReconnect();server.closeAllConnections();await new Promise(r=>server.close(r));await lease?.release();throw e; }
+  } catch(e) { uninstallReconnect();void stopEvidence();server.closeAllConnections();await new Promise(r=>server.close(r));await lease?.release();throw e; }
 }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   // Unset or empty variables keep the createServer defaults. A relative value stops the server before it binds.

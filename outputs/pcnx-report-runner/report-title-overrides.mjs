@@ -1,9 +1,9 @@
 // Workstream J (Nov 12 2026): config.json "report_title_overrides" — the exact PCNX search title of a catalog report added in 0.18.45
 // (catalog-plans-drafts.mjs newReports), so a corrected menu name can be applied without a new build. Example:
 //   "report_title_overrides": { "documents-in-draft": "Documents in Draft and for Co Signature" }
-// Rules: an object; keys only the newReports ids; values must pass the same character rule as title discovery (discovery.mjs
-// validReportTitle, copied here because importing discovery.mjs from report.mjs is an initialization cycle; the test keeps them
-// identical). Anything invalid is ignored with a logged error and the catalog title stays in use. Absent = no change.
+// Rules: an object; keys only the newReports ids; values must pass the same character rule as title discovery (validReportTitle
+// lives here and discovery.mjs re-exports it; importing discovery.mjs from report.mjs would be an initialization cycle).
+// Anything invalid is ignored with a logged error and the catalog title stays in use. Absent = no change.
 // The override replaces only spec.form (the Home search text, the exact search row and the "<form> has completed" return dialog).
 // It never touches csv_titles: the downloaded CSV must still name one of the catalogued titles of that report, so a wrong title
 // that opens a different report produces "Wrong report." (INVALID_DOWNLOAD) and nothing is imported. form_id, filter labels,

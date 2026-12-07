@@ -4,8 +4,68 @@ import {reportById} from './catalog.mjs';
 import {autoClose} from './harmless-close.mjs';
 import {settleOpeningOverlay} from './auth.mjs';
 import {reportCode,reportSurface} from './report-diagnostics.mjs';
+import {switchEvidenceOn,recordSwitchEvidence,homeClassifyFacts,carefulCancelFacts} from './switch-evidence.mjs';
 // 0.18.45: a main-session surface found while preparing a wave is not this job's doing (hold-policy.mjs mainSurface).
 const MAIN_SURFACE=new Set(['UNEXPECTED_OPEN_FORM','WORKER_REVIEW_REQUIRED','REPORT_DATE_REVIEW_REQUIRED']);
+// Careful rules (Dec 3 2026), each behind its own switch and OFF by default: off, the pool does exactly what it did before
+// for every input. Nobody has seen what these windows hold on real PCNX pages, and each rule can keep a window open that
+// today closes by itself; reports/fix-worker-pool.md says what evidence would justify turning one on.
+// DEFECT-WORKERS-04: the shutdown abort (cancel) closes only workers proved at single-page clean Home within proofMs.
+export const CAREFUL_CANCEL={enabled:false,proofMs:3000};
+// DEFECT-WORKERS-06: review and out-resolution keep a retained window that holds a page the connector did not open.
+export const KEEP_PERSON_TABS={enabled:false};
+// The harmless-close.mjs provenance rule (classifyWorker), applied to a captured page inventory: a page is the connector's
+// when it is in r.ownedPages, or its opener is (followed up to 8 levels and recorded, as auto-close does). No ownership
+// record means not provable. Must stay identical to harmless-close.mjs; prop-workers-pool.test.mjs compares the two.
+export async function connectorOwnsAll(r,pages){
+  try{
+    const owned=r?.ownedPages;
+    if(!Array.isArray(pages)||!owned)return false;
+    for(let depth=0;depth<8;depth++){let added=false;for(const q of pages){if(owned.has(q)||q.isClosed())continue;const parent=await Promise.resolve().then(()=>q.opener()).catch(()=>null);if(parent&&owned.has(parent)){owned.add(q);added=true;}}if(!added)break;}
+    return !pages.some(p=>!owned.has(p));
+  }catch{return false;}
+}
+
+// Dec 5 2026 (switch evidence, DEFECT-WORKERS-04): what CAREFUL_CANCEL would decide for a window the shutdown abort is about to
+// close. Synchronous and never throws: the inventory (pages, the anchor alone, its URL) is in hand; only when it would not
+// already keep the window, one read-only fence read is issued and recorded when it settles (it may lose to the close: 'closed').
+// The full careful proof (proveHeld) is not run; the fence read covers its page checks except the authenticated-session read.
+function cancelEvidence(r){
+  try{
+    const ctx=r?.ctx,page=r?.page;if(!ctx||typeof ctx.pages!=='function')return;
+    const pages=ctx.pages(),n=Array.isArray(pages)?pages.length:0;
+    const onePage=n===1&&!!page&&pages[0]===page&&!page.isClosed();
+    let urlHome=false;try{urlHome=!!page&&!page.isClosed()&&page.url()===origin+'/#/home';}catch{}
+    if(!onePage||!urlHome){recordSwitchEvidence('careful_cancel',carefulCancelFacts({pages:n,onePage,urlHome,read:'skipped'}));return;}
+    const started=performance.now();let read;
+    try{read=Promise.resolve(page.evaluate(FENCE_READ,{href:origin+'/#/home'}));}catch(e){read=Promise.reject(e);}
+    read.then(fence=>{const ok=!!fence&&typeof fence==='object',inTime=performance.now()-started<CAREFUL_CANCEL.proofMs;return carefulCancelFacts({pages:n,onePage,urlHome,fence:ok?fence:null,read:ok?(inTime?'ok':'late'):'unreadable',inTime});},
+      ()=>{let closed=false;try{closed=page.isClosed();}catch{}return carefulCancelFacts({pages:n,onePage,urlHome,read:closed?'closed':'unreadable'});})
+      .then(facts=>recordSwitchEvidence('careful_cancel',facts),()=>{});
+  }catch{/* evidence never reaches the shutdown */}
+}
+
+// Dec 5 2026 (switch evidence, DEFECT-WORKERS-06): what KEEP_PERSON_TABS would decide for a retained window being examined.
+// connectorOwnsAll's provenance rule on a COPY of the ownership record (connectorOwnsAll itself adds proven popups to
+// r.ownedPages, which would change later classifications), run in the background and never awaited. No page is read: the
+// only calls are Page.opener(), which Playwright answers from its own records. Never throws.
+export async function personTabFacts(r,pages,site){
+    let facts;
+    try{
+      const list=Array.isArray(pages)?[...pages]:[],owned=r?.ownedPages;
+      if(!(owned instanceof Set))facts={site,pages:list.length,person_pages:list.length,provable:false,would_keep:true};
+      else{
+        const mine=new Set(owned);
+        for(let depth=0;depth<8;depth++){let added=false;for(const q of list){if(mine.has(q)||q.isClosed())continue;const parent=await Promise.resolve().then(()=>q.opener()).catch(()=>null);if(parent&&mine.has(parent)){mine.add(q);added=true;}}if(!added)break;}
+        const person=list.filter(p=>!mine.has(p)).length;
+        facts={site,pages:list.length,person_pages:person,provable:true,would_keep:person>0};
+      }
+    }catch{facts={site,provable:false,would_keep:true};}
+    return facts;
+}
+function personTabEvidence(r,pages,site){
+  try{personTabFacts(r,pages,site).then(facts=>recordSwitchEvidence('keep_person_tabs',facts),()=>{});}catch{/* evidence never reaches the review */}
+}
 
 export function workerCount(value=4){
   if(!/^[1-4]$/.test(String(value)))throw new ReportError('INVALID_CONFIG','PCNX_BROWSER_WORKERS must be an integer from 1 to 4.');
@@ -14,11 +74,8 @@ export function workerCount(value=4){
 // Billing, discovery and eligibility inquiries retain exclusive browser ownership.
 export const parallelRead=f=>f?.report==='patient-documents'&&f.action!=='sage_lookup'||!!reportById(f?.report);
 
-// An additive, read-only final DOM fence. Native Home/auth proofs remain mandatory.
-async function teardownFence(pages){
- const start=performance.now();let timer;
- try{
-  const proof=await Promise.race([Promise.all(pages.map(p=>p.evaluate(({href})=>{
+// The final fence's in-page read (unchanged; named Dec 5 2026 so the shutdown-abort evidence below makes the same read).
+const FENCE_READ=({href})=>{
    const visible=e=>{
     if(!e.isConnected)return false;const s=getComputedStyle(e);
     if(s.display==='contents')return [...e.childNodes].some(n=>{if(n.nodeType===1)return visible(n);if(n.nodeType!==3)return false;const range=document.createRange();range.selectNode(n);const r=range.getBoundingClientRect();return r.width>0&&r.height>0;});
@@ -29,10 +86,21 @@ async function teardownFence(pages){
    const buttons=[...document.querySelectorAll('button,[role="button"],input[type="button"],input[type="submit"]')].filter(visible);
    const controls='[role="dialog"],[role="alertdialog"],dialog[open],.p-dialog,.p-dialog-mask,.p-confirm-dialog,.modal.show,[id^="nxSubmitButton_"],input[type="password"],input[autocomplete="one-time-code"]';
    return {home:location.href===href,logout:buttons.some(e=>!e.closest('[aria-hidden="true"],[inert]')&&name(e)==='Logout'),divine:/AVPM\s*\|\s*DIVI\s*\|/.test(document.body?.innerText||''),clear:!document.querySelector('dialog[open]')&&![...document.querySelectorAll(controls)].some(visible)&&!buttons.some(e=>['Discard','Login with Enterprise Credentials'].includes(name(e)))};
-  },{href:origin+'/#/home'}))),new Promise(resolve=>{timer=setTimeout(()=>resolve(null),3000);})]);
+  };
+// An additive, read-only final DOM fence. Native Home/auth proofs remain mandatory.
+async function teardownFence(pages){
+ const start=performance.now();let timer;
+ try{
+  const proof=await Promise.race([Promise.all(pages.map(p=>p.evaluate(FENCE_READ,{href:origin+'/#/home'}))),new Promise(resolve=>{timer=setTimeout(()=>resolve(null),3000);})]);
   return performance.now()-start<3000&&Array.isArray(proof)&&proof.length===pages.length&&proof.every(x=>x&&Object.keys(x).length===4&&['home','logout','divine','clear'].every(k=>x[k]===true));
  }catch{return false;}finally{clearTimeout(timer);}
 }
+
+// DEFECT-WORKERS-01 (Dec 3 2026): a retained window whose context lists no open page may leave through the closed-window
+// path when its anchor page is closed (as before) or was never created (newPage failed and the cleanup close failed, kept
+// as cleanup_failed with page null). Before, only a closed page object qualified, so that window stayed held until restart.
+// A window with any open page, or whose anchor page is still open, is never released by this rule.
+const anchorGone=page=>page==null||page.isClosed();
 
 export class BrowserWorkers {
   constructor(owner,limit=4,{autoClose=true}={}){this.owner=owner;this.limit=workerCount(limit);this.active=new Map();this.held=new Map();this.preparing=null;
@@ -71,8 +139,10 @@ export class BrowserWorkers {
       return true;
     }catch{return false;}
   }
-  // Outs (sign-in outs included) taken within ms, whether or not the window is still out.
-  recentOuts(ms,now=Date.now()){return this.outLog.filter(m=>now-Date.parse(m.since)<=ms).length;}
+  recentOuts(ms,now=Date.now(),{retainedOnly=false}={}){
+    const outs=retainedOnly?[...this.outs.values()]:this.outLog;
+    return outs.filter(m=>now-Date.parse(m.since)<=ms).length;
+  }
   capacity(){return Math.max(0,this.limit-this.held.size);}
   invalidateAuth(){const r=this.owner;if(r.ctx&&r.page)r.taskAuthInvalid={context:r.ctx,anchor:r.page};}
   async reviewBrowser(seed){
@@ -128,6 +198,10 @@ export class BrowserWorkers {
       const browser=await this.reviewBrowser(seed);
       if(this.stopping)throw new ReportError('STOPPING','The worker pool is stopping.',503);
       r.ctx=await browser.newContext({acceptDownloads:true,storageState:seed.snapshot.storage_state});
+      // DEFECT-WORKERS-03 (Dec 3 2026): the worker's own close is installed as soon as its context exists. Before, a pool
+      // close() racing this acquire (during installSessionStorage) reached the inherited Runner.close, which only forgot the
+      // context (a worker runner has no browser to close), so the new, still empty context stayed open.
+      r.close=async({context=r.ctx}={})=>{if(r.ctx!==context)throw new ReportError('WORKER_REVIEW_REQUIRED','The worker context changed before teardown.',409);const page=r.page;await context?.close();if(r.ctx===context&&r.page===page){r.ctx=null;r.page=null;}};
       if(this.stopping)throw new ReportError('STOPPING','The worker pool is stopping.',503);
       r.ctx.setDefaultTimeout(25000);r.ctx.setDefaultNavigationTimeout(60000);
       // Provenance (0.18.45, review fix 3): owned means opened by the connector, as in auth.mjs routing: the anchor and task pages the
@@ -140,19 +214,16 @@ export class BrowserWorkers {
       r.canConnect=async()=>false;r.canAutoSignIn=async()=>false;r.saveSession=async()=>false;r.background=async()=>{};
       // A worker never launches a browser, reads credentials or updates the owner's session cache.
       r.open=async()=>{if(!await r.isAuthenticated())throw new ReportError('SIGN_IN_REQUIRED','A browser worker needs renewed authentication.',409);return r.status();};
-      r.close=async({context=r.ctx}={})=>{if(r.ctx!==context)throw new ReportError('WORKER_REVIEW_REQUIRED','The worker context changed before teardown.',409);const page=r.page;await context?.close();if(r.ctx===context&&r.page===page){r.ctx=null;r.page=null;}};
       r.page=await r.ctx.newPage();await r.page.goto(`${origin}/#/home`,{waitUntil:'domcontentloaded'});
       // Propagation: prepare() verified the owner at authenticated clean Home; this routes a new worker context.
       const restored=await r.bootstrapTaskSession(r.page,()=>r.isAuthenticated(),{propagate:true});
-      if(!restored.ready){
-        await this.requireHome(r);
-        throw Object.assign(new ReportError('WORKER_REVIEW_REQUIRED','The authenticated worker did not finish safe startup. Review its original window.',409),{worker_review_required:true});
-      }
       // An owned authentication transition may briefly remain after Home reports a restored session.
       const ctx=r.ctx,page=r.page;
       const canContinue=()=>!this.stopping&&this.active.get(id)===slot&&r.ctx===ctx&&r.page===page&&!page.isClosed()&&
         owner.browser===seed.browser&&owner.ctx===seed.context&&owner.page===seed.page;
-      await this.requireHome(r,{restoredPopups:restored.popups??[],canContinue});
+      const observe=restored.ready||restored.reason==='timeout';
+      await this.requireHome(r,observe?{restoredPopups:restored.popups??[],canContinue}:undefined);
+      if(!observe)throw Object.assign(new ReportError('WORKER_REVIEW_REQUIRED','The authenticated worker did not finish safe startup. Review its original window.',409),{worker_review_required:true});
       if(!canContinue())throw Object.assign(new ReportError('WORKER_REVIEW_REQUIRED','The worker session changed during startup. Review its original window.',409),{worker_review_required:true});
       return r;
     }catch(e){
@@ -192,7 +263,10 @@ export class BrowserWorkers {
     if(['cleanup_failed','close_failed'].includes(this.reasons.get(key)))return {closed:false,reason:'close_path_failed'};
     return this.serial(async()=>{
       if(this.held.get(key)!==r)return {closed:false,reason:'changed'};
-      const res=await autoClose(r,{job,error,owner:this.owner});
+      // Dec 5 2026 (switch evidence, DEFECT-WORKERS-07): with switch_evidence on, the classifier's existing observer counts
+      // what each Home page holds and what the stricter clean Home would say (one count read per Home page). Verdict unchanged.
+      const observe=switchEvidenceOn()?o=>recordSwitchEvidence('home_classify',homeClassifyFacts(o)):undefined;
+      const res=await autoClose(r,observe?{job,error,owner:this.owner,observe}:{job,error,owner:this.owner});
       if(res.closed){
         this.forget(key);this.autoClosed++;
         this.autoCloseLast={at:new Date().toISOString(),rule:res.rule,code:error?.code??null,report:job?.filters?.report??null,home_verified:!!res.verified};
@@ -205,14 +279,23 @@ export class BrowserWorkers {
   async resolveOuts(){
     return this.serial(async()=>{let n=0;for(const key of [...this.outs.keys()])if(await this.resolveOne(key))n++;return n;});
   }
-  async resolveOne(key){
+  async resolveClosed(){
+    return this.serial(async()=>{
+      let count=0;
+      if(!this.active.size)for(const key of [...this.held.keys()])if(await this.resolveOne(key,{closedOnly:true}))count++;
+      return count;
+    });
+  }
+  async resolveOne(key,{closedOnly=false}={}){
     const r=this.held.get(key);
     if(!r?.ctx||typeof r.ctx.pages!=='function'||typeof r.workerTeardownHome!=='function')return false;
     let pages;
-    try{pages=[...r.ctx.pages()];if(new Set(pages).size!==pages.length||pages.some(p=>p.isClosed())||!pages.length&&!r.page?.isClosed())return false;}catch{return false;}
+    try{pages=[...r.ctx.pages()];if(closedOnly&&pages.length||new Set(pages).size!==pages.length||pages.some(p=>p.isClosed())||!pages.length&&!anchorGone(r.page))return false;}catch{return false;}
     const ctx=r.ctx,page=r.page,x={id:key,r,ctx,page,pages};
-    const same=()=>{try{return this.held.get(key)===r&&r.ctx===ctx&&r.page===page&&ctx.pages().length===pages.length&&ctx.pages().every(p=>pages.includes(p)&&!p.isClosed())&&(pages.length>0||page?.isClosed());}catch{return false;}};
-    try{if(!await this.proveHeld(x,same))return false;}catch{return false;}
+    if(KEEP_PERSON_TABS.enabled&&!await connectorOwnsAll(r,pages))return false;
+    if(!KEEP_PERSON_TABS.enabled&&switchEvidenceOn())personTabEvidence(r,pages,closedOnly?'resolve_closed':'resolve_out');
+    const same=()=>{try{return this.held.get(key)===r&&r.ctx===ctx&&r.page===page&&ctx.pages().length===pages.length&&ctx.pages().every(p=>pages.includes(p)&&!p.isClosed())&&(pages.length>0||anchorGone(page));}catch{return false;}};
+    try{if(!await this.proveHeld(x,same)||!same())return false;}catch{return false;}
     if(pages.length&&(!await teardownFence(pages)||!same()||pages.some(p=>p.url()!==origin+'/#/home')))return false;
     try{await r.close({context:ctx});}catch{return false;}
     if(this.held.get(key)!==r||!(r.ctx===null&&r.page===null||r.ctx===ctx&&r.page===page))return false;
@@ -232,11 +315,13 @@ export class BrowserWorkers {
     const captured=[];
     try{for(const [id,r] of this.held){
       if(!r?.ctx||typeof r.ctx.pages!=='function')return false;
-      const found=r.ctx.pages();if(!Array.isArray(found)||new Set(found).size!==found.length||found.some(p=>p.isClosed())||!found.length&&!r.page?.isClosed())return false;
+      const found=r.ctx.pages();if(!Array.isArray(found)||new Set(found).size!==found.length||found.some(p=>p.isClosed())||!found.length&&!anchorGone(r.page))return false;
       captured.push({id,r,ctx:r.ctx,page:r.page,pages:[...found]});
     }}catch{return false;}
+    if(KEEP_PERSON_TABS.enabled)for(const x of captured)if(!await connectorOwnsAll(x.r,x.pages))return false;
+    if(!KEEP_PERSON_TABS.enabled&&switchEvidenceOn())for(const x of captured)personTabEvidence(x.r,x.pages,'review');
     const pending=new Map(captured.map(x=>[x.id,x.r]));
-    const same=x=>{try{return !this.active.size&&this.held.size===pending.size&&[...this.held].every(([id,r])=>pending.get(id)===r)&&this.held.get(x.id)===x.r&&x.r.ctx===x.ctx&&x.r.page===x.page&&x.ctx.pages().length===x.pages.length&&x.ctx.pages().every(p=>x.pages.includes(p)&&!p.isClosed())&&(x.pages.length>0||x.page?.isClosed());}catch{return false;}};
+    const same=x=>{try{return !this.active.size&&this.held.size===pending.size&&[...this.held].every(([id,r])=>pending.get(id)===r)&&this.held.get(x.id)===x.r&&x.r.ctx===x.ctx&&x.r.page===x.page&&x.ctx.pages().length===x.pages.length&&x.ctx.pages().every(p=>x.pages.includes(p)&&!p.isClosed())&&(x.pages.length>0||anchorGone(x.page));}catch{return false;}};
     const prove=x=>this.proveHeld(x,same);
     for(const x of captured)if(!await prove(x))return false;
     for(const x of captured){
@@ -252,6 +337,42 @@ export class BrowserWorkers {
     return !this.active.size&&!this.held.size;
   }
   async showReview(){for(const r of this.held.values())for(const p of r.ctx?.pages()||[])if(!p.isClosed())await p.bringToFront();}
-  async cancel(){this.stopping=true;for(const slot of this.active.values())await slot.runner?.ctx?.close();}
-  async close(){this.stopping=true;for(const slot of this.active.values())await slot.runner?.close();for(const r of this.held.values())await r.close();if(this.browser&&this.browser!==this.owner.browser)await this.browser.close();this.browser=null;this.active.clear();this.held.clear();this.outs.clear();this.reasons.clear();this.heldKeys.clear();}
+  async cancel(){
+    this.stopping=true;
+    // Dec 5 2026 (switch evidence): with switch_evidence on, each window is first noted (inventory in hand, plus one fence read
+    // that is never awaited), then closed exactly as before.
+    if(!CAREFUL_CANCEL.enabled){for(const slot of this.active.values()){if(switchEvidenceOn())cancelEvidence(slot.runner);await slot.runner?.ctx?.close();}return;}
+    // DEFECT-WORKERS-04 (switch CAREFUL_CANCEL, off by default): close only the workers proved, within the budget, to be
+    // one page at clean authenticated Home; every other window stays open. All proofs run at once, so a page that never
+    // answers costs at most CAREFUL_CANCEL.proofMs and the abort stays bounded.
+    const slots=[...this.active.values()];
+    const proved=await Promise.all(slots.map(slot=>this.cancelProof(slot.runner)));
+    for(const [i,slot] of slots.entries())if(proved[i]&&slot.runner?.ctx===proved[i])await proved[i].close();
+  }
+  // Resolves to the worker's context when its only page is proved at clean authenticated Home (the single retained-window
+  // Home proof, proveHeld, then the final DOM fence) within CAREFUL_CANCEL.proofMs; otherwise null. Never throws or clicks.
+  async cancelProof(r){
+    const ctx=r?.ctx,page=r?.page;let timer;
+    try{
+      if(!ctx||!page||page.isClosed())return null;
+      const pages=ctx.pages();
+      if(!Array.isArray(pages)||pages.length!==1||pages[0]!==page)return null;
+      const unchanged=()=>{try{return r.ctx===ctx&&r.page===page&&!page.isClosed()&&ctx.pages().length===1&&ctx.pages()[0]===page;}catch{return false;}};
+      const proof=(async()=>await this.proveHeld({r,ctx,page,pages},unchanged)&&unchanged()&&await teardownFence(pages)&&unchanged()&&page.url()===origin+'/#/home')();
+      const ok=await Promise.race([proof.catch(()=>false),new Promise(resolve=>{timer=setTimeout(()=>resolve(false),CAREFUL_CANCEL.proofMs);})]);
+      return ok===true?ctx:null;
+    }catch{return null;}finally{clearTimeout(timer);}
+  }
+  // DEFECT-WORKERS-02 (Dec 3 2026): a window whose close fails no longer stops teardown. Every window gets the same close
+  // as before, in the same order, then the separate review browser, then the bookkeeping is cleared; the first failure
+  // is then thrown unchanged, so a caller sees the same rejection it saw when the loop stopped at that window.
+  async close(){
+    this.stopping=true;let failed=null;
+    const attempt=async fn=>{try{await fn();}catch(e){failed??={e};}};
+    for(const slot of this.active.values())await attempt(()=>slot.runner?.close());
+    for(const r of this.held.values())await attempt(()=>r.close());
+    if(this.browser&&this.browser!==this.owner.browser)await attempt(()=>this.browser.close());
+    this.browser=null;this.active.clear();this.held.clear();this.outs.clear();this.reasons.clear();this.heldKeys.clear();
+    if(failed)throw failed.e;
+  }
 }

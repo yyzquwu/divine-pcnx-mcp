@@ -14,9 +14,8 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { buildServer } from './mcp-server.mjs';
 import { Runner, origin } from './report.mjs';
 import { lockedHome } from './idle-session.mjs';
-import { createServer } from './server.mjs';
-import { autoSignIn, bootstrapTaskSession } from './auth.mjs';
-import { routeBillingSignIn } from './billing-auth.mjs';
+import {createTestServer as createServer} from './test-vault.mjs';
+import { autoSignIn, bootstrapTaskSession, ENTERPRISE_SETTLE_MS } from './auth.mjs';
 import { AutoReconnect, CODES, installAutoReconnect, currentAutoReconnect, gateRoute, FAILING_STATUS_MESSAGE, PERSON_STATUS_MESSAGES } from './auto-reconnect.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
@@ -270,7 +269,10 @@ for (const browserWorkers of [1, 2]) {
       assert.ok(await until(() => app.store.first(['waiting_sign_in'])));
       const j = app.store.job(id);
       assert.deepEqual([j.state, j.code, j.auto_reconnect_code], ['waiting_sign_in', 'SIGN_IN_REQUIRED', CODES.COOLDOWN]);
-      assert.match(j.message, /try again by itself/);
+      // Since 0.18.52 every sign-in wait other than a pending verification gets queue.mjs signInWaitMessage; the retry time
+      // is in pcnx_status, not in the job message (the same correction as the 0.18.53 candidate, 9691522).
+      assert.match(j.message, /automatic retry time/);
+      assert.match(j.message, /same request resumes once Home is verified/i);
       assert.equal(app.queue.pauseReason, 'sign_in');
       noRouting(x);
       const s = await get(app, '/api/status');
@@ -433,9 +435,9 @@ test('session/open rejects a non-boolean attended and unknown fields as before',
 test('app.js Connect PCNX sends attended:true; automation clients do not', async () => {
   const app = await readFile(path.join(root, 'app.js'), 'utf8');
   assert.match(app, /api\('\/api\/session\/open', \{ attended: true \}\)/);
-  for (const f of ['mcp-compact.mjs', 'mcp-legacy.mjs', 'client.mjs', 'Connect-PCNX.ps1']) assert.equal(/attended/.test(await readFile(path.join(root, f), 'utf8')), false, f);
+  for (const f of ['mcp-compact.mjs', 'client.mjs', 'Connect-PCNX.ps1']) assert.equal(/attended/.test(await readFile(path.join(root, f), 'utf8')), false, f);
 });
-for (const toolset of ['compact', 'legacy']) {
+for (const toolset of ['compact']) { // Dec 5 2026: the legacy toolset was removed in 0.19.0
   test(`MCP ${toolset}: pcnx_connect schema has no attended and never forwards it`, async () => {
     const calls = [];
     const server = buildServer({ api: async (url, body) => { calls.push([url, body]); return { state: 'ready' }; }, toolset });
@@ -617,7 +619,8 @@ test('the server attaches and installs its guard, and removes it on close', asyn
 
 // ---- static inventory: a new routing caller must be classified here --------------------------------------------------
 test('static inventory of every routing caller: each is classified, and propagation is limited to the listed sites', async () => {
-  const files = (await readdir(root)).filter(f => f.endsWith('.mjs') && !f.endsWith('.test.mjs') && !/fixture|snapshot\.mjs$|\.bench\.mjs$/.test(f));
+  // Test support files (prop-*-support.mjs, proof-*-support.mjs) are test code, like fixtures: not product routing callers.
+  const files = (await readdir(root)).filter(f => f.endsWith('.mjs') && !f.endsWith('.test.mjs') && !/fixture|snapshot\.mjs$|\.bench\.mjs$|^(?:prop|proof)-/.test(f));
   const count = (text, re) => (text.match(re) || []).length;
   const found = {}, propagate = {}, assign = {}, reservations = {};
   for (const f of files) {
@@ -631,8 +634,6 @@ test('static inventory of every routing caller: each is classified, and propagat
   assert.deepEqual(found, {
     // The exported router is gated inside its own body; autoSignIn self-scopes when called unscoped.
     'auth.mjs': { boot: 1, sign: 1, signIn: 0 },
-    // Billing's dead isolated path (not imported by any live module).
-    'billing-session.mjs': { boot: 0, sign: 1, signIn: 0 },
     'browser-workers.mjs': { boot: 1, sign: 0, signIn: 0 },
     // report.mjs: findReport, acquireTaskPage, background (propagate); restoreSessionOnly x2 (reserved); autoSignIn only in signIn.
     'report.mjs': { boot: 5, sign: 1, signIn: 2 },
@@ -762,7 +763,6 @@ test('finding 5: the exported router enforces the guard itself', async () => {
   try {
     await assert.rejects(bootstrapTaskSession(x.page, async () => x.st.signed, { timeout: 1000 }), refused(CODES.COOLDOWN));
     assert.equal(x.st.clicks, 0);
-    await assert.rejects(routeBillingSignIn({ page: x.page, ctx: x.ctx }, { timeout: 1000 }), refused(CODES.STOPPED));
   } finally { uninstall(); }
 });
 test('finding 5: production with no guard fails closed at every public routing entry', async () => {
@@ -770,7 +770,6 @@ test('finding 5: production with no guard fails closed at every public routing e
   assert.equal(currentAutoReconnect(), null);
   await assert.rejects(bootstrapTaskSession(x.page, async () => x.st.signed, { timeout: 1000 }), refused(CODES.STOPPED));
   await assert.rejects(autoSignIn({ auth: auth(), page: x.page, isAuthenticated: async () => false }), refused(CODES.STOPPED));
-  await assert.rejects(routeBillingSignIn({ page: x.page, ctx: x.ctx }, { timeout: 1000 }), refused(CODES.STOPPED));
   await assert.rejects(gateRoute({}, { propagate: true }, async () => ({ ready: true })), refused(CODES.STOPPED));
   await assert.rejects(makeRunner({}).r.open({ interactive: false }), refused(CODES.STOPPED));
   assert.equal(x.st.clicks, 0);
@@ -890,15 +889,20 @@ test('attended_connect journal: an attended request that fails or is refused BUS
   } finally { await done(); }
 });
 test('fence: a popup seen in context.pages before its popup event is owned through its opener, so the DIVI step proceeds', async () => {
-  const dir = await tempDir(), g = await guardIn(dir), s = surface({ outcome: 'none' });
-  let chooser = false, chosen = 0;
-  const popup = { isClosed: () => true, url: () => 'https://login.microsoftonline.com/x', opener: async () => s.page, on() {}, off() {}, locator: () => ({ innerText: async () => '', count: async () => 0 }) };
-  const role = s.page.getByRole, locator = s.page.locator;
-  s.page.getByRole = (r, o) => { const c = role(r, o); if (o?.name === 'Login with Enterprise Credentials') { const click = c.click; c.click = async () => { await click(); chooser = true; popup.isClosed = () => false; s.ctx.pages = () => [s.page, popup]; setTimeout(() => { popup.isClosed = () => true; }, 150); }; c.isVisible = async () => !chooser; } return c; };
-  s.page.locator = sel => sel === '#niam-system-code-header' ? { isVisible: async () => chooser } : locator(sel);
-  s.page.getByText = () => ({ last: () => ({ isVisible: async () => chooser && !s.st.signed, click: async () => { chosen++; s.st.signed = true; } }) });
-  const r = await bootstrapTaskSession(s.page, async () => s.st.signed, { runner: { autoReconnect: g }, propagate: true, timeout: 3000 });
-  assert.equal(chosen, 1); assert.equal(r.ready, true); assert.equal(g.snapshot().consecutive_failures, 0);
+  // Dec 5 2026: the DIVI choice is armed through the same capture fence as Enterprise (auth.mjs act(): every Enterprise,
+  // DIVI and Next action first runs control.evaluate(surfaceFence)). This test's own stand-in DIVI control had no evaluate,
+  // so arming threw and the pass ended bootstrap_unavailable before DIVI (diagnostics: provider_waits 14, actions
+  // Enterprise then DIVI, unavailable.step 'exception'). It now uses chooserWithPopup, whose DIVI control is armed like
+  // Enterprise (the 0.18.53 candidate, 9691522, made the same change). As before, the popup appears only in context.pages()
+  // with its opener set, and no popup event is ever emitted. It stays open past ENTERPRISE_SETTLE_MS (1500 ms): for that long
+  // after the Enterprise click the DIVI step waits on the settle alone and never looks at context.pages(), so a popup that
+  // closed sooner (the old 150 ms) was never seen and its ownership never tested.
+  const g = await guardIn(await tempDir()), { s, state } = chooserWithPopup({ popupUrl: 'https://login.microsoftonline.com/x', closeAfterMs: ENTERPRISE_SETTLE_MS + 500 });
+  const r = await bootstrapTaskSession(s.page, async () => s.st.signed, { runner: { autoReconnect: g }, propagate: true, timeout: ENTERPRISE_SETTLE_MS + 2500 });
+  assert.equal(state().chosen, 1); assert.equal(r.ready, true); assert.equal(g.snapshot().consecutive_failures, 0);
+  assert.equal(state().openAtChoice, false, 'DIVI only after the owned popup closed');
+  assert.equal(r.popups.length, 1); assert.equal(r.popups[0], state().popup, 'the popup was owned through its opener');
+  assert.equal(r.diagnostics.owned_popups, 1); assert.equal(r.diagnostics.provider_actions, 1);
 });
 // 0.18.45 (H) item 4: the Divine system choice waits while an owned outside sign-in popup is still open (Nov 12 00:30Z:
 // DIVI chosen beside an open popup, receipt lost, bootstrap_unavailable). Fenced (unattended/propagation) routing, the
@@ -930,7 +934,7 @@ function chooserWithPopup({ closeAfterMs = 300, popupUrl = 'https://auth.netsmar
       chosen++; openAtChoice = !!popup && !popup.isClosed(); s.st.signed = true;
     } };
   } });
-  return { s, state: () => ({ chosen, openAtChoice, chooser }) };
+  return { s, state: () => ({ chosen, openAtChoice, chooser, popup }) };
 }
 test('routing: the Divine system choice waits for an open owned sign-in popup to resolve, then is chosen once', async () => {
   const g = await guardIn(await tempDir()), { s, state } = chooserWithPopup({ closeAfterMs: 300 });

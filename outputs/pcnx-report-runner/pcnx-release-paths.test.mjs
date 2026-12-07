@@ -1,5 +1,6 @@
 import {releaseService,closeReleaseServices} from './release-fixture.mjs';
-import test from 'node:test';
+import {verifiedPackage} from './proof-scripts-support.mjs';
+import test,{describe} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,writeFile,readFile,mkdir,rm,rmdir,symlink,lstat,access,readdir,realpath,copyFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
@@ -17,6 +18,10 @@ const cleanup=async(dir,links=[])=>{await closeReleaseServices(dir);for(const l 
 const makeRelease=async(releases,name,version)=>{const d=path.join(releases,name),app=path.join(d,'outputs','pcnx-report-runner');await mkdir(app,{recursive:true});await writeFile(path.join(app,'package.json'),JSON.stringify({version}));await writeFile(path.join(app,'mcp.mjs'),'// synthetic\n');await releaseService(app);return d;};
 const exists=p=>access(p).then(()=>true,()=>false);
 
+// Every test below builds its own fixture: a fresh mkdtemp folder under the temp directory holding its releases, Claude Code and
+// Codex config files, state, downloads, runtime and fake gh; scripts get explicit config paths and per-call env, and fake services
+// listen on port 0. No test writes outside its own folder, so up to 4 run at once.
+describe('pcnx-release-paths',{concurrency:4},()=>{
 test('prune keeps the registered release and never deletes through a junction alias to it',{skip:process.platform!=='win32'},async t=>{
  const dir=await fixture(),releases=path.join(dir,'pcnx-releases'),state=path.join(dir,'state'),alias=path.join(releases,'0.14.5-ccccccc'),cfg=path.join(dir,'claude.json');
  t.after(()=>cleanup(dir,[alias]));
@@ -172,29 +177,16 @@ const appOf=rel=>path.join(rel,'outputs','pcnx-report-runner');
 const mcpOf=rel=>path.join(appOf(rel),'mcp.mjs');
 const claudeJson=(rel,{state,downloads}={})=>{const env={PCNX_PYTHON:process.execPath};if(state)env.PCNX_STATE_DIR=state;if(downloads)env.PCNX_DOWNLOADS_DIR=downloads;return JSON.stringify({mcpServers:{'divine-pcnx':{type:'stdio',command:process.execPath,args:[mcpOf(rel)],env}}});};
 const codexToml=(rel,{state,downloads}={})=>{const env=[`PCNX_PYTHON = ${tomlStr(process.execPath)}`];if(state)env.push(`PCNX_STATE_DIR = ${tomlStr(state)}`);if(downloads)env.push(`PCNX_DOWNLOADS_DIR = ${tomlStr(downloads)}`);return `[mcp_servers.divine-pcnx]\ncommand = ${tomlStr(process.execPath)}\nargs = [${tomlStr(mcpOf(rel))}]\nenv = { ${env.join(', ')} }\n`;};
-// A release folder that runs its own Install-PCNX.ps1 and Update-PCNX.ps1: real copies of the scripts, synthetic package.json and mcp.mjs.
-const stageRelease=async(rel,version)=>{const app=appOf(rel);await mkdir(app,{recursive:true});await copyFile(common,path.join(app,'PCNX-Common.ps1'));await copyFile(path.join(path.dirname(common),'claude-config.mjs'),path.join(app,'claude-config.mjs'));await writeFile(path.join(app,'package.json'),JSON.stringify({version}));await writeFile(path.join(app,'mcp.mjs'),'// synthetic\n');for(const s of ['Install-PCNX.ps1','Update-PCNX.ps1'])await copyFile(path.join(root,s),path.join(rel,s));await writeFile(path.join(rel,'manifest.json'),JSON.stringify({version,repository:'owner/repo',files:[]}));return rel;};
+// A release folder that runs its own Install-PCNX.ps1 and Update-PCNX.ps1 (and the Verify-PCNXPackage.ps1 Update runs): real copies of the scripts, synthetic package.json and mcp.mjs.
+const stageRelease=async(rel,version)=>{const app=appOf(rel);await mkdir(app,{recursive:true});await copyFile(common,path.join(app,'PCNX-Common.ps1'));await copyFile(path.join(path.dirname(common),'claude-config.mjs'),path.join(app,'claude-config.mjs'));await writeFile(path.join(app,'package.json'),JSON.stringify({version}));await writeFile(path.join(app,'mcp.mjs'),'// synthetic\n');for(const s of ['Install-PCNX.ps1','Update-PCNX.ps1','Verify-PCNXPackage.ps1'])await copyFile(path.join(root,s),path.join(rel,s));await writeFile(path.join(rel,'manifest.json'),JSON.stringify({version,repository:'owner/repo',files:[]}));return rel;};
 const fakeRuntime=async dir=>{await mkdir(path.join(dir,'runtime','python'),{recursive:true});await writeFile(path.join(dir,'runtime','python','python.exe'),'SYNTHETIC');};
 const installEnv=dir=>({PCNX_NODE:process.execPath,DIVINE_RUNTIME:path.join(dir,'runtime')});
 const installArgs=(codex,claude,extra=[])=>['-ConfigPath',codex,'-ClaudeConfigPath',claude,'-SkipDependencies',...extra];
 const readSrv=async claude=>JSON.parse(await readFile(claude,'utf8')).mcpServers['divine-pcnx'];
 // Local stand-in for `gh release download`: copies a synthetic package and its checksums into --dir. Never touches the network.
-const ghStub=async(dir,version)=>{
- const pkg=path.join(dir,'pkg'),bin=path.join(dir,'ghbin');await mkdir(appOf(pkg),{recursive:true});await mkdir(bin,{recursive:true});
- const entries=[];
- for(const [rel,src] of [['Install-PCNX.ps1',path.join(root,'Install-PCNX.ps1')],['outputs/pcnx-report-runner/PCNX-Common.ps1',common],['outputs/pcnx-report-runner/claude-config.mjs',path.join(path.dirname(common),'claude-config.mjs')]]){
-  const dst=path.join(pkg,...rel.split('/'));await mkdir(path.dirname(dst),{recursive:true});await copyFile(src,dst);entries.push({path:rel,sha256:sha(await readFile(dst))});
- }
- await writeFile(path.join(pkg,'manifest.json'),JSON.stringify({version,repository:'owner/repo',files:entries}));
- const zip=path.join(bin,'pcnx-mcp-windows.zip');
- await run(process.env.PCNX_POWERSHELL||'powershell.exe',['-NoProfile','-NonInteractive','-Command',`Compress-Archive -Path '${path.join(pkg,'*')}' -DestinationPath '${zip}' -Force`],{timeout:90000,windowsHide:true});
- const sums=path.join(bin,'SHA256SUMS.txt');
- await writeFile(sums,`${sha(await readFile(zip))}  pcnx-mcp-windows.zip\n`);
- // Absolute source paths: %~dp0 is not reliable once the argument loop has shifted.
- const gh=path.join(bin,'gh.cmd');
- await writeFile(gh,['@echo off','set "DIR="',':next','if "%~1"=="" goto done','if "%~1"=="--dir" set "DIR=%~2"','shift','goto next',':done',`copy /y "${zip}" "%DIR%\\" >nul`,`copy /y "${sums}" "%DIR%\\" >nul`,''].join('\r\n'));
- return gh;
-};
+// Since Dec 5 2026 Update runs Verify-PCNXPackage.ps1 on the download first, so the package is a complete one that verifies
+// (verifiedPackage in proof-scripts-support.mjs: required helpers, generic config.json, package.json and package-lock.json).
+const ghStub=async(dir,version)=>(await verifiedPackage(dir,'stub',version)).gh;
 
 test('prune keeps an older release that holds a registered PCNX_STATE_DIR or PCNX_DOWNLOADS_DIR, and removes unrelated releases',{skip:process.platform!=='win32'},async t=>{
  const dir=await fixture(),releases=path.join(dir,'pcnx-releases'),cfg=path.join(dir,'claude.json'),codexCfg=path.join(dir,'codex','config.toml');
@@ -735,8 +727,9 @@ test('a Codex rewrite that does not read back is restored from its backup, byte 
  await mkdir(path.dirname(codexCfg),{recursive:true});
  const before=`model = "x"\n\n[mcp_servers.divine-pcnx]\ncommand = ${tomlStr(process.execPath)}\nargs = [${tomlStr(mcpOf(dir))}]\n`;
  await writeFile(codexCfg,before);
- // A newline in a value breaks the rewritten string, so the read-back fails and the backup must be put back.
- await writeFile(helper,`param([string]$Common,[string]$Config)\n. $Common\ntry { $null = Set-PCNXCodexRegistration -ConfigPath $Config -NodePath ('C:/broken' + [char]10 + 'node.exe') -McpPath 'C:/x/mcp.mjs' -PythonPath 'py' -StateDir 'C:/s' -DownloadsDir ''; 'WROTE' } catch { 'REFUSED ' + $_.Exception.Message }\n`);
+ // A value UTF-8 cannot hold (a lone surrogate) is written as U+FFFD, so the read-back differs and the backup must be put back.
+ // (Until DEFECT-SCRIPTS-10 was fixed on Dec 3 2026 a newline served here; it is now written escaped and reads back.)
+ await writeFile(helper,`param([string]$Common,[string]$Config)\n. $Common\ntry { $null = Set-PCNXCodexRegistration -ConfigPath $Config -NodePath ('C:/broken' + [char]0xD800 + 'node.exe') -McpPath 'C:/x/mcp.mjs' -PythonPath 'py' -StateDir 'C:/s' -DownloadsDir ''; 'WROTE' } catch { 'REFUSED ' + $_.Exception.Message }\n`);
  const out=(await ps(helper,['-Common',common,'-Config',codexCfg])).stdout;
  assert.match(out,/REFUSED .*was restored/,out);
  assert.equal(await readFile(codexCfg,'utf8'),before);
@@ -746,12 +739,39 @@ test('Test-PCNXFullyQualifiedPath accepts drive-absolute, UNC and device paths a
  const dir=await fixture(),cases=path.join(dir,'cases.json'),helper=path.join(dir,'matrix.ps1');
  t.after(()=>cleanup(dir));
  const accept=['C:\\runtime\\node.exe','c:/runtime/node.exe','D:\\pcnx-releases\\0.15.0','\\\\server\\share\\pcnx','\\\\?\\C:\\pcnx','\\\\?\\UNC\\server\\share\\pcnx'];
- const refuse=['C:node.exe','C:relative\\mcp.mjs','\\relative\\mcp.mjs','/relative/mcp.mjs','relative\\mcp.mjs','\\\\server','','   ',5];
+ // Dec 3 2026 (DEFECT-STORE-04 = DEFECT-SURFACE-02): the bare device prefix (only separators after \\?\) is refused.
+ const refuse=['C:node.exe','C:relative\\mcp.mjs','\\relative\\mcp.mjs','/relative/mcp.mjs','relative\\mcp.mjs','\\\\server','','   ',5,'\\\\?\\','\\\\?\\\\','\\\\?\\/'];
  await writeFile(cases,JSON.stringify([...accept.map(v=>({v,want:true})),...refuse.map(v=>({v,want:false}))]));
  await writeFile(helper,`param([string]$Common,[string]$Cases)\n. $Common\nforeach ($c in (Get-Content -LiteralPath $Cases -Raw | ConvertFrom-Json)) { "$([bool]$c.want)|$(Test-PCNXFullyQualifiedPath $c.v)|$($c.v)" }\n`);
  const rows=(await ps(helper,['-Common',common,'-Cases',cases])).stdout.split(/\r?\n/).filter(Boolean);
  assert.equal(rows.length,accept.length+refuse.length,rows.join('\n'));
  assert.deepEqual(rows.filter(r=>{const [want,got]=r.split('|');return want!==got;}),[]);
+});
+
+// DEFECT-STORE-04 = DEFECT-SURFACE-02 guard: Test-PCNXFullyQualifiedPath agrees with paths.mjs isFullyQualifiedWindows on every
+// string of 0..4 tokens over the INV-SURFACE-13 alphabet (22,621 strings) plus device-prefix strings ending in a newline (where a
+// .NET $ would differ from a JS $). The JS rule's change against 1dda569 is proved in proof-surface-client.test.mjs (exactly the
+// three bare prefixes), so the PowerShell rule changed on exactly the same strings.
+test('Test-PCNXFullyQualifiedPath decides exactly like paths.mjs isFullyQualifiedWindows (bare device prefix refused by both) | DEFECT-STORE-04 fixed Dec 3 2026',{skip:process.platform!=='win32'},async t=>{
+ const {isFullyQualifiedWindows}=await import('./paths.mjs');
+ const dir=await fixture(),cases=path.join(dir,'domain.json'),helper=path.join(dir,'domain.ps1');
+ t.after(()=>cleanup(dir));
+ const tokens=['C:','c',':','\\','/','.','..','?','srv',' ','CON','::$DATA'],domain=[];
+ const walk=(s,d)=>{domain.push(s);if(d<4)for(const tk of tokens)walk(s+tk,d+1);};walk('',0);
+ // The device prefix is itself 4 tokens, so add it followed by every string of 1..3 tokens (12+144+1,728) and a few others.
+ const tails=[];const walkTail=(s,d)=>{if(s)tails.push(s);if(d<3)for(const tk of tokens)walkTail(s+tk,d+1);};walkTail('',0);
+ for(const tl of tails)domain.push('\\\\?\\'+tl);
+ domain.push('\\\\?\\\n','\\\\?\\\\\n','\\\\?\\x\n','C:\\\n','\\\\srv\\share\n','\\\\?\\//\\','\\\\?\\\\x','\\\\?\\/x');
+ assert.equal(domain.length,22621+1884+8);
+ await writeFile(cases,JSON.stringify(domain));
+ await writeFile(helper,`param([string]$Common,[string]$Cases)\n. $Common\n$out=foreach ($v in (Get-Content -LiteralPath $Cases -Raw | ConvertFrom-Json)) { if (Test-PCNXFullyQualifiedPath ([string]$v)) { '1' } else { '0' } }\n$out -join ''\n`);
+ const got=(await ps(helper,['-Common',common,'-Cases',cases])).stdout.trim();
+ assert.equal(got.length,domain.length);
+ const diff=domain.filter((s,i)=>(got[i]==='1')!==isFullyQualifiedWindows(s));
+ assert.deepEqual(diff,[]);
+ for(const s of ['\\\\?\\','\\\\?\\\\','\\\\?\\/'])assert.equal(got[domain.indexOf(s)],'0',JSON.stringify(s));
+ assert.equal(got[domain.indexOf('\\\\?\\\n')],'1'); // a trailing newline is not a separator: accepted by both, as before
+ for(const s of ['\\\\?\\.','\\\\?\\C:','\\\\?\\\\x','\\\\?\\/x'])assert.equal(got[domain.indexOf(s)],'1',JSON.stringify(s));
 });
 
 test('the registration preflight refuses a partially qualified divine-pcnx mcp.mjs, command, PCNX_PYTHON, state or downloads path (Claude Code and Codex), and accepts drive-absolute and UNC ones',{skip:process.platform!=='win32'},async t=>{
@@ -804,9 +824,12 @@ test('prune refuses, removing nothing, when the Claude Code registration names i
  const prune=['-Keep','1','-ReleasesRoot',releases,'-ClaudeConfigPath',cfg,'-CodexConfigPath',codexCfg];
  const dry=await ps(pruneScript,prune).then(()=>null,e=>e);
  assert.ok(dry,'the dry run must refuse');
- assert.match(dry.stderr+dry.stdout,/fully[\s|]+qualified path/);
+ // PowerShell 7 (the limiter sets PCNX_POWERSHELL to pwsh 7.6.9) colours an uncaught error with ANSI codes even into a pipe,
+ // and they fall between "fully" and "qualified" where the message wraps; strip them first, as the rollback test above does.
+ assert.match((dry.stderr+dry.stdout).replace(/\x1b\[[0-9;]*m/g,''),/fully[\s|]+qualified path/);
  const applied=await ps(pruneScript,[...prune,'-Apply']).then(()=>null,e=>e);
  assert.ok(applied,'-Apply must refuse');
  assert.equal(await exists(old),true);
  assert.equal(await exists(current),true);
+});
 });

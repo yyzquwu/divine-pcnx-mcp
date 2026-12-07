@@ -6,7 +6,7 @@ import path from 'node:path';
 import {Store,key} from './store.mjs';
 import {ComparisonWorker} from './comparison-worker.mjs';
 import {snapshotChanges} from './snapshot-changes.mjs';
-import {createServer} from './server.mjs';
+import {createTestServer as createServer} from './test-vault.mjs';
 
 function populate(s,n){
   const f={report:'census',start_date:'2000-01-01',end_date:'2026-10-20',programs:['ALL'],format:'csv'};

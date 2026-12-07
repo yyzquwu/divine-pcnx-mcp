@@ -57,9 +57,13 @@ export function parseArgs(argv) {
   return o;
 }
 
+// --days and --keep-backups (the only numeric flags). A value refused before Dec 3 2026 keeps its message. DEFECT-STORE-05:
+// a value must also be plain ASCII decimal digits, so a blank or padded value (once read as 0: --keep-backups "" with --apply
+// removed every update backup), a sign, an exponent, a decimal point or hex/octal/binary is refused, before anything runs.
 function intArg(name, value, min) {
   const n = Number(value);
   if (!Number.isSafeInteger(n) || n < min) throw new Error(`${name} must be an integer >= ${min}.`);
+  if (!/^[0-9]+$/.test(value)) throw new Error(`${name} must be written as plain decimal digits (no sign, spaces, exponent, decimal point or hex); got ${JSON.stringify(value)}.\n${USAGE}`);
   return n;
 }
 

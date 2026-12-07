@@ -1,7 +1,7 @@
 import {ReportError} from './report.mjs';
 import {reportById} from './catalog.mjs';
 import {UNKNOWN} from './caller.mjs';
-import {pacificDay,pacificDayBounds,freshnessGlance,freshnessConfig} from './freshness.mjs';
+import {pacificDay,pacificDayBounds,freshnessGlance,freshnessConfig,liveReuseMode} from './freshness.mjs';
 
 // 0.18.45: usage attribution from saved job metadata only. Nothing here reads the rows or history tables,
 // patient identifiers, names or row contents: only report ids, actions, states, codes, timings, export
@@ -47,8 +47,9 @@ export function withCallers(store,j) {
   return {...j,requested_by:j.requested_by??UNKNOWN,...(joined.length?{joined_by:joined}:{})};
 }
 
-// Added to /api/status: who asked for each active job, and the latest capture per report.
-export const statusExtras=(store,activeIds)=>({active_job_callers:Object.fromEntries(activeIds.map(id=>[id,store.job(id)?.requested_by??UNKNOWN])),freshness:{...freshnessGlance(store),policy_errors:freshnessConfig().errors}});
+// Added to /api/status: who asked for each active job, the latest capture per report, and (Dec 5 2026) the live_reuse mode
+// ("policy" or "off"; freshness.mjs), so a caller can see what mode live means on this install.
+export const statusExtras=(store,activeIds)=>({active_job_callers:Object.fromEntries(activeIds.map(id=>[id,store.job(id)?.requested_by??UNKNOWN])),freshness:{...freshnessGlance(store),policy_errors:freshnessConfig().errors,live_reuse:liveReuseMode()}});
 
 const fail=m=>{throw new ReportError('INVALID_QUERY',m);};
 const DAY=/^\d{4}-\d{2}-\d{2}$/;
@@ -56,6 +57,14 @@ const validDay=d=>typeof d==='string'&&DAY.test(d)&&new Date(`${d}T12:00:00Z`).t
 const pct=(xs,p)=>{if(!xs.length)return null;const s=[...xs].sort((a,b)=>a-b);return s[Math.min(s.length-1,Math.max(0,Math.ceil(p*s.length)-1))];};
 const r1=x=>x===null?null:Math.round(x*10)/10;
 const kindOf=f=>{const r=typeof f?.report==='string'?f.report:'unknown';return typeof f?.action==='string'?`${r}:${f.action}`:r;};
+// Pacific day of an instant, formatted once per UTC hour (Dec 3 2026: Intl formatting per job was most of the report's
+// cost). Since 1883 every America/Los_Angeles offset (PST, PDT, PWT, PPT) is a whole number of hours and every change
+// happens on a UTC hour, so all instants of one UTC hour share one Pacific day; checked against pacificDay for every
+// hour from 1900 to 2200. Instants outside that range (or not finite) use pacificDay directly.
+const HOUR=3600000,CACHE_LO=Date.UTC(1900,0,1),CACHE_HI=Date.UTC(2200,0,1);
+const dayCache=()=>{const days=new Map();return ms=>{
+  if(!(ms>=CACHE_LO&&ms<CACHE_HI))return pacificDay(ms);
+  const h=Math.floor(ms/HOUR);let d=days.get(h);if(d===undefined){d=pacificDay(h*HOUR);days.set(h,d);}return d;};};
 
 export function usageReport(store,v={},now=Date.now()) {
   if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).some(k=>!['from','to','long_running_minutes','top_windows','include_freshness'].includes(k)))fail('Use from, to (YYYY-MM-DD Pacific days), long_running_minutes, top_windows and include_freshness.');
@@ -69,13 +78,13 @@ export function usageReport(store,v={},now=Date.now()) {
   if(!Number.isInteger(top)||top<1||top>50)fail('top_windows must be an integer 1-50.');
   if(v.include_freshness!==undefined&&typeof v.include_freshness!=='boolean')fail('include_freshness must be true or false.');
   const [lo]=pacificDayBounds(from),[,hi]=pacificDayBounds(to),loIso=new Date(lo).toISOString(),hiIso=new Date(hi).toISOString();
-  const groups=new Map(),windows=new Map(),total={jobs:0,completed:0,failed:0,pending:0,reused:0,reused_by_policy:0,joined:0,browser_seconds:0,long_running:0};
+  const dayOf=dayCache(),groups=new Map(),windows=new Map(),total={jobs:0,completed:0,failed:0,pending:0,reused:0,reused_by_policy:0,joined:0,browser_seconds:0,long_running:0};
   const group=(day,by,kind)=>{const k=`${day}\u0000${by}\u0000${kind}`;let g=groups.get(k);if(!g)groups.set(k,g={day,requested_by:by,kind,jobs:0,completed:0,failed:0,failed_by_code:{},pending:0,reused:0,reused_by_policy:0,joined:0,browser_seconds:0,waits:[],long_running:0});return g;};
   // jobs.d holds job metadata only (filters, state, code, timings, result references); rows/history are never touched.
   for(const r of store.stmt("SELECT d FROM jobs WHERE json_extract(d,'$.created_at')>=? AND json_extract(d,'$.created_at')<? ORDER BY rowid").iterate(loIso,hiIso)){
     let j;try{j=JSON.parse(r.d);}catch{continue;}
     const c=Date.parse(j.created_at);if(!Number.isFinite(c))continue;
-    const day=pacificDay(c),by=typeof j.requested_by==='string'&&j.requested_by?j.requested_by:UNKNOWN,kind=kindOf(j.filters),g=group(day,by,kind);
+    const day=dayOf(c),by=typeof j.requested_by==='string'&&j.requested_by?j.requested_by:UNKNOWN,kind=kindOf(j.filters),g=group(day,by,kind);
     g.jobs++;total.jobs++;
     if(j.state==='complete'){g.completed++;total.completed++;}
     else if(j.state==='failed'){g.failed++;total.failed++;const code=typeof j.code==='string'&&/^[A-Z][A-Z0-9_]{0,63}$/.test(j.code)?j.code:'UNSPECIFIED';g.failed_by_code[code]=(g.failed_by_code[code]??0)+1;}
@@ -92,7 +101,7 @@ export function usageReport(store,v={},now=Date.now()) {
   let events=0;
   if(hasTable(store))for(const e of store.stmt('SELECT at,kind,report,requested_by,d FROM usage_events WHERE at>=? AND at<? ORDER BY id').iterate(loIso,hiIso)){
     const t=Date.parse(e.at);if(!Number.isFinite(t))continue;events++;
-    const g=group(pacificDay(t),e.requested_by||UNKNOWN,e.report||'unknown');
+    const g=group(dayOf(t),e.requested_by||UNKNOWN,e.report||'unknown');
     if(e.kind==='reused'){g.reused++;total.reused++;let d={};try{d=JSON.parse(e.d);}catch{}if(d.allowed_by==='report_policy'){g.reused_by_policy++;total.reused_by_policy++;}}
     else if(e.kind==='joined'){g.joined++;total.joined++;}
   }

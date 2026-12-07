@@ -4,7 +4,8 @@ import {ReportError} from './report.mjs';
 
 // pcnx_changes: "what changed since the previous capture" without snapshot IDs. Picks the newest ALL-sites snapshot
 // ("after") and the newest same-report, same-programs, same-date-basis snapshot captured on an earlier Pacific day
-// (or on/before `since`) ("before"), then reuses snapshotChanges. Saved data only; never queues or changes anything.
+// (or on/before `since`) ("before") whose export window overlaps it, then reuses snapshotChanges. Saved data only; never
+// queues or changes anything.
 const obj=v=>v&&typeof v==='object'&&!Array.isArray(v),fail=(m,c='INVALID_QUERY')=>{throw new ReportError(c,m);};
 const ymd=v=>typeof v==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(v)&&savedDate(v)===v;
 const pacificFormat=new Intl.DateTimeFormat('en-CA',{timeZone:'America/Los_Angeles',year:'numeric',month:'2-digit',day:'2-digit'});
@@ -44,21 +45,50 @@ export function fairWindow(domain,before,after) {
   return {rule:f.start_date===g.start_date?'same_start_later_end':'aligned_window',window:{field,from,to,kind}};
 }
 
-function pick(store,domain,report,v) {
-  const all=[];
-  for(const r of store.stmt('SELECT d FROM batches WHERE report=? ORDER BY rowid DESC').iterate(report)){try{const b=JSON.parse(r.d);if(obj(b?.filters)&&Array.isArray(b.filters.programs))all.push(b);}catch{}}
+// DEFECT-STORE-03 (Dec 3 2026): a dated pair (one with an aligned window) is not a comparison when the two captures share
+// no day. Two tests, either one suffices:
+// - windowsShareNoDay: all four export dates are valid, each window starts on or before its end, and one window ends
+//   before the other starts, in either direction. (Two windows with the same valid start always share that day, so
+//   same_start_later_end pairs never meet it; same_window pairs have no aligned window.)
+//   An earlier window wholly before the later one left every dated later row "added" (the earlier capture never looked
+//   there); a later window wholly before the earlier one left every row outside an empty window and "0 changed".
+// - emptyWindow: the aligned window starts after it ends (both ends present). This also covers what the first test cannot
+//   see: an export date missing or unreadable on one side, or a window that starts after its own end (as since c118896).
+// A shared single day (from === to, or one window ending on the day the other starts) is a valid comparison.
+export const emptyWindow=fw=>!!(fw?.window&&ymd(fw.window.from)&&ymd(fw.window.to)&&fw.window.from>fw.window.to);
+export const windowsShareNoDay=(before,after)=>{const f=before?.filters??{},g=after?.filters??{};return [f.start_date,f.end_date,g.start_date,g.end_date].every(ymd)&&f.start_date<=f.end_date&&g.start_date<=g.end_date&&(f.end_date<g.start_date||g.end_date<f.start_date);};
+export const sharesNoDay=(fw,before,after)=>!!fw?.window&&(emptyWindow(fw)||windowsShareNoDay(before,after));
+const disjointText=(before,after,what)=>`${what} share no day: the earlier capture covers ${before.filters?.start_date} to ${before.filters?.end_date} and the later one ${after.filters?.start_date} to ${after.filters?.end_date}, so no row date can be compared on both sides. A "no changes" or "all added" answer would be false.`;
+
+// Pair selection for pcnx_changes, pure: records are the saved snapshot records of one report, newest first (as stored:
+// objects with id, generated_at, filters, columns, records), domain a key of changeDomains, v the request (start_date,
+// since, allow_scope_difference). Returns {state:'selected',after,before,rule,window,skipped_newer} or the missing /
+// no-previous / not-comparable state with its error. For an after capture, earlier captures are tried newest first and the
+// first with a fair window that shares a day is used; a dated pair that shares no day (sharesNoDay) is skipped like a
+// pair with no fair window.
+export function selectChangePair(records,domain,v={}) {
+  const all=records.filter(b=>obj(b?.filters)&&Array.isArray(b.filters.programs));
   const allSites=all.filter(b=>b.filters.programs.length===1&&b.filters.programs[0]==='ALL'&&pacificDay(b.generated_at)&&(v.start_date===undefined||b.filters.start_date===v.start_date));
   if(!allSites.length)return {state:'missing',error:{code:'NO_SNAPSHOT',message:'No saved ALL-sites snapshot of this report'+(v.start_date?' with that start_date':'')+'. Missing saved data is unknown, not "no changes".'}};
   const skipped=[];let fallback=null;
   for(const after of allSites.slice(0,10)) {
     const day=pacificDay(after.generated_at),idx=all.indexOf(after);
     const earlier=all.slice(idx+1).filter(b=>sameScope(b,after)&&(v.start_date===undefined||b.filters.start_date===v.start_date)&&pacificDay(b.generated_at)&&pacificDay(b.generated_at)<day&&(v.since===undefined||pacificDay(b.generated_at)<=v.since));
-    for(const before of earlier){const fw=fairWindow(domain,before,after);if(fw)return {state:'selected',after,before,...fw,skipped_newer:skipped};}
+    let disjoint=0;
+    for(const before of earlier){const fw=fairWindow(domain,before,after);if(sharesNoDay(fw,before,after)){disjoint++;continue;}if(fw)return {state:'selected',after,before,...fw,skipped_newer:skipped};}
     if(earlier.length&&!fallback)fallback={after,before:earlier[0]};
-    skipped.push({...meta(after),reason:earlier.length?'no_earlier_capture_with_a_comparable_window':'no_earlier_day_capture'});
+    skipped.push({...meta(after),reason:!earlier.length?'no_earlier_day_capture':disjoint?'earlier_capture_windows_do_not_overlap':'no_earlier_capture_with_a_comparable_window'});
   }
   if(fallback&&v.allow_scope_difference)return {state:'selected',...fallback,rule:'different_window_allowed',window:null,skipped_newer:skipped.slice(0,skipped.findIndex(s=>s.snapshot_id===fallback.after.id))};
-  return {state:fallback?'not_comparable':'no_previous_capture',skipped_newer:skipped,...(fallback?{candidate:{after:meta(fallback.after),before:meta(fallback.before)}}:{}),error:fallback?{code:'COMPARISON_SCOPE_MISMATCH',message:'The previous capture has a different start date and this report has no row date to align windows. Set allow_scope_difference after reviewing both windows, or pass start_date.'}:{code:'NO_SNAPSHOT',message:'No earlier-day capture with the same report, sites and date basis'+(v.since?' on or before since':'')+'. Missing saved data is unknown, not "no changes".'}};
+  const fallbackWindow=fallback?fairWindow(domain,fallback.before,fallback.after):null;
+  return {state:fallback?'not_comparable':'no_previous_capture',skipped_newer:skipped,...(fallback?{candidate:{after:meta(fallback.after),before:meta(fallback.before)}}:{}),error:fallback?{code:'COMPARISON_SCOPE_MISMATCH',message:sharesNoDay(fallbackWindow,fallback?.before,fallback?.after)?`${disjointText(fallback.before,fallback.after,'The previous capture\'s and this capture\'s export windows')} No earlier capture shares a day with it. Set allow_scope_difference to compare the whole captures after reviewing both windows, or pass start_date.`:'The previous capture has a different start date and this report has no row date to align windows. Set allow_scope_difference after reviewing both windows, or pass start_date.'}:{code:'NO_SNAPSHOT',message:'No earlier-day capture with the same report, sites and date basis'+(v.since?' on or before since':'')+'. Missing saved data is unknown, not "no changes".'}};
+}
+
+// Reads the saved records of one report newest first, as stored, and selects the pair (selectChangePair drops unusable records).
+function pick(store,domain,report,v) {
+  const all=[];
+  for(const r of store.stmt('SELECT d FROM batches WHERE report=? ORDER BY rowid DESC').iterate(report)){try{all.push(JSON.parse(r.d));}catch{}}
+  return selectChangePair(all,domain,v);
 }
 
 export function savedChanges(store,v) {
@@ -76,8 +106,9 @@ export function savedChanges(store,v) {
     if(pin){
       const before=store.batch(pin.before),after=store.batch(pin.after);
       if(!before||!after||before.report!==report||after.report!==report||!sameScope(before,after))fail('Pinned snapshots must exist, belong to the domain and share sites and date basis.','NO_SNAPSHOT');
-      const fw=fairWindow(domain,before,after)??(v.allow_scope_difference?{rule:'different_window_allowed',window:null}:null);
-      if(!fw)fail('Pinned snapshots have different start dates and no row date to align them. Set allow_scope_difference.','COMPARISON_SCOPE_MISMATCH');
+      const aligned=fairWindow(domain,before,after),disjoint=sharesNoDay(aligned,before,after);
+      const fw=(disjoint?null:aligned)??(v.allow_scope_difference?{rule:'different_window_allowed',window:null}:null);
+      if(!fw)fail(disjoint?`${disjointText(before,after,'The pinned snapshots\' export windows')} Set allow_scope_difference to compare the whole captures.`:'Pinned snapshots have different start dates and no row date to align them. Set allow_scope_difference.','COMPARISON_SCOPE_MISMATCH');
       sel={state:'selected',before,after,...fw,skipped_newer:[]};
     } else sel=pick(store,domain,report,v);
     if(sel.state!=='selected'){results[domain]={state:sel.state,report,...(sel.candidate?{candidate:sel.candidate}:{}),skipped_newer:sel.skipped_newer??[],error:sel.error};continue;}

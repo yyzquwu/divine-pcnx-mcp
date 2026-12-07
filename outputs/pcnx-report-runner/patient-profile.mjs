@@ -22,19 +22,29 @@ function demographic(cells,label){
  return {value:unique.length===1&&!absent(unique[0])?unique[0]:null,state:unique.length>1?'ambiguous':unique.length&&!absent(unique[0])?'recorded':'unknown',source_label:label,source_values:values};
 }
 const demographicLabels={dob:'date_of_birth','date of birth':'date_of_birth','birth date':'date_of_birth',age:'age',gender:'gender',sex:'sex'};
+// Dec 3 2026 (DEFECT-DOCS-07): own keys only, so a header attribute such as __proto__ or constructor is just an unknown label.
+const demographicKey=label=>Object.hasOwn(demographicLabels,label)?demographicLabels[label]:undefined;
 const labeledValue=/^(DOB|Date of Birth|Birth Date|Age|Gender|Sex)\s*:\s*(.*)$/i;
 function labeledDemographics(cells,semantics){
  const fields=Object.fromEntries([...new Set(Object.values(demographicLabels))].map(k=>[k,[]]));
- const add=(label,value,source)=>{const key=demographicLabels[label.toLowerCase().replace(/:$/,'').trim()];if(key){const m=clean(value).match(labeledValue);fields[key].push({label,value:m&&demographicLabels[m[1].toLowerCase()]===key?clean(m[2]):clean(value),source});}};
+ const add=(label,value,source)=>{const key=demographicKey(label.toLowerCase().replace(/:$/,'').trim());if(key){const m=clean(value).match(labeledValue);fields[key].push({label,value:m&&demographicKey(m[1].toLowerCase())===key?clean(m[2]):clean(value),source});}};
  for(const [i,text] of cells.entries()){const m=text.match(labeledValue);if(m)add(m[1],m[2],{cell:i,kind:'labeled_cell_text'});}
  for(const [i,cell] of (semantics?.cells||[]).entries())for(const [j,node] of [cell,...(cell.descendants||[])].entries())for(const [attr,text] of Object.entries(node.attributes||{})){
   const label=clean(text).replace(/:$/,'').trim(),m=clean(text).match(labeledValue);
-  if(demographicLabels[label.toLowerCase()])add(label,node.text,{cell:i,descendant:j?j-1:null,attribute:attr});else if(m)add(m[1],m[2],{cell:i,descendant:j?j-1:null,attribute:attr});
+  if(demographicKey(label.toLowerCase()))add(label,node.text,{cell:i,descendant:j?j-1:null,attribute:attr});else if(m)add(m[1],m[2],{cell:i,descendant:j?j-1:null,attribute:attr});
  }
  return Object.fromEntries(Object.entries(fields).map(([key,source_values])=>{
   const values=source_values.map(s=>absent(s.value)?null:key==='date_of_birth'?iso(s.value):key==='age'?/^\d{1,3}$/.test(s.value)?Number(s.value):null:s.value),unique=[...new Set(values)],unreadable=source_values.some((s,i)=>!absent(s.value)&&values[i]===null);
   return [key,{value:unique.length===1&&!unreadable?unique[0]:null,state:unique.length>1?'ambiguous':unreadable?'unreadable':unique.length&&unique[0]!==null?'recorded':'unknown',source_values}];
  }));
+}
+// Dec 3 2026 (DEFECT-DOCS-04): false exactly for the header_semantics shapes that made labeledDemographics throw (cells truthy
+// but not an array; a null cell; descendants truthy but neither an array nor a string; a null descendant). readHeaderSemantics
+// never returns these; parseProfile then ignores the semantics and returns needs_review ('unreadable_header_semantics').
+export function headerSemanticsReadable(s){
+ const cells=s?.cells;if(!cells)return true;if(!Array.isArray(cells))return false;
+ for(const cell of cells){if(cell==null)return false;const d=cell.descendants;if(!d||typeof d==='string')continue;if(!Array.isArray(d))return false;for(const n of d)if(n==null)return false;}
+ return true;
 }
 export function readHeaderSemantics(a){
  const limits={cells:40,descendants:120,text:500,attribute:200},truncated={cells:false,descendants:false,text:false,attributes:false},blocked='input,textarea,select,button,[contenteditable="true"],[role="textbox"],[role="searchbox"],[role="combobox"]';
@@ -89,9 +99,10 @@ export function parseProfile(raw,identity){
  for(const e of episodes)if(e.episode_id)seen.set(e.episode_id,(seen.get(e.episode_id)||0)+1);
  const duplicates=[...seen].filter(([,n])=>n>1).map(([id])=>id),providers=[...new Set(episodes.map(e=>e.provider).filter(Boolean))];
  if(duplicates.length)issues.push('duplicate_episode_ids');if(episodes.some(e=>!e.parsed))issues.push('episode_label_review');if(!episodes.length)issues.push('no_episode_options');
- const demographics={phone_number:demographic(cells,'Phone Number'),communication_preference:demographic(cells,'Communication Pref.'),...labeledDemographics(cells,raw?.header_semantics)};
+ const semanticsReadable=headerSemanticsReadable(raw?.header_semantics);
+ const demographics={phone_number:demographic(cells,'Phone Number'),communication_preference:demographic(cells,'Communication Pref.'),...labeledDemographics(cells,semanticsReadable?raw?.header_semantics:null)};
  if(Object.values(demographics).some(d=>d.state==='ambiguous'))issues.push('conflicting_labeled_demographics');
- if(Object.values(demographics).some(d=>d.state==='unreadable'))issues.push('unreadable_labeled_demographics');
+ if(Object.values(demographics).some(d=>d.state==='unreadable'))issues.push('unreadable_labeled_demographics');if(!semanticsReadable)issues.push('unreadable_header_semantics');
  return {identity:{patid:headerVerified?canon(h[2]):null,source_patid:h?.[2]||null,name:headerVerified?clean(h[1]):null,header_verified:headerVerified,selected_client_verified:selectedVerified},identity_verified:headerVerified&&selectedVerified!==false,episode_scope:scopeVerified?'All Episodes':null,scope_verified:scopeVerified,state:issues.length?'needs_review':'verified_visible_profile',issues,demographics,episode_summary:{records:episodes.length,parsed_records:episodes.filter(e=>e.parsed).length,providers,multiple_providers:providers.length>1,duplicate_episode_ids:duplicates,discharge_none_recorded:episodes.filter(e=>e.discharge_state==='none_recorded').length,current_episode:null},episodes,source:{header,selected_client:selected||null,header_cells:cells,episode_control:'Header Episode',option_count:options.length,all_episodes_option_present:all.length>0,selected_options:chosen.map(o=>({label:clean(o.label),value:o.value??null}))},coverage:{longitudinal_completeness:false,scope:'Visible patient header and every captured Header Episode option.',limitations:['Header Episode Program labels identify the recorded provider text; they do not identify service-site programs or level of care.','Discharge: None is a source label, not proof of current enrollment, housing occupancy, coverage, or an active authorization.','Unlabeled header values are retained as source text and are not inferred to be date of birth, age, sex, or diagnosis.','Financial status, insurance coverage, clinical documents, and uncaptured episodes require their own evidence.']}};
 }
 export function pageEpisodes(profile,{limit=50,offset=0}={}){

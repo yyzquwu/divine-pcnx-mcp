@@ -17,7 +17,7 @@ import { expectedFor, EXPECTED } from './discovery-expected.mjs';
 import { Store, key } from './store.mjs';
 import { ArchiveBridge } from './archive-bridge.mjs';
 import { ARCHIVE_DEFERRED_REPORTS } from './archive-scope.mjs';
-import { createServer } from './server.mjs';
+import {createTestServer as createServer} from './test-vault.mjs';
 import { patientDomains } from './source-context.mjs';
 
 const dirs = [];

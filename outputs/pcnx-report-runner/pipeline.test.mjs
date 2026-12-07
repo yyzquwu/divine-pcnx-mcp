@@ -4,11 +4,12 @@ import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createServer } from './server.mjs';
+import {createTestServer as createServer} from './test-vault.mjs';
 import { BillingKernel } from './billing-kernel.mjs';
 import { provider, ReportError } from './report.mjs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import {compactClient} from './proof-surface-mcp-support.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const stateDirs = [];
@@ -137,11 +138,14 @@ test('wrong metadata, malformed records and unrecognized filters fail closed',as
     assert.equal((await f.post('/api/data/refresh',{...filters,max_age_minutes:-1})).status,400);
   } finally {await f.app.close();}
 });
+// Dec 5 2026: ran on the legacy toolset until 0.19.0 removed it; now the compact toolset. compactClient
+// (proof-surface-mcp-support.mjs) sends each legacy tool name used here as its compact replacement (the same local request) and
+// parses the one JSON text copy into structuredContent. The catalog checks name the compact tools that replaced the legacy ones.
 test('MCP SDK handshake and tool calls cover refresh, status, query, export and validation',async () => {
-  const f=await fixture(); const client=new Client({name:'fictional-e2e',version:'1.0'});
-  const transport=new StdioClientTransport({command:process.execPath,args:[path.join(root,'mcp.mjs')],env:{...process.env,PCNX_TOOLSET:'legacy',PCNX_CONNECTION_FILE:path.join(f.stateDir,'private','connection.json')},stderr:'pipe'});
+  const f=await fixture(); const client=compactClient(new Client({name:'fictional-e2e',version:'1.0'}));
+  const transport=new StdioClientTransport({command:process.execPath,args:[path.join(root,'mcp.mjs')],env:{...process.env,PCNX_TOOLSET:'compact',PCNX_CONNECTION_FILE:path.join(f.stateDir,'private','connection.json')},stderr:'pipe'});
   try {
-    await client.connect(transport); const list=await client.listTools(); assert.equal(list.tools.length,39); assert.ok(list.tools.find(t=>t.name==='pcnx_eligibility')); assert.ok(list.tools.find(t=>t.name==='pcnx_inquire_month')); assert.ok(list.tools.find(t=>t.name==='pcnx_financial_eligibility')); assert.ok(list.tools.find(t=>t.name==='pcnx_refresh').inputSchema.properties.report.enum.includes('financial-eligibility-change')); for(const name of ['pcnx_patients','pcnx_patient_documents','pcnx_document','pcnx_document_batch','pcnx_patient_profile','pcnx_patient_chart','pcnx_document_detail','pcnx_patient_data','pcnx_patient_overview','pcnx_patient_snapshots','pcnx_patient_loc','pcnx_patient_ids','pcnx_document_coverage'])assert.ok(list.tools.find(t=>t.name===name));
+    await client.connect(transport); const list=await client.listTools(); assert.equal(list.tools.length,32); assert.ok(list.tools.find(t=>t.name==='pcnx_query').inputSchema.properties.domain.enum.includes('eligibility')); assert.ok(list.tools.find(t=>t.name==='pcnx_inquire_month')); assert.ok(list.tools.find(t=>t.name==='pcnx_query').inputSchema.properties.domain.enum.includes('financial_eligibility')); assert.ok(list.tools.find(t=>t.name==='pcnx_report').inputSchema.properties.report.enum.includes('financial-eligibility-change')); for(const name of ['pcnx_patient_search','pcnx_printout','pcnx_document_batch','pcnx_patient_chart','pcnx_document_detail','pcnx_patient_data','pcnx_patient_overview','pcnx_snapshots','pcnx_patient_ids','pcnx_document_coverage'])assert.ok(list.tools.find(t=>t.name===name));
     const call=async(name,args={})=>{const r=await client.callTool({name,arguments:args});assert.ok(!r.isError,JSON.stringify(r));return r.structuredContent;};
     assert.equal((await call('pcnx_status')).state,'ready');
     const j=await call('pcnx_refresh',{...filters,format:undefined,max_age_minutes:0});

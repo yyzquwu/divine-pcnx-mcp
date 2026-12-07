@@ -9,9 +9,9 @@ import {InMemoryTransport} from '@modelcontextprotocol/sdk/inMemory.js';
 import {Store,key} from './store.mjs';
 import {Queue} from './queue.mjs';
 import {validate,provider,programs} from './report.mjs';
-import {createServer} from './server.mjs';
+import {createTestServer as createServer} from './test-vault.mjs';
 import {buildServer} from './mcp-server.mjs';
-import {configureFreshness,policyFor,savedSnapshot,pacificDay,pacificDayBounds,policyAllows,freshnessConfig,DEFAULT_POLICY} from './freshness.mjs';
+import {configureFreshness,configureLiveReuse,policyFor,savedSnapshot,pacificDay,pacificDayBounds,policyAllows,freshnessConfig,DEFAULT_POLICY} from './freshness.mjs';
 import {callerSlug,withCaller} from './caller.mjs';
 import {usageReport,ensureUsage,noteReuse,joinedBy} from './usage.mjs';
 import {fetchRequest} from './cached-fetch.mjs';
@@ -51,30 +51,33 @@ test('reuse within policy beats a smaller caller age and says so plainly',atNoon
   assert.equal(j.id,'cap');assert.equal(j.reused,true);assert.equal(s.jobs().length,1);
   assert.equal(j.reuse.allowed_by,'report_policy');assert.equal(j.reuse.snapshot_id,'cap');assert.ok(Math.abs(j.reuse.age_minutes-120)<1);
   assert.equal(j.reuse.requested_max_age_minutes,60);assert.deepEqual(j.reuse.policy,{minutes:360,same_day:true,source:'default'});
-  assert.match(j.reuse.message,/Reused the saved export captured .* \(1\d\d(\.\d)? minutes old\).*census freshness policy \(360 min, same Pacific day\).*mode live/);
+  // Dec 5 2026: live_reuse defaults to "policy", so mode live may return this same capture; the message names max_age_minutes 0
+  // only. With live_reuse "off" (end of this test) live always exports and the message still offers it, as before.
+  assert.match(j.reuse.message,/Reused the saved export captured .* \(1\d\d(\.\d)? minutes old\).*census freshness policy \(360 min, same Pacific day\)\. For fresh data use max_age_minutes 0\.$/);
   const caller=s.stmt("SELECT requested_by,kind,d FROM usage_events").all();assert.equal(caller.length,1);assert.equal(caller[0].requested_by,'codex-dash');assert.equal(JSON.parse(caller[0].d).allowed_by,'report_policy');
   // Inside the caller's own age the old rule applies and is named.
   assert.equal(q.submit(f(),180).reuse.allowed_by,'requested_max_age');
+  try{configureLiveReuse({live_reuse:'off'});assert.match(q.submit(f(),60).reuse.message,/census freshness policy \(360 min, same Pacific day\)\. For fresh data use mode live, or max_age_minutes 0\.$/);}finally{configureLiveReuse({});}
 })));
 
-test('max_age_minutes 0 and live force a fresh export; policy 0 restores the old rule',withStore(s=>{
+test('max_age_minutes 0 and live force a fresh export; policy 0 restores the old rule',atNoon(withStore(s=>{
   saved(s,'cap',census,{mins:2});const q=queue(s);
   const a=q.submit(f(),0);assert.notEqual(a.id,'cap');assert.equal(a.reused,undefined);
   const b=q.submit(f(),0);assert.equal(b.id,a.id,'an identical pending job is still shared');
   const c=q.submit(f(),0,{coalesce:false});assert.notEqual(c.id,a.id,'live never reuses');
   s.save({...s.job(a.id),state:'failed',code:'X'});s.save({...s.job(c.id),state:'failed',code:'X'}); // later failures block reuse (existing rule)
   assert.equal(savedSnapshot(s,f(),60),null);
-}));
+})));
 
-test('policy 0 for a report restores the previous max_age rule for it',withStore(s=>{
+test('policy 0 for a report restores the previous max_age rule for it',atNoon(withStore(s=>{
   saved(s,'cap',census,{mins:120});
   configureFreshness({freshness_policy:{reports:{census:0}}});
   try{assert.equal(savedSnapshot(s,f(),60),null);assert.equal(savedSnapshot(s,f(),180).reuse.allowed_by,'requested_max_age');}finally{configureFreshness({});}
   configureFreshness({freshness_policy:{enabled:false}});
   try{assert.equal(savedSnapshot(s,f(),60),null);assert.equal(policyFor('census').source,'disabled');}finally{configureFreshness({});}
-}));
+})));
 
-test('never reuses across window, programs, date basis or format, nor an unvalidated history capture',withStore(s=>{
+test('never reuses across window, programs, date basis or format, nor an unvalidated history capture',atNoon(withStore(s=>{
   saved(s,'cap',census,{mins:30});
   for(const r of [{...census,start_date:'2001-01-01'},{...census,end_date:'2026-11-10'},{...census,programs:[programs[0]]}])assert.equal(savedSnapshot(s,f(r),1),null);
   assert.equal(savedSnapshot(s,{...f(),format:'xlsx'},1),null);
@@ -83,7 +86,7 @@ test('never reuses across window, programs, date basis or format, nor an unvalid
   const med={report:'medication-history',start_date:'2026-01-01',end_date:'2026-11-11',programs:['ALL']};
   saved(s,'med',med,{mins:30});assert.equal(savedSnapshot(s,f(med),1),null,'history without saved quality');
   saved(s,'med2',med,{mins:20,extra:{quality:{source_rows:1,entries:1}}});assert.equal(savedSnapshot(s,f(med),1).job.id,'med2');
-}));
+})));
 
 test('same Pacific day boundary at midnight (and daylight-saving bounds)',withStore(s=>{
   // 23:50 PST on Nov 10 2026 is 07:50Z on Nov 11.
@@ -220,7 +223,8 @@ test('HTTP: refresh/fetch reuse by policy, header and body caller tags, forced r
     assert.equal(cen.snapshot_id,c.id);assert.equal(cen.captured_today,true);assert.equal(cen.within_policy,true);assert.ok(cen.age_minutes<=1);
     assert.equal(st.freshness.reports.find(z=>z.report==='county-aid-code').latest_capture_at,null);assert.deepEqual(st.freshness.policy_errors,[]);
     assert.equal((await x.call('/api/usage',{from:'bad'})).status,400);
-    const fr=(await x.call('/api/freshness')).data;assert.equal(fr.reports.find(z=>z.report==='census').snapshot_id,c.id);assert.equal(fr.freshness_policy.policies.length,reports.length); // integ 0.18.45: one policy per catalog report (12 with workstream B's two)
+    const fr=(await x.call('/api/freshness')).data;assert.ok(['policy','off'].includes(st.freshness.live_reuse));assert.equal(st.freshness.live_reuse,fr.live_reuse); // Dec 5 2026: pcnx_status shows the live_reuse mode, the same one /api/freshness shows
+    assert.equal(fr.reports.find(z=>z.report==='census').snapshot_id,c.id);assert.equal(fr.freshness_policy.policies.length,reports.length); // integ 0.18.45: one policy per catalog report (12 with workstream B's two)
   }finally{await x.app.close();}
 }));
 
@@ -242,6 +246,5 @@ test('MCP: requested_by is stripped from tool arguments and sent as a header; de
   seen.length=0;c=await connect('rbh-roster-job','whatever');
   try{await c.callTool({name:'pcnx_report',arguments:args});}finally{await c.close();}
   assert.equal(seen[0].by,'rbh-roster-job');
-  const legacy=buildServer({api,toolset:'legacy'}),[ct,st]=InMemoryTransport.createLinkedPair();await legacy.connect(st);const lc=new Client({name:'legacy-client',version:'1'});await lc.connect(ct);
-  try{const t=(await lc.listTools()).tools.find(t=>t.name==='pcnx_refresh');assert.equal('requested_by' in t.inputSchema.properties,false);seen.length=0;await lc.callTool({name:'pcnx_refresh',arguments:{report:'census',start_date:'2000-01-01',end_date:'2026-11-11'}});assert.equal(seen[0].by,'legacy-client');}finally{await lc.close();}
+  // Dec 5 2026: the legacy toolset (no requested_by field; calls tagged by the client name) was removed in 0.19.0; its check went with it.
 });

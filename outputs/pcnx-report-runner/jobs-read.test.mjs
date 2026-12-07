@@ -1,11 +1,43 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import {mkdtemp} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import path from 'node:path';
 import { Store } from './store.mjs';
 import { jobsRead } from './jobs-read.mjs';
+import {createTestServer as createServer} from './test-vault.mjs';
 
 const make=t=>{const s=new Store(':memory:');t.after(()=>s.close());return s;};
 const save=(s,state,extra={})=>s.save({id:randomUUID(),filters:{report:'census',programs:['ALL']},state,message:state,created_at:'2026-10-14T00:00:00Z',...extra});
+
+async function apiFixture(t,status=async()=>({state:'ready'})){
+  const root=await mkdtemp(path.join(tmpdir(),'pcnx-job-privacy-'));
+  const app=await createServer({port:0,stateDir:path.join(root,'state'),downloads:path.join(root,'downloads'),
+    runner:{status,close:async()=>{}},alertWebhook:'',statusProbeMs:50});
+  t.after(()=>app.close());
+  return {store:app.store,get:async route=>(await fetch(app.base+route,{headers:{'X-PCNX-Token':app.token},signal:AbortSignal.timeout(2000)})).json()};
+}
+
+test('single failed chart job status does not echo private selectors',async t=>{
+  const {store,get}=await apiFixture(t),filters={report:'patient-documents',action:'chart',format:'json',patid:'000123',expected_name:'SYNTHETIC PERSON'};
+  const job=save(store,'failed',{filters,code:'WORKER_REVIEW_REQUIRED'});
+  const status=await get('/api/jobs/'+job.id);
+  assert.deepEqual(status.filters,{report:'patient-documents',action:'chart',format:'json'});
+  assert.equal(status.code,'WORKER_REVIEW_REQUIRED');
+  assert.deepEqual(store.job(job.id).filters,filters);
+});
+
+test('concurrent status calls return queue metadata through a stalled browser probe',async t=>{
+  let resolveProbe,calls=0;
+  const {get}=await apiFixture(t,()=>{calls++;return calls===1?new Promise(r=>resolveProbe=r):{state:'ready'};});
+  try{
+    const statuses=await Promise.all([get('/api/status'),get('/api/status')]);
+    assert.equal(calls,1);
+    for(const s of statuses){assert.equal(s.state,'status_unavailable');assert.equal(s.browser_status,'timed_out');assert.equal(s.queued,0);}
+  }finally{resolveProbe?.({state:'ready'});}
+  assert.equal((await get('/api/status')).state,'ready');
+});
 
 test('multi-job reader validates bounds and exact IDs before any query',()=>{
   const id=randomUUID(),store={stmt(){throw Error('must not query');}};

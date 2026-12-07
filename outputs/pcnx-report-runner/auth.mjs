@@ -1,16 +1,13 @@
 import { localVault } from './vault.mjs';
 import {sessionState,sessionOrigin} from './session.mjs';
-import {routeBillingSignIn, ENTERPRISE, DIVINE} from './billing-auth.mjs';
+import {ENTERPRISE, DIVINE} from './billing-auth.mjs';
 import {createHash,randomUUID} from 'node:crypto';
 import {AsyncResource} from 'node:async_hooks';
-import {gateRoute,routingAttempt,routingScope,guardFor,routingExempt,noteRoutingFailure} from './auto-reconnect.mjs';
+import {gateRoute,routingAttempt,routingScope,guardFor,noteRoutingFailure} from './auto-reconnect.mjs';
 import {DIALOG_SELECTOR,ReportError} from './report.mjs';
+import {switchEvidenceOn,recordSwitchEvidence} from './switch-evidence.mjs';
 
-export const credentialOrigin = url => {
-  try { return new URL(url).origin === 'https://login.microsoftonline.com'; } catch { return false; }
-};
 const visible = loc => loc.isVisible().catch(() => false);
-const originClass = s => s === 'https://lasapcpcnx.netsmartcloud.com' ? 'pcnx' : s === 'https://auth.netsmartcloud.com' ? 'netsmart' : s === 'https://login.microsoftonline.com' ? 'microsoft' : 'other';
 const pause = () => new Promise(r => setTimeout(r, 100));
 // 0.18.45 (h2): Okta / Netsmart verification wording added (Okta Verify, push notifications, security questions).
 const MFA_TEXT = /Approve sign.in request|Verify your identity|Enter (the )?code|Check your.*app|Open your Authenticator|Okta Verify|push notification|Send push|Push sent|verify it.?s you|Verify with |security question|one.time (pass)?code/i;
@@ -240,7 +237,7 @@ function surfaceFence(el,action) {
 
 // An existing signed-in Home may still be painting its Enterprise transition when a request arrives.
 // Observe the same owned page. Two verified Home reads settle it without starting another sign-in.
-export async function settleOpeningOverlay(r,held,{restoredPopups,canContinue=()=>true}={}){
+export async function settleOpeningOverlay(r,held,{restoredPopups,allowedPages=[],canContinue=()=>true}={}){
   const codes=['UNEXPECTED_OPEN_FORM','SIGN_IN_REQUIRED'];
   if(restoredPopups)codes.push('WORKER_REVIEW_REQUIRED');
   if(!codes.includes(held?.code))return held;
@@ -248,13 +245,14 @@ export async function settleOpeningOverlay(r,held,{restoredPopups,canContinue=()
   if(!page||!ctx||typeof page.url!=='function')return held;
   let popup=null;
   if(restoredPopups)try{
-    const initial=ctx.pages().filter(p=>p!==page&&!p.isClosed());
+    const initial=ctx.pages().filter(p=>p!==page&&!allowedPages.includes(p)&&!p.isClosed());
     if(initial.length===1&&restoredPopups.includes(initial[0])&&r.ownedPages?.has(initial[0]))popup=initial[0];
   }catch{return held;}
   const owns=()=>{
     if(!canContinue()||r.page!==page||r.ctx!==ctx||page.isClosed()||r.authPending||r.passwordSubmission||page.url()!=='https://lasapcpcnx.netsmartcloud.com/#/home')return false;
     const pages=ctx.pages();
-    return popup?pages.includes(page)&&pages.every(p=>p===page||p===popup):pages.length===1&&pages[0]===page;
+    return pages.includes(page)&&allowedPages.every(p=>pages.includes(p)&&!p.isClosed())&&
+      pages.every(p=>p===page||p===popup||allowedPages.includes(p));
   };
   const popupClear=async()=>{
     if(!popup||popup.isClosed())return true;
@@ -290,7 +288,7 @@ export async function settleOpeningOverlay(r,held,{restoredPopups,canContinue=()
       if(modal||!active)return last;
       if(popup&&!popup.isClosed()){clean=0;continue;}
       if(!owns())return changed();
-      if(!await r.reportReviewResolved()){clean=0;continue;}
+      if(!await r.reportReviewResolved(allowedPages.length?{allowedPages:[page,...allowedPages]}:undefined)){clean=0;continue;}
       if(++clean>=2&&active&&owns()){
         const final=await read();
         if(active&&owns()&&final==='none')return null;
@@ -455,7 +453,7 @@ async function captureChannel(page){
 // A new tab may need PCNX's Enterprise/DIVI routing even when its context's
 // session is valid. This deliberately has no vault or credential interface.
 // Private: only the gated bootstrapTaskSession below may reach it, and it cannot act without a capability from the gate.
-async function routeTaskSession(page,ready,{timeout=45000,identifierHash='',canContinue=()=>true,capability,allowedPages=[],deliveryProofMs=6000}={}) {
+async function routeTaskSession(page,ready,{timeout=45000,identifierHash='',canContinue=()=>true,capability,allowedPages=[],deliveryProofMs=6000,signinHosts=EXTRA_SIGNIN_HOSTS}={}) {
   const owned=new Set([page]),listeners=new Map(),clicked=new Set(),chosen=new Set(),expanded=new Set(),enterpriseAt=new Map();
   const continued=new Set();
   const navRetries=new Map();
@@ -711,7 +709,10 @@ async function routeTaskSession(page,ready,{timeout=45000,identifierHash='',canC
     // sign-in origin showing nothing this router recognizes (Nov 12 11:15Z). That page may be a verification step in wording
     // not matched above; another pass would reach Next again and could send another prompt. It is a person-only,
     // watch-only state, not an ordinary timeout.
-    if(result.reason==='timeout'&&(result.diagnostics.identifier_continuations||0)>0&&[...owned].some(q=>q!==page&&!q.isClosed()&&IDP_ORIGINS.includes(sessionOrigin(q.url()))))result.reason='identity_unresolved';
+    const hostCheck=result.reason==='timeout'&&(result.diagnostics.identifier_continuations||0)>0;
+    if(hostCheck&&[...owned].some(q=>q!==page&&!q.isClosed()&&signinOriginFor(q.url(),'identity_unresolved',signinHosts)))result.reason='identity_unresolved';
+    // Dec 5 2026 (switch evidence, DEFECT-AUTH-03): the host class of each own open popup at this check and what it decided.
+    if(hostCheck&&switchEvidenceOn())noteSigninHosts([...owned].filter(q=>q!==page),'identity_unresolved',result.reason);
   }catch(e){result.reason='bootstrap_unavailable';if(!result.diagnostics.unavailable)unavailable(e===deliveryError?'delivery_error':'exception',e===deliveryError?lastKind:null);result.diagnostics.failure=/Timeout/i.test(e?.name)?'timeout':/strict mode/i.test(e?.message)?'ambiguous_control':/closed/i.test(e?.message)?'closed':/Execution context|Cannot find context|Frame was detached/i.test(e?.message)?'navigation':'other';
     if(e===deliveryError&&capability.fenced&&capability.actions>0&&await provenAfterDeliveryError()){result.ready=true;result.reason='authenticated';result.clean=true;result.diagnostics.delivery_error_recovered=true;}
   }
@@ -737,9 +738,44 @@ bootstrapTaskSession.__routesWithCapability=true;
 // open in the dedicated context, (3) is on the Netsmart or Microsoft sign-in origin or blank, and (4) shows no prompt:
 // no verification text, no password, email, one-time-code or Netsmart ID box, no account picker. A prompt is left
 // alone for a person. Closing is not a click inside PCNX and enters nothing. Returns the number closed.
-// Sign-in origins an own popup may be left on. 0.18.45 (h2): the other Microsoft sign-in hosts are added; the prompt check
-// below applies on every one of them.
-const IDP_ORIGINS=['https://auth.netsmartcloud.com','https://login.microsoftonline.com','https://login.microsoft.com','https://login.live.com','https://autologon.microsoftazuread-sso.com','https://device.login.microsoftonline.com'];
+// Sign-in origins an own popup may be left on. 0.18.45 (h2) also listed four other Microsoft sign-in hosts here, but every
+// use compares sessionOrigin(), which knows only these two, so those hosts never had an effect (DEFECT-AUTH-03). They are
+// now in EXTRA_SIGNIN_HOSTS below, switched off.
+const IDP_ORIGINS=['https://auth.netsmartcloud.com','https://login.microsoftonline.com'];
+// 0.19 (DEFECT-AUTH-03): the other Microsoft sign-in hosts, one entry each, with one switch per effect, all off, so the
+// connector acts on them exactly as before. Nothing records yet whether this agency's sign-in ever shows these hosts, or
+// for how long (autologon is usually a brief automatic hop); turn an effect on for a host only when a count of sign-in
+// pages per host shows it is needed.
+//   popup_cleanup: closeStaleSignInPopups may close an own popup there that shows no person prompt (a new close).
+//   identity_unresolved: after Next on the pinned ID, a pass that runs out of time with an own popup there ends as
+//     identity_unresolved (watch-only: waits for a person or a verified Home) instead of a retryable timeout.
+export const EXTRA_SIGNIN_HOSTS=Object.freeze({
+  'https://login.microsoft.com':Object.freeze({popup_cleanup:false,identity_unresolved:false}),
+  'https://login.live.com':Object.freeze({popup_cleanup:false,identity_unresolved:false}),
+  'https://autologon.microsoftazuread-sso.com':Object.freeze({popup_cleanup:false,identity_unresolved:false}),
+  'https://device.login.microsoftonline.com':Object.freeze({popup_cleanup:false,identity_unresolved:false}),
+});
+// Pure. True when `url` is on a sign-in origin for `effect` ('popup_cleanup' or 'identity_unresolved'): always on the
+// Netsmart and login.microsoftonline.com origins; on an extra host only when its switch for that effect is on.
+export function signinOriginFor(url,effect,hosts=EXTRA_SIGNIN_HOSTS){
+  if(IDP_ORIGINS.includes(sessionOrigin(url)))return true;
+  let origin;try{origin=new URL(url).origin;}catch{return false;}
+  return !!hosts&&Object.hasOwn(hosts,origin)&&hosts[origin]?.[effect]===true;
+}
+// Dec 5 2026 (switch evidence, DEFECT-AUTH-03). Pure: the class of a popup URL for the sign-in host checks: 'accepted_today'
+// (the Netsmart or login.microsoftonline.com origin), the key of the matching EXTRA_SIGNIN_HOSTS entry, 'blank', or 'other'
+// (never the name of an unlisted host).
+export function signinHostClass(url){
+  try{
+    if(url==='about:blank')return 'blank';
+    if(IDP_ORIGINS.includes(sessionOrigin(url)))return 'accepted_today';
+    const o=new URL(url).origin;return Object.hasOwn(EXTRA_SIGNIN_HOSTS,o)?o:'other';
+  }catch{return 'other';}
+}
+// Records one signin_host line per URL (or open popup); reads nothing from a page. Never throws.
+function noteSigninHosts(items,effect,today){
+  try{for(const q of items){const url=typeof q==='string'?q:q.isClosed()?null:q.url();if(url!==null)recordSwitchEvidence('signin_host',{effect,host_class:signinHostClass(url),today});}}catch{/* evidence never reaches sign-in */}
+}
 // 0.18.45 (h2): true when the popup shows something only a person may answer: a verification prompt, a password, email
 // or one-time-code box, an account picker or "Stay signed in?", a rejection, or a Netsmart ID box that is empty or holds
 // anything but the pinned identifier. The pinned, already-filled Netsmart ID page (routing's own Next step) is not a
@@ -768,13 +804,15 @@ export function staleSignInPopups(runner){
 }
 // Closes the connector's own stale sign-in popups that show no person prompt. Returns {closed, left}: left counts own
 // popups kept open because they show a person prompt, are on another origin, or cannot be read.
-export async function closeStaleSignInPopups(runner,{detail=false}={}){
+export async function closeStaleSignInPopups(runner,{detail=false,signinHosts=EXTRA_SIGNIN_HOSTS}={}){
   const out={closed:0,left:0};
   if(!runner||runner.busy||runner.authPending||runner.passwordSubmission)return detail?{...out,left:staleSignInPopups(runner).length}:0;
   const hash=runner.auth?.cfg?.session_identifier_sha256||'';
   for(const p of staleSignInPopups(runner)){
     let url;try{url=p.url();}catch{out.left++;continue;}
-    if(url!=='about:blank'&&!IDP_ORIGINS.includes(sessionOrigin(url))){out.left++;continue;}
+    const signin=url==='about:blank'||signinOriginFor(url,'popup_cleanup',signinHosts);
+    if(url!=='about:blank'&&switchEvidenceOn())noteSigninHosts([url],'popup_cleanup',signin?'examine_prompt':'leave_open');
+    if(!signin){out.left++;continue;}
     try{if(url!=='about:blank'&&await idpPrompt(p,hash)){out.left++;continue;}}catch{out.left++;continue;} // unreadable is left alone
     try{await p.close();if(p.isClosed())out.closed++;else out.left++;}catch{out.left++;/* left open; the next retry refuses again */}
   }
@@ -799,6 +837,9 @@ export async function closeStaleSignInPopups(runner,{detail=false}={}){
 // 'login_transition' and remembers the time (runner.loginTransitionSeen); only the same state on the same page seen again
 // at least LOGIN_TRANSITION_STUCK_MS later is reloaded (still rate-limited). (c) Immediately before the reload the full
 // ownership check, not-authenticated and the dialog classification are repeated; any difference returns 'changed'.
+// 0.19 (DEFECT-AUTH-07): after that re-classification the form and Discard check ('form') and not-authenticated
+// ('signed_in_or_unknown') are read once more, sign-in last, and the ownership check is repeated with no await between
+// it and the reload ('changed'). These can only stop a reload.
 // (d) isAuthenticated() is deliberately false on a main page that taskAuthInvalid marks (report.mjs), and that page may
 // be signed in behind a dialog: there the error modal or any non-benign dialog is never reloaded ('dialog').
 // (e) runner.lastSignInRestart is recorded for every outcome, the early returns included.
@@ -872,6 +913,10 @@ export async function restartOwnSignIn(runner,{now=restartClock(runner)}={}){
       if(!owned()){out.outcome='changed';return out;}
       const again=await classify().catch(()=>null);
       if(again!==kind||!owned()||(kind==='error_expired'&&invalid())){out.outcome='changed';return out;}
+      if(await p.locator('[id^="nxSubmitButton_"]:visible').count()||await p.getByRole('button',{name:'Discard',exact:true}).isVisible()){out.outcome='form';return out;}
+      if(await runner.isAuthenticated?.().catch(()=>true)!==false){out.outcome='signed_in_or_unknown';return out;}
+      // Nothing is awaited from here to the reload.
+      if(!owned()||(kind==='error_expired'&&invalid())){out.outcome='changed';return out;}
       runner.lastSignInReloadAt=now();keepTransition=false;
       await p.reload({waitUntil:'domcontentloaded',timeout:15000});
       out.reloaded=true;out.outcome='reloaded';
@@ -892,23 +937,9 @@ export async function restartOwnSignIn(runner,{now=restartClock(runner)}={}){
   return out;
 }
 
-// This function runs in the page's single DOM task: no await between final challenge check and click.
-export function billingEnterprise(el) {
-  const body=document.body?.innerText||'';
-  const visible=e=>!!e.getClientRects().length&&getComputedStyle(e).visibility!=='hidden';
-  let reason=/password is incorrect|incorrect password|account.*locked|too many.*attempts|rejected the saved login/i.test(body)?'rejected':
-    /Approve sign.in request|Verify your identity|Enter (the )?code|Check your.*app|Open your Authenticator/i.test(body)?'verification':
-    [...document.querySelectorAll('input[type="email"],input[type="password"],input[autocomplete="one-time-code"]')].some(visible)||/Pick an account|Choose an account|Stay signed in\?|Netsmart ID/i.test(body)?'credentials':null;
-  reason ||= globalThis.__pcnxBillingAuthPopup?'popup':null;
-  if(reason){globalThis.__pcnxBillingAuthStopped=true;return reason;}
-  if(globalThis.__pcnxBillingAuthStopped||!globalThis.__pcnxBilling?.valid()||location.origin!=='https://lasapcpcnx.netsmartcloud.com'||!el.isConnected||!visible(el)||el.disabled||el.getAttribute('aria-disabled')==='true'||(el.innerText||'').trim()!=='Login with Enterprise Credentials')return 'stopped';
-  el.click();return 'clicked';
-}
 export async function autoSignIn(runner,options={}) {
   const auth = runner.auth;
   // With saved-session routing, pending MFA or an unknown credential outcome means no routing at all: not an attempt.
-  // The retired isolated-billing mode refuses before it can reserve or latch anything (billing-auth.mjs).
-  if(options.routingOnly)return routeBillingSignIn(runner,options);
   if(auth?.cfg?.session_identifier_sha256&&(runner.passwordSubmission||runner.authPending))return;
   // 0.18.43: a call outside a routing scope (no caller reserved it) is its own unattended attempt: budgeted,
   // latched on anything but verified authentication. Runner.signIn calls this inside a scope.
@@ -920,7 +951,7 @@ async function signInRouted(runner,options) {
   const auth = runner.auth;
 
   if(auth?.cfg?.session_identifier_sha256){
-    const result=await gateRoute(runner,{instrumented:true},capability=>routeTaskSession(runner.page,()=>runner.isAuthenticated(),{timeout,identifierHash:auth.cfg.session_identifier_sha256,capability}));
+    const result=await gateRoute(runner,{instrumented:true},capability=>routeTaskSession(runner.page,()=>runner.isAuthenticated(),{timeout,identifierHash:auth.cfg.session_identifier_sha256,capability,signinHosts:options.signinHosts}));
     runner.taskAuthDiagnostics=result.diagnostics;
     // 0.18.45 (H): the sign-in popups this pass opened itself, so a later retry can tell them from anything else.
     runner.signInPopups=result.ready?[]:result.popups.filter(p=>!p.isClosed());
@@ -928,128 +959,9 @@ async function signInRouted(runner,options) {
     else{runner.authPending=result.reason==='mfa_required'||result.reason==='identity_unresolved';runner.authMessage=`Saved-session routing stopped (${result.reason}). No password was entered.`;}
     return;
   }
-  // The legacy credential loop has no per-action capability. Production refuses it before
-  // any page action or vault access; hash-pinned saved-session routing is a deployment prerequisite.
-  if (guardFor(runner) || !routingExempt()) {
-    runner.authMessage='Saved-session routing requires session_identifier_sha256. Configure the verified identifier pin before unattended operation; sign in manually and use Connect PCNX for attended recovery.';
-    throw Object.assign(new Error(runner.authMessage), { code:'SESSION_IDENTIFIER_REQUIRED' });
-  }
-  // Where an unexpected exception stopped: a step name and origin class only, read by Runner.signIn for its sanitized log line.
-  const t=runner.authTrace={step:'ready_check',origin:'none'};
-  const ready=async()=>runner.isAuthenticated?runner.isAuthenticated():((await runner.status()).state==='ready');
-  if(await ready()){runner.authPending=false;runner.authMessage='';return;}
-  let creds;
-  const credential=async()=>{
-    if(!auth.saved)return null;
-    if(!creds){t.step='credential_load';creds=await auth.vault.load('login');if(!creds||typeof creds.username!=='string'||typeof creds.password!=='string')throw new Error('Invalid saved login.');runner.noteAuth?.('credential_fallback');}
-    return creds;
-  };
-  let netsmartSent = false, emailSent = false, passwordSent = false, systemChosen = false;
-  const owned=new Set([runner.page]),listeners=new Map(),enterprise=new Map();
-  const track=p=>{if(listeners.has(p))return;owned.add(p);const listener=q=>track(q);listeners.set(p,listener);p.on('popup',listener);};
-  track(runner.page);
-  const bump=key=>{if(runner.authStats)runner.authStats[key]=(runner.authStats[key]||0)+1;};
-  // A saved password that may already have been submitted (set before it is typed, cleared only by a verified sign-in or a
-  // person's Connect PCNX) is never typed again by an automatic attempt, whatever happened after the click. Routing and
-  // verification detection stay available; every credential step stops here instead.
-  const outcomeUnknown=()=>{
-    if(!runner.passwordSubmission)return false;
-    runner.authMessage='A saved login was already submitted and its outcome is unknown. No credential is sent again automatically; check the PCNX window or use Connect PCNX.';
-    return true;
-  };
-  const needLogin=()=>{runner.authMessage='Saved credentials are unavailable. Complete normal verification in the PCNX sign-in window.';};
-  runner.authMessage = 'Signing in with the encrypted local configuration...';
-  try {
-    const until = Date.now() + timeout;
-    while (Date.now() < until && runner.ctx && !runner.page.isClosed()) {
-      t.step='ready_check';
-      if (await ready()) { runner.authPending=false;runner.authMessage = ''; return; }
-      t.step='find_pages';
-      for(let depth=0;depth<8;depth++){
-        let added=false;for(const p of runner.ctx.pages())if(!owned.has(p)&&owned.has(await p.opener().catch(()=>null))){track(p);added=true;}if(!added)break;
-      }
-      if(owned.size>10){runner.authMessage='Sign-in opened too many pages. Review the dedicated PCNX session.';return;}
-      const pages=[...owned].filter(p=>!p.isClosed()),external=pages.filter(p=>['https://auth.netsmartcloud.com','https://login.microsoftonline.com'].includes(sessionOrigin(p.url())));
-      for (const p of [...external,...pages.filter(p=>!external.includes(p))]) {
-        try {
-        const url = p.url();
-        const source=sessionOrigin(url);
-        t.origin=originClass(source);t.step='page_scan';
-        if (source==='https://lasapcpcnx.netsmartcloud.com'||source==='https://auth.netsmartcloud.com') {
-          if (!systemChosen && await visible(p.locator('#niam-system-code-header'))) {
-            t.step='provider_select';
-            const choice = p.getByText(DIVINE).last();
-            if (!(await visible(choice))) await p.getByRole('button', { name: 'dropdown trigger', exact: true }).click();
-            await choice.waitFor({ state: 'visible', timeout: 10000 });
-            systemChosen = true;bump('provider_actions');await choice.click();
-          }
-        }
-        if (source==='https://lasapcpcnx.netsmartcloud.com') {
-          const button = await enterpriseButton(p),prior=enterprise.get(p)||{count:0,at:0};
-          if (!external.length&&!(p===runner.page&&pages.some(q=>q!==p))&&prior.count<2&&Date.now()-prior.at>=1500&&await visible(button)&&await button.isEnabled()) {
-            t.step='enterprise_click';enterprise.set(p,{count:prior.count+1,at:Date.now()});
-            await button.click({timeout:5000});
-            bump('enterprise_actions');
-          }
-          continue;
-        }
-        // Netsmart's account-discovery step receives only the identifier, never the password.
-        if (sessionOrigin(url) === 'https://auth.netsmartcloud.com') {
-          const id = p.getByRole('textbox', { name: 'Netsmart ID', exact: false });
-          if (!netsmartSent && await visible(id)) {
-            if(outcomeUnknown())return;
-            if(!await credential()){needLogin();return;}
-            t.step='netsmart_id';await id.fill(creds.username); netsmartSent = true;
-            await p.getByRole('button', { name: 'Next', exact: true }).click();
-          }
-          continue;
-        }
-        // Only Microsoft's exact HTTPS sign-in origin can receive the saved credential.
-        if (!credentialOrigin(url)) continue;
-        t.step='microsoft_page';
-        const body = await p.locator('body').innerText();
-        if (/password is incorrect|incorrect password|account.*locked|too many.*attempts/i.test(body)) {
-          runner.authMessage = 'Microsoft rejected the saved login. Update it using Configure-Login.ps1; no automatic retry was made.'; return;
-        }
-        if (/Approve sign.in request|Verify your identity|Enter (the )?code|Check your.*app|Open your Authenticator/i.test(body)) {
-          if(!runner.authPending)runner.noteAuth?.('mfa_required');runner.authPending=true;
-          runner.authMessage = 'Microsoft verification is required. Use Connect PCNX to show the verification window; completion resumes work automatically.'; return;
-        }
-        const email = p.locator('input[type="email"]:visible');
-        const password = p.locator('input[type="password"]:visible');
-        if (!emailSent && await email.count() === 1) {
-          if(outcomeUnknown())return;
-          if(!await credential()){needLogin();return;}
-          t.step='microsoft_email';await email.fill(creds.username);
-          emailSent = true;
-          await p.getByRole('button', { name: 'Next', exact: true }).click();
-          continue;
-        }
-        if (!passwordSent && await password.count() === 1) {
-          if(outcomeUnknown())return;
-          if(!await credential()){needLogin();return;}
-          runner.passwordSubmission={at:Date.now()};
-          t.step='microsoft_password';await password.fill(creds.password);
-          passwordSent = true;
-          await p.getByRole('button', { name: 'Sign in', exact: true }).click();
-          continue;
-        }
-        if (/Stay signed in\?/i.test(body)) {
-          const yes = p.getByRole('button', { name: 'Yes', exact: true });
-          if (await visible(yes)) { t.step='stay_signed_in';await yes.click(); continue; }
-        }
-        t.step='account_pick';
-        if (!creds&&auth.saved&&await p.getByRole('button').count()&&/Pick an account|Choose an account/i.test(body))await credential();
-        if (creds&&!runner.passwordSubmission&&await visible(p.getByRole('button', { name: creds.username, exact: true }))) {
-          t.step='account_pick';await p.getByRole('button', { name: creds.username, exact: true }).click(); continue;
-        }
-        }catch(e){if(p!==runner.page&&p.isClosed())continue;throw e;}
-      }
-      await pause();
-    }
-    runner.authMessage = 'Automatic sign-in needs verification. Use Connect PCNX to show the sign-in window; completion resumes queued work automatically.';
-  } catch (e) {
-    // Never leave a pending sign-in message behind when sign-in exits by exception; Runner.signIn turns this into a sign-in hold.
-    runner.authMessage = 'Automatic sign-in stopped unexpectedly; it will retry automatically.';throw e;
-  } finally { creds = null;for(const [p,listener]of listeners)p.off('popup',listener); }
+  // Without the identifier pin there is no unattended sign-in. The legacy saved-password loop that used to follow this
+  // refusal (reachable only ungated, with the test exemption) was removed on Dec 5 2026; nothing reads the saved login now.
+  // Refused before any page action or saved-data read; hash-pinned saved-session routing is a deployment prerequisite.
+  runner.authMessage='Saved-session routing requires session_identifier_sha256. Configure the verified identifier pin before unattended operation; sign in manually and use Connect PCNX for attended recovery.';
+  throw Object.assign(new Error(runner.authMessage), { code:'SESSION_IDENTIFIER_REQUIRED' });
 }

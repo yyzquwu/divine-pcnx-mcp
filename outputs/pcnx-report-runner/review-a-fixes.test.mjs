@@ -108,14 +108,15 @@ test('fix 6: no auto-close after a sign-in failure, even for a harmless-looking 
   assert.deepEqual(workers.autoCalls,[]);assert.equal(workers.held.size,1);assert.equal([...workers.outs.values()][0].code,'SIGN_IN_REQUIRED');
 });
 
-test('fix 7: the cluster rule counts a window already returned to the pool and sign-in outs',async t=>{
+test('the cluster rule counts retained sign-in outs and keeps resolved outs in history only',async t=>{
   const {q,s,workers}=await fixture(t);q.documents=async v=>{if(['A','B'].includes(v.query))throw review();return {};};
   const a=q.submit({...docs,query:'A'});void q.pump();await q.wait(a.id);await until(()=>!q.busy);
   for(const k of [...workers.outs.keys()])workers.forget(k); // a person returned it to Home: back in the pool
   assert.equal(workers.recentOuts(30*60000),1);
   const b=q.submit({...docs,query:'B'});await q.wait(b.id);await until(()=>!q.busy);
-  assert.equal(s.job(b.id).worker_hold.reason,'second_worker_within_window');assert.equal(q.workerHoldGlobal,true);
+  assert.equal(s.job(b.id).worker_hold.scope,'worker');assert.equal(q.workerHoldGlobal,false);
   const w=new SyntheticWorkers(4);w.keep('x',{},'preserved');w.markOut('x',{since:new Date().toISOString(),auth:true});assert.equal(w.recentOuts(60000),1);
+  assert.equal(w.recentOuts(60000,Date.now(),{retainedOnly:true}),1);
   w.outLog[0].since=new Date(Date.now()-120000).toISOString();assert.equal(w.recentOuts(60000),0);
 });
 

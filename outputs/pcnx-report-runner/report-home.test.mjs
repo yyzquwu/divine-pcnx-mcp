@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,readFile} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {chromium} from 'playwright';
+import {freshContext,releaseBrowser} from './browser-fixture.mjs';
 import {Runner,ReportError,origin,provider,programs} from './report.mjs';
 import {reportById} from './catalog.mjs';
 import {Store} from './store.mjs';
@@ -23,7 +23,7 @@ const main=`<script>window.home=()=>{location.hash='/home';document.body.innerHT
 const controls='<button onclick="document.querySelector(\'#options\').hidden=false">Export</button><iframe id="report_iframe" src="/heading"></iframe><div id="options" hidden><select id="FormatOptions"><option>Separated Values (CSV)</option></select><input id="Delimiter"><input id="Separator"><label><input type="radio">Isolate Page/Report Sections</label><label><input type="radio">Isolate Group Sections</label><label><input type="checkbox">Preserve Date Formatting</label><label><input type="checkbox">Preserve Number Formatting</label><button onclick="location.href=\'/download\'">Ok</button></div>';
 
 async function fixture(t,{homeDelay=0,parallel=false,holdControls}={}){
- const browser=await chromium.launch({channel:'chrome',headless:true}),ctx=await browser.newContext({acceptDownloads:true});t.after(()=>browser.close());
+ const ctx=await freshContext({channel:'chrome',headless:true},{acceptDownloads:true}),browser=ctx.browser();t.after(()=>releaseBrowser(browser));
  const routeHandler=async route=>{
   const u=new URL(route.request().url());
   if(u.pathname==='/controls')await holdControls?.();
@@ -68,12 +68,33 @@ test('two complete CSV exports reuse one signed-in page and finish at Home witho
  const f=await fixture(t),unrelated=await f.ctx.newPage();await unrelated.goto('https://unrelated.example/');
  for(let n=0;n<2;n++){
   const timing={},result=await f.r.run(filters,`synthetic-${n}`,(message,metrics)=>Object.assign(timing,metrics));assert.equal(result.records,1);assert.equal(result.cleanup_warning,undefined);
-  assert.deepEqual(Object.keys(timing).sort(),['report_cleanup_ms','report_connect_ms','report_download_ms','report_export_options_ms','report_filters_ms','report_render_ms','report_validate_ms']);assert.ok(Object.values(timing).every(v=>Number.isSafeInteger(v)&&v>=0));
+  assert.deepEqual(Object.keys(timing).sort(),['report_cleanup_ms','report_connect_ms','report_download_ms','report_entry_ms','report_export_options_ms','report_filters_ms','report_form_ms','report_render_ms','report_search_ms','report_validate_ms']);assert.equal(timing.report_search_ms+timing.report_form_ms+timing.report_entry_ms,timing.report_filters_ms); // change live: report_filters_ms is split into three partsassert.ok(Object.values(timing).every(v=>Number.isSafeInteger(v)&&v>=0));
   assert.equal(await readFile(path.join(f.r.dir,result.name),'utf8'),csv);assert.equal(f.r.page,f.p);assert.equal(f.p.isClosed(),false);
   assert.equal((await f.r.status()).session_surface.at_home,true);assert.equal((await f.r.status()).state,'ready');assert.deepEqual(f.ctx.pages(),[f.p,unrelated]);
  }
  assert.deepEqual(f.counts(),{saves:1,closes:0});assert.equal(f.r.authStats.session_unchanged,1);assert.equal(f.r.authStats.report_page_reused,2);assert.equal(f.r.authStats.report_home_returns,2);
  assert.equal(f.r.authStats.task_pages,0);assert.equal(f.r.authStats.credential_fallback,0);assert.equal(f.r.authStats.browser_launches,0);
+});
+
+test('a date-validation probe timeout after Process explains the uncertainty and preserves Form Return',async t=>{
+ const f=await fixture(t),locate=f.p.locator.bind(f.p),waitForEvent=f.p.waitForEvent.bind(f.p);
+ let awaitingViewer=false;
+ await f.p.evaluate(html=>{window.run=()=>{window.processed=(window.processed||0)+1;document.body.insertAdjacentHTML('beforeend',html);};},dialog);
+ f.p.waitForEvent=(name,...args)=>{if(name==='popup')awaitingViewer=true;return waitForEvent(name,...args);};
+ f.p.locator=(selector,...args)=>{
+  const locator=locate(selector,...args);
+  if(awaitingViewer&&selector==='[id^="nxSubmitButton_"]:visible')locator.count=()=>new Promise(()=>{});
+  return locator;
+ };
+ await assert.rejects(f.r.run(filters,'slow-date-probe',()=>{}),e=>{
+  assert.equal(e.code,'REPORT_DATE_REVIEW_REQUIRED');
+  assert.equal(e.report_failure.interrupted_stage,'wait_report_popup');
+  assert.equal(e.report_failure.confirmation_reason,'probe_timeout');
+  assert.match(e.message,/after Process/);
+  return true;
+ });
+ assert.equal(await f.p.evaluate(()=>window.processed),1);
+ assert.equal(await f.p.getByRole('alertdialog',{name:'Form Return'}).isVisible(),true);
 });
 
 test('viewer timeout retries in the same session after restoring the completed-report dialog',async t=>{

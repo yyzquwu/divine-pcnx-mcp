@@ -20,6 +20,11 @@
 // States only a person can finish: a verification (MFA) prompt is watch-only (another attempt could send another prompt);
 // a password, account-picker or Netsmart ID prompt retries at most once per auto_reconnect_person_retry_minutes (60).
 // Automation never types a credential or answers a prompt in any state.
+// Dec 3 2026 (DEFECT-RECONNECT-01): such a wait ends only on a verified Home (by anyone, including an attended Connect),
+// a successful attempt, or the outcome of an attempt or route that started after the wait began (only the hourly person
+// retry or an explicit Connect can start one). A failure that is not such an outcome (a route or attempt revoked by the
+// person failure, a late result of an older attempt, a wall clock moving back, a restart finding something in flight)
+// never ends or weakens it; a person code from it can still set or strengthen it.
 //
 // Propagation routes (task tabs, workers, search reloads, background handoff) are not budgeted, but they take a durable
 // in-flight reservation immediately before their first Enterprise/DIVI/Next action, are refused inside a failure wait,
@@ -81,16 +86,23 @@ export const PROPAGATION_BURST_MS = 60000;
 // Failure codes that only a person can finish. mfa_required is watch-only; the others retry at the long interval.
 export const PERSON_CODES = new Set(['mfa_required', 'identity_unresolved', 'credentials_required', 'identifier_required', 'account_prompt']);
 export const WATCH_ONLY_CODES = new Set(['mfa_required', 'identity_unresolved']);
+// How strong a person-needed wait is: watch-only 2, hourly retry 1, none 0. A stale failure never lowers it.
+export const personWaitRank = code => !code ? 0 : WATCH_ONLY_CODES.has(code) ? 2 : PERSON_CODES.has(code) ? 1 : 0;
 export const SOURCES = new Set(['sign_in', 'session_reuse', 'session_reuse_cold', 'verification', 'auto_sign_in', 'unscoped', 'propagation']);
 export const FUTURE_TOLERANCE_MS = 120000;
+// Dec 3 2026 (DEFECT-RECONNECT-02): beside the state file, the system uptime at the last failure, so a restarted connector
+// measures the failure wait in real elapsed time like the attempt wait (last_attempt_uptime_s). A separate file, so the
+// state file keeps exactly its keys and an older release still reads it; an older release ignores this file.
+export const FAILURE_ANCHOR_FILE = 'auto-reconnect-anchor.json';
 export const ATTENDED_MAX_MS = 600000;
 export const FAILURE_ALERT_AT = 3;
 const SKEW_MS = 120000;
 const REFUSE_JOURNAL_MS = 60000;
+// Dec 3 2026 (DEFECT-RECONNECT-04): the refusal throttle remembers each (code, source) it journaled, at most this many
+// (5 refusal codes x 7 sources = 35 are possible; the least recently journaled is forgotten first).
+const REFUSE_JOURNAL_KEYS = 64;
 
 export const FAILING_STATUS_MESSAGE = 'Automatic sign-in did not finish. It retries by itself on its schedule (see auto_reconnect.next_allowed_at); queued work resumes after PCNX Home is verified. A person can click Connect PCNX at any time.';
-// Deprecated name kept for importers; there is no stopped state any more.
-export const STOPPED_STATUS_MESSAGE = FAILING_STATUS_MESSAGE;
 export const PERSON_STATUS_MESSAGES = Object.freeze({
   mfa_required: 'A Microsoft verification prompt may be waiting in the PCNX window. Automatic sign-in does not start another attempt, because that could send another prompt. It keeps watching and resumes queued work by itself as soon as PCNX Home is verified: approve the prompt or sign in in the window, or click Connect PCNX.',
   identity_unresolved: 'PCNX sign-in sent the saved Netsmart ID and the sign-in window then stopped on a page the connector does not recognize, which may be a verification step. Automatic sign-in does not start another attempt, because that could send another prompt. It keeps watching and resumes queued work by itself as soon as PCNX Home is verified: finish or close the sign-in window, or click Connect PCNX.',
@@ -237,11 +249,17 @@ export class AutoReconnect {
     Object.assign(this, { dir, clock, uptime, monotonic, fs, alert });
     this.file = path.join(dir, 'auto-reconnect.json');
     this.journalFile = path.join(dir, 'auto-reconnect.jsonl');
+    // DEFECT-RECONNECT-01: the failure generation at which the current person-needed wait began (null: it was loaded).
+    this.personGeneration = null;
+    // DEFECT-RECONNECT-02: the failure anchor (see FAILURE_ANCHOR_FILE). Best effort: missing, stale, unreadable or from
+    // an earlier boot (uptime below it) means the wall clock alone, as before.
+    this.anchorFile = path.join(dir, FAILURE_ANCHOR_FILE);
+    this.failureAnchor = null; this.anchorWritten = null; this.loadedFailureUptime = null;
     this.config = reconnectConfig(config);
     this.state = null; this.loaded = false;
     this.inFlight = 0; this.attemptSeq = 0;
     this.routesOpen = 0; this.lastAttemptMono = null; this.authorities = new WeakSet(); this.revokers = new Set();
-    this.writes = Promise.resolve(); this.lastRefusal = null; this.skewJournaled = false; this.pendingAnnounce = null; this.lastFailureMono = null;
+    this.writes = Promise.resolve(); this.refusalsJournaled = new Map(); this.skewJournaled = false; this.pendingAnnounce = null; this.lastFailureMono = null;
   }
   static async open(options) { const a = new AutoReconnect(options); await a.load(); return a; }
   get gapMs() { return this.config.min_gap_minutes * 60000; }
@@ -256,10 +274,25 @@ export class AutoReconnect {
   }
   #alert(payload) { try { this.alert({ ...payload, report: null }); } catch { /* alert delivery never throws */ } }
   #persist() {
-    const run = async () => { this.state.updated_at = iso(this.clock()); await writeAtomic(this.fs, this.file, JSON.stringify(this.state, null, 2) + '\n'); };
+    const run = async () => { this.state.updated_at = iso(this.clock()); await writeAtomic(this.fs, this.file, JSON.stringify(this.state, null, 2) + '\n'); await this.#writeAnchor(); };
     const p = this.writes.then(run, run);
     this.writes = p.catch(() => {});
     return p;
+  }
+  // After a state write: the anchor of the failure that state records, once. Never throws, never journals.
+  async #writeAnchor() {
+    const a = this.failureAnchor, s = this.state;
+    if (!a || a === this.anchorWritten || !s.consecutive_failures || s.last_failure_at !== a.last_failure_at || s.failure_generation !== a.failure_generation) return;
+    try { await this.fs.writeFile(this.anchorFile, JSON.stringify(a) + '\n', { mode: 0o600 }); this.anchorWritten = a; } catch { /* best effort */ }
+  }
+  // At load: adopt the anchor only when it belongs to the loaded state's last failure.
+  async #readAnchor() {
+    const s = this.state;
+    if (!s?.consecutive_failures) return;
+    try {
+      const a = JSON.parse(await this.fs.readFile(this.anchorFile, 'utf8'));
+      if (a && a.version === 1 && a.last_failure_at === s.last_failure_at && a.failure_generation === s.failure_generation && typeof a.uptime_s === 'number' && Number.isFinite(a.uptime_s) && a.uptime_s >= 0) this.loadedFailureUptime = a.uptime_s;
+    } catch { /* missing or unreadable: the wall clock alone */ }
   }
   // Records one failure in memory: a new failure generation (revoking every open route and scope action), the streak
   // count, the code and, for a person-only prompt, the person-needed wait. Synchronous, so a dispatched action that has
@@ -269,7 +302,15 @@ export class AutoReconnect {
   // minutes before the main window has tried once). A propagation failure in a later event escalates normally. It still counts in the streak, the generation, revocation and alerts. A Netsmart ID
   // prompt seen by propagation is session_expired: retryable, never a person-needed wait, and it neither sets nor clears
   // a person-needed wait an earlier main-window failure recorded.
-  #applyFailure(code, source = null) {
+  // Dec 3 2026 (DEFECT-RECONNECT-01): token is the reservation or route whose outcome this is (null: none, such as a
+  // clock correction, a restart finding something in flight, latch()). While a person-needed wait holds, a failure is
+  // stale unless its token was taken at or after the generation at which the wait began. A stale failure counts in the
+  // streak, the generation, revocation and alerts like any other, but keeps the wait (code, since, alert flag) unless it
+  // carries a stronger person code (watch-only over hourly), which replaces it as before.
+  #startedAfterPersonWait(token) {
+    return !!token && typeof token === 'object' && Number.isSafeInteger(token.generation) && (this.personGeneration === null || token.generation >= this.personGeneration);
+  }
+  #applyFailure(code, source = null, token = null) {
     code = FAILURE_CODES.has(code) ? code : 'unknown';
     const propagation = source === PROPAGATION_SOURCE, mapped = propagation && Object.hasOwn(PROPAGATION_CODE_MAP, code);
     if (mapped) code = PROPAGATION_CODE_MAP[code];
@@ -281,10 +322,13 @@ export class AutoReconnect {
     const since = s.consecutive_failures > 0 ? (this.lastFailureMono !== null && this.lastFailureMono !== undefined ? this.monotonic() - this.lastFailureMono : this.clock() - Date.parse(s.last_failure_at)) : NaN;
     const burst = propagation && Number.isFinite(since) && since >= 0 && since <= PROPAGATION_BURST_MS;
     const step = Math.min(s.consecutive_failures + 1, burst ? Math.max(s.backoff_step, 1) : s.backoff_step + 1);
-    const keep = mapped && s.person_needed !== null && s.consecutive_failures > 0;
+    const waiting = s.person_needed !== null && s.consecutive_failures > 0;
+    const keep = (mapped && waiting) || (waiting && !this.#startedAfterPersonWait(token) && personWaitRank(person) < personWaitRank(s.person_needed));
     this.state = { ...s, failure_generation: s.failure_generation + 1, consecutive_failures: s.consecutive_failures + 1, backoff_step: step, failing_since: s.failing_since ?? now, last_failure_at: now, last_failure_code: code,
       ...(keep ? {} : { person_needed: person, person_needed_since: person ? (s.person_needed === person && s.person_needed_since ? s.person_needed_since : now) : null, alerted_person: person ? s.alerted_person && s.person_needed === person : s.alerted_person }) };
+    if (!keep && person) this.personGeneration = this.state.failure_generation;
     this.lastFailureMono = this.monotonic();
+    this.failureAnchor = { version: 1, last_failure_at: now, failure_generation: this.state.failure_generation, uptime_s: this.uptime() };
     for (const fn of this.revokers) { try { fn(); } catch { /* one page's revocation never blocks the others */ } }
     return code;
   }
@@ -307,7 +351,7 @@ export class AutoReconnect {
   // token (reservation or route) makes each attempt count once however many gates inside it report the failure.
   failRouting(code, source, token = null) {
     if (token) { if (token.failed) return; token.failed = true; }
-    this.#applyFailure(code, source);
+    this.#applyFailure(code, source, token);
     const p = this.#announceFailure(source).catch(() => {});
     this.pendingAnnounce = p;
     p.then(() => { if (this.pendingAnnounce === p) this.pendingAnnounce = null; });
@@ -350,6 +394,7 @@ export class AutoReconnect {
       return this.#failOnLoad('state_invalid');
     }
     this.state = parsed;
+    await this.#readAnchor();
     if (parsed.in_flight) {
       this.state = { ...parsed, in_flight: false, in_flight_since: null, in_flight_source: null, last_outcome: 'failed' };
       return this.#failOnLoad('interrupted');
@@ -436,6 +481,9 @@ export class AutoReconnect {
     if (s.last_failure_at) {
       sinceFailure = Math.max(0, now - Date.parse(s.last_failure_at));
       if (this.lastFailureMono !== null && this.lastFailureMono !== undefined) sinceFailure = Math.min(sinceFailure, Math.max(0, this.monotonic() - this.lastFailureMono));
+      // DEFECT-RECONNECT-02: after a restart in the same boot, the uptime since the anchored failure (never longer than
+      // the wall clock says, so a backward wall step behaves as before; the wait stays at most the configured one).
+      else if (this.loadedFailureUptime !== null) { const u = this.uptime(); if (u >= this.loadedFailureUptime) sinceFailure = Math.min(sinceFailure, (u - this.loadedFailureUptime) * 1000); }
     }
     const remaining = f - Math.min(sinceAttempt, sinceFailure);
     return remaining > 0 ? { remaining, reason: s.person_needed ? 'person_needed' : 'backoff' } : null;
@@ -450,10 +498,14 @@ export class AutoReconnect {
     const f = this.#failureRemaining(now, Math.max(0, this.#effective(now).elapsed));
     return f ? { code: CODES.COOLDOWN, reason: f.reason, next_allowed_at: iso(now + Math.max(1000, f.remaining)) } : null;
   }
+  // One journal line per (code, source) per minute. Until Dec 3 2026 only the last (code, source) was remembered, so two
+  // callers alternating each wrote a line every time (DEFECT-RECONNECT-04). For one (code, source) the lines are as before.
   async noteRefusal(code, source) {
-    const now = this.clock(), last = this.lastRefusal;
-    if (last && last.code === code && last.source === source && now - last.at < REFUSE_JOURNAL_MS) return;
-    this.lastRefusal = { code, source, at: now };
+    const now = this.clock(), key = `${typeof code}:${code}\u0000${typeof source}:${source}`, at = this.refusalsJournaled.get(key);
+    if (at !== undefined && now - at < REFUSE_JOURNAL_MS) return;
+    this.refusalsJournaled.delete(key);
+    if (this.refusalsJournaled.size >= REFUSE_JOURNAL_KEYS) this.refusalsJournaled.delete(this.refusalsJournaled.keys().next().value);
+    this.refusalsJournaled.set(key, now);
     await this.journal({ event: 'refuse', code, source });
   }
   // Reserve one unattended attempt before any routing. Throws a clean refusal; never routes on failure to persist.
@@ -503,7 +555,7 @@ export class AutoReconnect {
       return;
     }
     let alerts = [];
-    if (!reservation.failed) { reservation.failed = true; this.#applyFailure(stop_code); }
+    if (!reservation.failed) { reservation.failed = true; this.#applyFailure(stop_code, null, reservation); }
     alerts = this.#alertsFor();
     let persisted = true;
     try { await this.#persist(); } catch { persisted = false; await this.journal({ event: 'persist_failed', op: 'settle' }); }
@@ -551,7 +603,7 @@ export class AutoReconnect {
     this.inFlight = Math.max(0, this.inFlight - 1);
     const busy = this.inFlight > 0, failed = issued && !verified;
     this.state = { ...this.state, in_flight: busy, in_flight_since: busy ? this.state.in_flight_since : null, in_flight_source: busy ? this.state.in_flight_source : null, ...(issued ? { last_outcome: verified ? 'ok' : 'failed' } : {}), ...(issued && verified ? { last_verified_auth_at: iso(this.clock()) } : {}) };
-    if (failed && !route.failed) { route.failed = true; this.#applyFailure(stop_code, PROPAGATION_SOURCE); }
+    if (failed && !route.failed) { route.failed = true; this.#applyFailure(stop_code, PROPAGATION_SOURCE, route); }
     const alerts = failed ? this.#alertsFor() : [];
     let persisted = true;
     try { await this.#persist(); } catch { persisted = false; await this.journal({ event: 'persist_failed', op: 'settle' }); }
@@ -655,7 +707,9 @@ const noteResult = (scope, r) => { if (!(r?.ready === true && r.clean !== false)
 const noteException = (scope, e) => recordFailure(scope, e?.routing_exception ? 'exception' : stopCodeFor(null, e));
 
 export function stopCodeFor(reason, error) {
-  if (reason && reason !== 'authenticated') return REASON_STOP_CODES[reason] ?? 'unknown';
+  // Dec 3 2026 (DEFECT-RECONNECT-03): own keys only, so an Object.prototype name ('constructor', 'toString', '__proto__')
+  // is 'unknown' like any other unmapped reason (it already was by the time #applyFailure stored it).
+  if (reason && reason !== 'authenticated') return Object.hasOwn(REASON_STOP_CODES, reason) ? REASON_STOP_CODES[reason] : 'unknown';
   if (error?.routing_exception) return 'exception';
   if (error) return error instanceof ReportError && ['SIGN_IN_REQUIRED', 'SESSION_REUSE_UNAVAILABLE'].includes(error.code) ? 'not_ready' : 'exception';
   return 'not_ready';

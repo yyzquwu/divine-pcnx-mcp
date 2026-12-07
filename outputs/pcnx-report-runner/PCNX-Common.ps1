@@ -216,8 +216,13 @@ function Start-PCNXVerified([string]$App, [string]$Version, [string]$StateDir, [
     throw 'The target service failed version/process identity verification.'
 }
 
+# TOML basic string. Backslash and quote are escaped, and so is every character TOML 1.0 forbids raw in a basic string: U+0000 to
+# U+001F except tab, and U+007F, each as \uXXXX (the reader, Read-PCNXTomlEscape, reads that back). Any other character is written
+# as it is, so a value without those characters is written exactly as before.
 function ConvertTo-PCNXTomlString([string]$Value) {
-    return '"' + $Value.Replace('\', '\\').Replace('"', '\"') + '"'
+    $text = $Value.Replace('\', '\\').Replace('"', '\"')
+    $text = [regex]::Replace($text, '[\x00-\x08\x0A-\x1F\x7F]', { param($m) '\u{0:X4}' -f [int][char]$m.Value })
+    return '"' + $text + '"'
 }
 
 # The canonical Codex entry (the only layout written): [mcp_servers.divine-pcnx] with command, args and env, where env is an inline
@@ -279,7 +284,23 @@ function Get-PCNXCodexRewrite {
         return $Text + $sep + ((New-PCNXCodexBlock @blockArgs) -replace '\r?\n', $nl)
     }
     $layout = $entry.Layout
-    $block = (New-PCNXCodexBlock @blockArgs -TopExtras $layout.TopExtras -EnvExtras $layout.EnvExtras -EnvTable:($layout.EnvStyle -eq 'table')) -replace '\r?\n', $nl
+    $raw = New-PCNXCodexBlock @blockArgs -TopExtras $layout.TopExtras -EnvExtras $layout.EnvExtras -EnvTable:($layout.EnvStyle -eq 'table')
+    $removals = @($layout.Removals)
+    # An env sub-table entry is written as the main table, one blank line, then the env table. When only blank lines lie between
+    # the two tables in the file (always so for a file this function wrote), those lines take the place of the block's own blank
+    # line and are not copied again after it, so rewriting with the same values gives the same text instead of one more blank line
+    # each time. Any other text between the tables (a comment, another table) is kept after the entry as before.
+    if ($layout.EnvStyle -eq 'table' -and $removals.Count -eq 2) {
+        $gap = $Text.Substring($removals[0].End, $removals[1].Start - $removals[0].End)
+        $probe = New-PCNXCodexBlock -NodePath $NodePath -McpPath $McpPath -TopExtras $layout.TopExtras -EnvTable
+        $envHeader = "`n[mcp_servers.divine-pcnx.env]`n"
+        $main = if ($probe.EndsWith($envHeader, [StringComparison]::Ordinal)) { $probe.Substring(0, $probe.Length - $envHeader.Length) } else { $null }
+        if ($null -ne $main -and [regex]::IsMatch($gap, '\A(?:[ \t]*\r?\n)*\z') -and $raw.StartsWith($main + "`n[mcp_servers.divine-pcnx.env]", [StringComparison]::Ordinal)) {
+            $envPart = $raw.Substring($main.Length + 1)
+            return $Text.Substring(0, $removals[0].Start) + ($main -replace '\r?\n', $nl) + $gap + ($envPart -replace '\r?\n', $nl) + $Text.Substring($removals[1].End)
+        }
+    }
+    $block = $raw -replace '\r?\n', $nl
     $out = New-Object System.Text.StringBuilder
     $pos = 0
     $placed = $false
@@ -301,7 +322,7 @@ function Set-PCNXCodexRegistration {
     $exists = Test-Path -LiteralPath $ConfigPath
     $bytes = if ($exists) { [IO.File]::ReadAllBytes($ConfigPath) } else { [byte[]]@() }
     $bom = $bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF
-    $text = if ($exists) { [IO.File]::ReadAllText($ConfigPath) } else { '' }
+    $text = if ($exists) { Read-PCNXCodexConfigText $ConfigPath } else { '' }
     $new = Get-PCNXCodexRewrite -Text $text -ConfigPath $ConfigPath -NodePath $NodePath -McpPath $McpPath -PythonPath $PythonPath -StateDir $StateDir -DownloadsDir $DownloadsDir
     $backup = $null
     if ($exists) {
@@ -595,7 +616,29 @@ function Get-PCNXTomlEnvString($Values, [string]$Name, [string]$ConfigPath) {
 # Reads the divine-pcnx entry of the Codex config file. Null when the file is absent or has no divine-pcnx entry.
 function Get-PCNXCodexEntry([string]$ConfigPath) {
     if (!(Test-Path -LiteralPath $ConfigPath)) { return $null }
-    return Get-PCNXCodexEntryFromText -Text ([IO.File]::ReadAllText($ConfigPath)) -ConfigPath $ConfigPath
+    return Get-PCNXCodexEntryFromText -Text (Read-PCNXCodexConfigText $ConfigPath) -ConfigPath $ConfigPath
+}
+
+# Text of the Codex config file. Codex reads config.toml only as UTF-8, so a file that is not valid UTF-8 is refused here, before
+# any caller rewrites it: a byte order mark of UTF-16 or UTF-32, or any byte sequence that UTF-8 does not allow (for example a
+# character saved in another code page). Reading it leniently would turn such bytes into U+FFFD and the rewrite would change them.
+# A UTF-8 byte order mark is accepted and left out of the text, as [IO.File]::ReadAllText did (Set-PCNXCodexRegistration writes it
+# back). For a valid UTF-8 file the text is exactly what ReadAllText returned.
+function Read-PCNXCodexConfigText([string]$ConfigPath) {
+    $bytes = [IO.File]::ReadAllBytes($ConfigPath)
+    $n = $bytes.Length
+    if ($n -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { $start = 3 }
+    else {
+        $start = 0
+        if (($n -ge 2 -and (($bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) -or ($bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF))) -or
+            ($n -ge 4 -and $bytes[0] -eq 0 -and $bytes[1] -eq 0 -and $bytes[2] -eq 0xFE -and $bytes[3] -eq 0xFF)) {
+            throw "Codex config ${ConfigPath} is saved as UTF-16 or UTF-32, not UTF-8; Codex reads config.toml only as UTF-8. Nothing was changed. Save the file as UTF-8 and run this again."
+        }
+    }
+    try { return [Text.UTF8Encoding]::new($false, $true).GetString($bytes, $start, $n - $start) }
+    catch {
+        throw "Codex config ${ConfigPath} is not valid UTF-8 (it holds a byte sequence UTF-8 does not allow, such as a character saved in another code page); Codex reads config.toml only as UTF-8. Nothing was changed. Save the file as UTF-8 and run this again."
+    }
 }
 
 function Test-PCNXPathEq($Path, [string[]]$Other) {
@@ -777,7 +820,21 @@ function Read-PCNXClaudeConfig([string]$ConfigPath) {
 # prune also reads the entries Claude Code keeps per project (Find-PCNXClaudeEntries).
 function Get-PCNXClaudeEntry([string]$ConfigPath) {
     $cfg = Read-PCNXClaudeConfig $ConfigPath
-    if ($cfg -and $cfg.mcpServers -and $cfg.mcpServers.PSObject.Properties['divine-pcnx']) { return $cfg.mcpServers.'divine-pcnx' }
+    if ($cfg -and $cfg.mcpServers) {
+        $srv = Get-PCNXClaudeServerProperty $cfg.mcpServers
+        if ($srv) { return $srv.Value }
+    }
+    return $null
+}
+
+# The divine-pcnx server property of one mcpServers object, or $null. Claude Code's server names are case-sensitive JSON keys,
+# so only the exact name counts (ordinal): to Claude Code a server named Divine-PCNX is another server, not this registration.
+# (PowerShell's own property lookup, PSObject.Properties['divine-pcnx'], ignores case.) -AnyCase also takes a name that differs
+# only in letter case; prune uses it, because Claude Code still runs that server, so the release it names is in use.
+function Get-PCNXClaudeServerProperty($Servers, [switch]$AnyCase) {
+    if ($null -eq $Servers) { return $null }
+    $how = if ($AnyCase) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+    foreach ($p in $Servers.PSObject.Properties) { if ([string]::Equals($p.Name, 'divine-pcnx', $how)) { return $p } }
     return $null
 }
 
@@ -853,7 +910,9 @@ function Get-PCNXReleaseRootFromMcp([string]$McpPath) {
 # empty values are false: they resolve against the working directory of whichever process reads them.
 function Test-PCNXFullyQualifiedPath($Value) {
     if ($Value -isnot [string]) { return $false }
-    return [bool]($Value -match '^[A-Za-z]:[\\/]' -or $Value -match '^\\\\\?\\' -or $Value -match '^\\\\[^\\/]+[\\/]+[^\\/]+')
+    # Dec 3 2026 (DEFECT-STORE-04 = DEFECT-SURFACE-02): the device prefix must be followed by more than separators (paths.mjs DEVICE;
+    # \z, not $, because a .NET $ also matches before a final newline and the JS rule does not).
+    return [bool]($Value -match '^[A-Za-z]:[\\/]' -or $Value -match '^\\\\\?\\(?![\\/]*\z)' -or $Value -match '^\\\\[^\\/]+[\\/]+[^\\/]+')
 }
 
 # A registration is the release a divine-pcnx entry runs (Root, from its mcp.mjs path) and the state and downloads folders it
@@ -892,29 +951,66 @@ function ConvertTo-PCNXClaudeRegistration($Entry) {
 }
 
 # Every divine-pcnx entry under any mcpServers object: the top-level one and any per project (Claude Code keeps project-scoped
-# servers under "projects"). Entries are collected as found; ConvertTo-PCNXClaudeRegistration validates them.
+# servers under "projects"). Entries are collected as found; ConvertTo-PCNXClaudeRegistration validates them. The name must be
+# exactly divine-pcnx (Get-PCNXClaudeServerProperty).
 function Find-PCNXClaudeEntries($Node, [System.Collections.ArrayList]$Found) {
-    if ($Node -is [array]) { foreach ($item in $Node) { Find-PCNXClaudeEntries $item $Found }; return }
+    Find-PCNXClaudeServerEntries $Node $Found
+}
+
+# Find-PCNXClaudeEntries, with -AnyCase also collecting servers whose name differs from divine-pcnx only in letter case (prune).
+function Find-PCNXClaudeServerEntries($Node, [System.Collections.ArrayList]$Found, [switch]$AnyCase) {
+    if ($Node -is [array]) { foreach ($item in $Node) { Find-PCNXClaudeServerEntries $item $Found -AnyCase:$AnyCase }; return }
     if ($Node -isnot [pscustomobject]) { return }
     foreach ($prop in $Node.PSObject.Properties) {
         if ($prop.Name -ceq 'mcpServers' -and $prop.Value -is [pscustomobject]) {
-            $srv = $prop.Value.PSObject.Properties['divine-pcnx']
+            $srv = Get-PCNXClaudeServerProperty $prop.Value -AnyCase:$AnyCase
             if ($srv) { $null = $Found.Add($srv.Value) }
         }
-        Find-PCNXClaudeEntries $prop.Value $Found
+        Find-PCNXClaudeServerEntries $prop.Value $Found -AnyCase:$AnyCase
     }
 }
 
-# Every registration that prune must respect: each Claude Code entry (see Find-PCNXClaudeEntries) and the Codex entry.
+# Every registration that prune must respect: each Claude Code entry (see Find-PCNXClaudeEntries) and the Codex entry, plus, for an
+# entry whose mcp.mjs is a link into another folder, that folder as well (Get-PCNXLinkedRegistration). A Claude Code server whose
+# name differs from divine-pcnx only in letter case is included as well: Claude Code runs it as a server of its own, so prune keeps
+# the release it names (and, as before, refuses when that entry cannot be read with certainty).
 # Throws when any of them cannot be read with certainty.
 function Get-PCNXAllRegistrations([string]$ClaudeConfigPath, [string]$CodexConfigPath) {
     $list = New-Object System.Collections.ArrayList
     $entries = New-Object System.Collections.ArrayList
-    Find-PCNXClaudeEntries (Read-PCNXClaudeConfig $ClaudeConfigPath) $entries
+    Find-PCNXClaudeServerEntries (Read-PCNXClaudeConfig $ClaudeConfigPath) $entries -AnyCase
     foreach ($e in $entries) { $null = $list.Add((ConvertTo-PCNXClaudeRegistration $e)) }
     $codex = Get-PCNXCodexEntry -ConfigPath $CodexConfigPath
     if ($codex) { $null = $list.Add((New-PCNXRegistration 'Codex config' $codex.Command $codex.Mcp $codex.Python $codex.StateDir $codex.DownloadsDir)) }
+    foreach ($r in @($list.ToArray())) {
+        $real = Get-PCNXLinkedRegistration $r
+        if ($real) { $null = $list.Add($real) }
+    }
     return $list.ToArray()
+}
+
+# Node runs the real file behind the mcp.mjs path it is given (it resolves links in the main module's path), and that file's
+# imports come from the folder it really lives in. So a registered mcp.mjs that is a file link into another release runs that
+# release's code. Returns a copy of the registration rooted where mcp.mjs really lives (the release, or the folder itself when the
+# real file is not at outputs\pcnx-report-runner\mcp.mjs), so prune keeps that release too; $null when mcp.mjs really lives in
+# the registered release (no link, or a link that resolves back into it). Without a link the list of registrations is unchanged.
+function Get-PCNXLinkedRegistration($Registration) {
+    try {
+        $real = Get-PCNXCanonicalPath $Registration.Mcp
+        $root = if ($real -match '\\outputs\\pcnx-report-runner\\mcp\.mjs$') {
+            [IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName($real)))
+        } else { [IO.Path]::GetDirectoryName($real) }
+        if (!$root) { return $null }
+        $registered = (Get-PCNXCanonicalPath $Registration.Root).TrimEnd('\')
+        if ([string]::Equals((Get-PCNXCanonicalPath $root).TrimEnd('\'), $registered, [StringComparison]::OrdinalIgnoreCase)) { return $null }
+        return [pscustomobject]@{
+            Source = "$($Registration.Source) (mcp.mjs is a link)"
+            Root = $root
+            Mcp = $real
+            StateDir = $Registration.StateDir
+            DownloadsDir = $Registration.DownloadsDir
+        }
+    } catch { return $null }
 }
 
 # Preflight for every command that changes or deletes releases or registrations (Install, Update, Rollback, Prune). Reads and
@@ -924,7 +1020,7 @@ function Get-PCNXAllRegistrations([string]$ClaudeConfigPath, [string]$CodexConfi
 function Assert-PCNXRegistrationsSupported([string]$ClaudeConfigPath, [string]$CodexConfigPath) {
     $null = Get-PCNXAllRegistrations -ClaudeConfigPath $ClaudeConfigPath -CodexConfigPath $CodexConfigPath
     if (!(Test-Path -LiteralPath $CodexConfigPath)) { return }
-    $text = [IO.File]::ReadAllText($CodexConfigPath)
+    $text = Read-PCNXCodexConfigText $CodexConfigPath
     $entry = Get-PCNXCodexEntryFromText -Text $text -ConfigPath $CodexConfigPath
     if (!$entry) { return }
     $rewritten = Get-PCNXCodexRewrite -Text $text -ConfigPath $CodexConfigPath -NodePath $entry.Command -McpPath $entry.Mcp -PythonPath $entry.Python -StateDir $entry.StateDir -DownloadsDir $entry.DownloadsDir

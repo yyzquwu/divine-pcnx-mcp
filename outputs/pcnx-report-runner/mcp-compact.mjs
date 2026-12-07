@@ -50,15 +50,22 @@ const legacyProse = {
 const legacyRefs = { pcnx_patient_snapshots: 'pcnx_snapshots' };
 const legacyText = new RegExp(`\\b(${Object.keys(legacyProse).join('|')})\\b`, 'g');
 // Walks JSON-shaped data only (server responses, errors).
+// Dec 3 2026 (DEFECT-SURFACE-06): saved data is never rewritten. The values under SAVED_DATA_KEYS (saved source rows, history
+// entries, worklist items built from row values) are returned as they are, and only a continuation object (keys tool and
+// arguments, the shape of every service next_query / example_query) is renamed or replaced; any other object with a "tool"
+// field keeps its fields. The service names legacy tools only in an error message (export-policy.mjs), a limitations text
+// (patient-cohort.mjs) and one next_query (snapshot-bulk.mjs, pcnx_patient_snapshots); all three are rewritten as before.
+const SAVED_DATA_KEYS = new Set(['rows', 'entries', 'items']);
+const isContinuation = value => typeof value.tool === 'string' && Object.keys(value).every(k => k === 'tool' || k === 'arguments');
 const compactOnly = value => {
   if (typeof value === 'string') return value.replace(legacyText, m => legacyProse[m]);
   if (Array.isArray(value)) return value.map(compactOnly);
   if (value === null || typeof value !== 'object') return value;
-  if (typeof value.tool === 'string' && Object.hasOwn(legacyProse, value.tool)) {
+  if (isContinuation(value) && Object.hasOwn(legacyProse, value.tool)) {
     const { tool, ...rest } = value;
     return legacyRefs[tool] ? { tool: legacyRefs[tool], ...compactOnly(rest) } : { note: 'No compact continuation for this result; use the compact tool list.' };
   }
-  return Object.fromEntries(Object.entries(value).map(([k, x]) => [k, compactOnly(x)]));
+  return Object.fromEntries(Object.entries(value).map(([k, x]) => [k, SAVED_DATA_KEYS.has(k) ? x : compactOnly(x)]));
 };
 
 export function registerCompact(server, { api, readFile }) {
@@ -87,7 +94,8 @@ export function registerCompact(server, { api, readFile }) {
     refresh: ['max_age_minutes', 'priority'],
     live: ['wait_ms', 'limit', 'fields'],
   };
-  add('pcnx_report', 'Report CSV rows. auto: reuse saved export ≤max_age_minutes (default 60) else export; refresh: queue only; live: always fresh. Note/service exports ≤31 days each. Page the same job with pcnx_job(output=rows, offset), never re-export for page 2. Archive needs database.state=published.', {
+  // Dec 5 2026: live reuses a capture inside the report's freshness window unless config.json live_reuse is "off" (freshness.mjs).
+  add('pcnx_report', 'Report CSV rows. auto: reuse ≤max_age_minutes (default 60) else export; refresh: queue only; live: reuse a capture inside the report\'s freshness window (reused:true) else export. Fresh: max_age_minutes 0. Note/service ≤31 days. Page: pcnx_job(output=rows, offset). Archive: database.state=published.', {
     mode: z.enum(['auto', 'refresh', 'live']).optional().describe('Default auto.'),
     ...reportFilters,
     max_age_minutes: z.number().int().min(0).max(1440).optional().describe('auto/refresh; default 60; 0 forces fresh.'),
@@ -195,6 +203,8 @@ export function registerCompact(server, { api, readFile }) {
     if (v.date_field !== undefined && spec.dates && !spec.dates.includes(v.date_field)) throw invalid(`date_field must be one of: ${spec.dates.join(', ')}.`);
     const body = Object.fromEntries(spec.keys.filter(k => v[k] !== undefined).map(k => [k, v[k]]));
     const data = await api(spec.path, { ...body, ...pageOf(v) });
+    // DEFECT-STORE-01: the service's next_query (the next page's request, pinned to the capture just read) as a pcnx_query call.
+    if (data?.next_query && typeof data.next_query === 'object') data.next_query = { tool: 'pcnx_query', arguments: { domain: v.domain, ...data.next_query, ...(v.fields ? { fields: v.fields } : {}) } };
     return project(data, v.fields);
   });
 
@@ -217,7 +227,7 @@ export function registerCompact(server, { api, readFile }) {
   });
 
   // ---- Patient search and chart (replace pcnx_patient_profile/documents/loc and rename pcnx_patients) ----
-  add('pcnx_sage_client_lookup', 'Read-only Admission (Outpatient) Client Search beyond Home. Never selects or creates clients. Only a unique exact name+DOB match is unambiguous. Poll pcnx_job, then read with snapshot_id.', {
+  add('pcnx_sage_client_lookup', 'Read-only Admission (Outpatient) Client Search. Never selects or creates clients. Only a unique exact name+DOB match is unambiguous. near_candidates: same-DOB rows off by a middle name/initial or two-part surname; read that chart before calling a client absent. Poll pcnx_job; read by snapshot_id.', {
     last_name: txt.optional(), first_name: txt.optional(), dob: date.optional().describe('Exact referral DOB, YYYY-MM-DD. Missing DOB never yields a verified match.'),
     snapshot_id: uuid.optional(), limit: limitField(100), offset: offsetField,
   }, async v => {
@@ -275,7 +285,7 @@ export function registerCompact(server, { api, readFile }) {
 
   // ---- Printouts (rename of pcnx_document) ----
   const printoutForms = { 'progress-note': 'Progress Note Printout', medications: 'Patient Medications Printout' };
-  add('pcnx_printout', 'Queue a patient-specific Progress Note or Patient Medications PDF printout, or page its saved text by snapshot_id. Poll pcnx_job. Confirms identity; keeps original PDF/hash and page references. Clinical decisions must come from the document, not service metadata. Progress-note ranges ≤31 days.', {
+  add('pcnx_printout', 'Queue a patient-specific Progress Note or Patient Medications PDF printout, or page its saved text by snapshot_id. Poll pcnx_job. Confirms identity; keeps original PDF/hash and page references. Clinical decisions must come from the document, not service metadata. Ranges ≤366 inclusive days.', {
     snapshot_id: uuid.optional(),
     patid: patid12.optional(),
     expected_name: txt.optional(),

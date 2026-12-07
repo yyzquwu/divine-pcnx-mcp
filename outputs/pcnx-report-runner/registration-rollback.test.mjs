@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,writeFile,readFile,mkdir,rm,realpath,copyFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -28,6 +28,8 @@ const fakeRuntime = async dir => { await mkdir(path.join(dir, 'runtime', 'python
 const fixture = async () => { const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'pcnx-regroll-'))); return dir; };
 const env = dir => ({ PCNX_NODE: process.execPath, DIVINE_RUNTIME: path.join(dir, 'runtime') });
 
+// Each test has its own mkdtemp fixture (releases, config files, runtime) and passes explicit config paths and env: they run at once.
+describe('registration-rollback', { concurrency: 4 }, () => {
 test('a Claude Code failure after Codex was rewritten puts Codex back, with its external state and downloads folders', { skip: process.platform !== 'win32' }, async t => {
   const dir = await fixture(); t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const oldRel = await stageRelease(path.join(dir, 'old'), '0.15.2'), rel = await stageRelease(path.join(dir, 'new'), '0.15.3');
@@ -95,4 +97,5 @@ test('a missing claude-config.mjs, or a Codex file that cannot be rewritten, is 
   const res2 = await f.call(claudeScript);
   assert.equal(res2.Ok, false); assert.ok(res2.Problems.some(p => /Codex/.test(p)), JSON.stringify(res2));
   assert.equal(JSON.parse(await readFile(f.files.claude, 'utf8')).mcpServers['divine-pcnx'].args[0], mcpOf(f.oldRel), 'Claude was still restored');
+});
 });

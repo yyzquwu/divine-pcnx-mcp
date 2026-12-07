@@ -2,25 +2,39 @@ import {mkdir,writeFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import path from 'node:path';
 import {ReportError,origin} from './report.mjs';
+import {reportCode,reportSurface} from './report-diagnostics.mjs';
 import {validateSageRequest as validateSage} from './sage-client-search.mjs';
 
 export function guard(p){if(new URL(p.url()).origin!==origin)throw new ReportError('UNVERIFIED_ORIGIN','Document access stopped: the browser is not on the approved PCNX origin.',403);}
 export const canon=s=>s.replace(/^0+(?=\d)/,'');
 const suffix=s=>s.toUpperCase().match(/\b(JR|SR)\.?\s*$/)?.[1]||'';
-const baseName=s=>s.replace(/\b(JR|SR)\.?\s*$/i,'').split(',').reverse().join(' ').toUpperCase().replace(/[^A-Z0-9]/g,'');
+// Name keys fold letters, never delete them (DEFECT-DOCS-01, Dec 3 2026): accents come off Latin letters (NFKD), Latin
+// letters with no decomposition fold by FOLD (Ø→O, ß→SS, Æ→AE …), letters of other scripts are kept with their marks.
+// Every ASCII name keeps exactly the key it had, and the key is a pure function of the name.
+const FOLD={Ø:'O',Ł:'L',Đ:'D',Ð:'D',Æ:'AE',Œ:'OE',Þ:'TH',ẞ:'SS'};
+const fold=s=>s.toUpperCase().normalize('NFKD').toUpperCase().replace(/[ØŁĐÐÆŒÞẞ]/g,c=>FOLD[c]).replace(/(^|[^\p{L}\p{M}]|[A-Z])\p{M}+/gu,'$1').replace(/[^\p{L}\p{M}0-9]/gu,'');
+const baseName=s=>fold(s.replace(/\b(JR|SR)\.?\s*$/i,'').split(',').reverse().join(' '));
 export const nameKey=s=>baseName(s)+suffix(s);
+// A name that identity rests on must contain a letter: a name-only request or an expected name with no letter matches
+// nobody. A request by chart number with no expected name is anchored by the number and is decided as before.
+const lettered=s=>/\p{L}/u.test(baseName(s));
 const searchNameMatches=(a,b)=>nameKey(a)===nameKey(b)||(!suffix(a)&&!!suffix(b)&&baseName(a)===baseName(b));
+// A chart header must show exactly one chart number, the rule parseProfile, captureIndex, batch cleanup and the ASAM capture
+// already apply (DEFECT-DOCS-02, Dec 3 2026).
 export function chartIdentityMatches(header,hit,v){
  const name=header.replace(/\s*\(\d+\).*$/,'');
- return canon(header.match(/\((\d+)\)/)?.[1]||'')===hit.patid&&nameKey(name)===nameKey(v.expected_name||hit.name)&&searchNameMatches(hit.name,name);
+ return [...header.matchAll(/\((\d+)\)/g)].length===1&&canon(header.match(/\((\d+)\)/)?.[1]||'')===hit.patid&&(!v.expected_name||lettered(v.expected_name))&&nameKey(name)===nameKey(v.expected_name||hit.name)&&searchNameMatches(hit.name,name);
 }
 export function resolvePatient(candidates,v){
- const hits=candidates.filter(c=>v.patid?c.patid===canon(v.patid):nameKey(c.name)===nameKey(v.query));
- return hits.length===1&&(!v.expected_name||(v.patid?searchNameMatches(hits[0].name,v.expected_name):nameKey(hits[0].name)===nameKey(v.expected_name)))?hits[0]:null;
+ const hits=candidates.filter(c=>v.patid?c.patid===canon(v.patid):lettered(v.query)&&nameKey(c.name)===nameKey(v.query));
+ return hits.length===1&&(!v.expected_name||(lettered(v.expected_name)&&(v.patid?searchNameMatches(hits[0].name,v.expected_name):nameKey(hits[0].name)===nameKey(v.expected_name))))?hits[0]:null;
 }
+// The patient-documents actions this version runs (DEFECT-WORKERS-05, Dec 5 2026): submit validation (below) and dispatch
+// (Queue.execute, queue.mjs) both read this one list. sage_lookup is validated by sage-client-search.mjs.
+export const DOCUMENT_ACTIONS=Object.freeze(['discover','lookup','index','printout','profile','document','documents','loc','chart','sage_lookup']);
 export function validateDocuments(v){
  if(v?.action==='sage_lookup')return {report:'patient-documents',...(validateSage(v)),programs:['ALL'],format:'json'};
- if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).some(k=>!['action','query','patid','form','start_date','end_date','expected_name','index_snapshot_id','document_id','document_ids','episode','loc_episode'].includes(k))||!['discover','lookup','index','printout','profile','document','documents','loc','chart'].includes(v.action))throw new ReportError('INVALID_REQUEST','Use a supported document action.');
+ if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).some(k=>!['action','query','patid','form','start_date','end_date','expected_name','index_snapshot_id','document_id','document_ids','episode','loc_episode'].includes(k))||!DOCUMENT_ACTIONS.includes(v.action))throw new ReportError('INVALID_REQUEST','Use a supported document action.');
  const allowed={discover:['action','form','patid','expected_name'],lookup:['action','query'],index:['action','patid','query','expected_name'],profile:['action','patid','query','expected_name'],loc:['action','patid','query','expected_name','episode'],chart:['action','patid','query','expected_name','loc_episode'],document:['action','index_snapshot_id','document_id'],documents:['action','index_snapshot_id','document_ids'],printout:['action','patid','form','start_date','end_date','expected_name']};if(Object.keys(v).some(k=>!allowed[v.action].includes(k)))throw new ReportError('INVALID_REQUEST','Unsupported fields for this document action.');
  if(v.form!==undefined&&!['Progress Note Printout','Patient Medications Printout'].includes(v.form))throw new ReportError('INVALID_REQUEST','Unsupported printout.');
  if((v.action==='lookup'||v.query!==undefined)&&(typeof v.query!=='string'||v.query.trim().length<2||v.query.length>100||/[\r\n\0]/.test(v.query)))throw new ReportError('INVALID_REQUEST','Supply a patient ID or name of 2 to 100 characters.');
@@ -41,7 +55,7 @@ export function validateDocuments(v){
 export async function documents(r,v,id,dir,update,store){
  if(v.action==='sage_lookup')return (await import('./sage-client-search.mjs')).sageClientLookup(r,v,id,dir,update);
  let clock=Date.now();const mark=(key,message)=>{const now=Date.now();update(message,{[key]:Math.max(0,now-clock)});clock=now;};
- let parent,ownedSubmitId;
+ let parent,ownedSubmitId,ownedSearch;
  if(v.action==='document'){
   parent=await (await import('./document-detail.mjs')).resolveDocument(store,dir,v.index_snapshot_id,v.document_id);
   v={...v,patid:parent.identity.patid,expected_name:parent.identity.name};
@@ -55,7 +69,7 @@ export async function documents(r,v,id,dir,update,store){
  if((await r.status()).state!=='ready')throw new ReportError('SIGN_IN_REQUIRED','Complete normal PCNX verification.',409);
  await r.guardReportForm();
  mark('preflight_ms','Preparing a dedicated PCNX page');
- const task=await r.acquireTaskPage(),p=task.page;let identity=null,chartSummary=null;
+ const task=await r.acquireTaskPage({readOnly:!v.form}),p=task.page;let identity=null,chartSummary=null;
  r.busy=true;
  try{
   mark('task_page_ms','Inspecting approved PCNX document controls');
@@ -63,7 +77,7 @@ export async function documents(r,v,id,dir,update,store){
   guard(p);if(!p.url().endsWith('/home')||await discard.isVisible())throw new ReportError('FORM_OPEN','The owned document page did not open at an empty PCNX Home.',409);
   if(['lookup','index','profile','document','documents','loc','chart'].includes(v.action)||v.patid){
    const query=v.patid||v.query,search=p.getByRole('textbox',{name:'What can I help you find?',exact:true});await search.fill('');
-   await p.getByRole('row').filter({hasText:/\(\d+\)/}).first().waitFor({state:'hidden'});await search.fill(query);
+   await p.getByRole('row').filter({hasText:/\(\d+\)/}).first().waitFor({state:'hidden'});await search.fill(query);ownedSearch=query;
    const resultPattern=v.patid?new RegExp(`\\(0*${canon(v.patid)}\\)`):/\(\d+\)/;
    await p.getByRole('row').filter({hasText:resultPattern}).first().waitFor({state:'visible',timeout:30000}).catch(()=>{});
    guard(p);if(await search.inputValue()!==query)throw new ReportError('SEARCH_CHANGED','Patient search changed before results were captured.',409);
@@ -126,7 +140,7 @@ export async function documents(r,v,id,dir,update,store){
   }
   if(v.action==='printout'){
    const data=await (await import('./document-printout.mjs')).printout(r,v,id,dir,identity,update),file=path.join(dir,`${id}.json`),b=JSON.stringify(data,null,2);await writeFile(file,b);
-   return {snapshot_id:id,source_file:file,sha256:createHash('sha256').update(b).digest('hex'),identity,pdf:data.pdf,pages:data.pages.length,document_count:data.documents.length,document_identity_verified:data.document_identity_verified,document_dates_verified:data.document_dates_verified,generated_at:data.generated_at,coverage:data.coverage};
+   return {snapshot_id:id,source_file:file,sha256:createHash('sha256').update(b).digest('hex'),identity,pdf:data.pdf,pages:data.pages.length,document_count:data.documents.length,document_identity_verified:data.document_identity_verified,clipped_headings_accepted:data.verification?.clipped_headings_accepted??0,document_dates_verified:data.document_dates_verified,generated_at:data.generated_at,coverage:data.coverage};
   }
   guard(p);const data={url:p.url(),form:v.form||null,identity,...(chartSummary?{chart_summary:chartSummary}:{}),controls:await p.locator('body').ariaSnapshot(),generated_at:new Date().toISOString(),changed_clinical_records:false};
   await mkdir(dir,{recursive:true});const file=path.join(dir,`${id}.json`),b=JSON.stringify(data,null,2);await writeFile(file,b);
@@ -134,7 +148,7 @@ export async function documents(r,v,id,dir,update,store){
   return {source_file:file,sha256:createHash('sha256').update(b).digest('hex'),url:data.url,generated_at:data.generated_at,identity,form:data.form,...(chartSummary?{chart_summary:chartSummary}:{})};
  }catch(e){
   // A detached/redirected owned page must not hide the operation's original error.
-  try{guard(p);await mkdir(dir,{recursive:true});await writeFile(path.join(dir,`${id}.failure.json`),JSON.stringify({url:p.url(),controls:await p.locator('body').ariaSnapshot(),error:String(e.message),...(e.document_diagnostics?{document_diagnostics:e.document_diagnostics}:{}),generated_at:new Date().toISOString()},null,2));}catch{}
+  try{await mkdir(dir,{recursive:true});await writeFile(path.join(dir,`${id}.failure.json`),JSON.stringify({code:reportCode(e.code),surface:await reportSurface(p),...(e.document_diagnostics?{document_diagnostics:e.document_diagnostics}:{}),generated_at:new Date().toISOString()},null,2));}catch{}
   throw e;
- }finally{try{await task.release({ownedSubmitId,ownedForm:v.form});}finally{r.busy=false;}}
+ }finally{try{await task.release({ownedSubmitId,ownedForm:v.form,ownedSearch});}finally{r.busy=false;}}
 }

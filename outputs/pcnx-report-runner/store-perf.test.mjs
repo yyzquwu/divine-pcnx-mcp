@@ -198,7 +198,9 @@ test('migration failure rolls back historical keys and applied markers together 
  const dir=await mkdtemp(path.join(tmpdir(),'pcnx-migration-failure-')),file=path.join(dir,'db.sqlite'),db=new DatabaseSync(file),rawKey=JSON.stringify({...f,programs:['Z','A']}),b=batch('b');
  t.after(()=>rm(dir,{recursive:true,force:true}));
  db.exec('CREATE TABLE jobs (id TEXT PRIMARY KEY,k TEXT NOT NULL,state TEXT NOT NULL,d TEXT NOT NULL); CREATE TABLE batches (id TEXT PRIMARY KEY,report TEXT NOT NULL,k TEXT NOT NULL,at TEXT NOT NULL,d TEXT NOT NULL)');
- db.prepare('INSERT INTO jobs VALUES (?,?,?,?)').run('j',rawKey,'queued',JSON.stringify(job('j')));db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)').run('b',b.report,JSON.stringify({...f,programs:1}),b.generated_at,JSON.stringify(b));db.close();
+ db.prepare('INSERT INTO jobs VALUES (?,?,?,?)').run('j',rawKey,'queued',JSON.stringify(job('j')));// The stored key must make key() throw during the migration. Until DEFECT-STORE-02 (Dec 3 2026) programs:1 did that; a
+ // non-array programs is now keyed as its own value, so the injected fault is an unsortable programs array.
+ db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)').run('b',b.report,JSON.stringify({...f,programs:[{toString:''},{}]}),b.generated_at,JSON.stringify(b));db.close();
  assert.throws(()=>new Store(file));
  const check=new DatabaseSync(file);try{assert.equal(check.prepare('SELECT k FROM jobs').get().k,rawKey);assert.equal(check.prepare('SELECT COUNT(*) n FROM store_migrations').get().n,0);check.prepare('UPDATE batches SET k=?').run(rawKey);}finally{check.close();}
  const s=new Store(file);try{assert.equal(s.db.prepare('SELECT COUNT(*) n FROM store_migrations').get().n,2);assert.equal(s.db.prepare('SELECT k FROM jobs').get().k,key(JSON.parse(rawKey)));assert.equal(s.db.prepare('SELECT COUNT(*) n FROM archive_outbox').get().n,1);}finally{s.close();}
