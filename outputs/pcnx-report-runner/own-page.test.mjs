@@ -17,8 +17,8 @@ import {BrowserWorkers,parallelRead,WARM_LOG} from './browser-workers.mjs';
 import {documents,validateDocuments} from './documents.mjs';
 import {sageClientLookup} from './sage-client-search.mjs';
 import {Store} from './store.mjs';
-import {Queue} from './queue.mjs';
-import {holdPolicy,MAX_SURFACE_REQUEUES} from './hold-policy.mjs';
+import {Queue,SAGE_WAIT_MESSAGE} from './queue.mjs';
+import {holdPolicy,MAX_SURFACE_REQUEUES,HOLD_DEFAULTS,sageLookupLimit,escalateStarved} from './hold-policy.mjs';
 import {jobTiming} from './job-timing.mjs';
 
 WARM_LOG.enabled=false;
@@ -43,7 +43,7 @@ const SAGE=(first='Alpha',last='Example')=>validateDocuments({action:'sage_looku
 
 // The main window, a pool of worker windows (warm on or off) and a real Queue. Counts: routing calls (every sign-in routing,
 // worker startup and task tab), pages created in worker contexts, worker contexts.
-async function world(t,{warm=true,limit=2,pool=true}={}){
+async function world(t,{warm=true,limit=2,pool=true,sage}={}){
   const browser=await sharedBrowser({channel:'chrome',headless:true,chromiumSandbox:true}),dir=await mkdtemp(path.join(os.tmpdir(),'own-page-'));
   const route=async r=>{const u=new URL(r.request().url());if(u.pathname==='/clientSearch')return r.fulfill({contentType:'application/json',body:'{"done":true}'});return r.fulfill({contentType:'text/html',body:PCNX});};
   const ctx=await browser.newContext();await ctx.route('**/*',route);const page=await ctx.newPage();await page.goto(origin+'/#/home');
@@ -54,7 +54,7 @@ async function world(t,{warm=true,limit=2,pool=true}={}){
   const newContext=browser.newContext.bind(browser);
   browser.newContext=async o=>{const c=await newContext(o);n.workerContexts++;c.on('page',()=>n.workerPages++);await c.route('**/*',route);return c;};
   const workers=pool?new BrowserWorkers(owner,limit,{autoClose:false,warm:warm?{}:false}):null;
-  const store=new Store(':memory:'),q=new Queue(store,owner,dir,async()=>({}),{workers,alerts:{},policy:holdPolicy({auto_close_harmless_windows:false})});
+  const store=new Store(':memory:'),q=new Queue(store,owner,dir,async()=>({}),{workers,alerts:{},policy:holdPolicy({auto_close_harmless_windows:false,...(sage===undefined?{}:{sage_lookup_parallel:sage})})});
   const hooks={before:null,tasks:[]},wrapped=new WeakSet();
   q.documents=async(v,id,update,r=owner)=>{
     if(r!==owner&&!wrapped.has(r)){wrapped.add(r);const acquire=r.acquireTaskPage.bind(r);r.acquireTaskPage=async o=>{if(hooks.before)await hooks.before(r,v);const anchor=r.page,task=await acquire(o);hooks.tasks.push({options:o,own:task.page===anchor,window:r});return task;};}
@@ -108,8 +108,8 @@ test('B | lookup and Sage lookup run on the window\'s own page: no new tab, no t
   assert.equal(w.owner.authStats.task_pages,0,'the main runner opened no task tab');assert.equal(w.q.paused,false);
   assert.equal(w.workers.status().warm.reused,2);
 });
-test('B | Sage lookups are pool reads with warm windows on: two run at once in two windows, beside a patient lookup',async t=>{
-  const w=await world(t,{warm:true,limit:2});
+test('B | Sage lookups are pool reads with warm windows on: two run at once in two windows (sage_lookup_parallel 2), beside a patient lookup',async t=>{
+  const w=await world(t,{warm:true,limit:2,sage:2});
   const jobs=[w.q.submit(SAGE('Alpha'),0,{coalesce:false}),w.q.submit(SAGE('Alpha Middle'),0,{coalesce:false})];await w.q.pump();
   const done=await Promise.all(jobs.map(j=>w.q.wait(j.id,{timeoutMs:60000})));
   for(const j of done){assert.equal(j.state,'complete',JSON.stringify(j));assert.ok(Number.isSafeInteger(j.performance.worker_acquire_ms),'ran in a worker window');assert.equal(j.performance.task_own_page,true);}
@@ -249,4 +249,70 @@ for(const which of ['documents','sage'])test(`A | ${which}: only a main-runner e
   const after=surface(),bad={isClosed:()=>false,url:()=>{throw after;},getByRole:()=>{throw after;},locator:()=>{throw after;},evaluate:async()=>{throw after;}};
   const r2={page,guardReportForm:async()=>{},open:async()=>{},status:async()=>({state:'ready'}),acquireTaskPage:async()=>({page:bad,release:async()=>{}})};
   await assert.rejects(call(r2),x=>x===after&&x.main_surface===undefined);
+});
+
+// ---- Follow-up 1: Sage lookups that are pool reads run at most sage_lookup_parallel at once (default 1) -----------------
+const deferred=()=>{let resolve;const promise=new Promise(r=>{resolve=r;});return {promise,resolve};};
+const REPORT={report:'census',start_date:'2026-12-01',end_date:'2026-12-01',programs:['ALL'],format:'xlsx'};
+// Counts Sage lookups running inside Queue.execute (documents), optionally holding chosen ones at the start (before anything
+// is opened); a catalog report read is answered by a stub run on its worker window.
+function track(w,{hold=[]}={}){
+  const inner=w.q.documents,gates=new Map(hold.map(n=>[n,deferred()])),started=[],s={running:0,max:0,started,gates,report:deferred(),entered:new Map(hold.map(n=>[n,deferred()]))};
+  w.q.documents=async(v,id,u,r)=>{
+    if(v.action!=='sage_lookup')return inner(v,id,u,r);
+    s.running++;s.max=Math.max(s.max,s.running);started.push(v.first_name);
+    try{s.entered.get(v.first_name)?.resolve();await gates.get(v.first_name)?.promise;return await inner(v,id,u,r);}finally{s.running--;}
+  };
+  const acquire=w.workers?.acquire.bind(w.workers);
+  if(acquire)w.workers.acquire=async id=>{const r=await acquire(id);r.run=async()=>{s.report.resolve(s.running);return {name:'synthetic.xlsx'};};return r;};
+  return s;
+}
+const sub=(w,f)=>w.q.submit(f,0,{coalesce:false});
+const waitAll=(w,jobs)=>Promise.all(jobs.map(j=>w.q.wait(j.id,{timeoutMs:60000})));
+test('F1 | limit 1 (default): three Sage lookups never run two at once, run in order on one kept window; a report read passes them',async t=>{
+  const w=await world(t,{warm:true,limit:2});assert.equal(sageLookupLimit(w.q.policy),1);
+  const s=track(w,{hold:['Alpha']});
+  const jobs=[sub(w,SAGE('Alpha')),sub(w,SAGE('Bravo')),sub(w,SAGE('Charlie')),sub(w,REPORT)];void w.q.pump(); // pump awaits the jobs it starts
+  await s.entered.get('Alpha').promise;
+  assert.equal(await s.report.promise,1,'the report read started while the first Sage lookup was running');
+  for(const j of jobs.slice(1,3)){const x=w.store.job(j.id);assert.equal(x.state,'queued');assert.equal(x.message,SAGE_WAIT_MESSAGE);assert.equal(x.deferred_since,undefined);assert.equal(x.attempts,0);}
+  // Even with a retained window present and a clock far ahead, a waiting Sage lookup is never the starved job.
+  const outs=w.workers.outsLocal;w.workers.outsLocal=()=>true;
+  try{assert.equal(escalateStarved(w.q,{now:Date.now()+48*3600e3}),false);}finally{w.workers.outsLocal=outs;}
+  assert.equal(w.q.workerHoldGlobal,false);assert.equal(w.q.paused,false);assert.equal(w.store.queueHold(),null);
+  s.gates.get('Alpha').resolve();
+  const done=await waitAll(w,jobs);
+  assert.deepEqual(done.map(j=>j.state),['complete','complete','complete','complete'],JSON.stringify(done.map(j=>[j.state,j.code])));
+  assert.equal(s.max,1);assert.deepEqual(s.started,['Alpha','Bravo','Charlie']);
+  assert.deepEqual(done.slice(0,3).map(j=>j.performance.worker_reused),[false,true,true]);
+  const sageWindows=w.hooks.tasks.map(x=>x.window);assert.equal(sageWindows.length,3);assert.equal(new Set(sageWindows).size,1,'the second and third reused the first one\'s window');
+  assert.equal(done[3].performance.worker_reused,false,'the report read ran in a second window beside it');
+});
+test('F1 | limit 2: two Sage lookups run at once, the third waits in place',async t=>{
+  const w=await world(t,{warm:true,limit:3,sage:2});assert.equal(sageLookupLimit(w.q.policy),2);
+  const s=track(w,{hold:['Alpha','Bravo']});
+  const jobs=[sub(w,SAGE('Alpha')),sub(w,SAGE('Bravo')),sub(w,SAGE('Charlie'))];void w.q.pump();
+  await s.entered.get('Alpha').promise;await s.entered.get('Bravo').promise;
+  assert.equal(s.running,2);const third=w.store.job(jobs[2].id);assert.equal(third.state,'queued');assert.equal(third.message,SAGE_WAIT_MESSAGE);assert.equal(third.deferred_since,undefined);
+  s.gates.get('Alpha').resolve();s.gates.get('Bravo').resolve();
+  const done=await waitAll(w,jobs);assert.deepEqual(done.map(j=>j.state),['complete','complete','complete']);
+  assert.equal(s.max,2);assert.deepEqual(s.started,['Alpha','Bravo','Charlie']);
+});
+test('F1 | sage_lookup_parallel: integer 1..8, anything else 1; the policy object and its status shape are unchanged',()=>{
+  for(const v of [1,2,5,8])assert.equal(holdPolicy({sage_lookup_parallel:v}).sage_lookup_parallel,v);
+  for(const v of [0,9,-1,1.5,'2',null,undefined,true,[2],{}])assert.equal(holdPolicy({sage_lookup_parallel:v}).sage_lookup_parallel,1,JSON.stringify(v));
+  for(const cfg of [undefined,null,{},'x'])assert.equal(holdPolicy(cfg).sage_lookup_parallel,1);
+  for(const p of [undefined,null,{},{sage_lookup_parallel:0},{sage_lookup_parallel:'3'}])assert.equal(sageLookupLimit(p),1);
+  assert.equal(sageLookupLimit({sage_lookup_parallel:4}),4);
+  const p=holdPolicy({sage_lookup_parallel:3});
+  assert.deepEqual(p,{...HOLD_DEFAULTS});assert.deepEqual(Object.keys(p),Object.keys(HOLD_DEFAULTS));assert.equal('sage_lookup_parallel' in {...p},false,'not in the status block');
+});
+test('F1 | warm off: Sage lookups stay exclusive on the main runner, one at a time, with no Sage wait message',async t=>{
+  const w=await world(t,{warm:false,limit:2,sage:2});const s=track(w);
+  const messages=[];const save=w.store.save.bind(w.store);w.store.save=j=>{messages.push(j.message);return save(j);};
+  const jobs=[sub(w,SAGE('Alpha')),sub(w,SAGE('Bravo')),sub(w,SAGE('Charlie'))];await w.q.pump();
+  const done=await waitAll(w,jobs);assert.deepEqual(done.map(j=>j.state),['complete','complete','complete']);
+  assert.equal(s.max,1);assert.deepEqual(s.started,['Alpha','Bravo','Charlie']);
+  for(const j of done){assert.equal('worker_acquire_ms' in j.performance,false);assert.equal('task_own_page' in j.performance,false);}
+  assert.equal(messages.includes(SAGE_WAIT_MESSAGE),false);assert.equal(w.n.workerContexts,0);assert.equal(w.owner.authStats.task_pages,3);
 });
