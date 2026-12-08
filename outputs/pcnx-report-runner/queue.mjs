@@ -155,7 +155,8 @@ export class Queue {
     // while one is out it waits in place and reads may pass it; it runs first once the window is resolved.
     const limit=this.workers?(typeof this.workers.capacity==='function'?this.workers.capacity():this.workers.limit):1,outs=!!this.workers?.outsLocal?.();
     for(const j of pending){
-      const parallel=!!this.workers&&parallelRead(j.filters);
+      // Dec 8 2026 (own page): the pool's warm switch decides whether a Sage lookup is a pool read (browser-workers.mjs parallelRead).
+      const parallel=!!this.workers&&parallelRead(j.filters,{warm:!!this.workers.warm&&typeof this.workers.warm==='object'});
       if(!parallel&&outs){if(!j.deferred_since){j.deferred_since=new Date().toISOString();j.message='Waiting: exclusive PCNX work starts only when no worker window is retained for review. Other read requests continue meanwhile.';this.store.save(j);}continue;}
       if(this.active.size>=limit||[...this.active.values()].some(x=>!x.parallel)||!parallel&&this.active.size)break;
       this.active.set(j.id,{parallel});

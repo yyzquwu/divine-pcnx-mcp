@@ -152,10 +152,18 @@ export async function captureSageSearch(p,input,update=()=>{}){
 }
 export async function sageClientLookup(r,v,id,dir,update){
  const request=validateSageRequest(Object.fromEntries(['action','last_name','first_name','dob'].filter(k=>v[k]!==undefined).map(k=>[k,v[k]])));
+ // Dec 8 2026: checks made before the task opens or touches anything. On the main runner a surface they meet is the main
+ // window's: the queue waits under the review hold instead of failing (hold-policy.mjs mainSurface, as Runner.run does).
+ try{
  if(r.page&&!r.page.isClosed()){guard(r.page);await r.guardReportForm();}await r.open({interactive:false});guard(r.page);
  if((await r.status()).state!=='ready')throw new ReportError('SIGN_IN_REQUIRED','Complete normal PCNX verification.',409);
- await r.guardReportForm();const task=await r.acquireTaskPage();r.busy=true;let failure;
+ await r.guardReportForm();
+ }catch(e){if(!r?.preserveTaskReview)try{(await import('./hold-policy.mjs')).mainSurface(e);}catch{/* the error stays as it is */}throw e;}
+ // Dec 8 2026: on a pool window with warm windows on, the search runs on the window's own page (Runner.acquireTaskPage
+ // ownPage); everywhere else the task opens its own tab exactly as before.
+ const task=await r.acquireTaskPage({ownPage:true});r.busy=true;let failure;
  try{
+  if(task.ownPage===true)update('Opening the read-only Admission Client Search',{task_own_page:true});
   const data=await captureSageSearch(task.page,request,update),file=path.join(dir,id+'.json'),b=JSON.stringify(data,null,2);await mkdir(dir,{recursive:true});await writeFile(file,b,{flag:'wx'});
   return {snapshot_id:id,action:data.action,source_file:file,sha256:createHash('sha256').update(b).digest('hex'),generated_at:data.generated_at,records:data.candidates.length,identity_verified:false,identity_match:data.identity_match,coverage:data.coverage,changed_clinical_records:false};
  }catch(e){failure=e;if(e instanceof ReportError)try{await returnSageHome(task.page);}catch{/* Unknown surfaces remain preserved by requiredHome release. */}throw e;}finally{try{await task.release({requiredHome:true});}catch(e){if(failure instanceof ReportError)e.message+=` Search stopped: ${failure.code}.`;throw e;}finally{r.busy=false;}}
