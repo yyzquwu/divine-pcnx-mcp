@@ -72,7 +72,10 @@ export function workerCount(value=4){
   return Number(value);
 }
 // Billing, discovery and eligibility inquiries retain exclusive browser ownership.
-export const parallelRead=f=>f?.report==='patient-documents'&&f.action!=='sage_lookup'||!!reportById(f?.report);
+// Dec 8 2026 (own page): a Sage lookup (Admission Client Search) is a pool read only when the caller says warm windows are on
+// ({warm:true}: Queue.pump passes the pool's switch); it then runs on its pool window's own page like a patient lookup.
+// Without that option (every caller before this change) the answer is exactly as before: Sage lookups stay exclusive.
+export const parallelRead=(f,o)=>f?.report==='patient-documents'&&(f.action!=='sage_lookup'||o?.warm===true)||!!reportById(f?.report);
 
 // The final fence's in-page read (unchanged; named Dec 5 2026 so the shutdown-abort evidence below makes the same read).
 const FENCE_READ=({href})=>{
@@ -102,15 +105,275 @@ async function teardownFence(pages){
 // A window with any open page, or whose anchor page is still open, is never released by this rule.
 const anchorGone=page=>page==null||page.isClosed();
 
+// Dec 8 2026, warm windows: a worker window whose job finished at proved clean signed-in Home is kept ("parked") and handed to
+// the next job, which starts on it with no new context and no sign-in routing. Before, every job opened a new context, loaded
+// PCNX, routed sign-in (propagation), ran, proved Home and closed the context. The switch is the constructor option warm
+// (object or false); off (the constructor default) the pool does exactly what it did before for every input. server.mjs turns
+// it on from config.json (warmPolicy below; on when the key is absent). Nobody has seen a parked window on real PCNX pages:
+// the decisions that rest on what a page shows are the existing proofs (Runner.shutdownSurface at release, requireHome at
+// reuse) plus one pure verdict (warmLockedClose) whose value-free facts are logged as event warm_window_discard.
+export const WARM_DEFAULTS=Object.freeze({warm_workers:true,warm_worker_idle_seconds:240,warm_worker_max_jobs:40,warm_worker_max_age_minutes:45});
+const warmInt=(v,lo,hi,dflt)=>Number.isInteger(v)&&v>=lo&&v<=hi?v:dflt;
+// config.json keys (all optional; an absent or invalid value means the default, never an error), as hold-policy.mjs holdPolicy:
+// warm_workers boolean (true), warm_worker_idle_seconds 30..540 (240), warm_worker_max_jobs 1..200 (40),
+// warm_worker_max_age_minutes 1..240 (45).
+export function warmPolicy(cfg={}){
+  const read=k=>{try{return cfg?.[k];}catch{return undefined;}};
+  const on=read('warm_workers');
+  return {
+    warm_workers:typeof on==='boolean'?on:WARM_DEFAULTS.warm_workers,
+    warm_worker_idle_seconds:warmInt(read('warm_worker_idle_seconds'),30,540,WARM_DEFAULTS.warm_worker_idle_seconds),
+    warm_worker_max_jobs:warmInt(read('warm_worker_max_jobs'),1,200,WARM_DEFAULTS.warm_worker_max_jobs),
+    warm_worker_max_age_minutes:warmInt(read('warm_worker_max_age_minutes'),1,240,WARM_DEFAULTS.warm_worker_max_age_minutes)
+  };
+}
+// Why a parked window left the parked list without being reused (status().warm.discarded).
+export const WARM_DISCARD_REASONS=Object.freeze(['idle','unusable','limit','invalidated','stopping']);
+// Pure. Value-free facts about a parked window that is not at clean Home -> true only when closing it cannot lose anything a
+// person did: the read succeeded, the context holds exactly one page and it is the window's own, on the PCNX origin, with no
+// dialog, no visible Process control, no visible Discard, no visible field holding typed text, and PCNX's own lock or sign-in
+// control (#app-login-niam-unlock-button / #app-login-niam-login-button, the controls liveAuthenticated and lockedHome read)
+// visible. Anything missing, unread or of the wrong type is false (keep). Never throws.
+export function warmLockedClose(f){
+  try{
+    return !!f&&typeof f==='object'&&f.read==='ok'&&f.pages===1&&f.own_page===true&&f.origin_pcnx===true&&f.dialogs===0&&f.submits===0&&
+      f.discard===false&&f.typed===0&&f.lock_control===true;
+  }catch{return false;}
+}
+// The one in-page read behind warmLockedClose. Counts and booleans only: no text, value, label or address leaves the page.
+const WARM_FACTS_READ=({origin:pcnx})=>{
+  const visible=e=>{if(!e||!e.isConnected||!e.getClientRects().length)return false;const s=getComputedStyle(e);if(s.visibility==='hidden'||s.display==='none')return false;const r=e.getBoundingClientRect();return r.width>0&&r.height>0;};
+  const name=e=>(e.getAttribute('aria-labelledby')?.split(/\s+/).map(id=>document.getElementById(id)?.textContent||'').join(' ')||e.getAttribute('aria-label')||e.innerText||e.value||'').replace(/\s+/g,' ').trim();
+  // DIALOG_SELECTOR (report.mjs): every selector visible, except dialog[open], which counts whether visible or not.
+  const dialogs=document.querySelectorAll('dialog[open]').length+[...document.querySelectorAll('[role="dialog"],[role="alertdialog"],.p-dialog,.p-dialog-mask,.p-confirm-dialog,.modal.show')].filter(visible).length;
+  const submits=[...document.querySelectorAll('[id^="nxSubmitButton_"]')].filter(visible).length;
+  const discard=[...document.querySelectorAll('button,[role="button"],input[type="button"],input[type="submit"]')].some(e=>visible(e)&&name(e)==='Discard');
+  const lock=['app-login-niam-unlock-button','app-login-niam-login-button'].some(id=>visible(document.getElementById(id)));
+  const typed=[...document.querySelectorAll('input,textarea,[contenteditable]')].filter(e=>{
+    if(!visible(e)||e.disabled||e.readOnly)return false;
+    if(e.tagName==='TEXTAREA')return !!e.value;
+    if(e.tagName==='INPUT')return !['button','submit','reset','image','checkbox','radio','hidden','file','range','color'].includes(e.type)&&!!e.value;
+    return e.isContentEditable&&!!(e.textContent||'').trim();
+  }).length;
+  return {origin_pcnx:location.origin===pcnx,dialogs,submits,discard,lock_control:lock,typed};
+};
+const WARM_READ_MS=3000;
+// Reads the facts: the page inventory from Playwright's own records, then (only for a single own page) the one in-page read
+// within WARM_READ_MS. Never throws; an unreadable page is read:'unreadable' (keep).
+async function warmFacts(r){
+  let pages=0,own=false;
+  try{const list=r.ctx.pages().filter(p=>!p.isClosed());pages=list.length;own=pages===1&&list[0]===r.page;}
+  catch{return {read:'unreadable',pages,own_page:false};}
+  if(!own)return {read:'skipped',pages,own_page:false};
+  let timer;
+  try{
+    const raw=await Promise.race([Promise.resolve().then(()=>r.page.evaluate(WARM_FACTS_READ,{warm_facts:true,origin})),new Promise(resolve=>{timer=setTimeout(()=>resolve(null),WARM_READ_MS);})]);
+    const n=v=>Number.isSafeInteger(v)&&v>=0?Math.min(v,999):null,b=v=>typeof v==='boolean'?v:null;
+    const f={origin_pcnx:b(raw?.origin_pcnx),dialogs:n(raw?.dialogs),submits:n(raw?.submits),discard:b(raw?.discard),lock_control:b(raw?.lock_control),typed:n(raw?.typed)};
+    if(!raw||typeof raw!=='object'||Object.values(f).some(v=>v===null))return {read:'unreadable',pages,own_page:true};
+    return {read:'ok',pages,own_page:true,...f};
+  }catch{return {read:'unreadable',pages,own_page:true};}
+  finally{clearTimeout(timer);}
+}
+// The window's context or browser is already gone: nothing open is left in it to lose.
+function warmGone(r){
+  try{
+    const ctx=r?.ctx;if(!ctx||!r.page)return true;
+    const b=typeof ctx.browser==='function'?ctx.browser():null;
+    if(b&&typeof b.isConnected==='function'&&!b.isConnected())return true;
+    return r.page.isClosed()&&!ctx.pages().some(p=>!p.isClosed());
+  }catch{return false;}
+}
+// The value-free diagnostic line written for every parked window that leaves without being reused (stderr, as the other
+// connector events). Tests may switch it off to keep their output short.
+export const WARM_LOG={enabled:true};
+function warmLog(reason,outcome,surface,facts){
+  if(WARM_LOG.enabled)try{console.error(JSON.stringify({event:'warm_window_discard',reason,outcome,surface:typeof surface?.reason==='string'?surface.reason:null,...(facts?{facts}:{})}));}catch{/* a log line never reaches the pool */}
+}
+
 export class BrowserWorkers {
-  constructor(owner,limit=4,{autoClose=true}={}){this.owner=owner;this.limit=workerCount(limit);this.active=new Map();this.held=new Map();this.preparing=null;
+  constructor(owner,limit=4,{autoClose=true,warm=false}={}){this.owner=owner;this.limit=workerCount(limit);this.active=new Map();this.held=new Map();this.preparing=null;
     // 0.18.45: retained windows are keyed uniquely (a resumed job can be retained twice); outs are held windows taken
     // out of the pool while the other workers continue. Reasons and outs are fixed enums, codes and times only.
     this.heldKeys=new Map();this.reasons=new Map();this.outs=new Map();this.outLog=[];this.autoTried=new Set();this.seq=0;this.lock=Promise.resolve();
-    this.autoCloseEnabled=autoClose!==false;this.autoClosed=0;this.autoCloseLast=null;}
+    this.autoCloseEnabled=autoClose!==false;this.autoClosed=0;this.autoCloseLast=null;
+    // Dec 8 2026 (warm windows): parked windows ({r, at}, oldest first), the single idle timer, settles in flight, counters.
+    this.parked=[];this.warmTimer=null;this.warmPending=new Set();this.warmSettling=new Set();this.warm=null;this.warmOnOut=null;
+    this.warmStats={opened:0,reused:0,discarded:Object.fromEntries(WARM_DISCARD_REASONS.map(k=>[k,0])),retained:0,released_later:0,last_reuse_at:null};
+    this.setWarm(warm);}
   status(){return {limit:this.limit,active:this.active.size,review_required:this.held.size,isolation:'browser_context',available:Math.max(0,this.limit-this.held.size),
     out:[...this.outs].map(([key,m])=>({job_id:m.job_id,code:m.code,report:m.report,since:m.since,reason:this.reasons.get(key)??null})),
-    auto_close:{enabled:this.autoCloseEnabled,closed:this.autoClosed,last:this.autoCloseLast}};}
+    auto_close:{enabled:this.autoCloseEnabled,closed:this.autoClosed,last:this.autoCloseLast},
+    warm:{enabled:!!this.warm,parked:this.parked.length,opened:this.warmStats.opened,reused:this.warmStats.reused,discarded:{...this.warmStats.discarded},retained:this.warmStats.retained,released_later:this.warmStats.released_later,last_reuse_at:this.warmStats.last_reuse_at}};}
+  // Warm windows on (an options object: idleSeconds 30..540, maxJobs 1..200, maxAgeMinutes 1..240, each defaulting as
+  // WARM_DEFAULTS when invalid; now, setTimeout and clearTimeout for tests; onOut, called once for each parked window handed to
+  // the retained-window path) or off (anything else; every parked window is then discarded as 'invalidated').
+  setWarm(o){
+    if(!o||typeof o!=='object'){this.warm=null;if(this.parked.length)this.warmDiscardAll('invalidated');else this.warmSchedule();return false;}
+    this.warm={idleMs:warmInt(o.idleSeconds,30,540,WARM_DEFAULTS.warm_worker_idle_seconds)*1000,maxJobs:warmInt(o.maxJobs,1,200,WARM_DEFAULTS.warm_worker_max_jobs),
+      maxAgeMs:warmInt(o.maxAgeMinutes,1,240,WARM_DEFAULTS.warm_worker_max_age_minutes)*60000,now:typeof o.now==='function'?o.now:()=>Date.now(),
+      setTimeout:typeof o.setTimeout==='function'?o.setTimeout:setTimeout,clearTimeout:typeof o.clearTimeout==='function'?o.clearTimeout:clearTimeout};
+    this.warmOnOut=typeof o.onOut==='function'?o.onOut:null;
+    this.warmSchedule();return true;
+  }
+  warmNow(){try{const t=this.warm?this.warm.now():Date.now();return Number.isFinite(t)?t:Date.now();}catch{return Date.now();}}
+  // The single idle timer: armed for the oldest parked window's deadline, unref'd, cleared whenever nothing is parked.
+  warmSchedule(){
+    if(this.warmTimer){const t=this.warmTimer;this.warmTimer=null;try{t.clear(t.handle);}catch{}}
+    const w=this.warm;if(!w||!this.parked.length)return;
+    const due=Math.min(...this.parked.map(e=>e.at))+w.idleMs;
+    try{const handle=w.setTimeout(()=>this.warmIdle(handle),Math.max(0,due-this.warmNow()));handle?.unref?.();this.warmTimer={handle,clear:w.clearTimeout};}catch{this.warmTimer=null;}
+  }
+  // Idle: every window parked for warm_worker_idle_seconds leaves the parked list here, synchronously, before any await, so
+  // an acquire can never also take it (and a window an acquire has taken is no longer in the list).
+  warmIdle(handle){
+    if(this.warmTimer&&this.warmTimer.handle!==handle)return;
+    this.warmTimer=null;const w=this.warm;if(!w)return;
+    const now=this.warmNow(),expired=this.parked.filter(e=>now-e.at>=w.idleMs);
+    this.parked=this.parked.filter(e=>!expired.includes(e));this.warmSchedule();
+    for(const e of expired)this.warmDiscard(e,'idle');
+  }
+  warmTakeAll(){const all=this.parked;this.parked=[];this.warmSchedule();return all;}
+  warmDiscardAll(reason){return Promise.all(this.warmTakeAll().map(e=>this.warmDiscard(e,reason)));}
+  // Settles a window already taken out of the parked list. Tracked (warmDrain) and never rejects.
+  warmDiscard(e,reason){
+    const p=this.warmSettle(e.r,reason).catch(()=>'retained');
+    this.warmPending.add(p);p.then(()=>this.warmPending.delete(p));
+    return p;
+  }
+  async warmDrain(){while(this.warmPending.size)await Promise.allSettled([...this.warmPending]);}
+  // The discard rule. Context or browser gone: forget it. Today's safe shutdown surface: today's close. PCNX's own lock or
+  // sign-in screen and nothing else (warmLockedClose over one in-page read): close. Anything else, an unreadable page, or a
+  // close that throws: never closed; it goes to the existing retained-window path as a local out (warm_surface).
+  async warmSettle(r,reason){
+    this.warmStats.discarded[reason]=(this.warmStats.discarded[reason]??0)+1;
+    this.warmSettling.add(r);
+    let outcome='retained',facts=null,surface=null;
+    try{
+      if(warmGone(r)){try{await r.ctx?.close();}catch{/* already gone */}outcome='forgotten';}
+      else{
+        surface=await Promise.resolve().then(()=>r.shutdownSurface()).catch(()=>({safe:false,reason:'surface_unknown'}));
+        if(surface?.safe===true){try{await r.close();outcome='closed';}catch{outcome='retained';}}
+        else{
+          const ctx=r.ctx,page=r.page;
+          facts=await warmFacts(r);
+          let same=false;try{const list=ctx.pages().filter(p=>!p.isClosed());same=r.ctx===ctx&&r.page===page&&list.length===1&&list[0]===page;}catch{same=false;}
+          if(same&&warmLockedClose(facts)){try{await r.close();outcome='closed';}catch{outcome='retained';}}
+        }
+      }
+    }catch{outcome='retained';}
+    finally{this.warmSettling.delete(r);}
+    if(outcome==='forgotten'){r.ctx=null;r.page=null;}
+    // close() closes every window it can reach (parked, settling, held); a window settled after it began is not kept.
+    if(outcome==='retained'&&!this.torn)this.warmRetain(r);
+    warmLog(reason,outcome,surface,facts);
+    return outcome;
+  }
+  // Follow-up 1 (Dec 8 2026): a parked window that went to the retained path (warm:true) may leave by itself later, in the
+  // watch's resolveOuts pass, when the Home proof did not release it: its context or browser is gone (forgotten), or it
+  // holds exactly its own one page and warmLockedClose says PCNX's own lock or sign-in screen and nothing else (closed
+  // through the window's own close, the inventory re-checked immediately before). Never for any other out. Runs inside
+  // serial (called only from resolveOuts). KEEP_PERSON_TABS applies exactly as in resolveOne. True when it left.
+  async warmReleaseLater(key){
+    const r=this.held.get(key);
+    if(!r||this.outs.get(key)?.warm!==true||this.reasons.get(key)!=='warm_surface')return false;
+    let outcome=null,facts=null;
+    try{
+      if(warmGone(r)){
+        try{await r.ctx?.close();}catch{/* already gone */}
+        if(this.held.get(key)!==r)return false;
+        r.ctx=null;r.page=null;outcome='forgotten';
+      }else{
+        const ctx=r.ctx,page=r.page;
+        let pages;try{pages=[...ctx.pages()];}catch{return false;}
+        if(KEEP_PERSON_TABS.enabled&&!await connectorOwnsAll(r,pages))return false;
+        facts=await warmFacts(r);
+        const same=()=>{try{const list=ctx.pages().filter(p=>!p.isClosed());return this.held.get(key)===r&&r.ctx===ctx&&r.page===page&&!page.isClosed()&&list.length===1&&list[0]===page;}catch{return false;}};
+        if(!warmLockedClose(facts)||!same())return false;
+        try{await r.close({context:ctx});}catch{return false;}
+        if(this.held.get(key)!==r)return false;
+        outcome='closed';
+      }
+    }catch{return false;}
+    this.forget(key);this.warmStats.released_later++;
+    warmLog('released_later',outcome,null,facts);
+    return true;
+  }
+  // The existing retained-window path, as a local out: the other workers continue, it shows in status().out with reason
+  // warm_surface, and resolveOuts / reviewResolved / showReview / close treat it like every other retained window.
+  warmRetain(r){
+    const since=new Date().toISOString(),key=this.keep(`warm:${r?.ownerJob??'window'}`,r,'warm_surface');
+    this.markOut(key,{job_id:r?.ownerJob??null,code:'WORKER_REVIEW_REQUIRED',report:null,since,auth:false,warm:true});
+    this.warmStats.retained++;
+    try{this.warmOnOut?.({key,since});}catch{/* an alert never reaches the pool */}
+    return key;
+  }
+  // Release-time parking, after today's own proof for closing passed ({safe:true,reason:'home'}). False: close as today.
+  async warmPark(id,slot,r){
+    try{
+      const w=this.warm,m=r?.warm;
+      if(!w||!m||this.stopping||this.torn||r.taskAuthInvalid)return false;
+      if(m.jobs>=w.maxJobs||this.warmNow()-m.createdAt>=w.maxAgeMs){this.warmStats.discarded.limit++;return false;}
+      if(await r.isAuthenticated()!==true)return false;
+      if(this.warm!==w||this.stopping||this.torn||this.active.get(id)!==slot||r.taskAuthInvalid)return false;
+      this.active.delete(id);this.parked.push({r,at:this.warmNow()});this.warmSchedule();
+      return true;
+    }catch{return false;}
+  }
+  // Acquire-time reuse: the most recently parked window first; an unusable one is settled and the next one tried. Reads only:
+  // nothing is clicked, typed, navigated or reloaded. Null when none is usable (the caller then opens a fresh window).
+  async warmReuse(id,slot,seed){
+    for(;;){
+      const e=this.parked.pop();this.warmSchedule();
+      if(!e)return null;
+      let verdict;try{verdict=await this.warmUsable(e.r,seed);}catch{verdict='unusable';}
+      const o=this.owner;
+      if(verdict==='ok'&&!(o.browser===seed.browser&&o.ctx===seed.context&&o.page===seed.page))verdict='invalidated';
+      if(this.stopping||this.torn)verdict='stopping';
+      // Follow-up 1 (Dec 8 2026): a window proved usable whose slot is no longer this job's (pool not stopping) is not this
+      // window's fault: it goes back to the parked list with its own time, and no other parked window is touched.
+      if(verdict==='ok'&&this.active.get(id)!==slot){
+        const i=this.parked.findIndex(x=>x.at>e.at);this.parked.splice(i<0?this.parked.length:i,0,e);this.warmSchedule();
+        return null;
+      }
+      if(verdict==='ok'){
+        const r=e.r;slot.runner=r;r.ownerJob=id;r.warm.jobs++;r.warmReused=true;
+        // Per-job fields a fresh window starts without (see reports/warm.md); the window's own task seed is kept.
+        delete r.taskAuthDiagnostics;delete r.authMessage;
+        // Follow-up 1: seeded as a fresh window is, from this acquire's prepare() snapshot (a chart job's task tab is seeded
+        // from r.auth.session merged with the window's own taskSeed, Runner.acquireTaskPage); the cfg object is unchanged.
+        r.auth={cfg:r.auth?.cfg??{auto_sign_in:false,reuse_session:false,headless:false},session:seed.snapshot};
+        for(const set of [r.ownedPages,r.createdPages])if(set instanceof Set)for(const p of [...set])if(p!==r.page&&p.isClosed())set.delete(p);
+        this.warmStats.reused++;this.warmStats.last_reuse_at=new Date(this.warmNow()).toISOString();
+        return r;
+      }
+      await this.warmDiscard(e,verdict==='ok'?'unusable':verdict);
+    }
+  }
+  async warmUsable(r,seed){
+    const w=this.warm,m=r?.warm;
+    if(!w||!m)return 'unusable';
+    if(m.seed.browser!==seed.browser||m.seed.context!==seed.context||m.seed.page!==seed.page)return 'invalidated';
+    if(m.jobs>=w.maxJobs||this.warmNow()-m.createdAt>=w.maxAgeMs)return 'limit';
+    if(r.busy||r.taskAuthInvalid)return 'unusable';
+    const ctx=r.ctx,page=r.page;
+    const one=()=>{try{const list=ctx.pages().filter(p=>!p.isClosed());return r.ctx===ctx&&r.page===page&&!!page&&!page.isClosed()&&list.length===1&&list[0]===page;}catch{return false;}};
+    if(!ctx||!one())return 'unusable';
+    // The same proof a fresh window passes before it gets a job (no transition: any surface or sign-in need throws).
+    await this.requireHome(r);
+    return one()?'ok':'unusable';
+  }
+  // Runner.background()'s own first test: it replaces (closes) the owner's browser only when the owner is visible now and not
+  // configured to stay visible. Parked windows in that browser would die with it, so they are settled first. Called only
+  // when something is parked: with nothing parked, the handoff runs exactly as before.
+  async warmBeforeHandoff(r){
+    let hands=false;try{hands=r.headless===false&&!!r.browser&&r.auth?.cfg?.headless!==false;}catch{hands=false;}
+    if(!hands)return;
+    const inside=this.parked.filter(e=>{try{return e.r.ctx?.browser?.()===r.browser;}catch{return true;}});
+    if(!inside.length)return;
+    this.parked=this.parked.filter(e=>!inside.includes(e));this.warmSchedule();
+    await Promise.all(inside.map(e=>this.warmDiscard(e,'invalidated')));
+  }
   // Serializes review proofs: Connect's reviewResolved and the watch's resolveOuts never interleave.
   serial(fn){const run=this.lock.then(fn,fn);this.lock=run.catch(()=>{});return run;}
   keep(id,r,reason){let key=id;if(this.held.has(key))key=`${id}#${++this.seq}`;this.held.set(key,r);this.heldKeys.set(id,key);this.reasons.set(key,reason);return key;}
@@ -141,10 +404,13 @@ export class BrowserWorkers {
   }
   recentOuts(ms,now=Date.now(),{retainedOnly=false}={}){
     const outs=retainedOnly?[...this.outs.values()]:this.outLog;
-    return outs.filter(m=>now-Date.parse(m.since)<=ms).length;
+    // Dec 8 2026: a parked window handed to the retained path (warm:true) never counts toward the cluster rule.
+    return outs.filter(m=>!m.warm&&now-Date.parse(m.since)<=ms).length;
   }
   capacity(){return Math.max(0,this.limit-this.held.size);}
-  invalidateAuth(){const r=this.owner;if(r.ctx&&r.page)r.taskAuthInvalid={context:r.ctx,anchor:r.page};}
+  invalidateAuth(){const r=this.owner;if(r.ctx&&r.page)r.taskAuthInvalid={context:r.ctx,anchor:r.page};
+    // Dec 8 2026: parked windows leave the parked list now (synchronously) and are settled by the discard rule.
+    if(this.parked.length)this.warmDiscardAll('invalidated');}
   async reviewBrowser(seed){
     if(!this.owner.headless)return seed.browser;
     if(this.browser?.isConnected())return this.browser;
@@ -172,7 +438,8 @@ export class BrowserWorkers {
     this.preparing=(async()=>{
       const r=this.owner;
       // A background handoff replaces the owner's browser; never while a retained window may live in it.
-      try{if(!this.active.size){await r.open({interactive:false});if(!this.held.size)await r.background();}}
+      // Dec 8 2026: parked windows that live in a browser the handoff would close are settled first (warmBeforeHandoff).
+      try{if(!this.active.size){await r.open({interactive:false});if(!this.held.size&&this.parked.length)await this.warmBeforeHandoff(r);if(!this.held.size)await r.background();}}
       catch(e){if(MAIN_SURFACE.has(e?.code))e.main_surface=true;throw e;}
       const held=await settleOpeningOverlay(r,await r.modalError());if(held){if(MAIN_SURFACE.has(held.code))held.main_surface=true;throw held;}
       if(!await r.isAuthenticated())throw new ReportError('SIGN_IN_REQUIRED','Parallel reads require a verified Divine session.',409);
@@ -193,11 +460,26 @@ export class BrowserWorkers {
     try{
       const seed=await (ready||this.prepare()),owner=this.owner;
       if(owner.browser!==seed.browser||owner.ctx!==seed.context||owner.page!==seed.page)throw new ReportError('SIGN_IN_REQUIRED','The main session changed during worker preparation.',409);
+      // Dec 8 2026 (warm windows): a parked window proved usable serves this job: no new context, no Home load, no routing.
+      if(this.parked.length){
+        const warm=await this.warmReuse(id,slot,seed);if(warm)return warm;
+        // Follow-up 1: this job's slot was released while a parked window was being proved; nothing is opened for it.
+        if(this.active.get(id)!==slot&&!this.stopping)throw Object.assign(new ReportError('BUSY','All browser workers are occupied.',409),{worker_capacity:true});
+        // Capacity: parked + active + held never exceeds the limit; the oldest parked windows make room for a fresh one.
+        while(this.parked.length&&this.parked.length+this.active.size+this.held.size>this.limit){const e=this.parked.shift();this.warmSchedule();await this.warmDiscard(e,'limit');}
+        // A parked window that could not be closed went to the retained path and took this job's room: no window is opened
+        // beyond the limit. The queue puts the job back in line (queue.mjs, worker_capacity); nothing was opened for it.
+        if(this.active.size+this.held.size>this.limit)throw Object.assign(new ReportError('BUSY','All browser workers are occupied.',409),{worker_capacity:true});
+      }
       const r=new Runner(owner.dir,owner.pw,{bootstrapTaskSession:owner.bootstrapTaskSession});slot.runner=r;
       r.headless=false;r.preserveTaskReview=true;r.auth={cfg:{auto_sign_in:false,reuse_session:false,headless:false},session:seed.snapshot};
+      // Dec 8 2026 (own page): the window asks the pool whether warm windows are on now (Runner.ownPageAllowed; read only).
+      r.warmOn=()=>!!this.warm;
       const browser=await this.reviewBrowser(seed);
       if(this.stopping)throw new ReportError('STOPPING','The worker pool is stopping.',503);
       r.ctx=await browser.newContext({acceptDownloads:true,storageState:seed.snapshot.storage_state});
+      // Dec 8 2026 (warm windows, only when on): the window's birth time, jobs served and the owner identity it was seeded from.
+      if(this.warm){this.warmStats.opened++;r.warm={createdAt:this.warmNow(),jobs:1,seed:{browser:seed.browser,context:seed.context,page:seed.page}};r.warmReused=false;}
       // DEFECT-WORKERS-03 (Dec 3 2026): the worker's own close is installed as soon as its context exists. Before, a pool
       // close() racing this acquire (during installSessionStorage) reached the inherited Runner.close, which only forgot the
       // context (a worker runner has no browser to close), so the new, still empty context stayed open.
@@ -241,7 +523,8 @@ export class BrowserWorkers {
       this.active.delete(id);throw e;
     }
   }
-  async release(id,{preserve=false,interrupted=false}={}){
+  // completed (Dec 8 2026): Queue.execute says the job completed; only such a window may be parked (warm windows).
+  async release(id,{preserve=false,interrupted=false,completed=false}={}){
     const slot=this.active.get(id);if(!slot)return;
     const r=slot.runner;
     try{
@@ -249,6 +532,8 @@ export class BrowserWorkers {
       // 0.18.45: the shutdown-surface reason is kept (a fixed enum) so a retained window says why it was retained.
       const surface=interrupted?{safe:true}:await r.shutdownSurface();
       if(!surface.safe){this.keep(id,r,surface.reason||'surface_unsafe');return false;}
+      // Dec 8 2026 (warm windows; never when off): parked instead of closed, only on today's own condition for closing.
+      if(this.warm&&!interrupted&&completed===true&&surface.reason==='home'&&await this.warmPark(id,slot,r))return true;
       await r.close();return true;
     }catch{this.keep(id,r,'close_failed');return false;}
     finally{this.active.delete(id);}
@@ -277,7 +562,8 @@ export class BrowserWorkers {
   // 0.18.45: an out-of-pool window that a person returned to clean Home rejoins the pool. Same per-page proof and
   // final fence as reviewResolved, applied to one retained window while the other workers keep running.
   async resolveOuts(){
-    return this.serial(async()=>{let n=0;for(const key of [...this.outs.keys()])if(await this.resolveOne(key))n++;return n;});
+    // Follow-up 1: a warm out the Home proof did not release gets the warm discard rule again (warmReleaseLater).
+    return this.serial(async()=>{let n=0;for(const key of [...this.outs.keys()])if(await this.resolveOne(key)||this.outs.get(key)?.warm===true&&await this.warmReleaseLater(key))n++;return n;});
   }
   async resolveClosed(){
     return this.serial(async()=>{
@@ -339,6 +625,10 @@ export class BrowserWorkers {
   async showReview(){for(const r of this.held.values())for(const p of r.ctx?.pages()||[])if(!p.isClosed())await p.bringToFront();}
   async cancel(){
     this.stopping=true;
+    // Dec 8 2026 (warm windows): parked windows are settled by the discard rule alongside today's closes, within a bound
+    // (a page still being read then finishes on its own; close() reaches it). Nothing parked: exactly as before.
+    const parked=this.parked.length?this.warmStop():null;
+    try{
     // Dec 5 2026 (switch evidence): with switch_evidence on, each window is first noted (inventory in hand, plus one fence read
     // that is never awaited), then closed exactly as before.
     if(!CAREFUL_CANCEL.enabled){for(const slot of this.active.values()){if(switchEvidenceOn())cancelEvidence(slot.runner);await slot.runner?.ctx?.close();}return;}
@@ -348,7 +638,9 @@ export class BrowserWorkers {
     const slots=[...this.active.values()];
     const proved=await Promise.all(slots.map(slot=>this.cancelProof(slot.runner)));
     for(const [i,slot] of slots.entries())if(proved[i]&&slot.runner?.ctx===proved[i])await proved[i].close();
+    }finally{if(parked)await parked;}
   }
+  async warmStop(){let timer;try{await Promise.race([this.warmDiscardAll('stopping'),new Promise(resolve=>{timer=setTimeout(resolve,WARM_READ_MS+1000);timer.unref?.();})]);}catch{/* never reaches the abort */}finally{clearTimeout(timer);}}
   // Resolves to the worker's context when its only page is proved at clean authenticated Home (the single retained-window
   // Home proof, proveHeld, then the final DOM fence) within CAREFUL_CANCEL.proofMs; otherwise null. Never throws or clicks.
   async cancelProof(r){
@@ -367,10 +659,13 @@ export class BrowserWorkers {
   // as before, in the same order, then the separate review browser, then the bookkeeping is cleared; the first failure
   // is then thrown unchanged, so a caller sees the same rejection it saw when the loop stopped at that window.
   async close(){
-    this.stopping=true;let failed=null;
+    this.stopping=true;this.torn=true;let failed=null;
     const attempt=async fn=>{try{await fn();}catch(e){failed??={e};}};
     for(const slot of this.active.values())await attempt(()=>slot.runner?.close());
     for(const r of this.held.values())await attempt(()=>r.close());
+    // Dec 8 2026 (warm windows): parked windows, and any still being settled, get the same close as the windows above.
+    for(const e of this.warmTakeAll()){this.warmStats.discarded.stopping++;await attempt(()=>e.r.close());}
+    for(const r of [...this.warmSettling])await attempt(()=>r.close());
     if(this.browser&&this.browser!==this.owner.browser)await attempt(()=>this.browser.close());
     this.browser=null;this.active.clear();this.held.clear();this.outs.clear();this.reasons.clear();this.heldKeys.clear();
     if(failed)throw failed.e;

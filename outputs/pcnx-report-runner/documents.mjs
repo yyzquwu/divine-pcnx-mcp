@@ -54,7 +54,7 @@ export function validateDocuments(v){
 }
 export async function documents(r,v,id,dir,update,store){
  if(v.action==='sage_lookup')return (await import('./sage-client-search.mjs')).sageClientLookup(r,v,id,dir,update);
- let clock=Date.now();const mark=(key,message)=>{const now=Date.now();update(message,{[key]:Math.max(0,now-clock)});clock=now;};
+ let clock=Date.now();const mark=(key,message,extra)=>{const now=Date.now();update(message,{...extra,[key]:Math.max(0,now-clock)});clock=now;};
  let parent,ownedSubmitId,ownedSearch;
  if(v.action==='document'){
   parent=await (await import('./document-detail.mjs')).resolveDocument(store,dir,v.index_snapshot_id,v.document_id);
@@ -64,15 +64,20 @@ export async function documents(r,v,id,dir,update,store){
   parent=await (await import('./document-batch.mjs')).resolveBatch(store,dir,{index_snapshot_id:v.index_snapshot_id,document_ids:v.document_ids});
   v={...v,patid:parent.identity.patid,expected_name:parent.identity.name};
  }
+ // Dec 8 2026: these checks run before the task opens or touches anything; on the main runner a surface they meet is the
+ // main window's, so the queue waits under the review hold instead of failing (mainSurface, as Runner.run does).
+ try{
  if(r.page&&!r.page.isClosed()){guard(r.page);await r.guardReportForm();}
  await r.open({interactive:false});guard(r.page);
  if((await r.status()).state!=='ready')throw new ReportError('SIGN_IN_REQUIRED','Complete normal PCNX verification.',409);
  await r.guardReportForm();
+ }catch(e){throw await preOpenError(r,e);}
  mark('preflight_ms','Preparing a dedicated PCNX page');
- const task=await r.acquireTaskPage({readOnly:!v.form}),p=task.page;let identity=null,chartSummary=null;
+ // Dec 8 2026: a lookup (search only, no chart) asks for the worker window's own page (Runner.acquireTaskPage ownPage).
+ const task=await r.acquireTaskPage(v.action==='lookup'&&!v.form&&!v.patid?{readOnly:!v.form,ownPage:true}:{readOnly:!v.form}),p=task.page;let identity=null,chartSummary=null;
  r.busy=true;
  try{
-  mark('task_page_ms','Inspecting approved PCNX document controls');
+  mark('task_page_ms','Inspecting approved PCNX document controls',task.ownPage===true?{task_own_page:true}:undefined);
   const discard=p.getByRole('button',{name:'Discard',exact:true});
   guard(p);if(!p.url().endsWith('/home')||await discard.isVisible())throw new ReportError('FORM_OPEN','The owned document page did not open at an empty PCNX Home.',409);
   if(['lookup','index','profile','document','documents','loc','chart'].includes(v.action)||v.patid){
@@ -150,5 +155,23 @@ export async function documents(r,v,id,dir,update,store){
   // A detached/redirected owned page must not hide the operation's original error.
   try{await mkdir(dir,{recursive:true});await writeFile(path.join(dir,`${id}.failure.json`),JSON.stringify({code:reportCode(e.code),surface:await reportSurface(p),...(e.document_diagnostics?{document_diagnostics:e.document_diagnostics}:{}),generated_at:new Date().toISOString()},null,2));}catch{}
   throw e;
- }finally{try{await task.release({ownedSubmitId,ownedForm:v.form,ownedSearch});}finally{r.busy=false;}}
+ }finally{try{
+  const cleared=task.ownPage===true&&ownedSearch!==undefined?await clearOwnSearch(p):true;
+  await task.release({ownedSubmitId,ownedForm:v.form,ownedSearch});
+  if(!cleared)throw Object.assign(new ReportError('WORKER_REVIEW_REQUIRED','The patient search could not be cleared from the worker window. Its original window was preserved for review.',409),{worker_review_required:true});
+ }finally{r.busy=false;}}
+}
+// Dec 8 2026 (own page): the window's own page stays open after a lookup, so the search text the task typed is cleared the
+// way the task clears it before typing (empty the same box, then wait for the result rows to hide). The only page action the
+// own page adds. False when either step fails: release still runs its review (which finds any text left), and the caller then
+// fails the job for review so the window is kept, never parked or closed.
+async function clearOwnSearch(p){
+ try{guard(p);await p.getByRole('textbox',{name:'What can I help you find?',exact:true}).fill('');await p.getByRole('row').filter({hasText:/\(\d+\)/}).first().waitFor({state:'hidden'});return true;}catch{return false;}
+}
+// Dec 8 2026: an error met before the task opened anything. On the main runner a main-window surface code is marked
+// (hold-policy.mjs mainSurface; loaded lazily: hold-policy imports queue.mjs, which imports this module); a pool window's
+// error is returned unchanged. Never replaces the error.
+async function preOpenError(r,e){
+ if(r?.preserveTaskReview)return e;
+ try{return (await import('./hold-policy.mjs')).mainSurface(e);}catch{return e;}
 }

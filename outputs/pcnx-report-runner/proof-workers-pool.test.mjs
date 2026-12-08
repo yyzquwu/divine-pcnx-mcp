@@ -221,8 +221,12 @@ import {workerCount} from './browser-workers.mjs';
 // Any other difference fails. After the first allowed difference the two histories are no longer comparable and stop.
 const pageState=p=>p?`${p.tag}:${p.closed?'closed':p.surface}:${p.authed?1:0}:${p.url_===HOME?'home':p.url_}`:'none';
 function guardPool(Cls){const world=new World(),owner=world.owner(),w=new Cls(owner,3,{autoClose:true});return {world,owner,w};}
+// Dec 8 2026: status() gained warm (browser-workers.mjs warm windows), which the frozen copy does not have. This guard runs the
+// pool with the switch off (the constructor default), so the live field must be exactly the off state and is then left out.
+const WARM_OFF={enabled:false,parked:0,opened:0,reused:0,discarded:{idle:0,unusable:0,limit:0,invalidated:0,stopping:0},retained:0,released_later:0,last_reuse_at:null};
 function snap({w,world}){
-  const st=w.status();
+  const {warm,...st}=w.status();
+  if(warm!==undefined)assert.deepEqual(warm,WARM_OFF);
   return {
     active:[...w.active].map(([id,s])=>[id,s.runner?(s.runner.ctx?.tag??null):'no-runner',pageState(s.runner?.page)]),
     held:[...w.held].map(([k,r])=>[k,w.reasons.get(k)??null,w.outs.has(k),r?.ctx?.tag??null,pageState(r?.page)]),

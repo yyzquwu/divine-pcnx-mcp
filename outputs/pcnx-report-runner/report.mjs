@@ -214,6 +214,24 @@ function editedTaskField(page,ownedSearch){
     return field.value!==field.defaultValue;
   }),ownedSearch).catch(()=>true);
 }
+// The owned task surface review of Runner.acquireTaskPage, moved here unchanged (Dec 8 2026) so the window's own page
+// (acquireOwnTaskPage) runs the same review. s: the task's page, anchor, context, readOnly, reuseOnly, acquired, annotate.
+async function taskReview(r,{page,anchor,context,readOnly,reuseOnly,acquired,annotate},{finish=false,ownedSubmitId,requiredHome=false,ownedSearch}={}){
+      if(page.isClosed())return null;
+      if(requiredHome){
+        let safe=false;
+        try{safe=page.url()===`${origin}/#/home`&&await r.isAuthenticated(page)&&await page.getByRole('textbox',{name:'What can I help you find?',exact:true}).isVisible()&&!await page.locator(DIALOG_SELECTOR).count()&&!await page.getByRole('button',{name:'Discard',exact:true}).isVisible()&&!await page.locator('[id^="nxSubmitButton_"]:visible').count()&&context.pages().every(p=>p===anchor||p===page||p.isClosed());}catch{/* An unreadable owned surface must be retained for review. */}
+        if(!safe){const e=new ReportError('WORKER_REVIEW_REQUIRED','The owned read-only task did not return to clean Home; its original window was preserved.',409);e.worker_review_required=true;return e;}
+      }
+      if(!r.preserveTaskReview&&!readOnly&&!reuseOnly)return null;
+      const modal=await r.modalError(page),authenticated=await r.isAuthenticated(page);
+      const submits=await page.locator('[id^="nxSubmitButton_"]:visible').evaluateAll(es=>es.map(e=>e.id)),ownedForm=finish&&ownedSubmitId&&submits.length===1&&submits[0]===ownedSubmitId;
+      if((reuseOnly||finish&&acquired)&&new URL(page.url()).origin!==origin||modal&&modal.code!=='SIGN_IN_REQUIRED'||!ownedForm&&(await page.getByRole('button',{name:'Discard',exact:true}).isVisible()||submits.length)||!finish&&authenticated&&page.url()!==`${origin}/#/home`||context.pages().some(p=>p!==anchor&&p!==page&&!p.isClosed())||
+        finish&&readOnly&&await editedTaskField(page,ownedSearch)){
+        const e=!reuseOnly&&modal&&modal.code!=='SIGN_IN_REQUIRED'?modal:new ReportError('WORKER_REVIEW_REQUIRED',reuseOnly?'The owned task opened an unexpected form or popup. Review its original window before continuing.':'The document task opened an unexpected form or popup. Review its original window before continuing.',409);e.worker_review_required=true;return annotate(e,finish);
+      }
+      return null;
+}
 // Dec 3 2026 (DEFECT-WORKERS-07, DEFECT-REPORT-06): content on a Home page that a stricter "clean Home" can refuse, one switch
 // per form, ALL OFF. Nothing records what a real PCNX Home page holds; a form that is ordinarily present on Home would keep every
 // worker window and stop the queue for a person, so each form stays off until counts from real pages show it is absent there.
@@ -379,7 +397,15 @@ export class Runner {
       finally{p.off('popup',track);for(const page of popups)page.off('popup',track);}
     }};
   }
-  async acquireTaskPage({readOnly=false,reuseOnly=false}={}){
+  // Dec 8 2026 (own page): true only on a worker window of the pool (preserveTaskReview) that was opened while warm windows
+  // were on (r.warm) and while they are still on (warmOn, installed by browser-workers.mjs acquire). Everywhere else false.
+  ownPageAllowed(){
+    try{return this.preserveTaskReview===true&&!!this.warm&&typeof this.warm==='object'&&typeof this.warmOn==='function'&&this.warmOn()===true;}catch{return false;}
+  }
+  // ownPage (Dec 8 2026): a task that ends at clean Home (patient lookup, Sage lookup) asks to run on the window's own page.
+  // Honoured only where ownPageAllowed(); otherwise ignored and the task gets its own tab exactly as before.
+  async acquireTaskPage({readOnly=false,reuseOnly=false,ownPage=false}={}){
+    if(ownPage===true&&!reuseOnly&&this.ownPageAllowed())return this.acquireOwnTaskPage({readOnly});
     if(reuseOnly){
       const held=await this.modalError();
       if(held)throw mainSurface(held);
@@ -400,22 +426,8 @@ export class Runner {
       }catch{/* Observation cannot replace the operation's error. */}
       return e;
     };
-    const reviewError=async({finish=false,ownedSubmitId,requiredHome=false,ownedSearch}={})=>{
-      if(page.isClosed())return null;
-      if(requiredHome){
-        let safe=false;
-        try{safe=page.url()===`${origin}/#/home`&&await this.isAuthenticated(page)&&await page.getByRole('textbox',{name:'What can I help you find?',exact:true}).isVisible()&&!await page.locator(DIALOG_SELECTOR).count()&&!await page.getByRole('button',{name:'Discard',exact:true}).isVisible()&&!await page.locator('[id^="nxSubmitButton_"]:visible').count()&&context.pages().every(p=>p===anchor||p===page||p.isClosed());}catch{/* An unreadable owned surface must be retained for review. */}
-        if(!safe){const e=new ReportError('WORKER_REVIEW_REQUIRED','The owned read-only task did not return to clean Home; its original window was preserved.',409);e.worker_review_required=true;return e;}
-      }
-      if(!this.preserveTaskReview&&!readOnly&&!reuseOnly)return null;
-      const modal=await this.modalError(page),authenticated=await this.isAuthenticated(page);
-      const submits=await page.locator('[id^="nxSubmitButton_"]:visible').evaluateAll(es=>es.map(e=>e.id)),ownedForm=finish&&ownedSubmitId&&submits.length===1&&submits[0]===ownedSubmitId;
-      if((reuseOnly||finish&&acquired)&&new URL(page.url()).origin!==origin||modal&&modal.code!=='SIGN_IN_REQUIRED'||!ownedForm&&(await page.getByRole('button',{name:'Discard',exact:true}).isVisible()||submits.length)||!finish&&authenticated&&page.url()!==`${origin}/#/home`||context.pages().some(p=>p!==anchor&&p!==page&&!p.isClosed())||
-        finish&&readOnly&&await editedTaskField(page,ownedSearch)){
-        const e=!reuseOnly&&modal&&modal.code!=='SIGN_IN_REQUIRED'?modal:new ReportError('WORKER_REVIEW_REQUIRED',reuseOnly?'The owned task opened an unexpected form or popup. Review its original window before continuing.':'The document task opened an unexpected form or popup. Review its original window before continuing.',409);e.worker_review_required=true;return annotate(e,finish);
-      }
-      return null;
-    };
+    // Dec 8 2026: the review itself moved unchanged into taskReview (above the class) so the own-page path runs the same one.
+    const reviewError=o=>taskReview(this,{page,anchor,context,readOnly,reuseOnly,acquired,annotate},o);
     const release=async({ownedSubmitId,ownedForm,requiredHome=false,ownedSearch}={})=>{
       if(released||preserved)return;released=true;
       if(this.preserveTaskReview&&this.ctx===context&&this.page===page&&context.pages().every(p=>p===anchor||p===page||p.isClosed())&&await returnOwnedPrintout(page,DIALOG_SELECTOR,origin,{form:ownedForm,submitId:ownedSubmitId})&&!await this.waitAuthenticated(page))fail('SIGN_IN_REQUIRED','The owned printout page did not return to its authenticated state.',409);
@@ -474,6 +486,36 @@ export class Runner {
       acquired=true;this.noteAuth('task_session_restored');
       return {page,release};
     }catch(e){const review=await reviewError().catch(()=>null);if(review){preserved=true;e=review;}await release();throw e;}
+  }
+  // Dec 8 2026 (own page; only through acquireTaskPage with ownPage honoured): the task runs on the worker window's own page.
+  // No new tab, no navigation, no session routing. Handed out only after the same reads BrowserWorkers.requireHome makes
+  // before a job (no dialog, no other page, signed in, clean Home, no other page again), on an unchanged window. Any failed
+  // or unreadable proof: WORKER_REVIEW_REQUIRED with worker_review_required (the pool keeps the window for review).
+  // release runs taskReview with requiredHome (plus the edited-field check for read-only callers, with no owned search
+  // excepted: the page stays open, so text the task typed must be gone) and never closes the page. A failed review keeps
+  // the page as it is and throws the review error, as the tab path does.
+  async acquireOwnTaskPage({readOnly=false}={}){
+    const context=this.ctx,page=this.page;let released=false,preserved=false;
+    const annotate=async(e,finish)=>{
+      if(!readOnly)return e;
+      try{e.report_failure={primary_stage:finish?'report_cleanup':'report_setup',primary_code:reportCode(e.code),surface:await reportSurface(page,{ownedPopupCount:0})};}catch{/* Observation cannot replace the operation's error. */}
+      return e;
+    };
+    const review=(message)=>{const e=new ReportError('WORKER_REVIEW_REQUIRED',message,409);e.worker_review_required=true;return e;};
+    const same=()=>{try{return !!context&&!!page&&this.ctx===context&&this.page===page&&!page.isClosed()&&context.pages().every(p=>p===page||p.isClosed());}catch{return false;}};
+    let ok=false;
+    try{ok=same()&&!await this.modalError(page)&&same()&&await this.isAuthenticated(page)&&same()&&await this.reportReviewResolved()&&same();}catch{ok=false;}
+    if(!ok)throw await annotate(review('The worker window was not at clean signed-in Home with no other page before this task. Its original window was preserved for review.'),false);
+    const release=async()=>{
+      if(released||preserved)return;released=true;
+      const changed=()=>review('The worker window changed during this task. Its original window was preserved for review.');
+      let e;
+      try{e=same()?await taskReview(this,{page,anchor:page,context,readOnly,reuseOnly:false,acquired:true,annotate},{finish:true,requiredHome:true}):changed();}
+      catch{e=review('The worker window could not be read after this task. Its original window was preserved for review.');}
+      if(!e&&!same())e=changed();
+      if(e){preserved=true;throw e;}
+    };
+    return {page,release,ownPage:true};
   }
   // 0.18.43: unattended routing never starts over a visible PCNX form, dialog or extra page, even on a locked page or with
   // the anchor on an identity-provider origin. Read-only. The routing loop repeats this before every action.

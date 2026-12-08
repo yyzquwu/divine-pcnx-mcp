@@ -13,6 +13,7 @@ import { Queue, alertHold, signInWaitMessage } from './queue.mjs';
 import { AutoReconnect, installAutoReconnect, CODES as RECONNECT, explicitRequest, isRefusal } from './auto-reconnect.mjs';
 import { configureSwitchEvidence } from './switch-evidence.mjs';
 import {restartOwnSignIn} from './auth.mjs';
+import {configureSigninInert} from './signin-inert.mjs'; // Dec 8 2026: config.json signin_inert_recovery
 import { inquire, dates } from './inquiry.mjs';
 import {documents} from './documents.mjs';
 import {readDocuments} from './document-store.mjs';
@@ -25,9 +26,9 @@ import {envPath} from './paths.mjs';
 import {billingLifetime} from './billing-lifetime.mjs';
 import {BillingKernel} from './billing-kernel.mjs';
 import {authTelemetry} from './billing-auth.mjs';
-import {BrowserWorkers,workerCount} from './browser-workers.mjs';
+import {BrowserWorkers,workerCount,warmPolicy} from './browser-workers.mjs';
 import {startKeepAlive,keepAliveMinutes} from './keep-alive.mjs';
-import {holdPolicy,startHoldWatch,configureSigninCluster,SIGNIN_CLUSTER} from './hold-policy.mjs';
+import {holdPolicy,startHoldWatch,configureSigninCluster,SIGNIN_CLUSTER,noteOuts} from './hold-policy.mjs';
 import {startLockRepair,lockRepairEnabled,exclusiveConnectSlot} from './lock-repair.mjs';
 import {withCaller,takeBodyCaller,CALLER_HEADER,currentCaller} from './caller.mjs';
 import {configureFreshness,freshnessGlance,freshnessConfig,configureLiveReuse,liveReuseMode,liveSnapshot} from './freshness.mjs';
@@ -77,10 +78,15 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   configureTitleOverrides(reconnectConfig); // workstream J: config.json report_title_overrides (report-title-overrides.mjs)
   stopEvidence=configureSwitchEvidence({dir:privateDir,enabled:reconnectConfig?.switch_evidence}); // Dec 5 2026: config.json switch_evidence (switch-evidence.mjs), counts only
   configureSigninCluster(reconnectConfig); // Dec 5 2026 stall: config.json signin_cluster_recovery (hold-policy.mjs), off unless exactly true
+  configureSigninInert(reconnectConfig); // Dec 8 2026: config.json signin_inert_recovery (signin-inert.mjs), on unless exactly false
   uninstallReconnect=installAutoReconnect(reconnect);
   if(runner&&typeof runner==='object'&&!runner.autoReconnect)runner.autoReconnect=reconnect;
   const queue = new Queue(store, runner, downloads, runInquiry, {workers,alerts,policy:holdPolicy(reconnectConfig)});
   if(workers)workers.autoCloseEnabled=queue.policy.auto_close_harmless_windows; // 0.18.45 hold-policy.mjs
+  // Dec 8 2026 (browser-workers.mjs warm windows): config.json warm_workers (on when absent) and its limits. A parked window
+  // handed to the retained path raises the same alert as any worker window taken out of the pool.
+  if(workers){const wp=warmPolicy(reconnectConfig);workers.setWarm(wp.warm_workers?{idleSeconds:wp.warm_worker_idle_seconds,maxJobs:wp.warm_worker_max_jobs,maxAgeMinutes:wp.warm_worker_max_age_minutes,
+    onOut:({since})=>{alertHold(alerts,{event:'pcnx_hold_started',kind:'worker',code:'WORKER_REVIEW_REQUIRED',since,report:null});noteOuts(queue);}}:false);}
   runner.billingStateDir = privateDir;
   const billing = billingLifetime(runner);
   try {await billing.cleanProfiles();} catch {queue.startHold('report_review',{code:'BILLING_SESSION_CLOSE_FAILED',job:{filters:{report:'eob-summary'}}});}

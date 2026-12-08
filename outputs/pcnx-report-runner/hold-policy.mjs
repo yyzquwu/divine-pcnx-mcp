@@ -15,17 +15,28 @@ import {switchEvidenceOn,recordSwitchEvidence,signinClusterFacts} from './switch
 
 export const HOLD_DEFAULTS=Object.freeze({hold_wait_max_hours:12,worker_hold_window_minutes:30,auto_close_harmless_windows:true,isolate_worker_holds:true});
 const int=(v,lo,hi,dflt)=>Number.isInteger(v)&&v>=lo&&v<=hi?v:dflt;
+// How many Sage lookups (Admission Client Search) may run at once as pool reads (Queue.pump). Two read-only Admission
+// (Outpatient) forms open at once in one PCNX session have never been observed, so the default is one at a time.
+export const SAGE_LOOKUP_PARALLEL_DEFAULT=1;
 // config.json keys (all optional; an absent or invalid value means the default):
 // hold_wait_max_hours 1..72 (12), worker_hold_window_minutes 5..240 (30), auto_close_harmless_windows boolean (true),
-// isolate_worker_holds boolean (true; false restores the 0.18.44 global review hold for every retained worker window).
+// isolate_worker_holds boolean (true; false restores the 0.18.44 global review hold for every retained worker window),
+// sage_lookup_parallel integer 1..8 (1; see SAGE_LOOKUP_PARALLEL_DEFAULT).
 export function holdPolicy(cfg={}){
-  return {
+  const policy={
     hold_wait_max_hours:int(cfg?.hold_wait_max_hours,1,72,HOLD_DEFAULTS.hold_wait_max_hours),
     worker_hold_window_minutes:int(cfg?.worker_hold_window_minutes,5,240,HOLD_DEFAULTS.worker_hold_window_minutes),
     auto_close_harmless_windows:typeof cfg?.auto_close_harmless_windows==='boolean'?cfg.auto_close_harmless_windows:HOLD_DEFAULTS.auto_close_harmless_windows,
     isolate_worker_holds:typeof cfg?.isolate_worker_holds==='boolean'?cfg.isolate_worker_holds:HOLD_DEFAULTS.isolate_worker_holds
   };
+  // Dec 8 2026 (own page, follow-up 1): config.json sage_lookup_parallel, integer 1..8 (1). Non-enumerable, so the policy's
+  // shape, its comparisons and the status block built by spreading it are exactly as before; read it with sageLookupLimit.
+  let sage;try{sage=cfg?.sage_lookup_parallel;}catch{sage=undefined;}
+  Object.defineProperty(policy,'sage_lookup_parallel',{value:int(sage,1,8,SAGE_LOOKUP_PARALLEL_DEFAULT),enumerable:false});
+  return policy;
 }
+// The limit a queue applies: its policy's value when valid, otherwise the default (a hand-made policy object has none).
+export function sageLookupLimit(policy){let v;try{v=policy?.sage_lookup_parallel;}catch{v=undefined;}return int(v,1,8,SAGE_LOOKUP_PARALLEL_DEFAULT);}
 // Codes a job can meet at its very start because of a surface already on the main window.
 export const MAIN_SURFACE_CODES=new Set(['UNEXPECTED_OPEN_FORM','WORKER_REVIEW_REQUIRED','REPORT_DATE_REVIEW_REQUIRED']);
 // Marks an error raised before this job opened or changed anything, by a main-session surface. Returns the error.
@@ -164,7 +175,8 @@ function windowFacts(w,key,record){
 // Called only where the cluster rule fires (second_worker_within_window). Returns the verdict; records evidence (never awaited).
 function signinCluster(queue,w,j,key,limitMs){
   const mine=windowFacts(w,key,j),others=[];
-  try{const now=Date.now();for(const [k,m] of w.outs)if(k!==key&&now-Date.parse(m.since)<=limitMs)others.push(windowFacts(w,k,queue.store.job?.(m.job_id)));}catch{others.push({});}
+  // Dec 8 2026: a parked worker window handed to the retained path (warm:true, browser-workers.mjs) is not part of a cluster.
+  try{const now=Date.now();for(const [k,m] of w.outs)if(k!==key&&!m.warm&&now-Date.parse(m.since)<=limitMs)others.push(windowFacts(w,k,queue.store.job?.(m.job_id)));}catch{others.push({});}
   const ok=signinStartupWindow(mine),othersOk=others.filter(x=>signinStartupWindow(x)).length;
   const would=ok&&others.length>0&&othersOk===others.length;
   if(switchEvidenceOn()){

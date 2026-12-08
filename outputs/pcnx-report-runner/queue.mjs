@@ -8,7 +8,7 @@ import {reportFailure} from './report-diagnostics.mjs';
 import {billingReportIds} from './billing-expected.mjs';
 import {lifetimeError} from './billing-lifetime.mjs';
 import {parallelRead} from './browser-workers.mjs';
-import {holdPolicy,settleWorkerHold,noteOuts,MAX_SURFACE_REQUEUES} from './hold-policy.mjs';
+import {holdPolicy,settleWorkerHold,noteOuts,MAX_SURFACE_REQUEUES,sageLookupLimit} from './hold-policy.mjs';
 import {savedSnapshot} from './freshness.mjs';
 import {callerSlug,currentCaller} from './caller.mjs';
 import {noteReuse,noteJoin,withCallers} from './usage.mjs';
@@ -17,6 +17,7 @@ import {DOCUMENT_ACTIONS} from './documents.mjs';
 
 const BILLING_REPORTS = new Set([...billingReportIds,'billing-auth-probe']);
 export const unsupportedDocumentAction='This saved document request uses an action this version does not support. Nothing was opened in PCNX. Submit a new request.';
+export const SAGE_WAIT_MESSAGE='Waiting for the Admission Client Search in progress.';
 export const signInWaitMessage ='This request is waiting for PCNX Home. Check pcnx_status for the automatic retry time or any sign-in step that needs you. The same request resumes once Home is verified.';
 // 0.18.0: billing exports and the probe run on the shared session (billing-export.mjs); the isolated stack is not on this path.
 const defaultBilling = async (...args) => {const m=await import('./billing-export.mjs');return args[1].report==='billing-auth-probe'?m.probeBillingAuth(...args):m.exportBilling(...args);};
@@ -154,11 +155,18 @@ export class Queue {
     // 0.18.45: a worker window out of the pool lowers capacity. Exclusive work never runs beside a retained window, so
     // while one is out it waits in place and reads may pass it; it runs first once the window is resolved.
     const limit=this.workers?(typeof this.workers.capacity==='function'?this.workers.capacity():this.workers.limit):1,outs=!!this.workers?.outsLocal?.();
+    // Dec 8 2026 (own page, follow-up 1): Sage lookups that are pool reads run at most sage_lookup_parallel at once (default 1).
+    const sageCap=sageLookupLimit(this.policy);let sageRunning=[...this.active.values()].filter(x=>x.sage).length;
     for(const j of pending){
-      const parallel=!!this.workers&&parallelRead(j.filters);
+      // Dec 8 2026 (own page): the pool's warm switch decides whether a Sage lookup is a pool read (browser-workers.mjs parallelRead).
+      const parallel=!!this.workers&&parallelRead(j.filters,{warm:!!this.workers.warm&&typeof this.workers.warm==='object'});
       if(!parallel&&outs){if(!j.deferred_since){j.deferred_since=new Date().toISOString();j.message='Waiting: exclusive PCNX work starts only when no worker window is retained for review. Other read requests continue meanwhile.';this.store.save(j);}continue;}
+      // A Sage lookup over the limit stays queued in place (no deferral stamp, no hold, no attempt); later reads may pass it.
+      // The pump that runs when a job finishes starts the next one, in queue order.
+      const sage=parallel&&j.filters?.report==='patient-documents'&&j.filters.action==='sage_lookup';
+      if(sage&&sageRunning>=sageCap){if(j.message!==SAGE_WAIT_MESSAGE){j.message=SAGE_WAIT_MESSAGE;this.store.save(j);}continue;}
       if(this.active.size>=limit||[...this.active.values()].some(x=>!x.parallel)||!parallel&&this.active.size)break;
-      this.active.set(j.id,{parallel});
+      this.active.set(j.id,sage?{parallel,sage:true}:{parallel});if(sage)sageRunning++;
       // Reserve synchronously so reentrant pumps cannot select this job twice.
       j.state='running';this.store.save(j);
       started.push(this.execute(j,parallel));
@@ -182,7 +190,9 @@ export class Queue {
             await this.preflight?.(j.filters);
             checkInterrupt();
             // Timing only (job-timing.mjs): the worker's new context, Home load, session bootstrap and Home proof.
-            if(!this.paused&&!this.closing){const at=performance.now();try{worker=await this.workers.acquire(j.id);}finally{j.performance={...j.performance,worker_acquire_ms:Math.round(performance.now()-at)};}}
+            if(!this.paused&&!this.closing){const at=performance.now();try{worker=await this.workers.acquire(j.id);}finally{j.performance={...j.performance,worker_acquire_ms:Math.round(performance.now()-at)};}
+              // Dec 8 2026 (warm windows): whether the window was a parked one, recorded only by a pool that says so (switch on).
+              if(typeof worker?.warmReused==='boolean')j.performance={...j.performance,worker_reused:worker.warmReused};}
             checkInterrupt();
             if(this.paused||this.closing){Object.assign(j,{state:'queued',message:'Waiting for the current browser hold to clear.'});this.store.save(j);break;}
           }
@@ -241,6 +251,9 @@ export class Queue {
             if(BILLING_REPORTS.has(j.filters.report)){j.process_outcome_unknown=true;this.startHold('report_review',{code:'INTERRUPTED',job:j});}
             this.store.save(j);break;
           }
+          // Dec 8 2026 (browser-workers.mjs warm windows): no worker window was free after a parked one was kept for review.
+          // Nothing was opened for this job; it goes back in line (not an attempt) and starts when a worker is free.
+          if(e?.worker_capacity&&parallel&&!worker){j.attempts=Math.max(0,j.attempts-1);delete j.failed_step;Object.assign(j,{state:'queued',message:'Waiting for a free browser worker.'});this.store.save(j);break;}
           const origin=workerHoldOrigin({parallel,worker:!!worker,error:e});
           if(origin)this.workers.invalidateAuth();
           if(e.auth_telemetry)j.performance={...j.performance,...jobTiming({auth:e.auth_telemetry})};
@@ -285,7 +298,8 @@ export class Queue {
         let key=null;
         if(worker){
           const releaseAt=performance.now();
-          const released=await this.workers.release(j.id,{interrupted:!!interrupted(),preserve:deferHold||!!j.result?.review_required||!!j.result?.cleanup_warning||lastError?.code==='REPORT_DATE_REVIEW_REQUIRED'});
+          // completed (Dec 8 2026): only a completed job's window may be parked for the next job (browser-workers.mjs warm windows).
+          const released=await this.workers.release(j.id,{interrupted:!!interrupted(),preserve:deferHold||!!j.result?.review_required||!!j.result?.cleanup_warning||lastError?.code==='REPORT_DATE_REVIEW_REQUIRED',completed:j.state==='complete'});
           // Timing only: recorded on the job before anyone waiting on it is notified. Another writer may have changed
           // the stored record while the release was awaited (a wait expiring under the hold watch, for instance), so
           // the number is added to the record as it is stored now, never by writing this attempt's copy over it.
