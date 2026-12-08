@@ -1,6 +1,6 @@
 // Dec 8 2026 (signin_inert_recovery): the retry schedule after a failed main-window pass that left an inert sign-in page.
 // 1. On every sequence with no inert failure (switch on), and on every sequence at all with the switch off, the changed
-//    AutoReconnect class behaves byte for byte like the frozen class of 096c5a3 (prop-signin-inert-frozen-reconnect.mjs):
+//    AutoReconnect class behaves byte for byte like the frozen class of 096c5a3 (prop-signin-inert-frozen-fixture.mjs):
 //    every verdict and return value, snapshot, status message, in-memory state, state file, journal line and alert,
 //    across restarts, wall-clock steps, routes, late outcomes and write faults.
 // 2. The pure timing rule (signin-inert.mjs quickAttemptWait) with no quick attempt equals a frozen copy of today's rule.
@@ -11,7 +11,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fc } from './prop.mjs';
 import * as fixed from './auto-reconnect.mjs';
-import * as frozen from './prop-signin-inert-frozen-reconnect.mjs';
+import * as frozen from './prop-signin-inert-frozen-fixture.mjs';
 import { configureSigninInert, quickAttemptWait, INERT_QUICK_RETRY_MS } from './signin-inert.mjs';
 import { MIN, SEC, memFs, clocks, toConfigJson, arbAdvance, arbConfig, arbStart, SOURCES_GEN, readJournal } from './prop-reconnect-support.mjs';
 

@@ -1018,8 +1018,8 @@ async function signInRouted(runner,options) {
   const auth = runner.auth;
 
   if(auth?.cfg?.session_identifier_sha256){
-    let routed=null;
-    const result=await gateRoute(runner,{instrumented:true},capability=>routeTaskSession(routed=runner.page,()=>runner.isAuthenticated(),{timeout,identifierHash:auth.cfg.session_identifier_sha256,capability,signinHosts:options.signinHosts,inertCheck:true,inertQuietMs:options.inertQuietMs}));
+    const routed=runner.page; // Dec 8 2026: the page this pass routes (signin_inert_recovery)
+    const result=await gateRoute(runner,{instrumented:true},capability=>routeTaskSession(runner.page,()=>runner.isAuthenticated(),{timeout,identifierHash:auth.cfg.session_identifier_sha256,capability,signinHosts:options.signinHosts,inertCheck:true,inertQuietMs:options.inertQuietMs}));
     runner.taskAuthDiagnostics=result.diagnostics;
     noteInertPass(runner,result,routed); // Dec 8 2026 (signin_inert_recovery)
     // 0.18.45 (H): the sign-in popups this pass opened itself, so a later retry can tell them from anything else.

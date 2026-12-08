@@ -9,7 +9,7 @@
 //  - inertPageFacts: runs in the page, once, at the end of a pass that timed out; value-free facts only.
 //  - inertFactsRecord: the Node-side sanitizer of what the page returned.
 //  - quickAttemptWait: the retry timing with the one quick attempt after an inert failure.
-// auth.mjs (routeTaskSession, signInRouted, restartOwnSignIn) and auto-reconnect.mjs (AutoReconnect.check / reserve)
+// auth.mjs (the private router, signInRouted, restartOwnSignIn) and auto-reconnect.mjs (AutoReconnect.check / reserve)
 // use them. Nothing here reads or writes a page except inertPageFacts, which only reads.
 //
 // Nobody has checked these rules against a real PCNX page in this state: the facts the decision used are recorded in the
@@ -37,7 +37,7 @@ export const PCNX_HOME_URL = 'https://lasapcpcnx.netsmartcloud.com/#/home';
 export const INERT_WHY = Object.freeze(['route', 'reason', 'facts', 'home', 'authenticated', 'popup', 'other_page', 'dialog', 'form', 'discard', 'challenge', 'chooser', 'dropdown', 'choice', 'enterprise', 'recent_action', 'none']);
 
 const nat = v => Number.isSafeInteger(v) && v >= 0;
-// Pure. f: value-free facts of one finished routing pass (see auth.mjs routeTaskSession):
+// Pure. f: value-free facts of one finished routing pass (see the private router in auth.mjs):
 //   route 'main' | 'propagate'; reason: the pass's result reason; page: inertFactsRecord(...) or null when unreadable;
 //   authenticated: true/false, anything else is unknown; own_popups_open, other_pages: counts; challenge_seen: boolean;
 //   action_ms: dispatch times (ms from the start of the pass) of the actions the pass dispatched; end_ms: when it ended.
