@@ -182,7 +182,9 @@ export class Queue {
             await this.preflight?.(j.filters);
             checkInterrupt();
             // Timing only (job-timing.mjs): the worker's new context, Home load, session bootstrap and Home proof.
-            if(!this.paused&&!this.closing){const at=performance.now();try{worker=await this.workers.acquire(j.id);}finally{j.performance={...j.performance,worker_acquire_ms:Math.round(performance.now()-at)};}}
+            if(!this.paused&&!this.closing){const at=performance.now();try{worker=await this.workers.acquire(j.id);}finally{j.performance={...j.performance,worker_acquire_ms:Math.round(performance.now()-at)};}
+              // Dec 8 2026 (warm windows): whether the window was a parked one, recorded only by a pool that says so (switch on).
+              if(typeof worker?.warmReused==='boolean')j.performance={...j.performance,worker_reused:worker.warmReused};}
             checkInterrupt();
             if(this.paused||this.closing){Object.assign(j,{state:'queued',message:'Waiting for the current browser hold to clear.'});this.store.save(j);break;}
           }
@@ -241,6 +243,9 @@ export class Queue {
             if(BILLING_REPORTS.has(j.filters.report)){j.process_outcome_unknown=true;this.startHold('report_review',{code:'INTERRUPTED',job:j});}
             this.store.save(j);break;
           }
+          // Dec 8 2026 (browser-workers.mjs warm windows): no worker window was free after a parked one was kept for review.
+          // Nothing was opened for this job; it goes back in line (not an attempt) and starts when a worker is free.
+          if(e?.worker_capacity&&parallel&&!worker){j.attempts=Math.max(0,j.attempts-1);delete j.failed_step;Object.assign(j,{state:'queued',message:'Waiting for a free browser worker.'});this.store.save(j);break;}
           const origin=workerHoldOrigin({parallel,worker:!!worker,error:e});
           if(origin)this.workers.invalidateAuth();
           if(e.auth_telemetry)j.performance={...j.performance,...jobTiming({auth:e.auth_telemetry})};
@@ -285,7 +290,8 @@ export class Queue {
         let key=null;
         if(worker){
           const releaseAt=performance.now();
-          const released=await this.workers.release(j.id,{interrupted:!!interrupted(),preserve:deferHold||!!j.result?.review_required||!!j.result?.cleanup_warning||lastError?.code==='REPORT_DATE_REVIEW_REQUIRED'});
+          // completed (Dec 8 2026): only a completed job's window may be parked for the next job (browser-workers.mjs warm windows).
+          const released=await this.workers.release(j.id,{interrupted:!!interrupted(),preserve:deferHold||!!j.result?.review_required||!!j.result?.cleanup_warning||lastError?.code==='REPORT_DATE_REVIEW_REQUIRED',completed:j.state==='complete'});
           // Timing only: recorded on the job before anyone waiting on it is notified. Another writer may have changed
           // the stored record while the release was awaited (a wait expiring under the hold watch, for instance), so
           // the number is added to the record as it is stored now, never by writing this attempt's copy over it.

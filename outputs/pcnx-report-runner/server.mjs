@@ -25,9 +25,9 @@ import {envPath} from './paths.mjs';
 import {billingLifetime} from './billing-lifetime.mjs';
 import {BillingKernel} from './billing-kernel.mjs';
 import {authTelemetry} from './billing-auth.mjs';
-import {BrowserWorkers,workerCount} from './browser-workers.mjs';
+import {BrowserWorkers,workerCount,warmPolicy} from './browser-workers.mjs';
 import {startKeepAlive,keepAliveMinutes} from './keep-alive.mjs';
-import {holdPolicy,startHoldWatch,configureSigninCluster,SIGNIN_CLUSTER} from './hold-policy.mjs';
+import {holdPolicy,startHoldWatch,configureSigninCluster,SIGNIN_CLUSTER,noteOuts} from './hold-policy.mjs';
 import {startLockRepair,lockRepairEnabled,exclusiveConnectSlot} from './lock-repair.mjs';
 import {withCaller,takeBodyCaller,CALLER_HEADER,currentCaller} from './caller.mjs';
 import {configureFreshness,freshnessGlance,freshnessConfig,configureLiveReuse,liveReuseMode,liveSnapshot} from './freshness.mjs';
@@ -81,6 +81,10 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   if(runner&&typeof runner==='object'&&!runner.autoReconnect)runner.autoReconnect=reconnect;
   const queue = new Queue(store, runner, downloads, runInquiry, {workers,alerts,policy:holdPolicy(reconnectConfig)});
   if(workers)workers.autoCloseEnabled=queue.policy.auto_close_harmless_windows; // 0.18.45 hold-policy.mjs
+  // Dec 8 2026 (browser-workers.mjs warm windows): config.json warm_workers (on when absent) and its limits. A parked window
+  // handed to the retained path raises the same alert as any worker window taken out of the pool.
+  if(workers){const wp=warmPolicy(reconnectConfig);workers.setWarm(wp.warm_workers?{idleSeconds:wp.warm_worker_idle_seconds,maxJobs:wp.warm_worker_max_jobs,maxAgeMinutes:wp.warm_worker_max_age_minutes,
+    onOut:({since})=>{alertHold(alerts,{event:'pcnx_hold_started',kind:'worker',code:'WORKER_REVIEW_REQUIRED',since,report:null});noteOuts(queue);}}:false);}
   runner.billingStateDir = privateDir;
   const billing = billingLifetime(runner);
   try {await billing.cleanProfiles();} catch {queue.startHold('report_review',{code:'BILLING_SESSION_CLOSE_FAILED',job:{filters:{report:'eob-summary'}}});}

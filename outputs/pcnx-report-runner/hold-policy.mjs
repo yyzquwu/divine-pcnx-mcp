@@ -164,7 +164,8 @@ function windowFacts(w,key,record){
 // Called only where the cluster rule fires (second_worker_within_window). Returns the verdict; records evidence (never awaited).
 function signinCluster(queue,w,j,key,limitMs){
   const mine=windowFacts(w,key,j),others=[];
-  try{const now=Date.now();for(const [k,m] of w.outs)if(k!==key&&now-Date.parse(m.since)<=limitMs)others.push(windowFacts(w,k,queue.store.job?.(m.job_id)));}catch{others.push({});}
+  // Dec 8 2026: a parked worker window handed to the retained path (warm:true, browser-workers.mjs) is not part of a cluster.
+  try{const now=Date.now();for(const [k,m] of w.outs)if(k!==key&&!m.warm&&now-Date.parse(m.since)<=limitMs)others.push(windowFacts(w,k,queue.store.job?.(m.job_id)));}catch{others.push({});}
   const ok=signinStartupWindow(mine),othersOk=others.filter(x=>signinStartupWindow(x)).length;
   const would=ok&&others.length>0&&othersOk===others.length;
   if(switchEvidenceOn()){
