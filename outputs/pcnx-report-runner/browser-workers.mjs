@@ -72,7 +72,10 @@ export function workerCount(value=4){
   return Number(value);
 }
 // Billing, discovery and eligibility inquiries retain exclusive browser ownership.
-export const parallelRead=f=>f?.report==='patient-documents'&&f.action!=='sage_lookup'||!!reportById(f?.report);
+// Dec 8 2026 (own page): a Sage lookup (Admission Client Search) is a pool read only when the caller says warm windows are on
+// ({warm:true}: Queue.pump passes the pool's switch); it then runs on its pool window's own page like a patient lookup.
+// Without that option (every caller before this change) the answer is exactly as before: Sage lookups stay exclusive.
+export const parallelRead=(f,o)=>f?.report==='patient-documents'&&(f.action!=='sage_lookup'||o?.warm===true)||!!reportById(f?.report);
 
 // The final fence's in-page read (unchanged; named Dec 5 2026 so the shutdown-abort evidence below makes the same read).
 const FENCE_READ=({href})=>{
@@ -426,6 +429,8 @@ export class BrowserWorkers {
       }
       const r=new Runner(owner.dir,owner.pw,{bootstrapTaskSession:owner.bootstrapTaskSession});slot.runner=r;
       r.headless=false;r.preserveTaskReview=true;r.auth={cfg:{auto_sign_in:false,reuse_session:false,headless:false},session:seed.snapshot};
+      // Dec 8 2026 (own page): the window asks the pool whether warm windows are on now (Runner.ownPageAllowed; read only).
+      r.warmOn=()=>!!this.warm;
       const browser=await this.reviewBrowser(seed);
       if(this.stopping)throw new ReportError('STOPPING','The worker pool is stopping.',503);
       r.ctx=await browser.newContext({acceptDownloads:true,storageState:seed.snapshot.storage_state});

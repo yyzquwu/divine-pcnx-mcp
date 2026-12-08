@@ -88,7 +88,9 @@ test('an idle browser teardown is bounded and a later retry releases retained ow
   await until(()=>f.r.browser===null);f.r.close=original;await f.app.close();assert.equal(f.app.server.listening,false);
 });
 for(const kind of ['date','form','popup','bootstrap-throw'])test(`real document ${kind} startup retains the task and review surfaces until verified resolution`,async t=>{
-  const f=await fixture(t);const bootstrap=f.r.bootstrapTaskSession;let calls=0,task,popup;
+  // Dec 8 2026: these drive the task-tab path (the second routing call is the lookup's task tab). With warm windows on, a
+  // lookup runs on its window's own page instead (own-page.test.mjs), so the tab path is pinned here with warm windows off.
+  const f=await fixture(t);f.app.workers.setWarm(false);const bootstrap=f.r.bootstrapTaskSession;let calls=0,task,popup;
   f.r.bootstrapTaskSession=async(p,ready,options)=>{const result=await bootstrap(p,ready,options);if(++calls===2){task=p;if(kind==='popup'){const pending=p.waitForEvent('popup');await p.evaluate(()=>window.open('/warning'));popup=await pending;await popup.waitForLoadState('domcontentloaded');await popup.evaluate(()=>document.body.insertAdjacentHTML('beforeend','<div role="dialog">Start Date missing</div>'));result.popups.push(popup);}else if(kind==='form')await p.evaluate(()=>{location.hash='/form/unexpected';document.body.insertAdjacentHTML('beforeend','<button>Discard</button><button id="nxSubmitButton_unknown">Process</button>');});else await p.evaluate(()=>document.body.insertAdjacentHTML('beforeend','<div role="dialog">Start Date missing</div>'));if(kind==='bootstrap-throw')throw Error('Synthetic task bootstrap interruption');}return result;};
   const j=f.app.queue.submit(filters),done=await f.app.queue.wait(j.id);await until(()=>!f.app.queue.busy);
   assert.equal(done.state,'failed');assert.equal(f.app.queue.pauseReason,null);assert.equal(f.app.workers.outs.size,1);assert.equal(f.app.workers.held.size,1);const held=[...f.app.workers.held.values()][0];assert.equal(held.page,task);assert.equal(task.isClosed(),false);if(popup)assert.equal(popup.isClosed(),false);assert.equal(f.r.taskAuthInvalid,undefined);
@@ -104,7 +106,8 @@ test('shutdown retry keeps prior in-flight billing teardown attached until it se
   await assert.rejects(app.close(),e=>e.code==='SHUTDOWN_INCOMPLETE');assert.equal(settled,false);assert.equal(app.server.listening,true);assert.equal(app.store.job(j.id).code,'INTERRUPTED');billing.resolve();await app.close();assert.equal(settled,true);assert.equal(app.server.listening,false);
 });
 for(const kind of ['warning','popup','form'])test(`real document ${kind} appearing after startup is preserved during release`,async t=>{
-  const f=await fixture(t);const bootstrap=f.r.bootstrapTaskSession;let calls=0,task;
+  const f=await fixture(t);f.app.workers.setWarm(false); // the task-tab path, as above
+  const bootstrap=f.r.bootstrapTaskSession;let calls=0,task;
   f.r.bootstrapTaskSession=async(p,ready,options)=>{const result=await bootstrap(p,ready,options);if(++calls===2){task=p;await p.setContent(home.replace('<input aria-label="What can I help you find?">',`<input aria-label="What can I help you find?" oninput="candidate.hidden=!this.value;if(this.value){${kind==='popup'?"window.open('/warning')":kind==='form'?"document.body.insertAdjacentHTML('beforeend','<button>Discard</button><button id=nxSubmitButton_unknown>Process</button>')":"document.body.insertAdjacentHTML('beforeend','<div role=dialog>Start Date missing</div>')"}}"><table id="candidate" hidden><tr><td>SYNTHETIC EXAMPLE (00123)</td></tr></table>`));}return result;};
   const j=f.app.queue.submit(filters),done=await f.app.queue.wait(j.id);await until(()=>!f.app.queue.busy);
   assert.equal(done.state,'failed');assert.equal(f.app.queue.pauseReason,null);assert.equal(f.app.workers.outs.size,1);assert.equal(f.app.workers.held.size,1);const held=[...f.app.workers.held.values()][0];assert.equal(held.page,task);assert.equal(task.isClosed(),false);assert.equal(f.r.taskAuthInvalid,undefined);assert.equal(await f.app.workers.reviewResolved(),false);
