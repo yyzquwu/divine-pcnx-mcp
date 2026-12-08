@@ -738,7 +738,9 @@ async function routeTaskSession(page,ready,{timeout=45000,identifierHash='',canC
       const end=Date.now()-passStart;
       let facts=null,authenticated=null,popupsOpen=-1,others=-1;
       if(result.reason==='timeout'&&!page.isClosed()){
-        facts=inertFactsRecord(await page.evaluate(inertPageFacts,{enterprise:ENTERPRISE,divine:[DIVINE.source,DIVINE.flags],home:PCNX_HOME_URL}).catch(()=>null));
+        const raw=await page.evaluate(inertPageFacts,{enterprise:ENTERPRISE,divine:[DIVINE.source,DIVINE.flags],home:PCNX_HOME_URL}).catch(()=>null);
+        // Follow-up 1: the routing fence's own verdict on the page (the same call classify() and fenceClear() make).
+        facts=inertFactsRecord(raw,await page.evaluate(surfaceFence).catch(()=>null));
         authenticated=await Promise.resolve().then(()=>ready()).then(v=>v===true?true:v===false?false:null,()=>null);
         popupsOpen=result.popups.filter(q=>!q.isClosed()).length;
         others=page.context().pages().filter(q=>q!==page&&!q.isClosed()&&!owned.has(q)).length;
@@ -978,7 +980,7 @@ export async function restartOwnSignIn(runner,{now=restartClock(runner)}={}){
       if(await p.locator('[id^="nxSubmitButton_"]:visible').count()||await p.getByRole('button',{name:'Discard',exact:true}).isVisible()){out.outcome='form';return out;}
       // An inert page is re-read once more (the same one in-page evaluation as at the end of the pass): it must still show
       // only the inert sign-in surface, or nothing is reloaded.
-      if(inert&&!inertPageHolds(inertFactsRecord(await p.evaluate(inertPageFacts,{enterprise:ENTERPRISE,divine:[DIVINE.source,DIVINE.flags],home:PCNX_HOME_URL}).catch(()=>null)))){out.outcome='changed';return out;}
+      if(inert&&!inertPageHolds(inertFactsRecord(await p.evaluate(inertPageFacts,{enterprise:ENTERPRISE,divine:[DIVINE.source,DIVINE.flags],home:PCNX_HOME_URL}).catch(()=>null),await p.evaluate(surfaceFence).catch(()=>null)))){out.outcome='changed';return out;}
       if(await runner.isAuthenticated?.().catch(()=>true)!==false){out.outcome='signed_in_or_unknown';return out;}
       // Nothing is awaited from here to the reload.
       if(!owned()||(kind==='error_expired'&&invalid())||(inert&&(!inertMarked(runner,p)||invalid()))){out.outcome='changed';return out;}

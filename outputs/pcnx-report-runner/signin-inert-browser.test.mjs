@@ -23,25 +23,31 @@ const NETSMART = 'https://auth.netsmartcloud.com/oauth2/fixture';
 const HOME = '<div>AVPM | DIVI | Synthetic provider</div><button>Logout</button><input aria-label="What can I help you find?">';
 const CSS = `.p-dropdown{display:inline-flex;align-items:center;border:1px solid #999;min-width:240px;height:32px}
 .p-hidden-accessible{border:0;clip:rect(0 0 0 0);height:1px;margin:-1px;overflow:hidden;padding:0;position:absolute;width:1px}
-.p-dropdown-trigger{display:flex;width:32px;height:32px;cursor:pointer}.p-dropdown-trigger-icon{display:block;width:12px;height:12px}`;
+.p-dropdown-trigger{display:flex;width:32px;height:32px;cursor:pointer}.p-dropdown-trigger-icon{display:block;width:12px;height:12px}
+.p-dialog-mask:not([hidden]){position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.4)}.p-dialog{background:#fff;padding:16px}`;
 const DIVI = 'DIVINE HEALTHCARE SERVICES, INC. (DIVI) : Synthetic provider';
 // The PCNX sign-in page. enterprise: 'enabled' | 'disabled'; chooser: shown from the start; sso: false = Enterprise does
-// nothing; pickHome: the DIVI choice paints Home only after the provider step (default) or never ('never').
-const SIGNIN = ({ enterprise = 'enabled', chooser = false, sso = true, pickHome = 'after_idp', extra = '' } = {}) => `<!doctype html><html><head><link rel="stylesheet" href="${origin}/styles/pcnx-fixture.css"></head><body>
+// nothing; pickHome: the DIVI choice paints Home only after the provider step (default) or never ('never'); dialog (Follow-up
+// 1): the chooser sits in a modal PrimeNG dialog (.p-dialog-mask > .p-dialog[role=dialog][aria-modal=true]), as it very
+// likely does on the real page.
+const SIGNIN = ({ enterprise = 'enabled', chooser = false, sso = true, pickHome = 'after_idp', extra = '', dialog = false } = {}) => `<!doctype html><html><head><link rel="stylesheet" href="${origin}/styles/pcnx-fixture.css"></head><body>
 <div id="app"><app-login>
 <label>System <select id="system-select"><option>SYNTHETIC</option></select></label>
 <button id="app-login-niam-login-button"${enterprise === 'disabled' ? ' disabled' : ''} onclick="window.startSso()">Login with Enterprise Credentials</button>
-<div id="chooser"${chooser ? '' : ' hidden'}>
+${dialog ? `<div class="p-dialog-mask" id="chooser"${chooser ? '' : ' hidden'}><div class="p-dialog" role="dialog" aria-modal="true"><div>` : `<div id="chooser"${chooser ? '' : ' hidden'}>`}
 <h3 id="niam-system-code-header">System Code</h3>
 <div class="p-dropdown"><div class="p-hidden-accessible"><input type="text" readonly placeholder="Select System Code" aria-haspopup="listbox"></div><span class="p-dropdown-label p-placeholder">Select System Code</span><div class="p-dropdown-trigger" role="button" aria-label="dropdown trigger" aria-haspopup="listbox" onclick="window.openPanel()"><span class="p-dropdown-trigger-icon"></span></div></div>
 <div class="p-dropdown-panel" id="panel" hidden><ul role="listbox"><li role="option" class="p-dropdown-item" onclick="window.pick()">${DIVI}</li></ul></div>
-</div></app-login></div>${extra}
+</div>${dialog ? '</div></div>' : ''}</app-login></div>${extra}
 <script>
 window.startSso=()=>{window.enterprise=(window.enterprise||0)+1;${sso ? `window.open(${JSON.stringify(NETSMART)},'sso');document.getElementById('app-login-niam-login-button').disabled=true;document.getElementById('chooser').hidden=false;` : ''}};
 window.openPanel=()=>{window.opened=(window.opened||0)+1;document.getElementById('panel').hidden=false;};
 window.pick=()=>{window.picked=(window.picked||0)+1;if(${pickHome === 'never' ? 'false' : 'window.idpDone'})document.body.innerHTML=${JSON.stringify(HOME)};};
 addEventListener('message',e=>{if(e.data==='next'){window.nextReceived=(window.nextReceived||0)+1;window.idpDone=true;}});
 </script></body></html>`;
+// PCNX's real Angular Material waiting overlay (the live snippet used in signin-overlay.test.mjs), without its stylesheet.
+const SPINNER = '<mat-spinner role="progressbar" mode="indeterminate" tabindex="-1" class="mat-spinner mat-progress-spinner mat-primary" style="width:50px;height:50px"><svg preserveAspectRatio="xMidYMid meet" focusable="false" viewBox="0 0 45 45" style="width:50px;height:50px"><circle cx="50%" cy="50%" r="20"></circle></svg></mat-spinner>';
+const OVERLAY = phrase => `<div class="cdk-overlay-container"><div class="cdk-overlay-backdrop cdk-overlay-dark-backdrop cdk-overlay-backdrop-showing"></div><div class="cdk-global-overlay-wrapper" dir="ltr"><div id="cdk-overlay-0" class="cdk-overlay-pane"><div tabindex="0" class="cdk-visually-hidden cdk-focus-trap-anchor" aria-hidden="true"></div><mat-dialog-container tabindex="-1" aria-modal="true" role="dialog" aria-label="Waiting" id="mat-dialog-0" class="mat-dialog-container"><app-waiting-dialog class="material-dialog"><div class="waiting-container">${SPINNER}<div id="app-waiting-dialog-message" aria-label="Waiting Message">${phrase}</div></div></app-waiting-dialog></mat-dialog-container><div tabindex="0" class="cdk-visually-hidden cdk-focus-trap-anchor" aria-hidden="true"></div></div></div></div>`;
 const POPUP = `<label>Netsmart ID<input id="idp-discovery-username" value="${ID}"></label><button id="idp-discovery-submit" onclick="window.opener&&window.opener.postMessage('next','*');setTimeout(()=>window.close(),50)">Next</button>`;
 
 let browser;
@@ -81,12 +87,12 @@ function assertValueFree(d) {
   for (const s of FORBIDDEN) assert.ok(!json.includes(s), `diagnostics must not carry page text: ${s}`);
 }
 // The inert facts the Dec 8 page shows, as recorded.
-function assertDec8Facts(d) {
+function assertDec8Facts(d, over = {}) {
   const x = d.inert_facts;
   assert.ok(x, JSON.stringify(d));
   assert.deepEqual(
-    { enterprise_present: x.enterprise_present, enterprise_enabled: x.enterprise_enabled, enterprise_actionable: x.enterprise_actionable, chooser_heading: x.chooser_heading, dropdown_present: x.dropdown_present, dropdown_sized: x.dropdown_sized, dropdown_visible: x.dropdown_visible, choice_visible: x.choice_visible, dialogs: x.dialogs, form: x.form, discard: x.discard, logout_visible: x.logout_visible, home: x.home, stylesheets: x.stylesheets, stylesheet_links: x.stylesheet_links, stylesheet_links_unloaded: x.stylesheet_links_unloaded, stylesheet_links_unreadable: x.stylesheet_links_unreadable, stylesheet_links_empty: x.stylesheet_links_empty },
-    { enterprise_present: true, enterprise_enabled: false, enterprise_actionable: false, chooser_heading: true, dropdown_present: true, dropdown_sized: false, dropdown_visible: false, choice_visible: false, dialogs: 0, form: false, discard: false, logout_visible: false, home: true, stylesheets: 1, stylesheet_links: 1, stylesheet_links_unloaded: 0, stylesheet_links_unreadable: 1, stylesheet_links_empty: 0 }, 'the failed stylesheet: Chromium keeps a sheet whose rules cannot be read');
+    { enterprise_present: x.enterprise_present, enterprise_enabled: x.enterprise_enabled, enterprise_actionable: x.enterprise_actionable, chooser_heading: x.chooser_heading, dropdown_present: x.dropdown_present, dropdown_sized: x.dropdown_sized, dropdown_visible: x.dropdown_visible, choice_visible: x.choice_visible, dialogs: x.dialogs, chooser_in_dialog: x.chooser_in_dialog, fence_clear: x.fence_clear, login_overlay: x.login_overlay, form: x.form, discard: x.discard, logout_visible: x.logout_visible, home: x.home, stylesheets: x.stylesheets, stylesheet_links: x.stylesheet_links, stylesheet_links_unloaded: x.stylesheet_links_unloaded, stylesheet_links_unreadable: x.stylesheet_links_unreadable, stylesheet_links_empty: x.stylesheet_links_empty },
+    { enterprise_present: true, enterprise_enabled: false, enterprise_actionable: false, chooser_heading: true, dropdown_present: true, dropdown_sized: false, dropdown_visible: false, choice_visible: false, dialogs: 0, chooser_in_dialog: false, fence_clear: true, login_overlay: false, ...over, form: false, discard: false, logout_visible: false, home: true, stylesheets: 1, stylesheet_links: 1, stylesheet_links_unloaded: 0, stylesheet_links_unreadable: 1, stylesheet_links_empty: 0 }, 'the failed stylesheet: Chromium keeps a sheet whose rules cannot be read');
   assert.ok(Number.isInteger(d.chooser_first_visible_ms) && d.chooser_first_visible_ms >= 0);
   assertValueFree(d);
 }
@@ -157,7 +163,9 @@ test('2b | the quick attempt meeting the inert page again: no second quick attem
 const INERT_PAGE = SIGNIN({ enterprise: 'disabled', chooser: true });
 for (const [label, setup, why, restart] of [
   ['an own popup still open', { main: SIGNIN(), popup: '<p>Please wait</p>' }, 'popup', 'routable'],
-  ['a waiting overlay', { main: SIGNIN({ enterprise: 'disabled', chooser: true, extra: '<div role="dialog">Waiting Enterprise authentication in progress...</div>' }) }, 'dialog', 'routable'],
+  // Follow-up 1: an "Enterprise authentication in progress" overlay is accepted by the fence (see test a3); "Logging you in" is
+  // left to restartOwnSignIn's own two-minute login-transition rule.
+  ['a "Logging you in" waiting overlay', { main: SIGNIN({ enterprise: 'disabled', chooser: true, extra: '<div role="dialog">Waiting Logging you in...</div>' }) }, 'login_overlay', 'routable'],
   ['a dialog', { main: SIGNIN({ enterprise: 'disabled', chooser: true, extra: '<div role="dialog">Review required</div>' }) }, 'dialog', 'dialog'],
   ['a visible form', { main: SIGNIN({ enterprise: 'disabled', chooser: true, extra: '<button id="nxSubmitButton_FIXTURE">Process</button>' }) }, 'form', 'form'],
   ['a challenge page', { main: SIGNIN(), popup: '<p>Verify your identity</p><p>Open your Authenticator app</p>' }, 'reason', 'auth_in_progress'],
@@ -220,6 +228,64 @@ test('6 | routable without the mark (or with a mark for another page object, or 
   assert.deepEqual([(await restartOwnSignIn(f.r)).outcome, f.mainLoads], ['changed', 2], 'the page changed: nothing reloaded');
   // A successful pass clears the mark.
   f.r.signInInert = null;
+});
+
+// ---- Follow-up 1: the chooser inside a PrimeNG dialog the routing fence accepts ----------------------------------------
+// (a) The chooser in .p-dialog-mask > .p-dialog[role=dialog][aria-modal=true], unstyled, Enterprise disabled outside it.
+test('a | the chooser inside an unstyled modal p-dialog the fence accepts: inert, reloaded (kind inert), then Home on the styled reload', async t => {
+  const f = await fixture(t, { main: SIGNIN({ enterprise: 'disabled', chooser: true, dialog: true }), after: SIGNIN({ dialog: true }) });
+  await autoSignIn(f.r, { timeout: 3000, inertQuietMs: 1000 });
+  const d = f.r.taskAuthDiagnostics;
+  assert.deepEqual([d.reason, d.inert, d.inert_why], ['timeout', true, 'none'], JSON.stringify(d));
+  assertDec8Facts(d, { dialogs: 1, chooser_in_dialog: true, fence_clear: true });
+  assert.equal(sinceFailure(f), 30000);
+  const out = await restartOwnSignIn(f.r);
+  assert.deepEqual([out.outcome, out.reloaded, out.kind, f.mainLoads], ['reloaded', true, 'inert', 2]);
+  await quickPassSucceeds(f);
+});
+// (b) The same plus a second dialog the fence refuses: today's behaviour exactly.
+test('b | the same plus a review dialog the fence refuses: inert:false, why dialog, nothing reloaded, today\'s schedule', async t => {
+  const f = await fixture(t, { main: SIGNIN({ enterprise: 'disabled', chooser: true, dialog: true, extra: '<div role="dialog">Review required</div>' }) });
+  await autoSignIn(f.r, { timeout: 3000, inertQuietMs: 1000 });
+  const d = f.r.taskAuthDiagnostics;
+  assert.deepEqual([d.reason, d.inert, d.inert_why, d.inert_facts.dialogs, d.inert_facts.fence_clear], ['timeout', false, 'dialog', 2, false], JSON.stringify(d));
+  assert.equal(f.r.signInInert ?? null, null);
+  assert.equal(sinceFailure(f), 5 * 60000);
+  const out = await restartOwnSignIn(f.r);
+  assert.deepEqual([out.outcome, out.reloaded, out.kind, f.mainLoads], ['dialog', false, undefined, 1]);
+});
+// (c) The same as (a) plus PCNX's real Material waiting overlay left over. The fence accepts both dialogs.
+//   "Enterprise authentication in progress...": inert (restartOwnSignIn already reloads that overlay without waiting, only
+//     gap-limited; here the chooser behind it is dead and the pass was quiet for 15 s): reloaded, then Home.
+//   "Logging you in...": not inert (why login_overlay): left to the existing login-transition rule; classify() says
+//     routable because the chooser heading is visible, so nothing is reloaded, exactly as today.
+test('c1 | (a) plus a leftover "Enterprise authentication in progress" Material overlay: inert, reloaded, then Home', async t => {
+  const f = await fixture(t, { main: SIGNIN({ enterprise: 'disabled', chooser: true, dialog: true, extra: OVERLAY('Enterprise authentication in progress...') }), after: SIGNIN({ dialog: true }) });
+  await autoSignIn(f.r, { timeout: 3000, inertQuietMs: 1000 });
+  const d = f.r.taskAuthDiagnostics;
+  assert.deepEqual([d.reason, d.inert, d.inert_why], ['timeout', true, 'none'], JSON.stringify(d));
+  assertDec8Facts(d, { dialogs: 2, chooser_in_dialog: true, fence_clear: true });
+  const out = await restartOwnSignIn(f.r);
+  assert.deepEqual([out.outcome, out.kind, f.mainLoads], ['reloaded', 'inert', 2]);
+  await quickPassSucceeds(f);
+});
+test('c2 | (a) plus a leftover "Logging you in" Material overlay: not inert (login_overlay), not reloaded, today\'s schedule', async t => {
+  const f = await fixture(t, { main: SIGNIN({ enterprise: 'disabled', chooser: true, dialog: true, extra: OVERLAY('Logging you in...') }) });
+  await autoSignIn(f.r, { timeout: 3000, inertQuietMs: 1000 });
+  const d = f.r.taskAuthDiagnostics;
+  assert.deepEqual([d.reason, d.inert, d.inert_why, d.inert_facts.fence_clear, d.inert_facts.login_overlay], ['timeout', false, 'login_overlay', true, true], JSON.stringify(d));
+  assert.equal(f.r.signInInert ?? null, null);
+  assert.equal(sinceFailure(f), 5 * 60000);
+  const out = await restartOwnSignIn(f.r);
+  assert.deepEqual([out.outcome, out.reloaded, f.mainLoads], ['routable', false, 1]);
+});
+test('c3 | a waiting overlay beside a working (styled) chooser in its dialog: routing uses the dropdown, the page is not inert (dropdown), nothing reloaded', async t => {
+  const f = await fixture(t, { main: SIGNIN({ enterprise: 'disabled', chooser: true, dialog: true, pickHome: 'never', extra: OVERLAY('Enterprise authentication in progress...') }), failCss: 0 });
+  await autoSignIn(f.r, { timeout: 3000, inertQuietMs: 1000 });
+  const d = f.r.taskAuthDiagnostics;
+  assert.deepEqual([d.reason, d.inert, d.inert_why, d.actions], ['timeout', false, 'dropdown', ['dropdown', 'DIVI']], JSON.stringify(d));
+  const out = await restartOwnSignIn(f.r);
+  assert.deepEqual([out.outcome, out.reloaded, f.mainLoads], ['routable', false, 1]);
 });
 
 // ---- 7: through the real server's recovery loop (tickRecover). Kept last: app.close() closes the shared browser. ---------

@@ -34,9 +34,15 @@ export const INERT_ACTION_QUIET_MS = 15000;
 export const INERT_QUICK_RETRY_MS = 30000;
 export const PCNX_HOME_URL = 'https://lasapcpcnx.netsmartcloud.com/#/home';
 // Why a pass is not inert: the first rule (in this order) that failed. 'none' = inert.
-export const INERT_WHY = Object.freeze(['route', 'reason', 'facts', 'home', 'authenticated', 'popup', 'other_page', 'dialog', 'form', 'discard', 'challenge', 'chooser', 'dropdown', 'choice', 'enterprise', 'recent_action', 'none']);
+export const INERT_WHY = Object.freeze(['route', 'reason', 'facts', 'home', 'authenticated', 'popup', 'other_page', 'dialog', 'login_overlay', 'form', 'discard', 'challenge', 'chooser', 'dropdown', 'choice', 'enterprise', 'recent_action', 'none']);
 
 const nat = v => Number.isSafeInteger(v) && v >= 0;
+// Follow-up 1 (Dec 8 2026): the system chooser is very likely itself a PrimeNG dialog (p-dialog-mask > p-dialog) that the
+// routing fence exempts (auth.mjs surfaceFence: a dialog holding #niam-system-code-header is benign), so "no dialog at all"
+// would make the rule a no-op on the real page. A dialog blocks the verdict only when the fence would refuse the page:
+// no visible dialog, or the fence (the same page.evaluate(surfaceFence) === true that classify() and fenceClear() use)
+// accepts it. Unknown or unreadable fence: refused, as before.
+const dialogsAccepted = p => p.dialogs === 0 || (nat(p.dialogs) && p.fence_clear === true);
 // Pure. f: value-free facts of one finished routing pass (see the private router in auth.mjs):
 //   route 'main' | 'propagate'; reason: the pass's result reason; page: inertFactsRecord(...) or null when unreadable;
 //   authenticated: true/false, anything else is unknown; own_popups_open, other_pages: counts; challenge_seen: boolean;
@@ -53,7 +59,8 @@ export function inertVerdict(f, { quietMs = INERT_ACTION_QUIET_MS } = {}) {
     if (f.authenticated !== false || p.logout_visible !== false) return no('authenticated');
     if (f.own_popups_open !== 0) return no('popup');
     if (f.other_pages !== 0) return no('other_page');
-    if (p.dialogs !== 0) return no('dialog');
+    if (!dialogsAccepted(p)) return no('dialog');
+    if (p.login_overlay !== false) return no('login_overlay');
     if (p.form !== false) return no('form');
     if (p.discard !== false) return no('discard');
     if (f.challenge_seen !== false) return no('challenge');
@@ -95,6 +102,9 @@ export function inertPageFacts(a) {
     const choices = matching.filter(e => !matching.some(o => o !== e && e.contains(o)));
     const dialogs = all(document, '[role="dialog"],[role="alertdialog"],dialog[open],.p-dialog,.p-dialog-mask,.p-confirm-dialog,.modal.show').filter(d => d.matches('dialog[open]') || vis(d));
     const heading = all(document, '#niam-system-code-header');
+    // Follow-up 1: PCNX's "Logging you in..." overlay means a sign-in, possibly a person's, is completing. restartOwnSignIn
+    // has its own rule for it (reload only when seen again LOGIN_TRANSITION_STUCK_MS later); the inert path never overrides it.
+    const loginOverlay = dialogs.some(d => /Logging you in/i.test(norm(d.textContent)));
     const links = [...document.querySelectorAll('link[rel~="stylesheet" i]')];
     Object.assign(out, {
       home: location.href === a.home,
@@ -109,6 +119,7 @@ export function inertPageFacts(a) {
       dropdown_visible: dropdown.some(vis),
       choice_visible: choices.some(vis),
       dialogs: cap(dialogs.filter(d => !dialogs.some(o => o !== d && o.contains(d))).length),
+      login_overlay: loginOverlay,
       form: all(document, '[id^="nxSubmitButton_"]').some(vis),
       discard: buttons('Discard').some(vis),
       logout_visible: buttons('Logout').some(vis),
@@ -125,23 +136,26 @@ export function inertPageFacts(a) {
   return out;
 }
 
-const BOOL_FACTS = ['home', 'enterprise_present', 'enterprise_visible', 'enterprise_enabled', 'enterprise_actionable', 'chooser_heading', 'chooser_in_dialog', 'dropdown_present', 'dropdown_sized', 'dropdown_visible', 'choice_visible', 'form', 'discard', 'logout_visible'];
+const BOOL_FACTS = ['home', 'enterprise_present', 'enterprise_visible', 'enterprise_enabled', 'enterprise_actionable', 'chooser_heading', 'chooser_in_dialog', 'dropdown_present', 'dropdown_sized', 'dropdown_visible', 'choice_visible', 'form', 'discard', 'logout_visible', 'login_overlay'];
 const COUNT_FACTS = { dialogs: 9, stylesheets: 99, stylesheet_links: 99, stylesheet_links_unloaded: 99, stylesheet_links_unreadable: 99, stylesheet_links_empty: 99 };
 // Node-side sanitizer: whatever the page returned, only these booleans and capped counts leave this function. A fact that
 // is missing or of the wrong type is null (unknown), which inertVerdict reads as "not inert".
-export function inertFactsRecord(raw) {
+// fence: the routing fence's verdict on the same page (auth.mjs page.evaluate(surfaceFence)); fence_clear is true or false
+// only when that call returned exactly a boolean, otherwise null (unknown).
+export function inertFactsRecord(raw, fence) {
   const ok = !!raw && typeof raw === 'object' && raw.read === true;
-  const out = { read: ok };
+  const out = { read: ok, fence_clear: ok && typeof fence === 'boolean' ? fence : null };
   for (const k of BOOL_FACTS) out[k] = ok && typeof raw[k] === 'boolean' ? raw[k] : null;
   for (const [k, max] of Object.entries(COUNT_FACTS)) out[k] = ok && nat(raw[k]) ? Math.min(max, raw[k]) : null;
   return out;
 }
 
-// Pure. The page half of the inert rule on a fresh inertFactsRecord: exact Home, no Logout, no dialog, form or Discard, the
+// Pure. The page half of the inert rule on a fresh inertFactsRecord: exact Home, no Logout, no dialog the fence refuses, no
+// "Logging you in" overlay, no form or Discard, the
 // chooser heading visible, neither the dropdown trigger nor the DIVI choice visible, Enterprise not visible-and-enabled.
 // restartOwnSignIn re-reads it immediately before reloading a page marked inert.
 export function inertPageHolds(p) {
-  return !!p && p.read === true && p.home === true && p.logout_visible === false && p.dialogs === 0 && p.form === false && p.discard === false &&
+  return !!p && p.read === true && p.home === true && p.logout_visible === false && dialogsAccepted(p) && p.login_overlay === false && p.form === false && p.discard === false &&
     p.chooser_heading === true && p.dropdown_visible === false && p.choice_visible === false && p.enterprise_actionable === false;
 }
 
