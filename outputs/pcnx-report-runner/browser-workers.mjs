@@ -187,6 +187,9 @@ function warmGone(r){
 // The value-free diagnostic line written for every parked window that leaves without being reused (stderr, as the other
 // connector events). Tests may switch it off to keep their output short.
 export const WARM_LOG={enabled:true};
+function warmLog(reason,outcome,surface,facts){
+  if(WARM_LOG.enabled)try{console.error(JSON.stringify({event:'warm_window_discard',reason,outcome,surface:typeof surface?.reason==='string'?surface.reason:null,...(facts?{facts}:{})}));}catch{/* a log line never reaches the pool */}
+}
 
 export class BrowserWorkers {
   constructor(owner,limit=4,{autoClose=true,warm=false}={}){this.owner=owner;this.limit=workerCount(limit);this.active=new Map();this.held=new Map();this.preparing=null;
@@ -196,12 +199,12 @@ export class BrowserWorkers {
     this.autoCloseEnabled=autoClose!==false;this.autoClosed=0;this.autoCloseLast=null;
     // Dec 8 2026 (warm windows): parked windows ({r, at}, oldest first), the single idle timer, settles in flight, counters.
     this.parked=[];this.warmTimer=null;this.warmPending=new Set();this.warmSettling=new Set();this.warm=null;this.warmOnOut=null;
-    this.warmStats={opened:0,reused:0,discarded:Object.fromEntries(WARM_DISCARD_REASONS.map(k=>[k,0])),retained:0,last_reuse_at:null};
+    this.warmStats={opened:0,reused:0,discarded:Object.fromEntries(WARM_DISCARD_REASONS.map(k=>[k,0])),retained:0,released_later:0,last_reuse_at:null};
     this.setWarm(warm);}
   status(){return {limit:this.limit,active:this.active.size,review_required:this.held.size,isolation:'browser_context',available:Math.max(0,this.limit-this.held.size),
     out:[...this.outs].map(([key,m])=>({job_id:m.job_id,code:m.code,report:m.report,since:m.since,reason:this.reasons.get(key)??null})),
     auto_close:{enabled:this.autoCloseEnabled,closed:this.autoClosed,last:this.autoCloseLast},
-    warm:{enabled:!!this.warm,parked:this.parked.length,opened:this.warmStats.opened,reused:this.warmStats.reused,discarded:{...this.warmStats.discarded},retained:this.warmStats.retained,last_reuse_at:this.warmStats.last_reuse_at}};}
+    warm:{enabled:!!this.warm,parked:this.parked.length,opened:this.warmStats.opened,reused:this.warmStats.reused,discarded:{...this.warmStats.discarded},retained:this.warmStats.retained,released_later:this.warmStats.released_later,last_reuse_at:this.warmStats.last_reuse_at}};}
   // Warm windows on (an options object: idleSeconds 30..540, maxJobs 1..200, maxAgeMinutes 1..240, each defaulting as
   // WARM_DEFAULTS when invalid; now, setTimeout and clearTimeout for tests; onOut, called once for each parked window handed to
   // the retained-window path) or off (anything else; every parked window is then discarded as 'invalidated').
@@ -263,8 +266,38 @@ export class BrowserWorkers {
     if(outcome==='forgotten'){r.ctx=null;r.page=null;}
     // close() closes every window it can reach (parked, settling, held); a window settled after it began is not kept.
     if(outcome==='retained'&&!this.torn)this.warmRetain(r);
-    if(WARM_LOG.enabled)try{console.error(JSON.stringify({event:'warm_window_discard',reason,outcome,surface:typeof surface?.reason==='string'?surface.reason:null,...(facts?{facts}:{})}));}catch{/* a log line never reaches the pool */}
+    warmLog(reason,outcome,surface,facts);
     return outcome;
+  }
+  // Follow-up 1 (Dec 8 2026): a parked window that went to the retained path (warm:true) may leave by itself later, in the
+  // watch's resolveOuts pass, when the Home proof did not release it: its context or browser is gone (forgotten), or it
+  // holds exactly its own one page and warmLockedClose says PCNX's own lock or sign-in screen and nothing else (closed
+  // through the window's own close, the inventory re-checked immediately before). Never for any other out. Runs inside
+  // serial (called only from resolveOuts). KEEP_PERSON_TABS applies exactly as in resolveOne. True when it left.
+  async warmReleaseLater(key){
+    const r=this.held.get(key);
+    if(!r||this.outs.get(key)?.warm!==true||this.reasons.get(key)!=='warm_surface')return false;
+    let outcome=null,facts=null;
+    try{
+      if(warmGone(r)){
+        try{await r.ctx?.close();}catch{/* already gone */}
+        if(this.held.get(key)!==r)return false;
+        r.ctx=null;r.page=null;outcome='forgotten';
+      }else{
+        const ctx=r.ctx,page=r.page;
+        let pages;try{pages=[...ctx.pages()];}catch{return false;}
+        if(KEEP_PERSON_TABS.enabled&&!await connectorOwnsAll(r,pages))return false;
+        facts=await warmFacts(r);
+        const same=()=>{try{const list=ctx.pages().filter(p=>!p.isClosed());return this.held.get(key)===r&&r.ctx===ctx&&r.page===page&&!page.isClosed()&&list.length===1&&list[0]===page;}catch{return false;}};
+        if(!warmLockedClose(facts)||!same())return false;
+        try{await r.close({context:ctx});}catch{return false;}
+        if(this.held.get(key)!==r)return false;
+        outcome='closed';
+      }
+    }catch{return false;}
+    this.forget(key);this.warmStats.released_later++;
+    warmLog('released_later',outcome,null,facts);
+    return true;
   }
   // The existing retained-window path, as a local out: the other workers continue, it shows in status().out with reason
   // warm_surface, and resolveOuts / reviewResolved / showReview / close treat it like every other retained window.
@@ -297,10 +330,19 @@ export class BrowserWorkers {
       const o=this.owner;
       if(verdict==='ok'&&!(o.browser===seed.browser&&o.ctx===seed.context&&o.page===seed.page))verdict='invalidated';
       if(this.stopping||this.torn)verdict='stopping';
-      if(verdict==='ok'&&this.active.get(id)===slot){
+      // Follow-up 1 (Dec 8 2026): a window proved usable whose slot is no longer this job's (pool not stopping) is not this
+      // window's fault: it goes back to the parked list with its own time, and no other parked window is touched.
+      if(verdict==='ok'&&this.active.get(id)!==slot){
+        const i=this.parked.findIndex(x=>x.at>e.at);this.parked.splice(i<0?this.parked.length:i,0,e);this.warmSchedule();
+        return null;
+      }
+      if(verdict==='ok'){
         const r=e.r;slot.runner=r;r.ownerJob=id;r.warm.jobs++;r.warmReused=true;
-        // Per-job fields a fresh window starts without (see reports/warm.md); the window's own session seed is kept.
+        // Per-job fields a fresh window starts without (see reports/warm.md); the window's own task seed is kept.
         delete r.taskAuthDiagnostics;delete r.authMessage;
+        // Follow-up 1: seeded as a fresh window is, from this acquire's prepare() snapshot (a chart job's task tab is seeded
+        // from r.auth.session merged with the window's own taskSeed, Runner.acquireTaskPage); the cfg object is unchanged.
+        r.auth={cfg:r.auth?.cfg??{auto_sign_in:false,reuse_session:false,headless:false},session:seed.snapshot};
         for(const set of [r.ownedPages,r.createdPages])if(set instanceof Set)for(const p of [...set])if(p!==r.page&&p.isClosed())set.delete(p);
         this.warmStats.reused++;this.warmStats.last_reuse_at=new Date(this.warmNow()).toISOString();
         return r;
@@ -421,6 +463,8 @@ export class BrowserWorkers {
       // Dec 8 2026 (warm windows): a parked window proved usable serves this job: no new context, no Home load, no routing.
       if(this.parked.length){
         const warm=await this.warmReuse(id,slot,seed);if(warm)return warm;
+        // Follow-up 1: this job's slot was released while a parked window was being proved; nothing is opened for it.
+        if(this.active.get(id)!==slot&&!this.stopping)throw Object.assign(new ReportError('BUSY','All browser workers are occupied.',409),{worker_capacity:true});
         // Capacity: parked + active + held never exceeds the limit; the oldest parked windows make room for a fresh one.
         while(this.parked.length&&this.parked.length+this.active.size+this.held.size>this.limit){const e=this.parked.shift();this.warmSchedule();await this.warmDiscard(e,'limit');}
         // A parked window that could not be closed went to the retained path and took this job's room: no window is opened
@@ -518,7 +562,8 @@ export class BrowserWorkers {
   // 0.18.45: an out-of-pool window that a person returned to clean Home rejoins the pool. Same per-page proof and
   // final fence as reviewResolved, applied to one retained window while the other workers keep running.
   async resolveOuts(){
-    return this.serial(async()=>{let n=0;for(const key of [...this.outs.keys()])if(await this.resolveOne(key))n++;return n;});
+    // Follow-up 1: a warm out the Home proof did not release gets the warm discard rule again (warmReleaseLater).
+    return this.serial(async()=>{let n=0;for(const key of [...this.outs.keys()])if(await this.resolveOne(key)||this.outs.get(key)?.warm===true&&await this.warmReleaseLater(key))n++;return n;});
   }
   async resolveClosed(){
     return this.serial(async()=>{

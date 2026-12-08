@@ -6,7 +6,7 @@ import test,{before,after} from 'node:test';
 import assert from 'node:assert/strict';
 import {fc} from './prop.mjs';
 import {ReportError,origin} from './report.mjs';
-import {BrowserWorkers,warmPolicy,warmLockedClose,WARM_DEFAULTS,WARM_LOG} from './browser-workers.mjs';
+import {BrowserWorkers,warmPolicy,warmLockedClose,WARM_DEFAULTS,WARM_LOG,KEEP_PERSON_TABS} from './browser-workers.mjs';
 import {Store} from './store.mjs';
 import {Queue} from './queue.mjs';
 import {holdPolicy,settleWorkerHold} from './hold-policy.mjs';
@@ -91,7 +91,7 @@ test('1 | switch off (the constructor default): one context created, signed in a
     for(const id of ['a','b','c']){const r=await w.acquire(id);assert.equal(r.warmReused,undefined,'no reuse mark when off');assert.equal(await w.release(id,{completed:true}),true);assert.ok(r.ctx===null);}
     const mine=world.contexts.filter(x=>x!==owner.ctx);
     assert.equal(mine.length,3);assert.ok(mine.every(x=>x.closed));assert.equal(boots,3);
-    assert.equal(w.parked.length,0);assert.deepEqual(w.status().warm,{enabled:false,parked:0,opened:0,reused:0,discarded:{idle:0,unusable:0,limit:0,invalidated:0,stopping:0},retained:0,last_reuse_at:null});
+    assert.equal(w.parked.length,0);assert.deepEqual(w.status().warm,{enabled:false,parked:0,opened:0,reused:0,discarded:{idle:0,unusable:0,limit:0,invalidated:0,stopping:0},retained:0,released_later:0,last_reuse_at:null});
   }
 });
 
@@ -283,7 +283,7 @@ test('8 | a background handoff of the owner\'s browser first discards parked win
 
 // ---- 9. property: random sequences on a model pool ------------------------------------------------------------------
 const IDS=['a','b','c','d'];
-const seen={reused:0,retained:0,idle:0,unusable:0,invalidated:0,limit:0,runs:0};
+const seen={reused:0,retained:0,idle:0,unusable:0,invalidated:0,limit:0,released_later:0,runs:0};
 const MODES=['completed','completed','completed','completed','failed','interrupted','preserve','unsafe'];
 const cmd=fc.oneof(
   {weight:8,arbitrary:fc.record({k:fc.constant('job'),id:fc.constantFrom(...IDS),boot:fc.constantFrom('ok','ok','ok','ok','surface','notready'),mode:fc.constantFrom(...MODES)})},
@@ -293,7 +293,9 @@ const cmd=fc.oneof(
   {weight:1,arbitrary:fc.record({k:fc.constant('invalidate')})},
   {weight:1,arbitrary:fc.record({k:fc.constant('owner')})},
   {weight:3,arbitrary:fc.record({k:fc.constant('surface'),i:fc.nat(3),s:fc.constantFrom('dialog','locked','extra','closed','form','home','unreadable')})},
-  {weight:2,arbitrary:fc.record({k:fc.constant('resolve')})}
+  {weight:2,arbitrary:fc.record({k:fc.constant('resolve')})},
+  {weight:2,arbitrary:fc.record({k:fc.constant('lockout')})},
+  {weight:3,arbitrary:fc.record({k:fc.constant('watch')})}
 );
 async function runModel(limit,cmds,maxJobs){
   const x=pool({limit,opts:{maxJobs}});const {w,world,owner}=x;
@@ -333,7 +335,15 @@ async function runModel(limit,cmds,maxJobs){
         for(const [key,r] of w.held){for(const p of r?.ctx?.pages?.()??[])if(p!==r.page)p.closed=true;if(r?.page&&!r.page.closed){r.page.surface='home';r.page.authed=true;r.page.url_=HOME;r.page.unreadable=false;}if(!w.outs.has(key))w.markOut(key,{job_id:key,code:'WORKER_REVIEW_REQUIRED',report:null,since:new Date().toISOString()});}
         await w.resolveOuts();
       }
-      else if(s.k==='surface'){
+      else if(s.k==='lockout'){ // PCNX replaces whatever a retained parked window showed with its lock screen
+        for(const [key,r] of w.held)if(w.outs.get(key)?.warm&&r?.page&&!r.page.closed){r.page.surface='locked';r.page.authed=false;r.page.unreadable=false;}
+      }else if(s.k==='watch'){ // the 15 s watch pass with no person action: no out other than a warm one leaves unless at clean Home
+        const stay=[...w.held].filter(([key,r])=>!w.outs.get(key)?.warm&&!(r?.page&&!r.page.closed&&r.page.surface==='home'&&r.page.authed&&r.page.url_===HOME&&r.ctx.pages().length===1)).map(([key,r])=>[key,r,r.ctx]);
+        const lockedWarm=[...w.held].filter(([key,r])=>w.outs.get(key)?.warm&&r?.page&&!r.page.closed&&r.page.surface==='locked'&&!r.page.unreadable&&r.ctx.pages().length===1).map(([key])=>key);
+        await w.resolveOuts();
+        for(const [key,r,ctx] of stay)if(w.held.get(key)!==r||ctx.closed)bad.push('the watch released a non-warm out that was not at clean Home');
+        for(const key of lockedWarm)if(w.held.has(key))bad.push('a warm out showing only the lock screen stayed out');
+      }else if(s.k==='surface'){
         const e=w.parked[s.i%Math.max(1,w.parked.length)];if(!e)continue;const p=e.r.page;
         if(s.s==='extra'){const q=await e.r.ctx.newPage();q.url_=HOME;}
         else if(s.s==='closed')p.closed=true;
@@ -347,7 +357,7 @@ async function runModel(limit,cmds,maxJobs){
     }
     for(const id of [...w.active.keys()])await w.release(id,{completed:true});
     await w.warmDrain();check({k:'drain'});
-    const st=w.status().warm;seen.runs++;seen.reused+=st.reused;seen.retained+=st.retained;for(const k of ['idle','unusable','invalidated','limit'])seen[k]+=st.discarded[k];
+    const st=w.status().warm;seen.runs++;seen.reused+=st.reused;seen.retained+=st.retained;seen.released_later+=st.released_later;for(const k of ['idle','unusable','invalidated','limit'])seen[k]+=st.discarded[k];
   }finally{await w.close().catch(()=>{});}
   const left=world.contexts.filter(c=>c!==owner.ctx&&!c.closed).length;
   if(left)throw new Error(`close left ${left} context(s) open`);
@@ -356,7 +366,7 @@ test('9 | property: over random acquires, releases, timer ticks, invalidations, 
   await fc.assert(fc.asyncProperty(fc.integer({min:1,max:4}),fc.array(cmd,{minLength:1,maxLength:40,size:'+1'}),fc.constantFrom(2,40),runModel),
     {numRuns:Number(process.env.PCNX_PROP_RUNS??250)});
   // The generator reaches every path (a property that never parks or never discards would prove nothing).
-  for(const k of ['reused','retained','idle','unusable','invalidated','limit'])assert.ok(seen[k]>0,`no run reached ${k}: ${JSON.stringify(seen)}`);
+  for(const k of ['reused','retained','idle','unusable','invalidated','limit','released_later'])assert.ok(seen[k]>0,`no run reached ${k}: ${JSON.stringify(seen)}`);
   t.diagnostic('paths reached: '+JSON.stringify(seen));
 });
 test('4 | capacity: a parked window kept for review that takes the last free worker puts the job back in line (not failed, no hold); it runs once a worker is free',async()=>{
@@ -396,4 +406,81 @@ test('10 | Queue.execute records worker_reused; a failed job does not park; the 
   const y=pool({warm:false}),R=queueOn(y);
   try{const a=await R.run();assert.equal(a.state,'complete');assert.equal('worker_reused' in a.performance,false);assert.equal(y.open(),0);}
   finally{await R.done();await y.w.close();}
+});
+
+// ---- Follow-up 1 (Dec 8 2026) ----------------------------------------------------------------------------------------
+// FU1-1: a retained parked window (warm_surface) leaves by itself in the watch's resolveOuts pass once it shows only PCNX's
+// own lock screen (or its context is gone); the dialog keeps it; a non-warm out is never touched by this rule.
+test('FU1-1 | retained for a dialog, then the lock screen: the next watch pass closes it, capacity returns, the queue was never paused',async()=>{
+  const x=pool({limit:2}),Q=queueOn(x);
+  try{
+    const j1=await Q.run();assert.equal(j1.state,'complete');
+    const r=x.w.parked[0].r,ctx=r.ctx;r.page.surface='dialog';
+    x.c.advance(IDLE);await x.w.warmDrain();                              // the idle timer meets the dialog: retained
+    const key=[...x.w.held.keys()][0];assert.equal(x.w.heldReason(key),'warm_surface');assert.equal(x.w.capacity(),1);
+    assert.equal(await x.w.resolveOuts(),0,'the dialog is still there: the window stays out');assert.equal(ctx.closed,false);assert.ok(x.w.outs.has(key));
+    r.page.surface='locked';r.page.authed=false;                          // PCNX replaced it with its lock screen
+    const reads=x.world.factReads;
+    assert.equal(await x.w.resolveOuts(),1);assert.ok(x.world.factReads>reads,'decided on a fresh read');
+    assert.equal(ctx.closed,true);assert.equal(x.w.held.size,0);assert.equal(x.w.outs.size,0);assert.equal(x.w.capacity(),2);
+    assert.equal(x.w.status().warm.released_later,1);
+    assert.equal(Q.q.paused,false);assert.equal(Q.s.queueHold(),null);assert.equal(Q.q.workerHoldGlobal,false);
+    const j2=await Q.run();assert.equal(j2.state,'complete');
+  }finally{await Q.done();await x.w.close();}
+});
+test('FU1-1 | the rule never touches a non-warm out, a warm out with a second page, a typed or unreadable lock page; a gone warm out is forgotten',async()=>{
+  // A job's own window kept for review and shown the lock screen: today's rules only (it stays).
+  {const x=pool();const {key,r}=await retain(x.w,'job');x.w.markOut(key,{job_id:'job',code:'WORKER_REVIEW_REQUIRED',report:null,since:new Date().toISOString()});
+    r.page.surface='locked';r.page.authed=false;const reads=x.world.factReads??0;
+    assert.equal(await x.w.resolveOuts(),0);assert.equal(r.ctx.closed,false);assert.ok(x.w.held.has(key));assert.equal(x.world.factReads??0,reads,'no read for a non-warm out');
+    assert.equal(x.w.status().warm.released_later,0);await x.w.close();}
+  const retainedWarm=async()=>{const x=pool();await job(x.w,'a');const r=x.w.parked[0].r;r.page.surface='dialog';x.c.advance(IDLE);await x.w.warmDrain();return {x,r,key:[...x.w.held.keys()][0]};};
+  for(const variant of ['second_page','unreadable']){
+    const {x,r,key}=await retainedWarm();r.page.surface='locked';r.page.authed=false;
+    if(variant==='second_page'){const p=await r.ctx.newPage();p.url_=HOME;}else r.page.unreadable=true;
+    assert.equal(await x.w.resolveOuts(),0,variant);assert.equal(r.ctx.closed,false,variant);assert.ok(x.w.held.has(key),variant);await x.w.close();
+  }
+  {const {x,r,key}=await retainedWarm();const ctx=r.ctx;ctx.browser=()=>({isConnected:()=>false}); // its browser went away
+    assert.equal(await x.w.resolveOuts(),1);assert.ok(!x.w.held.has(key));assert.equal(r.ctx,null);assert.equal(x.w.status().warm.released_later,1);await x.w.close();}
+});
+test('FU1-1 | KEEP_PERSON_TABS on: a page the connector did not open keeps a warm out, as in resolveOne',async()=>{
+  const was=KEEP_PERSON_TABS.enabled;KEEP_PERSON_TABS.enabled=true;
+  try{
+    const x=pool();await job(x.w,'a');const r=x.w.parked[0].r;r.page.surface='dialog';x.c.advance(IDLE);await x.w.warmDrain();
+    const key=[...x.w.held.keys()][0];r.page.surface='locked';r.page.authed=false;
+    r.ownedPages.delete(r.page);                                          // provenance lost: not provable as the connector's
+    assert.equal(await x.w.resolveOuts(),0);assert.equal(r.ctx.closed,false);assert.ok(x.w.held.has(key));
+    r.ownedPages.add(r.page);assert.equal(await x.w.resolveOuts(),1);assert.equal(r.ctx,null);
+    await x.w.close();
+  }finally{KEEP_PERSON_TABS.enabled=was;}
+});
+
+// FU1-2: a reused window is seeded like a fresh one: r.auth.session is this acquire's seed snapshot; its taskSeed is kept.
+test('FU1-2 | reuse: the window gets this acquire\'s session snapshot (as a fresh window does), the same cfg, and keeps its task seed',async()=>{
+  const x=pool();const seeds=[];const prep=x.w.prepare.bind(x.w);x.w.prepare=async()=>{const s=await prep();seeds.push(s);return s;};
+  x.owner.auth.session.session_storage={synthetic_key:'v1'};
+  const a=await x.w.acquire('a');const cfg=a.auth.cfg;assert.equal(a.auth.session,seeds[0].snapshot);assert.equal(a.auth.session.session_storage.synthetic_key,'v1');
+  const marker={context:a.ctx,anchor:a.page,baseline:{},latest:{}};a.taskSeed=marker;
+  await x.w.release('a',{completed:true});
+  x.owner.auth.session.session_storage={synthetic_key:'v2'};             // the main session moved on
+  const b=await x.w.acquire('b');assert.equal(b,a);
+  assert.equal(b.auth.session,seeds[1].snapshot,'this acquire\'s snapshot, not the birth one');assert.equal(b.auth.session.session_storage.synthetic_key,'v2');
+  assert.equal(b.auth.cfg,cfg);assert.deepEqual(b.auth.cfg,{auto_sign_in:false,reuse_session:false,headless:false});assert.equal(b.taskSeed,marker);
+  await x.w.close();
+});
+
+// FU1-3: a usable window whose slot is gone (pool not stopping) goes back to the parked list with its time; nothing else moves.
+test('FU1-3 | a usable parked window whose slot was released during the proof is parked again with its time; other parked windows are untouched',async()=>{
+  const x=pool({limit:3});
+  const r1=await x.w.acquire('a'),r2=await x.w.acquire('b');
+  await x.w.release('a',{completed:true});x.c.advance(1000);await x.w.release('b',{completed:true});
+  const before=x.w.parked.map(e=>({r:e.r,at:e.at}));assert.deepEqual(before.map(e=>e.r),[r1,r2]);
+  const orig=x.w.requireHome.bind(x.w);x.w.requireHome=async(r,...a)=>{await orig(r,...a);x.w.active.delete('c');};
+  await assert.rejects(x.w.acquire('c'),e=>e.code==='BUSY'&&e.worker_capacity===true);
+  assert.deepEqual(x.w.parked.map(e=>({r:e.r,at:e.at})),before,'same windows, same order, same times');
+  assert.equal(r1.ctx.closed,false);assert.equal(r2.ctx.closed,false);assert.equal(x.created(),2);
+  const st=x.w.status().warm;assert.deepEqual(st.discarded,{idle:0,unusable:0,limit:0,invalidated:0,stopping:0});assert.equal(st.reused,0);
+  assert.equal(x.c.timers.length,1);assert.equal(x.c.timers[0].at,before[0].at+IDLE,'the idle deadline is still the oldest window\'s');
+  x.w.requireHome=orig;assert.equal(await x.w.acquire('d'),r2);
+  await x.w.close();
 });

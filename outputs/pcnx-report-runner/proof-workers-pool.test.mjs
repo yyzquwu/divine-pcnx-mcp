@@ -223,7 +223,7 @@ const pageState=p=>p?`${p.tag}:${p.closed?'closed':p.surface}:${p.authed?1:0}:${
 function guardPool(Cls){const world=new World(),owner=world.owner(),w=new Cls(owner,3,{autoClose:true});return {world,owner,w};}
 // Dec 8 2026: status() gained warm (browser-workers.mjs warm windows), which the frozen copy does not have. This guard runs the
 // pool with the switch off (the constructor default), so the live field must be exactly the off state and is then left out.
-const WARM_OFF={enabled:false,parked:0,opened:0,reused:0,discarded:{idle:0,unusable:0,limit:0,invalidated:0,stopping:0},retained:0,last_reuse_at:null};
+const WARM_OFF={enabled:false,parked:0,opened:0,reused:0,discarded:{idle:0,unusable:0,limit:0,invalidated:0,stopping:0},retained:0,released_later:0,last_reuse_at:null};
 function snap({w,world}){
   const {warm,...st}=w.status();
   if(warm!==undefined)assert.deepEqual(warm,WARM_OFF);
