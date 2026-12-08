@@ -6,6 +6,7 @@ import {AsyncResource} from 'node:async_hooks';
 import {gateRoute,routingAttempt,routingScope,guardFor,noteRoutingFailure} from './auto-reconnect.mjs';
 import {DIALOG_SELECTOR,ReportError} from './report.mjs';
 import {switchEvidenceOn,recordSwitchEvidence} from './switch-evidence.mjs';
+import {SIGNIN_INERT,INERT_ACTION_QUIET_MS,PCNX_HOME_URL,inertVerdict,inertPageFacts,inertFactsRecord,inertPageHolds} from './signin-inert.mjs';
 
 const visible = loc => loc.isVisible().catch(() => false);
 const pause = () => new Promise(r => setTimeout(r, 100));
@@ -453,7 +454,12 @@ async function captureChannel(page){
 // A new tab may need PCNX's Enterprise/DIVI routing even when its context's
 // session is valid. This deliberately has no vault or credential interface.
 // Private: only the gated bootstrapTaskSession below may reach it, and it cannot act without a capability from the gate.
-async function routeTaskSession(page,ready,{timeout=45000,identifierHash='',canContinue=()=>true,capability,allowedPages=[],deliveryProofMs=6000,signinHosts=EXTRA_SIGNIN_HOSTS}={}) {
+// Dec 8 2026 (signin_inert_recovery): inertCheck is true only for the main window's own sign-in route (signInRouted), never
+// for propagation (worker windows, task tabs). It adds diagnostics only; routing itself is unchanged.
+async function routeTaskSession(page,ready,{timeout=45000,identifierHash='',canContinue=()=>true,capability,allowedPages=[],deliveryProofMs=6000,signinHosts=EXTRA_SIGNIN_HOSTS,inertCheck=false,inertQuietMs=INERT_ACTION_QUIET_MS}={}) {
+  const passStart=Date.now();
+  // Dec 8 2026: dispatch times of this pass's actions (ms from the start of the pass) and whether any challenge was seen.
+  const actionMs=[];let challengeSeen=false;
   const owned=new Set([page]),listeners=new Map(),clicked=new Set(),chosen=new Set(),expanded=new Set(),enterpriseAt=new Map();
   const continued=new Set();
   const navRetries=new Map();
@@ -536,6 +542,7 @@ async function routeTaskSession(page,ready,{timeout=45000,identifierHash='',canC
     const invalid=capability.validate();
     if(invalid)return stop(invalid);
     capability.issued();
+    actionMs.push(Date.now()-passStart);result.diagnostics.action_ms=actionMs.slice(-8);
     if(action){action.issued=true;action.block=AsyncResource.bind(()=>noteRoutingFailure('surface_changed'));}
     let value,error;
     if(action)p.on('framenavigated',navigation);
@@ -645,7 +652,7 @@ async function routeTaskSession(page,ready,{timeout=45000,identifierHash='',canC
         }
         }catch(e){if(transient(p,e,true)){await pause();continue routing;}throw e;}
       }
-      if(challenge){result.reason=challenge;break;}
+      if(challenge){challengeSeen=true;result.reason=challenge;break;}
       for(const [p,value]of continuations){
         let sent;
         try{const next=p.locator('#idp-discovery-submit');const out=await act(p,next,action=>{continued.add(p);return next.evaluate((next,{value,action})=>{
@@ -694,6 +701,7 @@ async function routeTaskSession(page,ready,{timeout=45000,identifierHash='',canC
         }catch(e){if(transient(p,e)){await pause();continue routing;}throw e;}
         if(p.isClosed())continue;
         if(sessionOrigin(p.url())==='https://lasapcpcnx.netsmartcloud.com'&&!chosen.has(p)&&await visible(p.locator('#niam-system-code-header'))){
+          if(p===page&&result.diagnostics.chooser_first_visible_ms===undefined)result.diagnostics.chooser_first_visible_ms=Date.now()-passStart;
           if(await chooserWait(p)){result.diagnostics.provider_waits=Math.min(100000,(result.diagnostics.provider_waits||0)+1);continue;}
           const choice=p.getByText(DIVINE).last();
           if(!expanded.has(p)&&!await visible(choice)){
@@ -723,6 +731,21 @@ async function routeTaskSession(page,ready,{timeout=45000,identifierHash='',canC
     const source=page.isClosed()?null:sessionOrigin(page.url());
     Object.assign(result.diagnostics,{reason:result.reason,origin:page.isClosed()?'closed':source==='https://lasapcpcnx.netsmartcloud.com'?'pcnx':source==='https://auth.netsmartcloud.com'?'netsmart':source==='https://login.microsoftonline.com'?'microsoft':'other',owned_popups:result.popups.length,open_popups:result.popups.filter(q=>!q.isClosed()).length,
       enterprise_visible:!page.isClosed()&&await visible(page.getByRole('button',{name:ENTERPRISE,exact:true})),system_chooser_visible:!page.isClosed()&&await visible(page.locator('#niam-system-code-header')),logout_visible:!page.isClosed()&&await visible(page.getByRole('button',{name:'Logout',exact:true}))});
+    // Dec 8 2026 (signin_inert_recovery): the main window's own pass only. After the routing loop and every action have
+    // finished, a pass that timed out reads its page's value-free facts once (one in-page evaluation) and records whether
+    // it left an inert sign-in page (inertVerdict, signin-inert.mjs). Diagnostics only: nothing here acts on any page.
+    if(inertCheck)try{
+      const end=Date.now()-passStart;
+      let facts=null,authenticated=null,popupsOpen=-1,others=-1;
+      if(result.reason==='timeout'&&!page.isClosed()){
+        facts=inertFactsRecord(await page.evaluate(inertPageFacts,{enterprise:ENTERPRISE,divine:[DIVINE.source,DIVINE.flags],home:PCNX_HOME_URL}).catch(()=>null));
+        authenticated=await Promise.resolve().then(()=>ready()).then(v=>v===true?true:v===false?false:null,()=>null);
+        popupsOpen=result.popups.filter(q=>!q.isClosed()).length;
+        others=page.context().pages().filter(q=>q!==page&&!q.isClosed()&&!owned.has(q)).length;
+      }
+      const verdict=inertVerdict({route:'main',reason:result.reason,page:facts,authenticated,own_popups_open:popupsOpen,other_pages:others,challenge_seen:challengeSeen,action_ms:actionMs,end_ms:end},{quietMs:inertQuietMs});
+      Object.assign(result.diagnostics,{inert:verdict.inert,inert_why:verdict.why,action_ms:actionMs.slice(-8),...(facts?{inert_facts:facts}:{})});
+    }catch{result.diagnostics.inert=false;result.diagnostics.inert_why='facts';}
   }
   return result;
 }
@@ -843,9 +866,43 @@ export async function closeStaleSignInPopups(runner,{detail=false,signinHosts=EX
 // (d) isAuthenticated() is deliberately false on a main page that taskAuthInvalid marks (report.mjs), and that page may
 // be signed in behind a dialog: there the error modal or any non-benign dialog is never reloaded ('dialog').
 // (e) runner.lastSignInRestart is recorded for every outcome, the early returns included.
-// Returns {closed, left, reloaded, outcome[, dialog]}. `now` (monotonic ms): by default the auto-reconnect guard's own
+// Dec 8 2026 (signin_inert_recovery): a 'routable' page carrying this runner's inert mark for the same page is reloaded
+// like the waiting overlay (same rate limit, same re-checks, plus a fresh read of the inert facts and the mark right before
+// the reload), outcome 'reloaded' with kind 'inert', counted in authStats.signin_inert_resets. Nothing is clicked.
+// Returns {closed, left, reloaded, outcome[, dialog][, kind]}. `now` (monotonic ms): by default the auto-reconnect guard's own
 // monotonic clock (performance.now() in production), so the reset gap and the backoff share one clock; injectable.
 export const SIGNIN_RESET_GAP_MS=5*60000;
+// Dec 8 2026 (signin_inert_recovery): the runner's inert mark, {page, at, actions}: the page object its last main-window
+// pass left inert, when (monotonic ms) and how many actions that pass dispatched. Valid only for that same page object
+// while the switch is on; cleared on any reload or navigation of that page (framenavigated on its main frame), on success,
+// by the next pass's own verdict, and by restartOwnSignIn's reload.
+export function inertMarked(runner,page){
+  const m=runner?.signInInert;
+  try{return SIGNIN_INERT.enabled===true&&!!m&&!!page&&m.page===page&&runner.page===page&&!page.isClosed();}catch{return false;}
+}
+export function clearInertMark(runner,only=null){
+  const m=runner?.signInInert;
+  if(!m||(only&&m!==only))return;
+  runner.signInInert=null;
+  try{m.off?.();}catch{/* the page may be gone */}
+}
+// Called by signInRouted after every main-window pass. Clears the previous mark, then marks the page when this pass left it
+// inert, and tells the guard (inside an unattended attempt) so its one quick attempt is available. With the switch off it
+// only clears. A mark is set only when its navigation listener could be attached, so it cannot outlive a reload.
+function noteInertPass(runner,result,routed){
+  clearInertMark(runner);
+  const p=runner.page;
+  if(!SIGNIN_INERT.enabled||result.ready||result.diagnostics?.inert!==true||!p||p!==routed||p.isClosed?.())return;
+  const mark={page:p,at:performance.now(),actions:Array.isArray(result.diagnostics.action_ms)?result.diagnostics.action_ms.length:0};
+  try{
+    const onNav=frame=>{try{if(frame===p.mainFrame())clearInertMark(runner,mark);}catch{clearInertMark(runner,mark);}};
+    p.on('framenavigated',onNav);
+    Object.defineProperty(mark,'off',{value:()=>p.off('framenavigated',onNav)});
+  }catch{return;}
+  runner.signInInert=mark;
+  const scope=routingScope();
+  if(scope?.mode==='unattended'&&scope.reservation)guardFor(runner)?.noteInertFailure?.(scope.reservation);
+}
 export const LOGIN_TRANSITION_STUCK_MS=2*60000;
 const PCNX_HOME='https://lasapcpcnx.netsmartcloud.com/#/home';
 const restartClock=runner=>()=>{const g=guardFor(runner);return typeof g?.monotonic==='function'?g.monotonic():performance.now();};
@@ -888,7 +945,12 @@ export async function restartOwnSignIn(runner,{now=restartClock(runner)}={}){
       if(await runner.isAuthenticated?.().catch(()=>true)!==false){out.outcome='signed_in_or_unknown';return out;}
       if(await p.locator('[id^="nxSubmitButton_"]:visible').count()||await p.getByRole('button',{name:'Discard',exact:true}).isVisible()){out.outcome='form';return out;}
       const kind=await classify();
-      if(kind==='routable'){out.outcome='routable';return out;}
+      // Dec 8 2026 (signin_inert_recovery, on unless config.json says false): a routable page that this runner's last
+      // main-window pass left inert (runner.signInInert, set by signInRouted for this same page object and cleared on any
+      // reload or navigation of it) is treated as resettable: reloaded below through the same rate limit and re-checks,
+      // kind 'inert'. Not on a taskAuthInvalid-marked page (possibly signed in). Without the mark: exactly as before.
+      const inert=kind==='routable'&&inertMarked(runner,p)&&!invalid();
+      if(kind==='routable'&&!inert){out.outcome='routable';return out;}
       // Left for a person: any non-benign dialog, a benign dialog that is not a waiting phrase, any error message other
       // than the resettable one, and on a taskAuthInvalid-marked page (possibly signed in) the error modal too.
       if(['dialog','error_other','benign_other'].includes(kind)||(kind==='error_expired'&&invalid())){
@@ -914,15 +976,20 @@ export async function restartOwnSignIn(runner,{now=restartClock(runner)}={}){
       const again=await classify().catch(()=>null);
       if(again!==kind||!owned()||(kind==='error_expired'&&invalid())){out.outcome='changed';return out;}
       if(await p.locator('[id^="nxSubmitButton_"]:visible').count()||await p.getByRole('button',{name:'Discard',exact:true}).isVisible()){out.outcome='form';return out;}
+      // An inert page is re-read once more (the same one in-page evaluation as at the end of the pass): it must still show
+      // only the inert sign-in surface, or nothing is reloaded.
+      if(inert&&!inertPageHolds(inertFactsRecord(await p.evaluate(inertPageFacts,{enterprise:ENTERPRISE,divine:[DIVINE.source,DIVINE.flags],home:PCNX_HOME_URL}).catch(()=>null)))){out.outcome='changed';return out;}
       if(await runner.isAuthenticated?.().catch(()=>true)!==false){out.outcome='signed_in_or_unknown';return out;}
       // Nothing is awaited from here to the reload.
-      if(!owned()||(kind==='error_expired'&&invalid())){out.outcome='changed';return out;}
+      if(!owned()||(kind==='error_expired'&&invalid())||(inert&&(!inertMarked(runner,p)||invalid()))){out.outcome='changed';return out;}
       runner.lastSignInReloadAt=now();keepTransition=false;
+      if(inert){out.kind='inert';clearInertMark(runner);}
       await p.reload({waitUntil:'domcontentloaded',timeout:15000});
       out.reloaded=true;out.outcome='reloaded';
       if(runner.authStats){
         runner.authStats.signin_page_resets=(runner.authStats.signin_page_resets||0)+1;
         if(kind==='error_expired')runner.authStats.signin_error_resets=(runner.authStats.signin_error_resets||0)+1;
+        if(inert)runner.authStats.signin_inert_resets=(runner.authStats.signin_inert_resets||0)+1;
       }
     }catch{out.outcome=out.reloaded?'reloaded':'unavailable';}
   }finally{
@@ -931,7 +998,7 @@ export async function restartOwnSignIn(runner,{now=restartClock(runner)}={}){
       // A "Logging you in..." sighting is remembered only while that state is still what this call saw.
       if(!keepTransition)runner.loginTransitionSeen=null;
       // Value-free (fixed outcome enum, sanitized shape), surfaced by Runner.status as auth_session.last_restart.
-      runner.lastSignInRestart={outcome:out.outcome,reloaded:out.reloaded,closed:out.closed,left:out.left,...(out.dialog?{dialog:out.dialog}:{})};
+      runner.lastSignInRestart={outcome:out.outcome,reloaded:out.reloaded,closed:out.closed,left:out.left,...(out.dialog?{dialog:out.dialog}:{}),...(out.kind?{kind:out.kind}:{})};
     }
   }
   return out;
@@ -951,8 +1018,10 @@ async function signInRouted(runner,options) {
   const auth = runner.auth;
 
   if(auth?.cfg?.session_identifier_sha256){
-    const result=await gateRoute(runner,{instrumented:true},capability=>routeTaskSession(runner.page,()=>runner.isAuthenticated(),{timeout,identifierHash:auth.cfg.session_identifier_sha256,capability,signinHosts:options.signinHosts}));
+    let routed=null;
+    const result=await gateRoute(runner,{instrumented:true},capability=>routeTaskSession(routed=runner.page,()=>runner.isAuthenticated(),{timeout,identifierHash:auth.cfg.session_identifier_sha256,capability,signinHosts:options.signinHosts,inertCheck:true,inertQuietMs:options.inertQuietMs}));
     runner.taskAuthDiagnostics=result.diagnostics;
+    noteInertPass(runner,result,routed); // Dec 8 2026 (signin_inert_recovery)
     // 0.18.45 (H): the sign-in popups this pass opened itself, so a later retry can tell them from anything else.
     runner.signInPopups=result.ready?[]:result.popups.filter(p=>!p.isClosed());
     if(result.ready){runner.authPending=false;runner.authMessage='';}

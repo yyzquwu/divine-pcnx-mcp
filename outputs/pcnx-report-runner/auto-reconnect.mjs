@@ -40,6 +40,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { ReportError } from './report.mjs';
+import { SIGNIN_INERT, quickAttemptWait } from './signin-inert.mjs';
 
 export const CODES = Object.freeze({
   // Structural refusals only (no guard installed, or an attended request's single pass already used). Never a failure state.
@@ -260,6 +261,40 @@ export class AutoReconnect {
     this.inFlight = 0; this.attemptSeq = 0;
     this.routesOpen = 0; this.lastAttemptMono = null; this.authorities = new WeakSet(); this.revokers = new Set();
     this.writes = Promise.resolve(); this.refusalsJournaled = new Map(); this.skewJournaled = false; this.pendingAnnounce = null; this.lastFailureMono = null;
+    // Dec 8 2026 (signin_inert_recovery): in memory only (a restart forgets it, so the schedule is then today's).
+    // failedAt: reservation or route -> the failure generation its own failure produced. inertEpisode: null, or
+    // {generation, failures, quick} for the failure a main-window pass recorded on an inert sign-in page.
+    this.failedAt = new WeakMap(); this.inertEpisode = null;
+  }
+  // Dec 8 2026 (signin_inert_recovery). auth.mjs (signInRouted) calls this when an unattended attempt's main-window pass
+  // left an inert sign-in page (signin-inert.mjs inertVerdict). It makes ONE quick attempt available: the next automatic
+  // attempt may start INERT_QUICK_RETRY_MS (30 s) after the failure instead of after the normal gap and backoff. Only for
+  // the failure this very reservation produced, while it is still the latest failure of the streak and no person-needed
+  // wait holds. Once per inert episode: an episode ends on a success, on a failure that is not inert, or after its one quick
+  // attempt; an inert failure right after another inert failure of the same streak (generation and streak count both one
+  // apart) gets no quick attempt, so a page that stays inert falls back to today's schedule unchanged.
+  // Why a quick second click on Enterprise is acceptable: the quick attempt routes the freshly reloaded page from the start,
+  // so it clicks Enterprise again (one more identity-provider round trip). The inert rule requires that the failed pass
+  // ended with no own popup open and no challenge (verification, credentials, identifier, account prompt) seen, and at
+  // least 15 s after its last action: the provider had already finished, so no prompt can be pending that a second
+  // Enterprise click would repeat.
+  noteInertFailure(token) {
+    const s = this.state;
+    if (SIGNIN_INERT.enabled !== true || !s || !token || typeof token !== 'object' || token.failed !== true) return false;
+    const g = this.failedAt.get(token);
+    if (g !== s.failure_generation || !s.consecutive_failures || s.person_needed !== null) return false;
+    const prev = this.inertEpisode, inRow = !!prev && prev.generation === g - 1 && prev.failures === s.consecutive_failures - 1;
+    this.inertEpisode = { generation: g, failures: s.consecutive_failures, quick: !inRow };
+    return !inRow;
+  }
+  // The quick attempt's facts for quickAttemptWait, or null when none is available (switch off, no inert episode, its one
+  // quick attempt used, or any failure, success or person-needed wait since).
+  #inertQuick(now) {
+    const e = this.inertEpisode, s = this.state;
+    if (SIGNIN_INERT.enabled !== true || !e || e.quick !== true || !s || e.generation !== s.failure_generation || e.failures !== s.consecutive_failures || !s.consecutive_failures || s.person_needed !== null || !s.last_failure_at) return null;
+    let since = Math.max(0, now - Date.parse(s.last_failure_at));
+    if (this.lastFailureMono !== null && this.lastFailureMono !== undefined) since = Math.min(since, Math.max(0, this.monotonic() - this.lastFailureMono));
+    return Number.isFinite(since) ? { since_failure_ms: Math.floor(since) } : null;
   }
   static async open(options) { const a = new AutoReconnect(options); await a.load(); return a; }
   get gapMs() { return this.config.min_gap_minutes * 60000; }
@@ -328,6 +363,7 @@ export class AutoReconnect {
       ...(keep ? {} : { person_needed: person, person_needed_since: person ? (s.person_needed === person && s.person_needed_since ? s.person_needed_since : now) : null, alerted_person: person ? s.alerted_person && s.person_needed === person : s.alerted_person }) };
     if (!keep && person) this.personGeneration = this.state.failure_generation;
     this.lastFailureMono = this.monotonic();
+    if (token && typeof token === 'object') this.failedAt.set(token, this.state.failure_generation);
     this.failureAnchor = { version: 1, last_failure_at: now, failure_generation: this.state.failure_generation, uptime_s: this.uptime() };
     for (const fn of this.revokers) { try { fn(); } catch { /* one page's revocation never blocks the others */ } }
     return code;
@@ -462,15 +498,22 @@ export class AutoReconnect {
     let best = null;
     const consider = (remaining, code, reason) => { if (remaining > 0 && (!best || remaining >= best.remaining)) best = { remaining, code, reason }; };
     consider(this.gapMs - since, CODES.COOLDOWN, 'gap');
+    let budget = null;
     if (!explicit) {
       const f = this.#failureRemaining(now, since);
       if (f) consider(f.remaining, CODES.COOLDOWN, f.reason);
       if (this.#attemptsToday(eff.now) >= this.config.max_per_day) {
         // Over the budget: slowed, never stopped. Allowed again at the slow interval or the Pacific rollover, whichever is first.
-        consider(Math.min(this.config.over_budget_minutes * 60000 - since, nextPacificMidnight(eff.now) - eff.now), CODES.BUDGET, 'budget');
+        const remaining = Math.min(this.config.over_budget_minutes * 60000 - since, nextPacificMidnight(eff.now) - eff.now);
+        if (remaining > 0) budget = { remaining, code: CODES.BUDGET, reason: 'budget' };
       }
     }
-    return best ? { code: best.code, reason: best.reason, next_allowed_at: iso(now + Math.max(1000, best.remaining)) } : null;
+    // Dec 8 2026 (signin_inert_recovery): the budget is considered last, as before (it wins a tie). With no quick attempt
+    // available (every non-inert input, or the switch off) quickAttemptWait is exactly that rule; with one, the gap and
+    // backoff wait is cut to 30 s after the inert failure (never lengthened). The in-flight and verification refusals
+    // above, and the budget, still apply.
+    best = quickAttemptWait(best, budget, this.#inertQuick(now));
+    return best ?{ code: best.code, reason: best.reason, next_allowed_at: iso(now + Math.max(1000, best.remaining)) } : null;
   }
   // The failure streak's remaining wait, measured from the later of the last attempt and the last failure (a
   // propagation failure has no attempt of its own). Null when nothing is left to wait.
@@ -517,6 +560,9 @@ export class AutoReconnect {
       if (!quiet) await this.noteRefusal(verdict.code, source);
       throw refusalError(verdict, this.clock());
     }
+    // Dec 8 2026: a quick attempt available now is used by this reservation, whenever it happens (once per inert episode).
+    const quick = this.#inertQuick(this.clock()) !== null;
+    if (quick) this.inertEpisode = { ...this.inertEpisode, quick: false };
     const now = this.clock(), eff = this.#effective(now), today = pacificDay(eff.now), prev = this.state;
     const day = prev.day && prev.day > today ? prev.day : today;
     const attempts = (prev.day === day ? prev.attempts_day : 0) + 1;
@@ -528,11 +574,12 @@ export class AutoReconnect {
       this.inFlight--;
       this.state = { ...this.state, day: saved.day, attempts_day: saved.attempts_day, last_attempt_at: saved.last_attempt_at, last_attempt_uptime_s: saved.last_attempt_uptime_s, ...(this.inFlight ? {} : { in_flight: false, in_flight_since: null, in_flight_source: null }) };
       this.lastAttemptMono = saved.mono;
+      if (quick && this.inertEpisode) this.inertEpisode = { ...this.inertEpisode, quick: true }; // nothing routed: not used
       await this.journal({ event: 'persist_failed', op: 'reserve' });
       await this.noteRefusal(CODES.UNWRITABLE, source);
       throw refusalError({ code: CODES.UNWRITABLE }, this.clock());
     }
-    await this.journal({ event: 'reserve', source, attempts_today: attempts, explicit: isExplicit(), consecutive_failures: this.state.consecutive_failures });
+    await this.journal({ event: 'reserve', source, attempts_today: attempts, explicit: isExplicit(), consecutive_failures: this.state.consecutive_failures, ...(quick ? { inert_quick: true } : {}) });
     return { id: randomUUID(), source, settled: false, failed: false, generation: this.state.failure_generation };
   }
   // Settle before the caller releases its mutex. Never throws. A failed write keeps the in-memory verdict and leaves

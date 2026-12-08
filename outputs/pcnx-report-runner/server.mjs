@@ -13,6 +13,7 @@ import { Queue, alertHold, signInWaitMessage } from './queue.mjs';
 import { AutoReconnect, installAutoReconnect, CODES as RECONNECT, explicitRequest, isRefusal } from './auto-reconnect.mjs';
 import { configureSwitchEvidence } from './switch-evidence.mjs';
 import {restartOwnSignIn} from './auth.mjs';
+import {configureSigninInert} from './signin-inert.mjs'; // Dec 8 2026: config.json signin_inert_recovery
 import { inquire, dates } from './inquiry.mjs';
 import {documents} from './documents.mjs';
 import {readDocuments} from './document-store.mjs';
@@ -77,6 +78,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   configureTitleOverrides(reconnectConfig); // workstream J: config.json report_title_overrides (report-title-overrides.mjs)
   stopEvidence=configureSwitchEvidence({dir:privateDir,enabled:reconnectConfig?.switch_evidence}); // Dec 5 2026: config.json switch_evidence (switch-evidence.mjs), counts only
   configureSigninCluster(reconnectConfig); // Dec 5 2026 stall: config.json signin_cluster_recovery (hold-policy.mjs), off unless exactly true
+  configureSigninInert(reconnectConfig); // Dec 8 2026: config.json signin_inert_recovery (signin-inert.mjs), on unless exactly false
   uninstallReconnect=installAutoReconnect(reconnect);
   if(runner&&typeof runner==='object'&&!runner.autoReconnect)runner.autoReconnect=reconnect;
   const queue = new Queue(store, runner, downloads, runInquiry, {workers,alerts,policy:holdPolicy(reconnectConfig)});
