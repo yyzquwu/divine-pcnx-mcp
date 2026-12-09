@@ -1,5 +1,5 @@
 import {readFile,stat} from 'node:fs/promises';
-import {createHash} from 'node:crypto';
+import {hash as digest} from 'node:crypto';
 import path from 'node:path';
 import {ReportError} from './report.mjs';
 import {guard,canon,nameKey} from './documents.mjs';
@@ -8,7 +8,7 @@ import {captureImages,imageSignature} from './document-images.mjs';
 import {captureEmbeddedPdf} from './document-pdf.mjs';
 import {documentFile,queryNameMatches} from './document-store.mjs';
 
-const hash = s => createHash('sha256').update(s).digest('hex');
+const hash = s => digest('sha256',s,'hex');
 const fail = (code,message,status=409) => {throw new ReportError(code,message,status);};
 const fingerprint = (category,cells) => hash(JSON.stringify([category,cells]));
 const cats = ['Patient Information','Admission/Intake','CalOMS','Financial Eligibility','Clinical Documentation','Discharge','ROI','Historical Forms'];
