@@ -192,6 +192,7 @@ function warmLog(reason,outcome,surface,facts){
 }
 
 export class BrowserWorkers {
+  #authRevision=0;
   constructor(owner,limit=4,{autoClose=true,warm=false}={}){this.owner=owner;this.limit=workerCount(limit);this.active=new Map();this.held=new Map();this.preparing=null;
     // 0.18.45: retained windows are keyed uniquely (a resumed job can be retained twice); outs are held windows taken
     // out of the pool while the other workers continue. Reasons and outs are fixed enums, codes and times only.
@@ -312,48 +313,41 @@ export class BrowserWorkers {
   async warmPark(id,slot,r){
     try{
       const w=this.warm,m=r?.warm;
-      if(!w||!m||this.stopping||this.torn||r.taskAuthInvalid)return false;
+      if(!w||!m||this.stopping||this.torn||r.taskAuthInvalid||!this.#seedCurrent(m.seed))return false;
       if(m.jobs>=w.maxJobs||this.warmNow()-m.createdAt>=w.maxAgeMs){this.warmStats.discarded.limit++;return false;}
       if(await r.isAuthenticated()!==true)return false;
-      if(this.warm!==w||this.stopping||this.torn||this.active.get(id)!==slot||r.taskAuthInvalid)return false;
+      if(this.warm!==w||this.stopping||this.torn||this.active.get(id)!==slot||r.taskAuthInvalid||!this.#seedCurrent(m.seed))return false;
       this.active.delete(id);this.parked.push({r,at:this.warmNow()});this.warmSchedule();
       return true;
     }catch{return false;}
   }
   // Acquire-time reuse: the most recently parked window first; an unusable one is settled and the next one tried. Reads only:
-  // nothing is clicked, typed, navigated or reloaded. Null when none is usable (the caller then opens a fresh window).
-  async warmReuse(id,slot,seed){
-    for(;;){
+  // nothing is clicked, typed, navigated or reloaded. The caller commits the lease after the asynchronous proof.
+  async warmCandidate(seed){
+    while(this.#seedCurrent(seed)){
       const e=this.parked.pop();this.warmSchedule();
       if(!e)return null;
-      let verdict;try{verdict=await this.warmUsable(e.r,seed);}catch{verdict='unusable';}
-      const o=this.owner;
-      if(verdict==='ok'&&!(o.browser===seed.browser&&o.ctx===seed.context&&o.page===seed.page))verdict='invalidated';
+      let verdict;try{verdict=await this.warmUsable(e.r);}catch{verdict='unusable';}
+      if(!this.#seedCurrent(seed))verdict='invalidated';
       if(this.stopping||this.torn)verdict='stopping';
-      // Follow-up 1 (Dec 8 2026): a window proved usable whose slot is no longer this job's (pool not stopping) is not this
-      // window's fault: it goes back to the parked list with its own time, and no other parked window is touched.
-      if(verdict==='ok'&&this.active.get(id)!==slot){
-        const i=this.parked.findIndex(x=>x.at>e.at);this.parked.splice(i<0?this.parked.length:i,0,e);this.warmSchedule();
-        return null;
-      }
-      if(verdict==='ok'){
-        const r=e.r;slot.runner=r;r.ownerJob=id;r.warm.jobs++;r.warmReused=true;
-        // Per-job fields a fresh window starts without (see reports/warm.md); the window's own task seed is kept.
-        delete r.taskAuthDiagnostics;delete r.authMessage;
-        // Follow-up 1: seeded as a fresh window is, from this acquire's prepare() snapshot (a chart job's task tab is seeded
-        // from r.auth.session merged with the window's own taskSeed, Runner.acquireTaskPage); the cfg object is unchanged.
-        r.auth={cfg:r.auth?.cfg??{auto_sign_in:false,reuse_session:false,headless:false},session:seed.snapshot};
-        for(const set of [r.ownedPages,r.createdPages])if(set instanceof Set)for(const p of [...set])if(p!==r.page&&p.isClosed())set.delete(p);
-        this.warmStats.reused++;this.warmStats.last_reuse_at=new Date(this.warmNow()).toISOString();
-        return r;
-      }
-      await this.warmDiscard(e,verdict==='ok'?'unusable':verdict);
+      if(verdict==='ok')return e;
+      await this.warmDiscard(e,verdict);
     }
+    return null;
   }
-  async warmUsable(r,seed){
+  #warmLease(id,slot,r,seed){
+    slot.runner=r;r.ownerJob=id;r.warm.jobs++;r.warmReused=true;
+    delete r.taskAuthDiagnostics;delete r.authMessage;
+    // Use this acquire's snapshot, keeping the window's own task seed and config.
+    r.auth={cfg:r.auth?.cfg??{auto_sign_in:false,reuse_session:false,headless:false},session:seed.snapshot};
+    for(const set of [r.ownedPages,r.createdPages])if(set instanceof Set)for(const p of [...set])if(p!==r.page&&p.isClosed())set.delete(p);
+    this.warmStats.reused++;this.warmStats.last_reuse_at=new Date(this.warmNow()).toISOString();
+    return r;
+  }
+  async warmUsable(r){
     const w=this.warm,m=r?.warm;
     if(!w||!m)return 'unusable';
-    if(m.seed.browser!==seed.browser||m.seed.context!==seed.context||m.seed.page!==seed.page)return 'invalidated';
+    if(!this.#seedCurrent(m.seed))return 'invalidated';
     if(m.jobs>=w.maxJobs||this.warmNow()-m.createdAt>=w.maxAgeMs)return 'limit';
     if(r.busy||r.taskAuthInvalid)return 'unusable';
     const ctx=r.ctx,page=r.page;
@@ -361,7 +355,7 @@ export class BrowserWorkers {
     if(!ctx||!one())return 'unusable';
     // The same proof a fresh window passes before it gets a job (no transition: any surface or sign-in need throws).
     await this.requireHome(r);
-    return one()?'ok':'unusable';
+    return !r.taskAuthInvalid&&one()?'ok':'unusable';
   }
   // Runner.background()'s own first test: it replaces (closes) the owner's browser only when the owner is visible now and not
   // configured to stay visible. Parked windows in that browser would die with it, so they are settled first. Called only
@@ -408,7 +402,15 @@ export class BrowserWorkers {
     return outs.filter(m=>!m.warm&&now-Date.parse(m.since)<=ms).length;
   }
   capacity(){return Math.max(0,this.limit-this.held.size);}
-  invalidateAuth(){const r=this.owner;if(r.ctx&&r.page)r.taskAuthInvalid={context:r.ctx,anchor:r.page};
+  #seedCurrent(seed){
+    const r=this.owner,mark=r.taskAuthInvalid;
+    return !!seed.context&&!!seed.page&&seed.revision===this.#authRevision&&r.browser===seed.browser&&r.ctx===seed.context&&r.page===seed.page&&
+      !(mark?.context===seed.context&&mark?.anchor===seed.page);
+  }
+  #requireCurrentSeed(seed){
+    if(!this.#seedCurrent(seed))throw new ReportError('SIGN_IN_REQUIRED','The main session changed during worker preparation.',409);
+  }
+  invalidateAuth(){const r=this.owner;this.#authRevision++;if(r.ctx&&r.page)r.taskAuthInvalid={context:r.ctx,anchor:r.page};
     // Dec 8 2026: parked windows leave the parked list now (synchronously) and are settled by the discard rule.
     if(this.parked.length)this.warmDiscardAll('invalidated');}
   async reviewBrowser(seed){
@@ -436,17 +438,22 @@ export class BrowserWorkers {
     if(this.preparing)return this.preparing;
     // Only the first job of a wave may restore the main session. Other jobs wait for it.
     this.preparing=(async()=>{
-      const r=this.owner;
+      const r=this.owner,revision=this.#authRevision;
       // A background handoff replaces the owner's browser; never while a retained window may live in it.
       // Dec 8 2026: parked windows that live in a browser the handoff would close are settled first (warmBeforeHandoff).
       try{if(!this.active.size){await r.open({interactive:false});if(!this.held.size&&this.parked.length)await this.warmBeforeHandoff(r);if(!this.held.size)await r.background();}}
       catch(e){if(MAIN_SURFACE.has(e?.code))e.main_surface=true;throw e;}
+      const seed={revision,browser:r.browser,context:r.ctx,page:r.page};
       const held=await settleOpeningOverlay(r,await r.modalError());if(held){if(MAIN_SURFACE.has(held.code))held.main_surface=true;throw held;}
+      this.#requireCurrentSeed(seed);
       if(!await r.isAuthenticated())throw new ReportError('SIGN_IN_REQUIRED','Parallel reads require a verified Divine session.',409);
-      if(!await r.reportReviewResolved()||r.ctx.pages().some(p=>p!==r.page&&!p.isClosed()))throw Object.assign(new ReportError('WORKER_REVIEW_REQUIRED','Return the dedicated PCNX window to clean Home before parallel reads.',409),{main_surface:true});
-      const snapshot=await captureSession(r.ctx,r.page,{pages:[]});
-      snapshot.session_storage=r.mergeTaskSeed({...r.auth?.session?.session_storage,...snapshot.session_storage},r.page,r.ctx);
-      return {snapshot,browser:r.browser,context:r.ctx,page:r.page};
+      const home=await r.reportReviewResolved();
+      this.#requireCurrentSeed(seed);
+      if(!home||seed.context.pages().some(p=>p!==seed.page&&!p.isClosed()))throw Object.assign(new ReportError('WORKER_REVIEW_REQUIRED','Return the dedicated PCNX window to clean Home before parallel reads.',409),{main_surface:true});
+      const snapshot=await captureSession(seed.context,seed.page,{pages:[]});
+      this.#requireCurrentSeed(seed);
+      snapshot.session_storage=r.mergeTaskSeed({...r.auth?.session?.session_storage,...snapshot.session_storage},seed.page,seed.context);
+      return {...seed,snapshot};
     })();
     try{return await this.preparing;}finally{this.preparing=null;}
   }
@@ -457,12 +464,24 @@ export class BrowserWorkers {
     const slot={runner:null};const first=this.active.size===0;
     // prepare needs to see an empty pool for the first session restore.
     const ready=first?this.prepare():null;this.active.set(id,slot);
+    let seed;
     try{
-      const seed=await (ready||this.prepare()),owner=this.owner;
-      if(owner.browser!==seed.browser||owner.ctx!==seed.context||owner.page!==seed.page)throw new ReportError('SIGN_IN_REQUIRED','The main session changed during worker preparation.',409);
+      seed=await (ready||this.prepare());
+      const owner=this.owner;
+      this.#requireCurrentSeed(seed);
       // Dec 8 2026 (warm windows): a parked window proved usable serves this job: no new context, no Home load, no routing.
       if(this.parked.length){
-        const warm=await this.warmReuse(id,slot,seed);if(warm)return warm;
+        const e=await this.warmCandidate(seed);
+        if(e){
+          if(this.stopping||this.torn)await this.warmDiscard(e,'stopping');
+          else if(!this.#seedCurrent(seed))await this.warmDiscard(e,'invalidated');
+          else if(this.active.get(id)===slot)return this.#warmLease(id,slot,e.r,seed);
+          else{
+            // The slot disappeared, not the lease. Restore the window's original idle deadline.
+            const i=this.parked.findIndex(x=>x.at>e.at);this.parked.splice(i<0?this.parked.length:i,0,e);this.warmSchedule();
+          }
+        }
+        this.#requireCurrentSeed(seed);
         // Follow-up 1: this job's slot was released while a parked window was being proved; nothing is opened for it.
         if(this.active.get(id)!==slot&&!this.stopping)throw Object.assign(new ReportError('BUSY','All browser workers are occupied.',409),{worker_capacity:true});
         // Capacity: parked + active + held never exceeds the limit; the oldest parked windows make room for a fresh one.
@@ -471,20 +490,23 @@ export class BrowserWorkers {
         // beyond the limit. The queue puts the job back in line (queue.mjs, worker_capacity); nothing was opened for it.
         if(this.active.size+this.held.size>this.limit)throw Object.assign(new ReportError('BUSY','All browser workers are occupied.',409),{worker_capacity:true});
       }
+      this.#requireCurrentSeed(seed);
       const r=new Runner(owner.dir,owner.pw,{bootstrapTaskSession:owner.bootstrapTaskSession});slot.runner=r;
       r.headless=false;r.preserveTaskReview=true;r.auth={cfg:{auto_sign_in:false,reuse_session:false,headless:false},session:seed.snapshot};
       // Dec 8 2026 (own page): the window asks the pool whether warm windows are on now (Runner.ownPageAllowed; read only).
       r.warmOn=()=>!!this.warm;
       const browser=await this.reviewBrowser(seed);
       if(this.stopping)throw new ReportError('STOPPING','The worker pool is stopping.',503);
+      this.#requireCurrentSeed(seed);
       r.ctx=await browser.newContext({acceptDownloads:true,storageState:seed.snapshot.storage_state});
       // Dec 8 2026 (warm windows, only when on): the window's birth time, jobs served and the owner identity it was seeded from.
-      if(this.warm){this.warmStats.opened++;r.warm={createdAt:this.warmNow(),jobs:1,seed:{browser:seed.browser,context:seed.context,page:seed.page}};r.warmReused=false;}
+      if(this.warm){const {snapshot,...identity}=seed;this.warmStats.opened++;r.warm={createdAt:this.warmNow(),jobs:1,seed:identity};r.warmReused=false;}
       // DEFECT-WORKERS-03 (Dec 3 2026): the worker's own close is installed as soon as its context exists. Before, a pool
       // close() racing this acquire (during installSessionStorage) reached the inherited Runner.close, which only forgot the
       // context (a worker runner has no browser to close), so the new, still empty context stayed open.
       r.close=async({context=r.ctx}={})=>{if(r.ctx!==context)throw new ReportError('WORKER_REVIEW_REQUIRED','The worker context changed before teardown.',409);const page=r.page;await context?.close();if(r.ctx===context&&r.page===page){r.ctx=null;r.page=null;}};
       if(this.stopping)throw new ReportError('STOPPING','The worker pool is stopping.',503);
+      this.#requireCurrentSeed(seed);
       r.ctx.setDefaultTimeout(25000);r.ctx.setDefaultNavigationTimeout(60000);
       // Provenance (0.18.45, review fix 3): owned means opened by the connector, as in auth.mjs routing: the anchor and task pages the
       // connector creates through this context's newPage, plus popups whose opener is already owned. A tab a person opens in the
@@ -493,25 +515,30 @@ export class BrowserWorkers {
       const track=p=>{if(!p||owned.has(p))return;owned.add(p);p.on?.('popup',track);};
       if(typeof r.ctx.newPage==='function'){const newPage=r.ctx.newPage.bind(r.ctx);r.ctx.newPage=async(...a)=>{const p=await newPage(...a);created.add(p);track(p);return p;};}
       await installSessionStorage(r.ctx,seed.snapshot.session_storage);
+      this.#requireCurrentSeed(seed);
       r.canConnect=async()=>false;r.canAutoSignIn=async()=>false;r.saveSession=async()=>false;r.background=async()=>{};
       // A worker never launches a browser, reads credentials or updates the owner's session cache.
       r.open=async()=>{if(!await r.isAuthenticated())throw new ReportError('SIGN_IN_REQUIRED','A browser worker needs renewed authentication.',409);return r.status();};
-      r.page=await r.ctx.newPage();await r.page.goto(`${origin}/#/home`,{waitUntil:'domcontentloaded'});
+      r.page=await r.ctx.newPage();this.#requireCurrentSeed(seed);
+      await r.page.goto(`${origin}/#/home`,{waitUntil:'domcontentloaded'});
+      this.#requireCurrentSeed(seed);
       // Propagation: prepare() verified the owner at authenticated clean Home; this routes a new worker context.
       const restored=await r.bootstrapTaskSession(r.page,()=>r.isAuthenticated(),{propagate:true});
+      this.#requireCurrentSeed(seed);
       // An owned authentication transition may briefly remain after Home reports a restored session.
       const ctx=r.ctx,page=r.page;
       const canContinue=()=>!this.stopping&&this.active.get(id)===slot&&r.ctx===ctx&&r.page===page&&!page.isClosed()&&
-        owner.browser===seed.browser&&owner.ctx===seed.context&&owner.page===seed.page;
+        this.#seedCurrent(seed);
       const observe=restored.ready||restored.reason==='timeout';
       await this.requireHome(r,observe?{restoredPopups:restored.popups??[],canContinue}:undefined);
+      this.#requireCurrentSeed(seed);
       if(!observe)throw Object.assign(new ReportError('WORKER_REVIEW_REQUIRED','The authenticated worker did not finish safe startup. Review its original window.',409),{worker_review_required:true});
       if(!canContinue())throw Object.assign(new ReportError('WORKER_REVIEW_REQUIRED','The worker session changed during startup. Review its original window.',409),{worker_review_required:true});
       return r;
     }catch(e){
       const r=slot.runner;
       if(r?.page&&!e.worker_review_required)try{await this.requireHome(r);}catch(surface){if(surface.worker_review_required)e=surface;}
-      if(slot.runner&&e.code==='SIGN_IN_REQUIRED')e.worker_auth_failed=true;
+      if(r&&e.code==='SIGN_IN_REQUIRED'&&this.#seedCurrent(seed))e.worker_auth_failed=true;
       if(e.worker_review_required){
         this.keep(id,r,'startup_surface');
         try{

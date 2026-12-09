@@ -281,6 +281,90 @@ test('8 | a background handoff of the owner\'s browser first discards parked win
   await x.w.close();
 });
 
+test('worker auth | revocation during preparation rejects the prepared lease and frees its slot',async t=>{
+  const x=pool();t.after(()=>x.w.close());
+  const storage=x.owner.ctx.storageState.bind(x.owner.ctx);
+  x.owner.ctx.storageState=async(...a)=>{
+    const result=await storage(...a);
+    x.w.invalidateAuth();x.owner.taskAuthInvalid=null; // New proof doesn't restore an earlier lease.
+    return result;
+  };
+  await assert.rejects(x.w.acquire('a'),{code:'SIGN_IN_REQUIRED'});
+  assert.equal(x.calls.newContext,0);
+  assert.equal(x.w.active.size,0);
+  assert.equal(x.open(),0);
+});
+
+test('worker auth | an independently marked owner is refused while a mark for another anchor is ignored',async t=>{
+  const x=pool();t.after(()=>x.w.close());
+  x.owner.taskAuthInvalid={context:x.owner.ctx,anchor:x.owner.page};
+  await assert.rejects(x.w.acquire('a'),{code:'SIGN_IN_REQUIRED'});
+  assert.equal(x.calls.newContext,0);
+  newOwnerPage(x.world,x.owner);
+  assert.ok(await x.w.acquire('b'));
+  assert.equal(x.calls.newContext,1);
+});
+
+test('worker auth | revocation during a parked proof discards the old window without opening a replacement',async t=>{
+  const x=pool();t.after(()=>x.w.close());
+  const {r}=await job(x.w,'a'),ctx=r.ctx;
+  const home=x.w.requireHome.bind(x.w);
+  x.w.requireHome=async(...a)=>{
+    const result=await home(...a);x.w.invalidateAuth();return result;
+  };
+  await assert.rejects(x.w.acquire('b'),{code:'SIGN_IN_REQUIRED'});
+  assert.equal(x.calls.newContext,1);
+  assert.equal(x.w.status().warm.reused,0);
+  assert.equal(ctx.closed,true);
+  assert.equal(x.w.active.size,0);
+  assert.equal(x.w.parked.length,0);
+  assert.equal(x.c.timers.length,0);
+});
+
+test('worker auth | revocation retires an active window on release and verified auth allows new leases',async t=>{
+  const x=pool();t.after(()=>x.w.close());
+  const a=await x.w.acquire('a'),ctx=a.ctx;
+  x.w.invalidateAuth();
+  assert.equal(ctx.closed,false,'revocation does not interrupt a running job');
+  await assert.rejects(x.w.acquire('b'),{code:'SIGN_IN_REQUIRED'});
+  assert.equal(x.calls.newContext,1);
+  x.owner.taskAuthInvalid=null; // The fake owner has verified a new session.
+  assert.equal(await x.w.release('a',{completed:true}),true);
+  assert.equal(ctx.closed,true);
+  assert.equal(x.w.parked.length,0);
+  const b=await x.w.acquire('b');
+  assert.notEqual(b,a);
+  assert.equal(x.calls.newContext,2);
+  await x.w.release('b',{completed:true});
+  assert.equal(await x.w.acquire('c'),b);
+});
+
+test('worker auth | revocation before context creation releases the reservation without opening a context',async t=>{
+  const x=pool();t.after(()=>x.w.close());
+  const browser=x.w.reviewBrowser.bind(x.w);
+  x.w.reviewBrowser=async(...a)=>{
+    const result=await browser(...a);x.w.invalidateAuth();return result;
+  };
+  await assert.rejects(x.w.acquire('a'),e=>e.code==='SIGN_IN_REQUIRED'&&!e.worker_auth_failed);
+  assert.equal(x.calls.newContext,0);
+  assert.equal(x.w.active.size,0);
+});
+
+test('worker auth | revoked startup closes an allocated context without handing out a lease',async t=>{
+  const x=pool();t.after(()=>x.w.close());
+  const create=x.owner.browser.newContext.bind(x.owner.browser);
+  x.owner.browser.newContext=async(...a)=>{
+    const ctx=await create(...a);x.w.invalidateAuth();return ctx;
+  };
+  await assert.rejects(x.w.acquire('a'),{code:'SIGN_IN_REQUIRED'});
+  assert.equal(x.created(),1);
+  assert.equal(x.open(),0);
+  assert.equal(x.calls.boot,0);
+  assert.equal(x.w.active.size,0);
+  assert.equal(x.w.held.size,0);
+  assert.equal(x.owner.ctx.closed,false);
+});
+
 // ---- 9. property: random sequences on a model pool ------------------------------------------------------------------
 const IDS=['a','b','c','d'];
 const seen={reused:0,retained:0,idle:0,unusable:0,invalidated:0,limit:0,released_later:0,runs:0};
