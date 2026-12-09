@@ -9,7 +9,10 @@
 //   provider-services-submitted   same as closed (same form, other batch status)
 // Existing rows are not rewritten: store.query falls back to the row JSON when the stored column is empty (fallbackSql).
 // History reports (medication-history, diagnosis-history) use history_entries and are not affected.
-const norm = s => String(s ?? '').replace(/\s+/g, ' ').trim();
+const norm = s => {
+  const value = String(s ?? '');
+  return /\s/.test(value) ? value.replace(/\s+/g, ' ').trim() : value;
+};
 const services = { status: ['Status'], site: ['Contracting Provider Program'] };
 export const derivedSources = {
   'progress-note-status': { status: ['Form Status'] },
