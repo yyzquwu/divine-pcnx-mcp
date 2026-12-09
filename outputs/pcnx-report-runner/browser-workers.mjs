@@ -409,6 +409,7 @@ export class BrowserWorkers {
   }
   #requireCurrentSeed(seed){
     if(!this.#seedCurrent(seed))throw new ReportError('SIGN_IN_REQUIRED','The main session changed during worker preparation.',409);
+    return seed;
   }
   invalidateAuth(){const r=this.owner;this.#authRevision++;if(r.ctx&&r.page)r.taskAuthInvalid={context:r.ctx,anchor:r.page};
     // Dec 8 2026: parked windows leave the parked list now (synchronously) and are settled by the discard rule.
@@ -490,15 +491,14 @@ export class BrowserWorkers {
         // beyond the limit. The queue puts the job back in line (queue.mjs, worker_capacity); nothing was opened for it.
         if(this.active.size+this.held.size>this.limit)throw Object.assign(new ReportError('BUSY','All browser workers are occupied.',409),{worker_capacity:true});
       }
-      this.#requireCurrentSeed(seed);
       const r=new Runner(owner.dir,owner.pw,{bootstrapTaskSession:owner.bootstrapTaskSession});slot.runner=r;
       r.headless=false;r.preserveTaskReview=true;r.auth={cfg:{auto_sign_in:false,reuse_session:false,headless:false},session:seed.snapshot};
       // Dec 8 2026 (own page): the window asks the pool whether warm windows are on now (Runner.ownPageAllowed; read only).
       r.warmOn=()=>!!this.warm;
+      this.#requireCurrentSeed(seed);
       const browser=await this.reviewBrowser(seed);
       if(this.stopping)throw new ReportError('STOPPING','The worker pool is stopping.',503);
-      this.#requireCurrentSeed(seed);
-      r.ctx=await browser.newContext({acceptDownloads:true,storageState:seed.snapshot.storage_state});
+      r.ctx=await browser.newContext({acceptDownloads:true,storageState:this.#requireCurrentSeed(seed).snapshot.storage_state});
       // Dec 8 2026 (warm windows, only when on): the window's birth time, jobs served and the owner identity it was seeded from.
       if(this.warm){const {snapshot,...identity}=seed;this.warmStats.opened++;r.warm={createdAt:this.warmNow(),jobs:1,seed:identity};r.warmReused=false;}
       // DEFECT-WORKERS-03 (Dec 3 2026): the worker's own close is installed as soon as its context exists. Before, a pool
