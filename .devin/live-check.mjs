@@ -61,9 +61,19 @@ const call = async (name, a = {}) => {
 let failed = false;
 try {
   console.log(JSON.stringify({ check: 'devin-live', server_version: client.getServerVersion()?.version, census_days: censusDays, at: new Date().toISOString() }));
-  await call('pcnx_status');
-  const conn = await call('pcnx_connect');
-  if (conn.r.isError || conn.data.state !== 'ready') {
+  // Readiness comes from pcnx_status: signed in (state "ready") and the dedicated window at PCNX Home. pcnx_connect is
+  // asked only when status is not ready; it answers BUSY while another open (e.g. Connect-PCNX.ps1) is still in flight,
+  // so BUSY is retried a few times instead of being read as signed out (Dec 9 2026 first live run).
+  const isReady = s => !s.r.isError && s.data.state === 'ready' && s.data.session_surface?.at_home === true;
+  let ready = isReady(await call('pcnx_status'));
+  for (let i = 0; !ready && i < 4; i++) {
+    const conn = await call('pcnx_connect');
+    if (conn.r.isError && conn.data.code !== 'BUSY') break;
+    if (conn.r.isError) await new Promise(r => setTimeout(r, 15000));
+    ready = isReady(await call('pcnx_status'));
+  }
+  console.log(JSON.stringify({ readiness: ready ? 'ready_at_home' : 'not_ready' }));
+  if (!ready) {
     console.log(JSON.stringify({ stop: 'not_signed_in', note: 'Ask Anson to finish sign-in in the Desktop tab (Connect-PCNX.ps1), then run again.' }));
     failed = true;
   } else if (censusDays > 0) {
