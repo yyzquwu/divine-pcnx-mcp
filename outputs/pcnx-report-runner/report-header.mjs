@@ -52,7 +52,9 @@ const ALL_PATIENTS = /^(?:all\b|n\/a\b|none\b)/i;
 export const HEADER_BASIS_NAMES = Object.freeze({ 'diagnosis-date': 'Diagnosis Date', 'diagnosis-entry': 'Submission Date' });
 const iso = (m, d, y) => `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
 const norm = s => s.replace(/\s+/g, ' ').trim().toLowerCase();
-const titlesOf = r => r ? [r.form, ...(r.csv_titles || [])].filter(t => typeof t === 'string' && t.trim().split(/\s+/).length >= 2).map(norm) : [];
+const normalizedTitle = t => typeof t === 'string' && t.trim().split(/\s+/).length >= 2 ? norm(t) : null;
+const catalogTitles = new Map(reports.flatMap(r => [r.form, ...(r.csv_titles || [])]).map(t => [t, normalizedTitle(t)]));
+const titlesOf = r => r ? [r.form, ...(r.csv_titles || [])].map(t => catalogTitles.has(t) ? catalogTitles.get(t) : normalizedTitle(t)).filter(t => t !== null) : [];
 // The verdict on one header text for one request. Pure: no browser, clock or file access; the same input always gives the same
 // output. Returns { ok, legacy, recognised: [{ rule, contradicts }], contradictions: [rule] } and never any header text, so it can
 // be replayed over saved headers with counts only. legacy is today's rule (with date_boundaries applied when that rule is on).
