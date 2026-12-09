@@ -140,7 +140,14 @@ export class Queue {
     setImmediate(() => this.pump());
     return j;
   }
-  unstarted(filters){const k=key(filters);return this.store.jobs(['queued']).find(j=>key(j.filters)===k&&!j.started_at&&!(j.attempts>0));}
+  unstarted(filters){
+    const k=key(filters),unstarted=j=>!j.started_at&&!(j.attempts>0);
+    if(typeof this.store.stmt!=='function')return this.store.jobs(['queued']).find(j=>key(j.filters)===k&&unstarted(j));
+    for(const {d} of this.store.stmt("SELECT d FROM jobs WHERE k=CAST(? AS TEXT) AND state='queued' ORDER BY rowid").all(k)){
+      const j=JSON.parse(d);
+      if(unstarted(j))return j;
+    }
+  }
   async pump() {
     noteOuts(this); // DEFECT-QUEUE-01: observe the retained windows (memory only; nothing in this queue reads it but escalateStarved)
     if (this._exclusive || this.paused || this.closing) return;
