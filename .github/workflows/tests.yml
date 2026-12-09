@@ -1,0 +1,110 @@
+# Offline checks for every pull request: the full test suite on Ubuntu and on Windows, plus the
+# Windows package build, package verification (PowerShell 7 and Windows PowerShell 5.1) and a clean
+# install into a throwaway folder. Nothing here signs in to PCNX or touches client data; there are
+# no secrets in this workflow. Live PCNX checks stay on Anson's own PC.
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main, devin/integration]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  suite:
+    name: Test suite (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: outputs/pcnx-report-runner
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: outputs/pcnx-report-runner/package-lock.json
+
+      - uses: actions/setup-python@v5
+        id: python
+        with:
+          python-version: '3.12'
+
+      - name: Install PDF reader (PyMuPDF)
+        run: python -m pip install --disable-pip-version-check -r requirements-pdf.txt
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Show Chrome version
+        shell: bash
+        run: |
+          if command -v google-chrome >/dev/null; then google-chrome --version
+          else powershell -NoProfile -Command "(Get-Item 'C:\Program Files\Google\Chrome\Application\chrome.exe').VersionInfo.ProductVersion"; fi
+
+      - name: Run tests
+        env:
+          PCNX_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: npm test
+
+  package:
+    name: Windows package build and clean install
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Parse every PowerShell script (PowerShell 7 and Windows PowerShell 5.1)
+        shell: pwsh
+        run: |
+          $script = Join-Path $env:RUNNER_TEMP 'parse-check.ps1'
+          Set-Content -LiteralPath $script -Encoding utf8 -Value @'
+          $bad = 0
+          foreach ($file in Get-ChildItem -Recurse -Filter *.ps1 -File | Where-Object { $_.FullName -notmatch '\\node_modules\\' }) {
+              $errors = $null
+              [void][System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$null, [ref]$errors)
+              foreach ($e in $errors) { $bad++; Write-Output ('{0}:{1}: {2}' -f $file.Name, $e.Extent.StartLineNumber, $e.Message) }
+          }
+          if ($bad) { Write-Output "$bad parse error(s) under PowerShell $($PSVersionTable.PSVersion)"; exit 1 }
+          Write-Output "All scripts parse under PowerShell $($PSVersionTable.PSVersion)"
+          '@
+          pwsh -NoProfile -File $script
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          powershell -NoProfile -ExecutionPolicy Bypass -File $script
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Build release package
+        shell: pwsh
+        run: ./Build-PCNX.ps1 -OutputDirectory "$env:RUNNER_TEMP\release"
+
+      - name: Verify package under Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'release'
+          & .\Verify-PCNXPackage.ps1 -PackagePath (Join-Path $out 'pcnx-mcp-windows.zip') -ChecksumPath (Join-Path $out 'SHA256SUMS.txt') -SourceRoot $PWD.Path
+
+      - name: Clean install into a throwaway folder
+        shell: pwsh
+        run: ./Test-PCNXInstall.ps1 -PackagePath "$env:RUNNER_TEMP\release\pcnx-mcp-windows.zip"
