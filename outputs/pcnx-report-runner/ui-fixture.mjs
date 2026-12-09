@@ -4,7 +4,7 @@ import path from 'node:path';
 import { createTestServer } from './test-vault.mjs';
 import { provider } from './report.mjs';
 
-export async function uiFixture(port=0) {
+export async function uiFixture(port=0,{configureRunner}={}) {
   const stateDir=await mkdtemp(path.join(tmpdir(),'pcnx-test-ui-'));
   const downloads=path.join(stateDir,'downloads');await mkdir(downloads);
   const runner={status:async()=>({state:'ready',message:'Fictional test connection.'}),close:async()=>{},run:async(f,id)=>{
@@ -15,6 +15,7 @@ export async function uiFixture(port=0) {
     await writeFile(path.join(downloads,result.name+'.json'),JSON.stringify({...f,...result,provider,generated_at:new Date().toISOString()}));
     return result;
   }};
+  configureRunner?.(runner);
   return Object.assign(await createTestServer({port,stateDir,downloads,runner,token:'fictional-ui-test-token'}),{stateDir});
 }
 if(process.argv.includes('--serve')) {const app=await uiFixture(4139);console.log(app.base);for(const sig of ['SIGINT','SIGTERM'])process.on(sig,async()=>{await app.close();process.exit(0);});}

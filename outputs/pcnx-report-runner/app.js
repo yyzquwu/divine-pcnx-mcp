@@ -32,14 +32,16 @@ async function api(url, body) {
   return r;
 }
 async function status() {
+  let s;
   try {
-    const s = await (await api('/api/status')).json();
+    s = await (await api('/api/status')).json();
     $('status').textContent = ({ ready: 'Ready to export', closed: s.auto_sign_in ? 'Automatic sign-in configured' : 'Not connected', sign_in_required: 'Sign-in needed', wrong_provider: 'Select Divine Healthcare', review_required: 'PCNX dialog open: review', running: 'Export in progress' })[s.state];
     if (s.hold?.reason === 'sign_in') $('status').textContent = 'Waiting for PCNX Home';
     $('session-message').textContent = s.hold?.reason === 'sign_in' ? s.hold.next_step : s.message;
     $('run').disabled = active || !!heldReportId;
   } catch (e) { $('status').textContent = 'Connection unavailable'; $('session-message').textContent = e.message; $('run').disabled = true; }
   await savedStatus();
+  return s;
 }
 function message(text, error = false) { $('job').textContent = text; $('job').classList.toggle('error', error); }
 async function download(job) {
@@ -116,4 +118,11 @@ try {
   }
 } catch (e) { message(e.message, true); }
 await status();
-setInterval(() => { if (!active) status(); }, 10000);
+setInterval(async () => {
+  if (active) return;
+  const id = heldReportId;
+  const connection = await status();
+  if (id && id === heldReportId && !active && !connection?.hold && ['ready','running'].includes(connection?.state)) {
+    await trackReport(() => api(`/api/jobs/${id}`));
+  }
+}, 10000);
