@@ -2,7 +2,7 @@ const $ = id => document.getElementById(id);
 const key = new URLSearchParams(location.hash.slice(1)).get('token');
 if (key) { sessionStorage.setItem('pcnx-token', key); history.replaceState(null, '', '/'); }
 const token = sessionStorage.getItem('pcnx-token') || '';
-let active = false, latest, catalog = [];
+let active = false, latestReport, catalog = [];
 let saved;
 async function savedStatus() {
   try {
@@ -42,25 +42,25 @@ async function status() {
   await savedStatus();
 }
 function message(text, error = false) { $('job').textContent = text; $('job').classList.toggle('error', error); }
-async function download() {
+async function download(job) {
   try {
-    const r = await api(latest.download_url);
+    const r = await api(job.download_url);
     const url = URL.createObjectURL(await r.blob());
-    const a = document.createElement('a'); a.href = url; a.download = latest.result.name; a.click();
+    const a = document.createElement('a'); a.href = url; a.download = job.result.name; a.click();
     setTimeout(() => URL.revokeObjectURL(url), 60000);
   } catch (e) { message(e.message, true); }
 }
-$('download').onclick = download;
-$('saved-download').onclick = async () => { if(saved){latest=await (await api(`/api/jobs/${saved.id}`)).json(); await download();} };
+$('download').onclick = () => download(latestReport);
+$('saved-download').onclick = async () => { if(saved) await download(await (await api(`/api/jobs/${saved.id}`)).json()); };
 $('census-refresh').onclick = async () => {
   $('census-refresh').disabled = true;
   try {
-    latest = await (await api('/api/data/refresh',{ report:'census',start_date:'2000-01-01',end_date:localDate(new Date()),programs:['ALL'],max_age_minutes:0 })).json();
-    while(['queued','running'].includes(latest.state)) {
-      message(latest.message); await new Promise(r=>setTimeout(r,2000));
-      latest=await (await api(`/api/jobs/${latest.id}`)).json();
+    let job = await (await api('/api/data/refresh',{ report:'census',start_date:'2000-01-01',end_date:localDate(new Date()),programs:['ALL'],max_age_minutes:0 })).json();
+    while(['queued','running'].includes(job.state)) {
+      message(job.message); await new Promise(r=>setTimeout(r,2000));
+      job=await (await api(`/api/jobs/${job.id}`)).json();
     }
-    message(latest.message,latest.state !== 'complete'); await status();
+    message(job.message,job.state !== 'complete'); await status();
   } catch(e) { message(e.message,true); }
   finally { $('census-refresh').disabled=false; }
 };
@@ -80,14 +80,14 @@ $('form').onsubmit = async e => {
   if (!selected.length) { message('Select at least one program.', true); return; }
   active = true; $('run').disabled = true; $('open').disabled = true; $('download').hidden = true;
   try {
-    latest = await (await api('/api/reports/export', { report: $('report').value, start_date: $('start').value, end_date: $('end').value, programs: selected, format: $('format').value, ...(!$('basis-wrap').hidden ? { date_basis: $('date-basis').value } : {}) })).json();
-    while (['queued','running'].includes(latest.state)) {
-      message(latest.message);
+    let job = await (await api('/api/reports/export', { report: $('report').value, start_date: $('start').value, end_date: $('end').value, programs: selected, format: $('format').value, ...(!$('basis-wrap').hidden ? { date_basis: $('date-basis').value } : {}) })).json();
+    while (['queued','running'].includes(job.state)) {
+      message(job.message);
       await new Promise(r => setTimeout(r, 2000));
-      latest = await (await api(`/api/jobs/${latest.id}`)).json();
+      job = await (await api(`/api/jobs/${job.id}`)).json();
     }
-    message(latest.message, latest.state === 'failed');
-    if (latest.state === 'complete') { $('download').hidden = false; await download(); }
+    message(job.message, job.state === 'failed');
+    if (job.state === 'complete') { latestReport = job; $('download').hidden = false; await download(job); }
   } catch (e) { message(e.message, true); }
   finally { active = false; $('open').disabled = false; await status(); }
 };
