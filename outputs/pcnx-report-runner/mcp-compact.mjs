@@ -29,10 +29,14 @@ const readJob = (api, id, { rows, limit, offset }, ms) => {
   if (rows) { qs.set('limit', String(limit)); qs.set('offset', String(offset)); }
   return api(`/api/jobs/${id}${rows ? '/data' : ''}?${qs}`, undefined, { timeout: ms + WAIT_SLACK_MS });
 };
+// The clock is read once per iteration, so the budget checked is the budget sent; out of budget returns the last status read.
 async function followJob(api, id, first, page, { waitMs, started }) {
+  const deadline = started + waitMs;
   let current = first;
-  while (isPending(current) && Date.now() - started < waitMs) {
-    current = await readJob(api, id, page, Math.ceil(Math.min(SERVER_WAIT_MS, waitMs - (Date.now() - started))));
+  while (isPending(current)) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    current = await readJob(api, id, page, Math.ceil(Math.min(SERVER_WAIT_MS, remaining)));
   }
   return current;
 }
