@@ -43,8 +43,24 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install PDF reader (PyMuPDF)
-        run: python -m pip install --disable-pip-version-check -r requirements-pdf.txt
+      # PyMuPDF is the shipped reader; pypdf is the fallback reader the PDF regression suites also exercise.
+      - name: Install PDF readers (PyMuPDF and pypdf)
+        run: python -m pip install --disable-pip-version-check -r requirements-pdf.txt pypdf==5.4.0
+
+      # Without these the tests look for the Codex-bundled runtimes and DivineTools paths that exist only on
+      # Anson's PC: Windows-only tests fail with ENOENT and the PDF suites silently skip.
+      - name: Point tests at this runner's PowerShell 7 and Python
+        shell: pwsh
+        env:
+          PYTHON_PATH: ${{ steps.python.outputs.python-path }}
+        run: |
+          @(
+            "PCNX_POWERSHELL=$((Get-Command pwsh).Source)"
+            "PCNX_PYTHON=$env:PYTHON_PATH"
+            "PCNX_PDF_PYTHON=$env:PYTHON_PATH"
+            "PCNX_PROOF_PYTHON=$env:PYTHON_PATH"
+          ) | Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8
+          Get-Content -LiteralPath $env:GITHUB_ENV | Select-String '^PCNX_'
 
       - name: Install Node dependencies
         run: npm ci
@@ -56,8 +72,6 @@ jobs:
           else powershell -NoProfile -Command "(Get-Item 'C:\Program Files\Google\Chrome\Application\chrome.exe').VersionInfo.ProductVersion"; fi
 
       - name: Run tests
-        env:
-          PCNX_PYTHON: ${{ steps.python.outputs.python-path }}
         run: npm test
 
   package:
@@ -107,4 +121,6 @@ jobs:
 
       - name: Clean install into a throwaway folder
         shell: pwsh
-        run: ./Test-PCNXInstall.ps1 -PackagePath "$env:RUNNER_TEMP\release\pcnx-mcp-windows.zip"
+        # mcp.mjs serves the compact tool surface (32 tools); Test-PCNXInstall.ps1's default of 39 predates it.
+        # Raise this number in the same PR that adds an MCP tool.
+        run: ./Test-PCNXInstall.ps1 -PackagePath "$env:RUNNER_TEMP\release\pcnx-mcp-windows.zip" -ExpectedTools 32
