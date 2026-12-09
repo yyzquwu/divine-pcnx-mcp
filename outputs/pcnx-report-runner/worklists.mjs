@@ -205,10 +205,16 @@ export function planDueItems(rows,{as_of,to,rd=null,rules=false}) {
 }
 
 function plansDue(store,v,as_of,days,useRules=false) {
-  const to=addDays(as_of,days),pins=v.pins?new Set(v.pins):null,list=[...reportBatches(store,'problem-list-reminder',pins)];
-  if(!list.length)return notCaptured('problem-list-reminder');
-  // One newest snapshot per date basis (Review / Update report types), ALL sites preferred.
-  const chosen=[],bases=new Set();for(const b of [...list.filter(allSites),...list.filter(b=>!allSites(b))]){const k=b.filters.date_basis??'';if(!bases.has(k)&&chosen.length<2){bases.add(k);chosen.push(b);}}
+  const to=addDays(as_of,days),pins=v.pins?new Set(v.pins):null,all=new Map(),site=new Map();
+  // Keep the newest two distinct bases for each scope; ALL sites take priority over site captures.
+  for(const b of reportBatches(store,'problem-list-reminder',pins)){
+    const captures=allSites(b)?all:site,basis=b.filters.date_basis??'';
+    if(captures.size<2&&!captures.has(basis))captures.set(basis,b);
+    if(all.size===2)break;
+  }
+  for(const [basis,b] of site)if(all.size<2&&!all.has(basis))all.set(basis,b);
+  const chosen=[...all.values()];
+  if(!chosen.length)return notCaptured('problem-list-reminder');
   const ctx=useRules?planRulesContext(store,v,as_of,pins):null;
   return store.calculation(JSON.stringify(['worklist-plans-v2',chosen.map(b=>[b.id,b.sha256,b.records]),as_of,days,v.site??null,ctx?.key??null]),()=>{
     const sources=[],maps={},plans=new Map();
