@@ -39,7 +39,9 @@ export const docRead = (api, v, expected_action) => {
 export const detailRead = async (api, readFile, v, maxImages = 3) => {
   let d = await docRead(api, v, 'document');
   if (d.record_unit !== 'rendered preview images') return d;
-  if (d.rows.length > maxImages) d = await docRead(api, { ...v, limit: maxImages }, 'document');
+  if (d.rows.length > maxImages) {
+    d = { ...d, limit: maxImages, next_offset: d.offset + maxImages, rows: d.rows.slice(0, maxImages) };
+  }
   const _images = await Promise.all(d.rows.map(async r => {
     const b = await readFile(r.source_file);
     if (createHash('sha256').update(b).digest('hex') !== r.sha256) throw Object.assign(new Error('Rendered preview image failed its hash check.'), { code: 'SOURCE_CHANGED' });
