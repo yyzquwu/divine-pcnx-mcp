@@ -433,9 +433,6 @@ async function pickFromList(p, dd, value, rd, alreadyOpen = null, mark = null) {
   mark?.(); await option.click();
   if ((await rd(dd.locator('.p-dropdown-label').innerText())).trim() !== value) fail('FILTER_MISMATCH', 'PCNX did not retain the selected option.', 502);
 }
-// Option entries on the page now: text (only ever held in memory), the list size the page declares, and the total count.
-// 0.18.10: PrimeNG's empty-message row is never an entry; aria-posinset is kept for virtual lists.
-const optionEntries = (p, rd) => rd(p.getByRole('option').evaluateAll(es => { es = es.filter(e => !e.classList.contains('p-dropdown-empty-message')); return { total: es.length, items: es.slice(0, 1500).map(e => ({ t: e.textContent.replace(/\s+/g, ' ').trim(), s: e.hasAttribute('aria-setsize') ? Number(e.getAttribute('aria-setsize')) : null, n: e.hasAttribute('aria-posinset') ? Number(e.getAttribute('aria-posinset')) : null })) }; }));
 const EMPTY_TEXT = /^(no results found|no available options|no records found|no data found|no items found)\.?$/i;
 const sameEntries = (a, b) => a.length === b.length && a.every((x, i) => x.t === b[i].t);
 // The Check/EFT entries on offer, read from the options that appear when the list opens. The text stays in memory: callers get ordinals,
@@ -1157,7 +1154,6 @@ export function networkEvidence(seen, texts, when, others = []) {
 // host other than the PCNX origin other_origin_<n>.
 export const OPERATIONS = ['handleComponentEvent', 'initFormData', 'getFormData', 'getFormsAccessibleByUser', 'getRefreshWidgetData', 'getAssignedWidgets', 'getFacilityBannerMessage'];
 export const operationOf = pathname => { const last = String(pathname ?? '').split('?')[0].split('/').filter(Boolean).pop() ?? ''; return OPERATIONS.includes(last) ? last : 'other'; };
-export const LIST_FIELDS = ['text', 'value', 'data', 'additionalData', 'drawTypeDefinition', 'nxjsonLayer'];
 export const KNOWN_KEYS = new Set(['status', 'message', 'focusComponent', 'maximumSize', 'childComponentList', 'required', 'components', 'resultData', 'tabs', 'nxjsonLayer', 'id', 'idkey', 'epidkey', 'ids', 'values', 'value', 'text', 'data', 'additionalData', 'drawTypeDefinition', 'modifiedFieldIndexes', 'serverEventData', 'type', 'target', 'arguments', 'invocationId', 'error', 'result', 'rows', 'items', 'total', 'componentId', 'componentIndex', 'eventType', 'event', 'formId', 'refresh', 'page', 'componentID', 'sourceComponentId', 'targetComponentId', 'eventSource', 'eventTarget', 'source']);
 export const diagNamer = () => {
   const keys = new Map(), targets = new Map(), hosts = new Map();
@@ -1664,16 +1660,6 @@ export function formDomIndex(root, [check, ops, surface = null, hiddenOps = []])
   }
   return { entries: out, extras, hidden: hidden.slice(0, 400), ancestors: ancestors.slice(0, 400), truncated, extras_truncated: extrasTruncated || attrTrunc || hidden.length > 400 || ancestors.length > 400 };
 }
-// A handleComponentEvent / initFormData record as the observer keeps it (parsed JSON and request body in memory only), for tests.
-export const contractRecord = (json, at, { post = '', op = 'handleComponentEvent', path = `/avatarnx-services/web/server/${op}`, url = path, ct = 'application/json', requestAt = at, method = 'POST', postError = false } = {}) => {
-  const text = JSON.stringify(json), recOp = operationOf(path), rec = bodyRecord(text, at, MASK_PATH(path), { source: 'http', content: 'json', size: text.length, op: recOp });
-  Object.defineProperty(rec, 'contract_exact', { value: path === `/avatarnx-services/web/server/${recOp}` && (recOp !== 'handleComponentEvent' || method === 'POST'), enumerable: false });
-  Object.defineProperty(rec, 'contract_json', { value: json, enumerable: false }); Object.defineProperty(rec, 'post', { value: post, enumerable: false });
-  Object.defineProperty(rec, 'request_ct', { value: ct, enumerable: false }); Object.defineProperty(rec, 'request_url', { value: url, enumerable: false }); Object.defineProperty(rec, 'request_at', { value: requestAt, enumerable: false });
-  Object.defineProperty(rec, 'request_meta', { value: { method, content: post ? (/json/.test(ct) ? 'json' : 'form') : 'none', has_post_data: !!post, post_data_length: post.length, post_data_null: !post, post_data_buffer_null: !post, post_data_error: postError }, enumerable: false });
-  return rec;
-};
-
 // 0.18.22 (Sol R2-2) / 0.18.25 / 0.18.27: observes, from start() (right before the form is opened) until stop(), everything the owned
 // page receives from the PCNX origin: every HTTP response with a 2xx status that is not a static asset (script, stylesheet, image,
 // font, media, manifest, text track), whatever its content type (bodyRecord); and every WebSocket text frame of a socket of the owned
