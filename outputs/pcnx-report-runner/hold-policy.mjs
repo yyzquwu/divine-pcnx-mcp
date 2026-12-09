@@ -136,7 +136,7 @@ export const SIGNIN_CLUSTER={enabled:false};
 // config.json signin_cluster_recovery (boolean, default off): exactly true turns the rule on; absent, false or any other value
 // leaves it off. Every call sets the switch afresh (a later service or test never inherits an earlier setting). Returns it.
 export function configureSigninCluster(cfg){
-  let on=false;try{on=cfg?.signin_cluster_recovery===true;}catch{on=false;}
+  let on;try{on=cfg?.signin_cluster_recovery===true;}catch{on=false;}
   SIGNIN_CLUSTER.enabled=on;return on;
 }
 export const SIGNIN_POPUP_ORIGINS=Object.freeze(['https://auth.netsmartcloud.com','https://login.microsoftonline.com']);
