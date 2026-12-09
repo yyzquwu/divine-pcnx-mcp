@@ -33,7 +33,7 @@ export function inputNameKey(r) {
 function selectSources(store,ids) {
   const out={};
   for(const report of idReports){
-    let b=null;
+    let b;
     if(ids?.[report]){b=store.batch(ids[report]);if(!b||b.report!==report)fail(`snapshot_ids.${report} is not a saved ${report} snapshot.`,'NO_SNAPSHOT');}
     else{
       const list=[];for(const r of store.stmt("SELECT d FROM batches WHERE report=? AND json_extract(d,'$.filters.programs')='[\"ALL\"]' ORDER BY rowid DESC LIMIT 40").iterate(report)){try{list.push(JSON.parse(r.d));}catch{}}
@@ -75,7 +75,7 @@ export function identityMatch(store,v) {
   if(v.snapshot_ids!==undefined&&(!obj(v.snapshot_ids)||Object.entries(v.snapshot_ids).some(([k,id])=>!idReports.includes(k)||typeof id!=='string'||!id.trim()||id.length>250)))fail(`snapshot_ids maps report names (${idReports.join(', ')}) to saved snapshot IDs.`);
   const revision=store.dataStamp(),sources=selectSources(store,v.snapshot_ids);let ix;
   try{ix=indexes(store,sources);}catch(e){if(e instanceof ReportError)throw e;throw new ReportError('SOURCE_READ_FAILED','Saved identity sources could not be read. No match or absence conclusion can be drawn.');}
-  const canonIndex={};for(const [report,m] of Object.entries(ix.ids))for(const id of Object.keys(m))(canonIndex[canon(id)]??=new Set()).add(id);
+  const canonIndex={};for(const m of Object.values(ix.ids))for(const id of Object.keys(m))(canonIndex[canon(id)]??=new Set()).add(id);
   const foundIn=id=>Object.entries(ix.ids).filter(([,m])=>m[id]).map(([report,m])=>({report,source_rows:m[id]}));
   const results=v.rows.map((r,row_index)=>{
     const nk=inputNameKey(r),key=nk&&r.dob?`${nk}|${r.dob}`:null,byName=key?(ix.people[key]??[]):[],out={row_index,...(r.ref!==undefined?{ref:r.ref}:{}),identity_verified:false};
