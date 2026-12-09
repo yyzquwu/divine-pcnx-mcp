@@ -114,14 +114,15 @@ jobs:
       # PCNX_POWERSHELL stays unset, as on Anson's PC: the release-path tests use Windows PowerShell 5.1 and the
       # package tests resolve pwsh.exe from PATH. (Forcing pwsh 7 everywhere added ANSI colour and line wrapping to
       # the error text those tests match.)
-      # TEMP/TMP move to a long path: the runner's default TEMP is the 8.3 short name C:\Users\RUNNER~1\..., which
-      # the release-identity checks compare against long process paths.
+      # TEMP/TMP move to a long path on C: (C:\pcnx-tests). The runner's default TEMP is the 8.3 short name
+      # C:\Users\RUNNER~1\..., which the release-identity checks compare against long process paths; and it must stay on
+      # C: because D: (RUNNER_TEMP) has 8.3 names disabled, which INV-SCRIPTS-13's short-spelling case needs.
       - name: Point tests at this runner's Python and a long-path TEMP
         shell: pwsh
         env:
           PYTHON_PATH: ${{ steps.python.outputs.python-path }}
         run: |
-          $tmp = Join-Path $env:RUNNER_TEMP 'pcnx-tests'
+          $tmp = 'C:\pcnx-tests'
           New-Item -ItemType Directory -Force -Path $tmp | Out-Null
           $lines = @("PCNX_PYTHON=$env:PYTHON_PATH", "PCNX_PDF_PYTHON=$env:PYTHON_PATH", "PCNX_PROOF_PYTHON=$env:PYTHON_PATH", "TEMP=$tmp", "TMP=$tmp")
           $lines | Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8
