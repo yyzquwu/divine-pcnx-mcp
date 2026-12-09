@@ -37,9 +37,19 @@ import {configureTitleOverrides} from './report-title-overrides.mjs'; // workstr
 import {ensureUsage,withCallers,usageReport,statusExtras,noteReuse} from './usage.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
+const defaultStateDir = path.resolve(root, '../../work/pcnx-runner');
 // package.json is the single version source; the MCP worker reads the same file.
 const version = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')).version;
-export async function createServer({ port = 4127, stateDir = path.resolve(root, '../../work/pcnx-runner'), downloads = path.join(root, 'downloads'), runner, inquiry, workflowBridge, token = randomBytes(32).toString('hex'), alertWebhook = process.env.PCNX_ALERT_WEBHOOK, workflowAnswerMs = WORKFLOW_RESUME_ANSWER_MS, onStop, autoRecoverDelays = [60000, 300000, 900000], autoRecoverPollMs = 15000, autoRecoverHourly = 6, ownershipKernel = new BillingKernel(), browserWorkers = process.env.PCNX_BROWSER_WORKERS || 4, shutdownGraceMs = 30000, shutdownAbortMs = 15000, statusProbeMs = 4000, autoReconnect, vault } = {}) {
+export async function createServer({ port = 4127, stateDir, downloads, runner, inquiry, workflowBridge, token = randomBytes(32).toString('hex'), alertWebhook = process.env.PCNX_ALERT_WEBHOOK, workflowAnswerMs = WORKFLOW_RESUME_ANSWER_MS, onStop, autoRecoverDelays = [60000, 300000, 900000], autoRecoverPollMs = 15000, autoRecoverHourly = 6, ownershipKernel = new BillingKernel(), browserWorkers = process.env.PCNX_BROWSER_WORKERS || 4, shutdownGraceMs = 30000, shutdownAbortMs = 15000, statusProbeMs = 4000, autoReconnect, vault } = {}) {
+  let simulator;
+  if (process.env.PCNX_SIMULATOR === '1') {
+    if (runner || vault || workflowBridge || inquiry || autoReconnect) throw new ReportError('INVALID_CONFIG', 'Simulator mode requires its own runner, vault and service integrations.');
+    const { createSimulator } = await import('./sim/runtime.mjs');
+    simulator = await createSimulator({ root, defaultStateDir, stateDir, downloads: downloads ?? envPath('PCNX_DOWNLOADS_DIR') });
+    ({ stateDir, downloads, kernel: ownershipKernel } = simulator);
+  }
+  if (stateDir === undefined) stateDir = defaultStateDir;
+  if (downloads === undefined) downloads = path.join(root, 'downloads');
   const capacity=workerCount(browserWorkers);
   for(const ms of [shutdownGraceMs,shutdownAbortMs])if(!Number.isSafeInteger(ms)||ms<0||ms>300000)throw new ReportError('INVALID_CONFIG','Shutdown time limits must be integers from 0 to 300000 milliseconds.');
   // Bind FIRST: duplicate launches cannot touch state, reconstruct jobs or recover browsers.
@@ -49,14 +59,15 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   await new Promise((resolve,reject) => { server.once('error',reject);server.listen(port,'127.0.0.1',resolve); });
   try {
   lease = await ownershipKernel.lease(stateDir);
-  runner ||= new Runner(downloads);
+  runner ||= new Runner(downloads, undefined, simulator);
+  if (simulator) runner.simulator = simulator;
   runner.billingOwnership = {kernel:ownershipKernel,owner:lease.owner,valid:lease.valid};
   const privateDir = path.join(stateDir, 'private');
-  // Programmatic test seam only: the production entry point below never passes it, so production runs new Vault(...).secure().
-  await (vault ?? new Vault(privateDir)).secure();
+  // The production entry point uses Windows DPAPI; offline test and simulator state use their own vault.
+  await (simulator?.vault ?? vault ?? new Vault(privateDir)).secure();
   const store = new Store(path.join(privateDir, 'reports.sqlite'));
-  const archive = await openArchive(store,privateDir);
-  const workflows = workflowBridge ?? await openWorkflows(privateDir);
+  const archive = simulator ? null : await openArchive(store,privateDir);
+  const workflows = simulator ? null : workflowBridge ?? await openWorkflows(privateDir);
   const comparisons = new ComparisonWorker(path.join(privateDir,'reports.sqlite'));
   const runInquiry = inquiry || (async (f,id,mainRunner) => {
     const dir=path.join(privateDir,'inquiries',id),r=await inquire({PATID:f.patid,month:f.month},mainRunner,dir);
@@ -65,13 +76,13 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
     return {patid:f.patid,month:f.month,coverage:r.coverage,other_payer:r.other_payer,county_code:r.county_code,aid_code:r.aid_code,agency_episode_covers_month_end:r.agency_episode_covers_month_end,request_scope_verified:true,identity_verified:true,posted:false,source_file:file,sha256:createHash('sha256').update(await readFile(file)).digest('hex'),completed_at:r.completed_at};
   });
   // Only an absolute http(s) URL is accepted for alert delivery. Invalid or absent values mean no webhook.
-  const webhook=(()=>{try{const u=new URL(alertWebhook??'');return['http:','https:'].includes(u.protocol)?u.href:undefined;}catch{return undefined;}})();
+  const webhook=simulator?undefined:(()=>{try{const u=new URL(alertWebhook??'');return['http:','https:'].includes(u.protocol)?u.href:undefined;}catch{return undefined;}})();
   const workers=capacity>1&&runner instanceof Runner?new BrowserWorkers(runner,capacity):null;
   const alerts={file:path.join(privateDir,'alerts.jsonl'),webhook};
   // 0.18.43: the durable auto-reconnect latch (<private>\auto-reconnect.json). Loaded fail-closed before any job,
   // recovery or route can run, installed process-wide so every Runner in this process is gated, and attached to the
   // main runner. Its stop alert uses the existing alerts.jsonl writer (and webhook).
-  let reconnectConfig={};try{reconnectConfig=await readConfig();}catch{/* defaults */}
+  let reconnectConfig={};if(!simulator)try{reconnectConfig=await readConfig();}catch{/* defaults */}
   const reconnect=autoReconnect??await AutoReconnect.open({dir:privateDir,config:reconnectConfig,alert:payload=>alertHold(alerts,payload)});
   configureFreshness(reconnectConfig);configureLiveReuse(reconnectConfig);ensureUsage(store); // 0.18.45: config.json freshness_policy; usage_events table
   configureCheckGroups(reconnectConfig); // workstream I: config.json check_eft_max_checks / check_eft_group_size (billing-check-groups.mjs)
@@ -416,7 +427,9 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
         const [name, type] = assets[u.pathname];
         res.setHeader('Content-Type', `${type}; charset=utf-8`);
         const content = await readFile(path.join(root, name));
-        res.end(content); return;
+        res.end(simulator && u.pathname === '/'
+          ? content.toString('utf8').replace('<body><main>', '<body><main><div class="notice" role="status"><strong>PCNX simulator</strong><span>Offline mode · synthetic data only</span></div>')
+          : content); return;
       }
       const supplied = Buffer.from(req.headers['x-pcnx-token'] || '');
       const expected = Buffer.from(token);
@@ -516,6 +529,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
       }
       if (req.method === 'GET' && u.pathname === '/api/status') {
         const status = await browserStatus();
+        if (simulator) status.simulator = true;
         const current = store.first(['running']);
           send(200, { ...status, version, session_reuse_idle:true, browser_workers:workers?.status()??{limit:1,active:queue.active.size,review_required:0,isolation:'serial'},current_jobs:[...queue.active.keys()], billing_auth:authTelemetry(current?.performance?.auth || (store.queueHold()?.job_id ? store.job(store.queueHold().job_id)?.performance?.auth : null) || runner.billingAuthTelemetry), database_archive:archive?.status()??{enabled:false}, ...pauseStatus(), queued: store.count(['queued']), hold: holdStatus(), ...(queue.paused && !reviewPaused() && status.state === 'ready' ? { message: 'Signed in. Return to clean Home; the existing queue resumes automatically after verification.' } : {}), ...(current ? { current_job: current.id, message: current.message,...(!queue.paused?{state:'running'}:{}) } : {}), auto_reconnect: reconnect.snapshot(), keep_alive: {...keepAlive.state}, hold_policy: {...queue.policy, ...holdWatch.state, signin_cluster_recovery: SIGNIN_CLUSTER.enabled===true}, lock_repair: {...lockRepair.state}, ...statusExtras(store,[...queue.active.keys()]), ...(reconnectMessage(status.state, current) ? { message: reconnectMessage(status.state, current) } : {}) }); return;
       }
@@ -745,7 +759,7 @@ export async function createServer({ port = 4127, stateDir = path.resolve(root, 
   server.requestTimeout = 70000;
   server.headersTimeout = 15000;
   const base = `http://127.0.0.1:${server.address().port}`;
-  await writeFile(path.join(privateDir, 'connection.json'), JSON.stringify({ base, token, pid: process.pid }), { mode: 0o600 });
+  await writeFile(path.join(privateDir, 'connection.json'), JSON.stringify({ base, token, pid: process.pid, ...(simulator ? { simulator: true } : {}) }), { mode: 0o600 });
   let abortWork,browserCloseWork;
   const drain=async ms=>{const end=Date.now()+ms;while((connecting||queue.busy)&&Date.now()<end)await new Promise(r=>setTimeout(r,10));return !connecting&&!queue.busy;};
   const boundedClose=async fn=>{let timer;try{const done=await Promise.race([Promise.resolve().then(fn).then(()=>true),new Promise(resolve=>{timer=setTimeout(()=>resolve(false),shutdownAbortMs);})]);if(!done)throw new ReportError('SHUTDOWN_INCOMPLETE','Browser shutdown did not settle in time. The service remains closed to new work and retains its database and ownership lease.',503);}finally{clearTimeout(timer);}};
