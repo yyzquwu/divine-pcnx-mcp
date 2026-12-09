@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 export const txt = z.string().min(1).max(250);
 export const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 
-export const errorResult = e => ({ isError: true, content: [{ type: 'text', text: JSON.stringify({ code: e.code || 'PCNX_UNAVAILABLE', message: e.message, ...(e.job_id ? { job_id: e.job_id, status_url: `/api/jobs/${e.job_id}` } : {}), ...(Number.isSafeInteger(e.retry_after_seconds) ? { retry_after_seconds: e.retry_after_seconds } : {}) }) }] });
+export const errorResult = e => ({ isError: true, content: [{ type: 'text', text: JSON.stringify({ code: e.code || 'PCNX_UNAVAILABLE', message: e.message, ...(e.job_id ? { job_id: e.job_id, status_url: `/api/jobs/${e.job_id}`, next_query: { tool: 'pcnx_job', arguments: { job_id: e.job_id } } } : {}), ...(Number.isSafeInteger(e.retry_after_seconds) ? { retry_after_seconds: e.retry_after_seconds } : {}) }) }] });
 
 export const invalid = message => Object.assign(new Error(message), { code: 'INVALID_REQUEST' });
 
