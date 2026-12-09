@@ -70,6 +70,30 @@ test('a completed body cannot free capacity until its browser cleanup finishes',
   const {q,workers}=fixture(t),gate=deferred(),started=[];workers.limit=1;workers.release=async()=>{await gate.promise;return true;};q.documents=async v=>{started.push(v.query);return {};};
   const a=q.submit(f),b=q.submit({...f,query:'SECOND'});q.paused=false;void q.pump();await until(()=>started.length===1);await q.pump();assert.equal(q.active.size,1);assert.equal(started.length,1);assert.equal(await q.exclusive(()=>{}),null);gate.resolve();await q.wait(a.id);await q.wait(b.id);
 });
+test('warm closes do not churn queued work, and any freed slot wakes it immediately',async t=>{
+  const {q,s,workers}=fixture(t,3),closes=[deferred(),deferred()],run=deferred(),started=[],acquired=[];
+  t.after(()=>{for(const close of closes)close.resolve();run.resolve();});
+  workers.warmPending=new Set(closes.map(close=>close.promise));
+  for(const close of closes)close.promise.then(()=>workers.warmPending.delete(close.promise));
+  const acquire=workers.acquire;
+  workers.acquire=async id=>{
+    acquired.push(id);
+    if(q.active.size+workers.warmPending.size>workers.limit)throw Object.assign(new ReportError('BUSY','synthetic'),{worker_capacity:true});
+    return acquire(id);
+  };
+  q.documents=async v=>{started.push(v.query);if(v.query==='A')await run.promise;return {};};
+  const a=q.submit({...f,query:'A'}),b=q.submit({...f,query:'B'});q.paused=false;void q.pump();
+  try{
+    await until(()=>started.includes('A'));
+    for(let i=0;i<8;i++)await tick();
+    assert.deepEqual(acquired,[a.id],'a spare slot works, a blocked job does not retry');
+    assert.equal(s.job(b.id).state,'queued');assert.equal(s.job(b.id).attempts,0);
+    closes[0].resolve();
+    await until(()=>started.includes('B'));
+    assert.equal(workers.warmPending.size,1,'the other close is still pending');
+    assert.equal((await q.wait(b.id)).attempts,1);
+  }finally{run.resolve();}
+});
 test('parallel failures do not replay a submitted operation',async t=>{
   const {q}=fixture(t);let calls=0;q.documents=async()=>{calls++;throw new ReportError('PCNX_TIMEOUT','synthetic');};const j=q.submit(f);q.paused=false;await q.pump();assert.equal((await q.wait(j.id)).state,'failed');assert.equal(calls,1);
 });

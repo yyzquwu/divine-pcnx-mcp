@@ -66,7 +66,7 @@ const preSubmitFilterMismatch = e => e.code === 'FILTER_MISMATCH' && e.report_fa
 export class Queue {
   constructor(store, runner, dir, inquiry, {alerts = {},workers=null,policy} = {}) {
     this.waiters=new Map();
-    this.active=new Map();this.workers=workers;
+    this.active=new Map();this.workers=workers;this.warmCapacityWakes=new WeakSet();
     // 0.18.45 (hold-policy.mjs): bounded waits, worker-local holds and the owner's harmless-window allow-list.
     this.policy=policy??holdPolicy();this.workerHoldGlobal=false;this.holdAutoRelease=false;
     this.outBreaks=[]; // DEFECT-QUEUE-01: memory-only stretches with no retained window (hold-policy.mjs noteOuts)
@@ -155,6 +155,7 @@ export class Queue {
     // 0.18.45: a worker window out of the pool lowers capacity. Exclusive work never runs beside a retained window, so
     // while one is out it waits in place and reads may pass it; it runs first once the window is resolved.
     const limit=this.workers?(typeof this.workers.capacity==='function'?this.workers.capacity():this.workers.limit):1,outs=!!this.workers?.outsLocal?.();
+    const settling=this.workers?.warmPending;
     // Dec 8 2026 (own page, follow-up 1): Sage lookups that are pool reads run at most sage_lookup_parallel at once (default 1).
     const sageCap=sageLookupLimit(this.policy);let sageRunning=[...this.active.values()].filter(x=>x.sage).length;
     for(const j of pending){
@@ -166,6 +167,15 @@ export class Queue {
       const sage=parallel&&j.filters?.report==='patient-documents'&&j.filters.action==='sage_lookup';
       if(sage&&sageRunning>=sageCap){if(j.message!==SAGE_WAIT_MESSAGE){j.message=SAGE_WAIT_MESSAGE;this.store.save(j);}continue;}
       if(this.active.size>=limit||[...this.active.values()].some(x=>!x.parallel)||!parallel&&this.active.size)break;
+      if(parallel&&settling?.size&&this.active.size+settling.size>=limit){
+        // Any one completed close can free a slot; don't wait for the whole pool to drain.
+        for(const close of settling){
+          if(this.warmCapacityWakes.has(close))continue;
+          this.warmCapacityWakes.add(close);
+          close.then(()=>{if(!this.closing)setImmediate(()=>this.pump());});
+        }
+        break;
+      }
       this.active.set(j.id,sage?{parallel,sage:true}:{parallel});if(sage)sageRunning++;
       // Reserve synchronously so reentrant pumps cannot select this job twice.
       j.state='running';this.store.save(j);
