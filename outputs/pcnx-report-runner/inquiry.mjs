@@ -60,6 +60,23 @@ export async function setInquiryDates(p,start,end,a,z,{settleMs=600,pollMs=75,ti
   throw Error('Inquiry date not retained after bounded stabilization');
  }finally{for(const [event,fn]of listeners)p.off?.(event,fn);}
 }
+// Waits on the Generic radio and the date fields it unlocks rather than page-wide network idle, which PCNX background
+// traffic can hold off for the whole timeout. The click is retried once if the controls never become ready.
+export async function selectGeneric(p,start,end,{attempts=2,timeoutMs=5000,pollMs=50}={}){
+ if(![attempts,timeoutMs,pollMs].every(v=>Number.isFinite(v)&&v>0))throw Error('Invalid Generic readiness timing');
+ const radio=p.getByRole('radio'),generic=p.getByText('Generic',{exact:true});
+ const probe=async(check,deadline)=>{try{return await check({timeout:Math.max(1,deadline-performance.now())});}catch(err){if(err?.name==='TimeoutError')return false;throw err;}};
+ for(let n=0;n<attempts;n++){
+  await generic.click();
+  const deadline=performance.now()+timeoutMs;
+  for(;;){
+   if(await probe(o=>radio.isChecked(o),deadline)&&await probe(o=>start.isEditable(o),deadline)&&await probe(o=>end.isEditable(o),deadline))return;
+   if(performance.now()>=deadline)break;
+   await new Promise(resolve=>setTimeout(resolve,Math.min(pollMs,Math.max(1,deadline-performance.now()))));
+  }
+ }
+ throw Error(await probe(o=>radio.isChecked(o),performance.now()+pollMs)?'Inquiry date fields not ready':'Generic inquiry type missing');
+}
 const home=`${origin}/#/home`;
 const CLEANUP_DIALOG_CSS='[role="dialog"],[role="alertdialog"],.p-dialog,.p-dialog-mask,.p-confirm-dialog,.modal.show';
 const submitSelector='[id^="nxSubmitButton_"]:visible';
@@ -134,9 +151,8 @@ export async function inquire({PATID,month},r,dir){
   await p.getByRole('option',{name:ep.label,exact:true}).click();
   await p.getByRole('option',{name:ep.label,exact:true}).waitFor({state:'hidden'});
   await dropdown('Guarantor').getByRole('button',{name:'dropdown trigger',exact:true}).click();await p.getByRole('option').first().waitFor();evidence.guarantor_options=(await p.getByRole('option').allTextContents()).map(s=>s.replace(/\s+/g,' ').trim());const dmc=p.getByRole('option',{name:/\(1\)DMC Medi-Cal$/});if(await dmc.count()!==1)throw Error('DMC guarantor not uniquely available');await dmc.click();
-  for(let n=0;n<2;n++){await p.getByText('Generic',{exact:true}).click();await p.waitForLoadState('networkidle',{timeout:10000}).catch(()=>{});if(await p.getByRole('radio').isChecked())break;}
-  if(!await p.getByRole('radio').isChecked())throw Error('Generic inquiry type missing');
   const start=p.getByRole('textbox',{name:/^From Date/}),end=p.getByRole('textbox',{name:/Through Date/});
+  await selectGeneric(p,start,end);
   await setInquiryDates(p,start,end,a,z);
   if((await field.inputValue()).trim())throw Error('Stale response exists before request');
   if(!(await client.inputValue()).includes(`(${PATID})`))throw Error('Patient changed before request');
