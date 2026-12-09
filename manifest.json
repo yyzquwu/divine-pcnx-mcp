@@ -710,7 +710,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/pdf-inspection.mjs",
-      "sha256": "bea670dd3b02e59b0144a33f76522226c8acbbcd6c0b998ea6e7a1b7e16c5d0b"
+      "sha256": "f3fcd251b738675f8bdd2b2c3a5469a1859fcfc42caad96da825c79f738d67bc"
     },
     {
       "path": "outputs/pcnx-report-runner/pdf-text.test.mjs",

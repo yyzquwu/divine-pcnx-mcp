@@ -13,7 +13,8 @@ export const PDF_PAGE_FORMS=Object.freeze([
 // page has exactly 2, but a third small image (a signature, a second logo) on a real page is plausible and unmeasured.
 // Pass forms:[...PDF_PAGE_FORMS,...PDF_PAGE_FORMS_OFF] to count it in a replay.
 export const PDF_PAGE_FORMS_OFF=Object.freeze(['extra_image']);
-export const LARGE_IMAGE_SHARE=0.25,USUAL_IMAGES=2;
+export const LARGE_IMAGE_SHARE=0.25;
+const USUAL_IMAGES=2;
 const FIELDS=['images','largest_image_share','invisible_spans','white_spans','covered_spans'];
 const ALL=[...PDF_PAGE_FORMS,...PDF_PAGE_FORMS_OFF];
 
