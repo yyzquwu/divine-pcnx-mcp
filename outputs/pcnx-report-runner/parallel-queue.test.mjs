@@ -72,15 +72,16 @@ test('a completed body cannot free capacity until its browser cleanup finishes',
 });
 test('warm closes do not churn queued work, and any freed slot wakes it immediately',async t=>{
   const {q,s,workers}=fixture(t,3),closes=[deferred(),deferred()],run=deferred(),started=[],acquired=[];
-  t.after(()=>{for(const close of closes)close.resolve();run.resolve();});
   workers.warmPending=new Set(closes.map(close=>close.promise));
   for(const close of closes)close.promise.then(()=>workers.warmPending.delete(close.promise));
-  const acquire=workers.acquire;
+  const {acquire,release}=workers,active=new Set();
   workers.acquire=async id=>{
     acquired.push(id);
-    if(q.active.size+workers.warmPending.size>workers.limit)throw Object.assign(new ReportError('BUSY','synthetic'),{worker_capacity:true});
+    if(active.size+workers.warmPending.size>=workers.limit)throw Object.assign(new ReportError('BUSY','synthetic'),{worker_capacity:true});
+    active.add(id);
     return acquire(id);
   };
+  workers.release=async id=>{active.delete(id);return release(id);};
   q.documents=async v=>{started.push(v.query);if(v.query==='A')await run.promise;return {};};
   const a=q.submit({...f,query:'A'}),b=q.submit({...f,query:'B'});q.paused=false;void q.pump();
   try{
@@ -92,7 +93,7 @@ test('warm closes do not churn queued work, and any freed slot wakes it immediat
     await until(()=>started.includes('B'));
     assert.equal(workers.warmPending.size,1,'the other close is still pending');
     assert.equal((await q.wait(b.id)).attempts,1);
-  }finally{run.resolve();}
+  }finally{for(const close of closes)close.resolve();run.resolve();}
 });
 test('parallel failures do not replay a submitted operation',async t=>{
   const {q}=fixture(t);let calls=0;q.documents=async()=>{calls++;throw new ReportError('PCNX_TIMEOUT','synthetic');};const j=q.submit(f);q.paused=false;await q.pump();assert.equal((await q.wait(j.id)).state,'failed');assert.equal(calls,1);
