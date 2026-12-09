@@ -112,6 +112,12 @@ test('simulator status reaches the real MCP tool and its client refuses a produc
     const call = createClient({ read: async () => JSON.stringify({ ...connection, simulator: false }), start: refuse, fetch: refuse });
     await assert.rejects(call('/api/status'), { code: 'INVALID_CONFIG' });
   } finally { await app.close(); }
+  delete process.env.PCNX_SIMULATOR;
+  await assert.rejects(createServer({
+    port: 0, stateDir: dir,
+    ownershipKernel: { lease: () => assert.fail('Production must refuse simulator state before leasing it') }
+  }), { code: 'INVALID_CONFIG' });
+  process.env.PCNX_SIMULATOR = '1';
   const reopened = await createServer({ port: 0 });
   await reopened.close();
 });

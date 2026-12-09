@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, readdir, realpath, rmdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { envPath } from '../paths.mjs';
+import { envPath, SIMULATOR_MARKER, SIMULATOR_LOCK } from '../paths.mjs';
 import { ReportError } from '../report.mjs';
 import { TestKernel, TestVault } from '../test-vault.mjs';
 import { config } from '../vault.mjs';
@@ -30,7 +30,7 @@ function inside(parent, file) {
 
 class SimulatorKernel extends TestKernel {
   async lease(dir) {
-    const lock = path.join(dir, '.simulator-lock');
+    const lock = path.join(dir, SIMULATOR_LOCK);
     await mkdir(dir, { recursive: true, mode: 0o700 });
     try { await mkdir(lock, { mode: 0o700 }); }
     catch (e) {
@@ -40,13 +40,13 @@ class SimulatorKernel extends TestKernel {
     try {
       // Never open an existing connector database in an unmarked private directory.
       const privateDir = path.join(dir, 'private');
-      const marker = path.join(privateDir, '.simulator');
+      const marker = path.join(privateDir, SIMULATOR_MARKER);
       const contents = await readdir(privateDir).catch(e => { if (missing(e)) return []; throw e; });
       if (await exists(path.join(dir, 'connector-instance.lock'))
-        || (contents.length && !contents.includes('.simulator'))) {
+        || (contents.length && !contents.includes(SIMULATOR_MARKER))) {
         throw invalid('The simulator requires a fresh or previously initialized simulator state directory.');
       }
-      if (!contents.includes('.simulator')) {
+      if (!contents.includes(SIMULATOR_MARKER)) {
         await mkdir(privateDir, { recursive: true, mode: 0o700 });
         await writeFile(marker, '', { flag: 'wx', mode: 0o600 });
       }

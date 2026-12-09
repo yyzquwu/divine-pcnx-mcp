@@ -1,6 +1,6 @@
 import http from 'node:http';
 import { randomBytes, timingSafeEqual, createHash } from 'node:crypto';
-import { readFile, writeFile, stat } from 'node:fs/promises';
+import { readFile, writeFile, stat, lstat } from 'node:fs/promises';
 import { createReadStream, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -22,7 +22,7 @@ import {openArchive} from './archive-bridge.mjs';
 import {fetchRequest,fetched} from './cached-fetch.mjs';
 import {openWorkflows,workflowRequest,WORKFLOW_RESUME_ANSWER_MS} from './workflow-bridge.mjs';
 import {ComparisonWorker} from './comparison-worker.mjs';
-import {envPath} from './paths.mjs';
+import {envPath, SIMULATOR_MARKER, SIMULATOR_LOCK} from './paths.mjs';
 import {billingLifetime} from './billing-lifetime.mjs';
 import {BillingKernel} from './billing-kernel.mjs';
 import {authTelemetry} from './billing-auth.mjs';
@@ -40,6 +40,13 @@ const root = path.dirname(fileURLToPath(import.meta.url));
 const defaultStateDir = path.resolve(root, '../../work/pcnx-runner');
 // package.json is the single version source; the MCP worker reads the same file.
 const version = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')).version;
+async function refuseSimulatorState(stateDir) {
+  for (const file of [path.join(stateDir, SIMULATOR_LOCK), path.join(stateDir, 'private', SIMULATOR_MARKER)]) {
+    if (await lstat(file).catch(e => { if (e.code !== 'ENOENT') throw e; })) {
+      throw new ReportError('INVALID_CONFIG', 'Simulator state requires PCNX_SIMULATOR=1. Choose a separate PCNX_STATE_DIR for live mode.');
+    }
+  }
+}
 export async function createServer({ port = 4127, stateDir, downloads, runner, inquiry, workflowBridge, token = randomBytes(32).toString('hex'), alertWebhook = process.env.PCNX_ALERT_WEBHOOK, workflowAnswerMs = WORKFLOW_RESUME_ANSWER_MS, onStop, autoRecoverDelays = [60000, 300000, 900000], autoRecoverPollMs = 15000, autoRecoverHourly = 6, ownershipKernel = new BillingKernel(), browserWorkers = process.env.PCNX_BROWSER_WORKERS || 4, shutdownGraceMs = 30000, shutdownAbortMs = 15000, statusProbeMs = 4000, autoReconnect, vault } = {}) {
   let simulator;
   if (process.env.PCNX_SIMULATOR === '1') {
@@ -58,7 +65,10 @@ export async function createServer({ port = 4127, stateDir, downloads, runner, i
   const server = http.createServer((req,res) => handler ? withCaller(req.headers[CALLER_HEADER],()=>handler(req,res)) : (res.writeHead(503),res.end()));
   await new Promise((resolve,reject) => { server.once('error',reject);server.listen(port,'127.0.0.1',resolve); });
   try {
+  if (!simulator) await refuseSimulatorState(stateDir);
   lease = await ownershipKernel.lease(stateDir);
+  // A simulator can claim a new directory while the Windows lease is being acquired.
+  if (!simulator) await refuseSimulatorState(stateDir);
   runner ||= new Runner(downloads, undefined, simulator);
   if (simulator) runner.simulator = simulator;
   runner.billingOwnership = {kernel:ownershipKernel,owner:lease.owner,valid:lease.valid};
