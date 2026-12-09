@@ -1,0 +1,70 @@
+# Merges ready pull requests into devin/integration without a person clicking Merge.
+# Private repos on GitHub's free plan cannot use required checks or GitHub's own auto-merge, so this workflow
+# applies the gate itself. A PR is merged only when ALL of these hold:
+#   - base branch is devin/integration (main and release branches are never auto-merged)
+#   - opened from this repository (not a fork), not a draft, no "no-automerge" label
+#   - the three Tests jobs passed on the PR's current head commit, and every other check on that commit finished
+#     as success, neutral or skipped (this includes review bots that publish checks)
+#   - no unresolved, non-outdated review thread, and no "changes requested" review
+#   - GitHub reports it mergeable (no conflicts)
+# It runs when Tests finishes, every 30 minutes (to catch threads resolved later), and on demand.
+# Workflows triggered by workflow_run/schedule run from the default branch, so this file must be on main.
+name: Auto-merge
+
+on:
+  workflow_run:
+    workflows: [Tests]
+    types: [completed]
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read
+
+concurrency:
+  group: automerge
+  cancel-in-progress: false
+
+jobs:
+  merge-ready:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const BASE = 'devin/integration';
+            const REQUIRED = ['Test suite (ubuntu-latest)', 'Test suite (windows-latest)', 'Windows package build and clean install'];
+            const OK = new Set(['success', 'neutral', 'skipped']);
+            const prs = await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', base: BASE, per_page: 100 });
+            for (const listed of prs) {
+              const n = listed.number, why = msg => core.info(`#${n} not merged: ${msg}`);
+              if (listed.draft) { why('draft'); continue; }
+              if (listed.head.repo?.full_name !== `${owner}/${repo}`) { why('fork'); continue; }
+              if (listed.labels.some(l => l.name === 'no-automerge')) { why('no-automerge label'); continue; }
+              const sha = listed.head.sha;
+              const checks = await github.paginate(github.rest.checks.listForRef, { owner, repo, ref: sha, per_page: 100 });
+              // Latest run per check name (a re-run supersedes the failed attempt).
+              const latest = new Map();
+              for (const c of checks) { const prev = latest.get(c.name); if (!prev || new Date(c.started_at) > new Date(prev.started_at)) latest.set(c.name, c); }
+              const missing = REQUIRED.filter(name => latest.get(name)?.conclusion !== 'success');
+              if (missing.length) { why(`required checks not passed: ${missing.join(', ')}`); continue; }
+              const notOk = [...latest.values()].filter(c => c.status !== 'completed' || !OK.has(c.conclusion));
+              if (notOk.length) { why(`checks pending or failed: ${notOk.map(c => `${c.name}=${c.conclusion ?? c.status}`).join(', ')}`); continue; }
+              const q = await github.graphql(`query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){
+                headRefOid mergeable reviewDecision reviewThreads(first:100){nodes{isResolved isOutdated}}}}}`, { o: owner, r: repo, n });
+              const pr = q.repository.pullRequest;
+              if (pr.headRefOid !== sha) { why('head moved while checking'); continue; }
+              if (pr.mergeable !== 'MERGEABLE') { why(`mergeable=${pr.mergeable}`); continue; }
+              if (pr.reviewDecision === 'CHANGES_REQUESTED') { why('changes requested'); continue; }
+              const open = pr.reviewThreads.nodes.filter(t => !t.isResolved && !t.isOutdated).length;
+              if (open) { why(`${open} unresolved review thread(s)`); continue; }
+              try {
+                await github.rest.pulls.merge({ owner, repo, pull_number: n, sha, merge_method: 'merge' });
+                core.notice(`#${n} merged into ${BASE} at ${sha.slice(0, 7)}`);
+              } catch (e) { why(`merge refused: ${e.message}`); }
+            }
