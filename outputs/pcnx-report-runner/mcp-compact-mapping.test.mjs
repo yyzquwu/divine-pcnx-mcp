@@ -417,6 +417,58 @@ test('pcnx_document_detail returns one inline image by default and up to max_ima
   } finally { await close(); }
 });
 
+test('pcnx_document_detail pages verified rendered images with a single saved read', async () => {
+  const bytes = Buffer.from('png-bytes');
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const pages = Array.from({ length: 4 }, (_, i) => ({ source_file: `/cache/${i}.png`, sha256, page: i + 1 }));
+  const rowsRead = [];
+  let corrupted = false;
+  const api = fakeApi((url, { offset, limit }) => ({
+    record_unit: 'rendered preview images', records: pages.length, limit, offset,
+    next_offset: offset + limit < pages.length ? offset + limit : null,
+    rows: pages.slice(offset, offset + limit),
+  }));
+  const { client, close } = await connect(api, { readFile: async file => {
+    rowsRead.push(file);
+    return corrupted ? Buffer.from('changed') : bytes;
+  } });
+  try {
+    const args = { snapshot_id: UUID, offset: 2 };
+    const result = await client.callTool({ name: 'pcnx_document_detail', arguments: args });
+    assert.equal(result.isError, undefined);
+    const { records, limit, offset, next_offset, rows } = JSON.parse(result.content[0].text);
+    assert.deepEqual({ records, limit, offset, next_offset, rows }, {
+      records: 4, limit: 1, offset: 2, next_offset: 3, rows: [pages[2]],
+    });
+    assert.deepEqual(result.content.slice(1), [{ type: 'image', mimeType: 'image/png', data: bytes.toString('base64') }]);
+    assert.deepEqual(rowsRead, [pages[2].source_file]);
+    assert.deepEqual(api.calls.map(({ url, body }) => [url, body]), [
+      ['/api/patient/documents/read', { snapshot_id: UUID, limit: 25, offset: 2, expected_action: 'document' }],
+    ]);
+    const last = await call(client, 'pcnx_document_detail', { ...args, offset: next_offset });
+    assert.equal(last.next_offset, null);
+    assert.deepEqual(last.rows, [pages[3]]);
+
+    corrupted = true;
+    const error = await callError(client, 'pcnx_document_detail', args);
+    assert.equal(error.code, 'SOURCE_CHANGED');
+    assert.match(error.message, /failed its hash check/);
+  } finally { await close(); }
+});
+
+test('pcnx_document_detail leaves text paging unchanged by max_images', async () => {
+  const page = { record_unit: 'visible document text lines', records: 8, limit: 3, offset: 2, next_offset: 5,
+    rows: [{ text: 'line three' }, { text: 'line four' }, { text: 'line five' }] };
+  const api = fakeApi(() => page);
+  const { client, close } = await connect(api, { readFile: async () => assert.fail('text paging must not read images') });
+  try {
+    assert.deepEqual(await call(client, 'pcnx_document_detail', { snapshot_id: UUID, limit: 3, offset: 2, max_images: 1 }), page);
+    assert.deepEqual(api.calls.map(({ url, body }) => [url, body]), [
+      ['/api/patient/documents/read', { snapshot_id: UUID, limit: 3, offset: 2, expected_action: 'document' }],
+    ]);
+  } finally { await close(); }
+});
+
 test('pcnx_document_detail and document_batch live captures map to the documents API', async () => {
   const api = fakeApi();
   const { client, close } = await connect(api);
