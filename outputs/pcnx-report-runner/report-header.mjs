@@ -190,8 +190,8 @@ export function headerShape(h) {
 export const MAX_PARENT_LINES = 24;
 export function headerPart(text, spec) {
   const marks = new Set([...(requiredColumns[spec?.id] || []), ...(typeof spec?.date_field === 'string' ? [spec.date_field] : Object.values(spec?.date_field || {}))].map(s => String(s).trim().toLowerCase()));
-  const lines = String(text ?? '').slice(0, MAX_TEXT).split(/\r?\n/), cut = lines.findIndex(l => marks.has(l.replace(/\s+/g, ' ').trim().toLowerCase()));
-  return (cut < 0 ? lines : lines.slice(0, cut)).slice(0, MAX_PARENT_LINES).join('\n');
+  const lines = String(text ?? '').slice(0, MAX_TEXT).split(/\r?\n/, MAX_PARENT_LINES), cut = lines.findIndex(l => marks.has(l.replace(/\s+/g, ' ').trim().toLowerCase()));
+  return (cut < 0 ? lines : lines.slice(0, cut)).join('\n');
 }
 // Reads the header region of the opened report viewer (content: the report iframe locator) and returns the verdict, the
 // legacy log fields and the raw diagnostic. Throws only on a Playwright failure (the caller's existing timeout handling applies).
