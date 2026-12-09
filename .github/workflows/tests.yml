@@ -121,6 +121,4 @@ jobs:
 
       - name: Clean install into a throwaway folder
         shell: pwsh
-        # mcp.mjs serves the compact tool surface (32 tools); Test-PCNXInstall.ps1's default of 39 predates it.
-        # Raise this number in the same PR that adds an MCP tool.
-        run: ./Test-PCNXInstall.ps1 -PackagePath "$env:RUNNER_TEMP\release\pcnx-mcp-windows.zip" -ExpectedTools 32
+        run: ./Test-PCNXInstall.ps1 -PackagePath "$env:RUNNER_TEMP\release\pcnx-mcp-windows.zip"
