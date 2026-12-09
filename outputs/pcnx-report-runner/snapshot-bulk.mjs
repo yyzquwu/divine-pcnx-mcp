@@ -19,7 +19,12 @@ export function snapshotBulk(store,v){
  return {read_only:true,live_refresh_performed:false,observed_at:new Date(now).toISOString(),patient_count:ids.length,actions:aa,snapshots_per_action:n,...age,...(attempts?{preflight_limits:snapshotPreflightLimits}:{}),identity_policy:'Chart lookup normalizes displayed numeric padding; report PATIDs remain exact strings. Returned identity retains the saved ID. No report identities are merged.',source_hashes_checked:false,selection_note:'Newest completed job insertions per chart ID and action, not newest clinical event. Snapshot IDs pin subsequent saved reads; inventory pagination can change after later job completions.',patients:ids.map(requested_patid=>{
   const patid=canon(requested_patid);return {requested_patid,patid,padding_overlap_inputs:ids.filter(id=>id!==requested_patid&&canon(id)===patid),actions:Object.fromEntries(aa.map(action=>{
    const k=JSON.stringify([patid,action]),f=found.get(k)??{records:0,snapshots:[]},next=f.snapshots.length<f.records?f.snapshots.length:null;
-   return [action,{state:f.records?'available':'empty',...f,...(attempts?{preflight:snapshotPreflight(saved.get(k),attempts.get(k),v.max_age_minutes,now)}:{}),next_offset:next,...(next!==null?{next_query:{tool:'pcnx_patient_snapshots',arguments:{patid,action,limit:n,offset:next,...age}}}:{}),...(!f.records?{no_match_note:'No completed saved capture in this local inventory; this does not mean the chart or document is absent in PCNX.'}:{})}];
+   const entry={state:f.records?'available':'empty',records:f.records,snapshots:f.snapshots};
+   if(attempts)entry.preflight=snapshotPreflight(saved.get(k),attempts.get(k),v.max_age_minutes,now);
+   entry.next_offset=next;
+   if(next!==null)entry.next_query={tool:'pcnx_patient_snapshots',arguments:{patid,action,limit:n,offset:next,...age}};
+   if(!f.records)entry.no_match_note='No completed saved capture in this local inventory; this does not mean the chart or document is absent in PCNX.';
+   return [action,entry];
   }))};
  }),limitations:['Discovery reads saved completion metadata only. Use saved readers to verify files, hashes, identity and scope before interpreting evidence.','Failed and pending attempts do not appear as completed snapshots. A previous completion can coexist with a later failed refresh.','A listed chart component or document preview is not proof of complete source-document coverage.']};
 }
