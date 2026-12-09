@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -111,6 +114,39 @@ test('simulator status reaches the real MCP tool and its client refuses a produc
   } finally { await app.close(); }
   const reopened = await createServer({ port: 0 });
   await reopened.close();
+});
+
+test('the simulator CLI starts and stops with a fresh isolated state directory', async t => {
+  const dir = await isolated(t);
+  // Keep the real CLI entry point but use an ephemeral port so the test can run next to another service.
+  const ephemeralPort = `import { Server } from 'node:net';
+    const listen = Server.prototype.listen;
+    Server.prototype.listen = function (port, ...args) { return listen.call(this, 0, ...args); };`;
+  const child = spawn(process.execPath, [
+    '--import', 'data:text/javascript,' + encodeURIComponent(ephemeralPort),
+    fileURLToPath(new URL('./server.mjs', import.meta.url))
+  ], {
+    env: { ...process.env, PCNX_SIMULATOR: '1', PCNX_STATE_DIR: dir },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: 15000
+  });
+  const closed = once(child, 'close');
+  try {
+    const lines = createInterface({ input: child.stdout });
+    const [ready] = await Promise.race([once(lines, 'line'), closed.then(() => [])]);
+    assert.match(ready ?? '', /^PCNX Report Runner: http:\/\/127\.0\.0\.1:\d+/);
+    const connection = JSON.parse(await readFile(path.join(dir, 'private', 'connection.json'), 'utf8'));
+    assert.equal(connection.pid, child.pid);
+    const headers = { 'x-pcnx-token': connection.token };
+    const status = await fetch(connection.base + '/api/status', { headers, signal: AbortSignal.timeout(5000) });
+    assert.equal((await status.json()).simulator, true);
+    const stop = await fetch(connection.base + '/admin/shutdown', { method: 'POST', headers, signal: AbortSignal.timeout(5000) });
+    assert.equal(stop.status, 200);
+    assert.deepEqual(await closed, [0, null]);
+  } finally {
+    child.kill();
+    await closed;
+  }
 });
 
 test('simulator contexts serve local fixtures and block unhandled navigation and popups', async t => {
