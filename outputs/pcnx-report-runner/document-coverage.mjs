@@ -18,7 +18,7 @@ function checkFilters(v){
 }
 function completionValid(j,dir,identity,parentHash){
  const r=j.result;
- return j.state==='complete'&&uuid.test(j.id)&&r?.action==='document'&&typeof r.source_file==='string'&&path.resolve(r.source_file)===path.resolve(dir,j.id+'.json')&&/^[a-f0-9]{64}$/.test(r.sha256||'')&&r.identity_verified===true&&typeof r.identity?.patid==='string'&&canon(r.identity.patid)===canon(identity.patid)&&typeof r.identity.name==='string'&&nameKey(r.identity.name)===nameKey(identity.name)&&['index_snapshot_id','document_id'].every(k=>r[k]===undefined||r[k]===j.filters[k])&&(r.parent_sha256===undefined||r.parent_sha256===parentHash);
+ return j.state==='complete'&&uuid.test(j.id)&&r?.action==='document'&&typeof r.source_file==='string'&&path.resolve(r.source_file)===path.resolve(dir,j.id+'.json')&&/^[a-f0-9]{64}$/.test(r.sha256||'')&&r.identity_verified===true&&typeof r.identity?.patid==='string'&&(r.identity.patid===identity.patid||canon(r.identity.patid)===canon(identity.patid))&&typeof r.identity.name==='string'&&(r.identity.name===identity.name||nameKey(r.identity.name)===nameKey(identity.name))&&['index_snapshot_id','document_id'].every(k=>r[k]===undefined||r[k]===j.filters[k])&&(r.parent_sha256===undefined||r.parent_sha256===parentHash);
 }
 
 async function coverageBatch(store,dir,v){
