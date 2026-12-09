@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {EventEmitter} from 'node:events';
-import {dates,episode,response,scope,setInquiryDates} from './inquiry.mjs';
+import {mkdtemp,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import path from 'node:path';
+import {dates,episode,inquire,response,scope,setInquiryDates} from './inquiry.mjs';
+import {origin} from './report.mjs';
 assert.deepEqual(dates('2026-07'),{a:'2026-07-01',z:'2026-07-31'});
 assert.throws(()=>dates('2026-13'));assert.throws(()=>dates('2020-07'));
 const ep='Episode # 2 Admit : 07/01/2026 Discharge : None Program : DIVINE HEALTHCARE SERVICES, INC.';
@@ -19,6 +23,39 @@ const field=()=>({v:'',fills:0,async fill(v){this.v=v;this.fills++;},async press
 const page=()=>Object.assign(new EventEmitter(),{async waitForLoadState(){assert.fail('Date setup must not wait for global network idle');}});
 const request=(body=a,url='https://example.invalid/handleComponentEvent')=>({url:()=>url,postData:()=>body});
 const clean=p=>{for(const event of ['request','requestfinished','requestfailed'])assert.equal(p.listenerCount(event),0);};
+
+for(const [discharge,covers] of [['02/27/2026',false],['02/28/2026',true],['03/01/2026',true],['None',true]]){
+ test('inquiry month-end evidence for discharge '+discharge,async t=>{
+  t.mock.timers.enable({apis:['Date'],now:new Date('2026-03-15T12:00:00Z')});
+  const dir=await mkdtemp(path.join(tmpdir(),'pcnx-inquiry-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const home=origin+'/#/home',label=ep.replace('07/01/2026 Discharge : None','02/01/2026 Discharge : '+discharge);
+  const stop='Fixture stops before selecting the episode';
+  let url=home;
+  const control={
+   and(){return this;},or(){return this;},filter(){return this;},first(){return this;},
+   getByRole:()=>({click:async()=>{}}),
+   fill:async()=>{},waitFor:async()=>{},count:async()=>0,isVisible:async()=>true,
+   elementHandle:async()=>({}),elementHandles:async()=>[],
+   async evaluateAll(_fn,{click}){if(click)url=home;return true;}
+  };
+  const p=Object.assign(page(),{
+   url:()=>url,locator:()=>control,waitForFunction:async()=>{},
+   getByRole(role,{name}={}){
+    if(role==='row')return {...control,count:async()=>1,innerText:async()=>'Synthetic (123) 01/02/1990',click:async()=>{},
+     getByText:()=>({click:async()=>{url=origin+'/#/inquiry';}})};
+    if(role==='option')return {...control,allTextContents:async()=>[label],click:async()=>{
+     assert.equal(name,label);throw Error(stop);
+    }};
+    return control;
+   }
+  });
+  const runner={page:p,ctx:{pages:()=>[p]},acquireTaskPage:async()=>({page:p,release:async()=>{}})};
+  const result=await inquire({PATID:'123',month:'2026-02'},runner,dir);
+  assert.equal(result.error,stop);
+  assert.equal(result.agency_episode_covers_month_end,covers);
+ });
+}
 
 test('date setup ignores continuously active unrelated network traffic',async()=>{
  const p=page(),start=field(),end=field(),began=performance.now();

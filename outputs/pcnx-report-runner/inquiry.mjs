@@ -15,9 +15,10 @@ export function dates(month,now=new Date()){
  if(a>today||a<=yearAgo)throw Error('Month outside supported historical year');
  return {a,z};
 }
+const coversMonthEnd=(ep,z)=>ep.start<=z&&(!ep.end||ep.end>=z);
 export function episode(options,a,z){
  const v=options.filter(s=>/Program\s*:\s*DIVINE HEALTHCARE SERVICES, INC\.$/.test(s)).map(label=>{const m=label.match(/Episode #\s*(\d+)\s+Admit\s*:\s*(\d{2}\/\d{2}\/\d{4})\s+Discharge\s*:\s*(None|\d{2}\/\d{2}\/\d{4})/);return m?{label,number:m[1],start:iso(m[2]),end:m[3]==='None'?null:iso(m[3])}:null;}).filter(Boolean);
- let hit=v.filter(x=>x.start<=z&&(!x.end||x.end>=z));if(!hit.length)hit=v.filter(x=>x.start<=z&&x.end>=a);
+ let hit=v.filter(x=>coversMonthEnd(x,z));if(!hit.length)hit=v.filter(x=>x.start<=z&&x.end>=a);
  if(hit.length!==1)throw Error('Agency episode needs review; no unique matching month');return hit[0];
 }
 export function response(raw,dob){
@@ -130,7 +131,7 @@ export async function inquire({PATID,month},r,dir){
   await p.waitForFunction(()=>Array.from(document.querySelectorAll('[role="combobox"]')).some(e=>!e.disabled),null,{timeout:20000});
   const dropdown=name=>p.locator('.p-dropdown').filter({has:p.getByRole('combobox',{name:new RegExp(name)})});
   await dropdown('Episode Number').getByRole('button',{name:'dropdown trigger',exact:true}).click();await p.getByRole('option').first().waitFor();
-  const eps=(await p.getByRole('option').allTextContents()).map(s=>s.replace(/\s+/g,' ').trim());evidence.agency_episode_options=eps;const ep=episode(eps,a,z);evidence.episode=ep;evidence.agency_episode_covers_month_end=!ep.end||ep.end>z;
+  const eps=(await p.getByRole('option').allTextContents()).map(s=>s.replace(/\s+/g,' ').trim());evidence.agency_episode_options=eps;const ep=episode(eps,a,z);evidence.episode=ep;evidence.agency_episode_covers_month_end=coversMonthEnd(ep,z);
   await p.getByRole('option',{name:ep.label,exact:true}).click();
   await p.getByRole('option',{name:ep.label,exact:true}).waitFor({state:'hidden'});
   await dropdown('Guarantor').getByRole('button',{name:'dropdown trigger',exact:true}).click();await p.getByRole('option').first().waitFor();evidence.guarantor_options=(await p.getByRole('option').allTextContents()).map(s=>s.replace(/\s+/g,' ').trim());const dmc=p.getByRole('option',{name:/\(1\)DMC Medi-Cal$/});if(await dmc.count()!==1)throw Error('DMC guarantor not uniquely available');await dmc.click();
