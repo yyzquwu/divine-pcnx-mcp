@@ -205,3 +205,29 @@ test('migration failure rolls back historical keys and applied markers together 
  const check=new DatabaseSync(file);try{assert.equal(check.prepare('SELECT k FROM jobs').get().k,rawKey);assert.equal(check.prepare('SELECT COUNT(*) n FROM store_migrations').get().n,0);check.prepare('UPDATE batches SET k=?').run(rawKey);}finally{check.close();}
  const s=new Store(file);try{assert.equal(s.db.prepare('SELECT COUNT(*) n FROM store_migrations').get().n,2);assert.equal(s.db.prepare('SELECT k FROM jobs').get().k,key(JSON.parse(rawKey)));assert.equal(s.db.prepare('SELECT COUNT(*) n FROM archive_outbox').get().n,1);}finally{s.close();}
 });
+
+test('filtered query plans use covering row indexes, stmt LRU retains hot queries, and snapshots deduplicate scope lookups',t=>{
+ const s=memory(t),at=Date.now();t.mock.method(Date,'now',()=>at);
+ const af={...f,report:'authorization-status'};
+ const b=batch('auth',af);put(s,b);s.save(job(b.id,af));
+ for(let i=0;i<50;i++)row(s,b.id,i,String(1000+i%10),i%2?'Site B':'Site A',i%3?'Pending':'Approved',i%2?'IOP':'OP',`2026-06-${String(i%28+1).padStart(2,'0')}`);
+ const plan=(sql,...args)=>s.db.prepare('EXPLAIN QUERY PLAN '+sql).all(...args).map(r=>r.detail).join(' | ');
+ assert.match(plan("SELECT d FROM rows WHERE batch=? AND patid=? COLLATE NOCASE AND patid!='' ORDER BY seq LIMIT ? OFFSET ?",b.id,'1001',10,0),/USING INDEX rows_patient_query/);
+ assert.match(plan("SELECT site,status,COUNT(*),COUNT(DISTINCT patid) FROM rows WHERE batch=? AND patid=? COLLATE NOCASE AND patid!='' GROUP BY 1,2 ORDER BY 1,2",b.id,'1001'),/USING COVERING INDEX rows_patient_query/);
+ assert.match(plan('SELECT COUNT(*),COUNT(DISTINCT patid) FROM rows WHERE batch=? AND end_date>=? AND end_date<=?',b.id,'2026-06-01','2026-06-15'),/USING COVERING INDEX rows_end_date_query/);
+ assert.match(plan("SELECT COUNT(*),COUNT(DISTINCT patid) FROM rows WHERE batch=? AND loc=? COLLATE NOCASE AND loc!=''",b.id,'IOP'),/USING COVERING INDEX rows_loc_query/);
+ const res=s.query('authorization-status',{level_of_care:'iop',end_from:'2026-06-01',end_to:'2026-06-15'});
+ assert.ok(res.records>0&&res.rows.every(r=>r.loc==='IOP'&&r.end>='2026-06-01'&&r.end<='2026-06-15'));
+ // LRU keeps a recently used statement while evicting the least recently used one.
+ const hot='SELECT 1 AS hot';s.stmt(hot);
+ for(let i=0;i<127;i++)s.stmt(`SELECT ${i+2} AS n`);
+ s.stmt(hot);s.stmt('SELECT 999 AS extra');
+ assert.equal(s.stmts.has(hot),true);assert.equal(s.stmts.has('SELECT 2 AS n'),false);
+ // snapshots() deduplicates scope queries across batches with identical scopes while matching fresh().
+ for(let i=0;i<10;i++){const id=`c${i}`;put(s,batch(id,f));s.save(job(id,f));}
+ s.save(job('c-fail',f,'failed'));
+ let scopeQueries=0;const orig=s.stmt.bind(s);t.mock.method(s,'stmt',sql=>{if(sql.includes('FROM jobs WHERE json_extract'))scopeQueries++;return orig(sql);});
+ const list=s.snapshots();
+ assert.equal(scopeQueries,2);
+ for(const snap of list)assert.deepEqual(snap,oldFresh(s,s.batch(snap.id)));
+});
