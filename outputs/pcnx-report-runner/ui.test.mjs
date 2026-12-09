@@ -67,3 +67,53 @@ test('report re-download keeps the original file after saved census downloads an
     assert.deepEqual(await fileFrom(reportDownload),report,'census refresh must not replace the report');
   }finally{await browser.close();}
 });
+
+for(const action of ['Check connection','Connect PCNX']){
+  test(`browser tracks the same held report after ${action}`,async t=>{
+    const app=await uiFixture();
+    t.after(async()=>{await app.close();await rm(app.stateDir,{recursive:true,force:true});});
+    const browser=await chromium.launch({channel:'chrome',headless:true});
+    try{
+      const page=await browser.newPage(),id='11111111-1111-4111-8111-111111111111',jobPath=`/api/jobs/${id}`;
+      const name=`${id}.xlsx`,held='Complete PCNX sign-in to resume this export.';
+      const run=page.getByRole('button',{name:/Run & download report/});
+      const reads=[];
+      let submits=0, recovered=false, resumedReads=0, connects=0;
+      await page.route('**/api/reports/export',route=>{
+        submits++;
+        return route.fulfill({status:202,json:{id,state:'queued',message:'Queued for export'}});
+      });
+      await page.route('**/api/session/open',route=>{
+        connects++;
+        return route.fulfill({json:{state:'ready'}});
+      });
+      await page.route('**/api/jobs/*',route=>{
+        const endpoint=new URL(route.request().url()).pathname;
+        reads.push(endpoint);
+        if(!recovered) return route.fulfill({json:{id,state:'waiting_sign_in',message:held}});
+        if(++resumedReads===1) return route.fulfill({json:{id,state:'running',message:'Export resumed'}});
+        return route.fulfill({json:{id,state:'complete',message:'Export complete',result:{name},download_url:`${jobPath}/download`}});
+      });
+      await page.route(`**${jobPath}/download`,route=>route.fulfill({body:'Resumed report fixture'}));
+      await page.goto(`${app.base}/#token=fictional-ui-test-token`);
+      await page.getByLabel('Report',{exact:true}).selectOption('census');
+      await page.getByLabel('Download format',{exact:true}).selectOption('xlsx');
+      await run.click();
+      await page.locator('#job').getByText(held,{exact:true}).waitFor();
+      const blocked=await run.isDisabled();
+      recovered=true;
+      await Promise.all([
+        page.waitForRequest(r=>new URL(r.url()).pathname===jobPath,{timeout:5000}),
+        page.getByRole('button',{name:action,exact:true}).click(),
+      ]);
+      assert.equal(blocked,true,'do not allow another submission while this report is held');
+      const download=await page.waitForEvent('download');
+      assert.equal(download.suggestedFilename(),name);
+      assert.equal(await readFile(await download.path(),'utf8'),'Resumed report fixture');
+      await page.getByRole('button',{name:'Download report',exact:true}).waitFor();
+      assert.deepEqual(reads,[jobPath,jobPath,jobPath]);
+      assert.equal(submits,1);
+      assert.equal(connects,action==='Connect PCNX'?1:0);
+    }finally{await browser.close();}
+  });
+}
