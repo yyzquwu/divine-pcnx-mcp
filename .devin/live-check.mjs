@@ -67,15 +67,21 @@ try {
     console.log(JSON.stringify({ stop: 'not_signed_in', note: 'Ask Anson to finish sign-in in the Desktop tab (Connect-PCNX.ps1), then run again.' }));
     failed = true;
   } else if (censusDays > 0) {
-    const end = new Date(); const start = new Date(end); start.setDate(end.getDate() - (censusDays - 1));
-    const ymd = d => d.toISOString().slice(0, 10);
+    // Pacific calendar dates (PCNX's day), not UTC: an evening run must not ask for tomorrow.
+    const ymd = d => d.toLocaleDateString('en-CA', { timeZone: 'America/Los_Angeles' });
+    const end = new Date(), start = new Date(end.getTime() - (censusDays - 1) * 86400000);
     const rep = await call('pcnx_report', { mode: 'auto', report: 'census', start_date: ymd(start), end_date: ymd(end), max_age_minutes: 0, wait_ms: 50000, limit: 1 });
-    let jobId = rep.data.job_id;
-    for (let i = 0; jobId && !rep.r.isError && i < 12; i++) {
+    // Report and job responses carry the stored job, whose identifier is `id`. Success means state "complete" only;
+    // failed, cancelled, waiting_sign_in, an MCP error or an exhausted polling budget (about 10 minutes) all fail the check.
+    const jobId = rep.data.id ?? rep.data.job_id;
+    let state = rep.r.isError ? 'mcp_error' : rep.data.state;
+    for (let i = 0; jobId && ['queued', 'running'].includes(state) && i < 12; i++) {
       const j = await call('pcnx_job', { job_id: jobId, wait_ms: 50000 });
-      if (j.r.isError || !['queued', 'running', 'pending', 'waiting'].includes(j.data.state ?? j.data.status)) { failed ||= !!j.r.isError; break; }
+      state = j.r.isError ? 'mcp_error' : j.data.state;
     }
-    failed ||= !!rep.r.isError;
+    console.log(JSON.stringify({ census_export: state === 'complete' ? 'complete' : 'not_complete', final_state: safe(state, 'state') ?? 'unknown' }));
+    if (state === 'waiting_sign_in') console.log(JSON.stringify({ stop: 'not_signed_in', note: 'Ask Anson to finish sign-in in the Desktop tab.' }));
+    failed ||= state !== 'complete';
   }
 } catch (e) {
   console.log(JSON.stringify({ error: e?.code || e?.name || 'Error' }));
