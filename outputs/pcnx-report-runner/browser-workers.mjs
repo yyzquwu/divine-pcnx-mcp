@@ -453,6 +453,10 @@ export class BrowserWorkers {
   async acquire(id){
     if(this.stopping)throw new ReportError('STOPPING','The worker pool is stopping.',503);
     if(this.active.has(id)||this.active.size>=this.capacity())throw new ReportError('BUSY','All browser workers are occupied.',409);
+    const full=()=>Object.assign(new ReportError('BUSY','All browser workers are occupied.',409),{worker_capacity:true});
+    // Settling windows cannot be reused and only free their slot once closed or forgotten.
+    const occupied=()=>this.active.size+this.held.size+this.warmSettling.size;
+    if(occupied()>=this.limit)throw full();
     // Reserve before the first await; queue and browser limits cannot oversubscribe.
     const slot={runner:null};const first=this.active.size===0;
     // prepare needs to see an empty pool for the first session restore.
@@ -464,19 +468,16 @@ export class BrowserWorkers {
       if(this.parked.length){
         const warm=await this.warmReuse(id,slot,seed);if(warm)return warm;
         // Follow-up 1: this job's slot was released while a parked window was being proved; nothing is opened for it.
-        if(this.active.get(id)!==slot&&!this.stopping)throw Object.assign(new ReportError('BUSY','All browser workers are occupied.',409),{worker_capacity:true});
-        // Capacity: parked + active + held never exceeds the limit; the oldest parked windows make room for a fresh one.
-        while(this.parked.length&&this.parked.length+this.active.size+this.held.size>this.limit){const e=this.parked.shift();this.warmSchedule();await this.warmDiscard(e,'limit');}
-        // A parked window that could not be closed went to the retained path and took this job's room: no window is opened
-        // beyond the limit. The queue puts the job back in line (queue.mjs, worker_capacity); nothing was opened for it.
-        if(this.active.size+this.held.size>this.limit)throw Object.assign(new ReportError('BUSY','All browser workers are occupied.',409),{worker_capacity:true});
+        if(this.active.get(id)!==slot&&!this.stopping)throw full();
       }
+      while(this.parked.length&&this.parked.length+occupied()>this.limit){const e=this.parked.shift();this.warmSchedule();await this.warmDiscard(e,'limit');}
       const r=new Runner(owner.dir,owner.pw,{bootstrapTaskSession:owner.bootstrapTaskSession});slot.runner=r;
       r.headless=false;r.preserveTaskReview=true;r.auth={cfg:{auto_sign_in:false,reuse_session:false,headless:false},session:seed.snapshot};
       // Dec 8 2026 (own page): the window asks the pool whether warm windows are on now (Runner.ownPageAllowed; read only).
       r.warmOn=()=>!!this.warm;
       const browser=await this.reviewBrowser(seed);
       if(this.stopping)throw new ReportError('STOPPING','The worker pool is stopping.',503);
+      if(occupied()>this.limit)throw full();
       r.ctx=await browser.newContext({acceptDownloads:true,storageState:seed.snapshot.storage_state});
       // Dec 8 2026 (warm windows, only when on): the window's birth time, jobs served and the owner identity it was seeded from.
       if(this.warm){this.warmStats.opened++;r.warm={createdAt:this.warmNow(),jobs:1,seed:{browser:seed.browser,context:seed.context,page:seed.page}};r.warmReused=false;}
