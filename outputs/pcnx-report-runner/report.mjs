@@ -910,8 +910,14 @@ export class Runner {
     // 0.18.45: everything before acquireReportPage returns is a check of a surface this export did not open (main runner only).
     try{
     await this.guardReportForm();
-    if ((await this.status()).state!=='ready'&&await this.canConnect()) { update('Connecting to PCNX in the background'); await this.open({ interactive: false }); }
-    if ((await this.status()).state !== 'ready') fail('SIGN_IN_REQUIRED', this.headless ? 'PCNX requires sign-in attention. Run Connect-PCNX.ps1, complete any verification, then retry the export.' : this.authMessage || 'Open PCNX and sign in to Divine Healthcare first.', 409);
+    const page = this.page, context = this.ctx;
+    const sameHome = () => this.page === page && this.ctx === context && page && !page.isClosed() && page.url() === `${origin}/#/home` &&
+      !this.busy && !(this.taskAuthInvalid?.context === context && this.taskAuthInvalid.anchor === page);
+    let status = await this.status();
+    if (status.state !== 'ready' && await this.canConnect()) { update('Connecting to PCNX in the background'); await this.open({ interactive: false }); }
+    if (status.state !== 'ready' || !status.session_surface?.at_home || !sameHome() ||
+        await page.locator(DIALOG_SELECTOR).count().catch(() => true) || !sameHome()) status = await this.status();
+    if (status.state !== 'ready') fail('SIGN_IN_REQUIRED', this.headless ? 'PCNX requires sign-in attention. Run Connect-PCNX.ps1, complete any verification, then retry the export.' : this.authMessage || 'Open PCNX and sign in to Divine Healthcare first.', 409);
     await this.guardReportForm();
     task = await this.acquireReportPage(spec);
     }catch(e){throw this.preserveTaskReview?e:mainSurface(e);}

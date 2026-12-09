@@ -49,8 +49,8 @@ function surface(init = {}) {
   return page;
 }
 // A Runner around one fake page; no Chrome, no vault, no network. Credential, launch and routing entry points are counters.
-function runnerOn(page, { extra = [], auth = { saved: false, cfg: { headless: true, reuse_session: false }, vault: {} } } = {}) {
-  const r = new Runner('unused'), c = { prepareAuth: 0, load: 0, launch: 0, browserClose: 0, signIn: 0, bootstrap: 0, background: 0, saveSession: 0 };
+function runnerOn(page, { RunnerClass = Runner, extra = [], auth = { saved: false, cfg: { headless: true, reuse_session: false }, vault: {} } } = {}) {
+  const r = new RunnerClass('unused'), c = { prepareAuth: 0, load: 0, launch: 0, browserClose: 0, signIn: 0, bootstrap: 0, background: 0, saveSession: 0 };
   auth.vault.load = async () => { c.load++; return { username: 'synthetic.user@example.test', password: 'synthetic-password' }; };
   Object.assign(r, { page, ctx: page ? { pages: () => [page, ...extra] } : null, headless: true, auth, counters: c,
     prepareAuth: async () => { c.prepareAuth++; return auth; }, localVault: async () => { c.load++; return { cfg: {}, vault: { exists: async () => false } }; },
@@ -306,6 +306,106 @@ test('B-DOC-208 | report preflight preserves every foreign surface: it never act
     const acq = await r.acquireReportPage(reportById('census'), { reuseOnly: true }).then(() => 'ok', e => e.code);
     assert.equal(acq, route === 'home' && !discard && !submits.length ? 'ok' : route === 'foreign' ? 'SIGN_IN_REQUIRED' : 'UNEXPECTED_OPEN_FORM', JSON.stringify({ route, discard, submits }));
     assert.deepEqual(p.s.actions, []);
+  }
+});
+
+const preflightInput = { report: 'census', start_date: '2026-10-01', end_date: '2026-10-31', programs: ['ALL'], format: 'xlsx' };
+const runPreflight = (r, update = () => {}) => r.run(preflightInput, 'synthetic-preflight', update);
+function observeStatus(r, after = () => {}) {
+  const status = r.status.bind(r), verdicts = [];
+  r.status = async () => {
+    const verdict = await status();
+    verdicts.push(verdict.state);
+    after(verdicts.length);
+    return verdict;
+  };
+  return verdicts;
+}
+
+async function samplePreflight(RunnerClass, latency = 0) {
+  const p = surface({ latency }), r = runnerOn(p, { RunnerClass }), verdicts = observeStatus(r);
+  const stop = new Error('reached acquireReportPage');
+  let elapsed;
+  r.acquireReportPage = async () => { elapsed = performance.now() - start; throw stop; };
+  const start = performance.now();
+  await assert.rejects(runPreflight(r, () => assert.fail('ready Home should not connect')), e => e === stop);
+  assert.deepEqual(p.s.actions, []);
+  return { passes: verdicts.length, bodyReads: p.s.reads.filter(read => read === 'body').length, elapsed };
+}
+
+test('report preflight uses one full status and one body read before acquiring steady ready Home', async () => {
+  const { passes, bodyReads } = await samplePreflight(Runner);
+  assert.deepEqual({ passes, bodyReads }, { passes: 1, bodyReads: 1 });
+});
+
+test('report preflight checks status again after reconnect, even if open reported ready', async () => {
+  const p = surface({ logout: false, banner: false }), r = runnerOn(p), messages = [];
+  r.signIn = async () => { r.counters.signIn++; Object.assign(p.s, { logout: true, banner: true }); };
+  const verdicts = observeStatus(r, n => {
+    if (n === 2) Object.assign(p.s, { logout: false, banner: false });
+  });
+  r.acquireReportPage = async () => assert.fail('must not acquire after losing the session');
+  await assert.rejects(runPreflight(r, m => messages.push(m)), { code: 'SIGN_IN_REQUIRED' });
+  assert.deepEqual(verdicts, ['sign_in_required', 'ready', 'sign_in_required']);
+  assert.deepEqual(messages, ['Connecting to PCNX in the background']);
+  assert.equal(r.counters.signIn, 1);
+  assert.deepEqual(p.s.actions, []);
+});
+
+test('report preflight still preserves a form or dialog appearing after ready', async () => {
+  for (const [patch, code] of [
+    [{ discard: true, submits: ['CLINICAL_Form7'] }, 'UNEXPECTED_OPEN_FORM'],
+    [{ dialog: MISSING, dialogs: 1 }, 'SIGN_IN_REQUIRED']
+  ]) {
+    const p = surface(), r = runnerOn(p);
+    const verdicts = observeStatus(r, n => { if (n === 1) Object.assign(p.s, patch); });
+    r.acquireReportPage = async () => assert.fail('must not acquire over an open form or dialog');
+    await assert.rejects(runPreflight(r), e => e.code === code && (patch.dialog ? r.modalHint === 'start_date' : e.main_surface === true));
+    assert.equal(verdicts[0], 'ready');
+    assert.deepEqual(p.s.actions, []);
+  }
+});
+
+test('report preflight takes a fresh verdict if its page and context are replaced', async () => {
+  const p = surface(), replacement = surface({ logout: false, banner: false }), r = runnerOn(p);
+  const verdicts = observeStatus(r, n => {
+    if (n === 1) Object.assign(r, { page: replacement, ctx: { pages: () => [replacement] } });
+  });
+  r.acquireReportPage = async () => assert.fail('must not acquire a replacement session without a ready verdict');
+  await assert.rejects(runPreflight(r), { code: 'SIGN_IN_REQUIRED' });
+  assert.deepEqual(verdicts, ['ready', 'sign_in_required']);
+  assert.deepEqual([...p.s.actions, ...replacement.s.actions], []);
+});
+
+test('report page acquisition still verifies authentication and clean Home after ready preflight', async () => {
+  for (const [patch, code] of [
+    [{ banner: false }, 'SIGN_IN_REQUIRED'],
+    [{ submits: [knownIds[0]] }, 'UNEXPECTED_OPEN_FORM']
+  ]) {
+    const p = surface(), r = runnerOn(p), acquire = r.acquireReportPage.bind(r);
+    r.acquireReportPage = async spec => { Object.assign(p.s, patch); return acquire(spec); };
+    await assert.rejects(runPreflight(r), { code });
+    assert.deepEqual(p.s.actions, []);
+  }
+});
+
+const baselinePath = process.env.PCNX_PREFLIGHT_BASELINE;
+test('offline ready report preflight benchmark', { skip: !baselinePath }, async t => {
+  const { Runner: BaselineRunner } = await import(baselinePath);
+  const samples = { main: [], branch: [] };
+  for (let i = 0; i < 35; i++) {
+    const order = i % 2 ? ['branch', 'main'] : ['main', 'branch'];
+    for (const key of order) {
+      const sample = await samplePreflight(key === 'main' ? BaselineRunner : Runner, 2);
+      if (i >= 5) samples[key].push(sample);
+    }
+  }
+  for (const [label, runs] of Object.entries(samples)) {
+    const { passes, bodyReads } = runs[0];
+    assert.ok(runs.every(run => run.passes === passes && run.bodyReads === bodyReads));
+    const times = runs.map(run => run.elapsed).sort((a, b) => a - b);
+    const median = (times[14] + times[15]) / 2;
+    t.diagnostic(`${label}: ${passes} full status pass(es), ${bodyReads} body read(s), ${median.toFixed(2)} ms median (n=${runs.length})`);
   }
 });
 
