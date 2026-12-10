@@ -407,7 +407,7 @@ test('the remaining catalog report forms export synthetic records through the co
       ['provider-services-closed', 'Status', ['Closed', 'Closed']],
       ['provider-services-submitted', 'Status', ['Submitted', 'Submitted']],
       ['discharge-reason', 'PATID', ['000902'], { start_date: '2026-11-10', end_date: '2026-11-10' }],
-      ['county-aid-code', 'PATID-EP', ['000901-01', '000902-01']],
+      ['county-aid-code', 'Patid-Ep', ['000901-01', '000902-01']],
       ['financial-eligibility-change', 'Audit Value', ['Add', 'Add']],
       ['medication-history', 'Patient ID', ['000901', '000902']],
       ['diagnosis-history', 'Record ID', ['000901'], { date_basis: 'diagnosis-entry', start_date: '2026-10-22', end_date: '2026-10-22' }],

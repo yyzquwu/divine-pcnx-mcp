@@ -25,13 +25,13 @@ const fixtures = {
   'provider-services-submitted': services('Submitted'),
   'discharge-reason': {
     heading: 'Parameters Selected:',
-    columns: ['PATID', 'Patient Name', 'Program', 'Date of Discharge', 'Discharge Reason', 'Form Status'],
+    columns: ['PATID', 'Client Name', 'Program', 'Date of Discharge', 'Reason for Discharge', 'Form Status'],
     day: row => row.discharge,
     row: ({ id, name, site }, day) => [id, name, site, dateText(day), 'Synthetic Reason', 'Final']
   },
   'county-aid-code': {
     heading: 'Parameters Selected:',
-    columns: ['PATID-EP', 'Patient Name', 'Eligibility Period', '271 Posted Date', 'Eligibility Info'],
+    columns: ['Patid-Ep', 'Name', 'Eligibility Period', '271 Posted Date', 'Eligibility Info'],
     row: ({ id, name }, day) => [`${id}-01`, name, '10/01/2026 - 10/31/2026', dateText(day), 'Active Coverage']
   },
   'financial-eligibility-change': {
