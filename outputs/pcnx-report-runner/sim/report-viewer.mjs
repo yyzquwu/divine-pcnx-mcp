@@ -1,5 +1,8 @@
-import { dateText, programs, ReportError, validate } from '../report.mjs';
+import { dateText, ReportError, validate } from '../report.mjs';
 import { isBlankProgramRequest } from '../program-scope.mjs';
+import { catalogOutput, clients } from './report-data.mjs';
+import { billingOutput, billingSpecs, readBillingFilters } from './report-billing.mjs';
+import { FORMAT_LABELS } from '../billing-expected.mjs';
 import { reportSpecs, viewerOrigin, viewerPath } from './report-forms.mjs';
 import { crystalCsv, escapeMarkup, workbook } from './report-format.mjs';
 
@@ -7,21 +10,19 @@ const downloadPath = '/AvatarNX-ReportViewer/sim/export';
 const emptyMessage = 'No Data Found for Selected Parameters';
 const censusColumns = ['Patient ID', 'Patient Name', 'Program', 'Patient Status', 'Site Admission Date', 'Date of Discharge', 'Last Billed Date of Service'];
 const authorizationColumns = ['Member ID', 'Client Name', 'Program', 'Authorization Level Of Care', 'Request Status', 'Begin Date', 'End Date', 'Auth No.', 'Data Entry Date'];
-const census = [
-  { id: '000901', name: 'Synthetic, Alpha', site: programs[0], admission: '2026-09-15', discharge: '', billed: '2026-10-20' },
-  { id: '000902', name: 'Synthetic, Beta', site: programs[8], admission: '2026-10-02', discharge: '2026-11-10', billed: '2026-11-09' }
-];
 const authorizations = [
-  { client: census[0], site: census[0].site, loc: 'RBH', start: '2026-10-01', end: '2026-11-30', entry: '2026-10-03' },
-  { client: census[1], site: census[1].site, loc: 'ASAM 1.0', start: '2026-10-15', end: '2026-12-31', entry: '2026-10-12' },
-  { client: census[1], site: '', loc: 'RSS', start: '2026-11-01', end: '2026-12-31', entry: '2026-10-21' }
+  { client: clients[0], site: clients[0].site, loc: 'RBH', start: '2026-10-01', end: '2026-11-30', entry: '2026-10-03' },
+  { client: clients[1], site: clients[1].site, loc: 'ASAM 1.0', start: '2026-10-15', end: '2026-12-31', entry: '2026-10-12' },
+  { client: clients[1], site: '', loc: 'RSS', start: '2026-11-01', end: '2026-12-31', entry: '2026-10-21' }
 ];
 const date = iso => iso ? dateText(iso) : '';
 
 function reportOutput(filters) {
   const { report, start_date: start, end_date: end, date_basis: basis, programs: sites } = filters;
+  if (billingSpecs.has(report)) return billingOutput(billingSpecs.get(report), filters, emptyMessage);
   const range = `${date(start)} to ${date(end)}`;
   const spec = reportSpecs.get(report);
+  if (report !== 'census' && report !== 'authorization-status') return catalogOutput(spec, filters, emptyMessage);
   const inRange = day => start <= day && day <= end;
   const blankScope = isBlankProgramRequest(report, sites);
   const included = site => blankScope || sites.includes(site);
@@ -29,7 +30,7 @@ function reportOutput(filters) {
   const header = isCensus ? `Provider Site Admission Dates: ${range}`
     : `Patient: All Patients; Date Selector: ${spec.date_bases[basis]}; Date Range: ${range}`;
   const basisField = { 'authorization-end': 'end', 'authorization-start': 'start', 'authorization-entry': 'entry' }[basis];
-  const records = isCensus ? census.filter(row => included(row.site) && row.admission <= end && (!row.discharge || row.discharge >= start))
+  const records = isCensus ? clients.filter(row => included(row.site) && row.admission <= end && (!row.discharge || row.discharge >= start))
     .map(row => [row.id, row.name, row.site, row.discharge && row.discharge <= end ? 'Discharged' : 'Active', date(row.admission),
       row.discharge <= end ? date(row.discharge) : '', row.billed <= end ? date(row.billed) : ''])
     : authorizations.filter(row => included(row.site) && inRange(row[basisField]))
@@ -42,7 +43,7 @@ function reportOutput(filters) {
 const html = body => '<!doctype html><html lang="en"><meta charset="utf-8"><body>' + body + '</body></html>';
 const iframe = (id, contents) => `<iframe id="${id}" title="${id}" srcdoc="${escapeMarkup(html(contents))}"></iframe>`;
 
-function viewerPage({ header, empty }, params) {
+function viewerPage({ header, empty, formats = ['csv', 'xlsx'] }, params) {
   const next = JSON.stringify(downloadPath + '?' + params);
   return html(iframe('Viewer', `
 <button onclick="document.querySelector('#export-options').hidden=false">Export</button>
@@ -50,7 +51,7 @@ ${iframe('report_iframe', `<p>${escapeMarkup(header)}</p>${empty ? `<p>${emptyMe
 <form id="export-options" hidden>
 <label>Format <select id="FormatOptions">
   <option value="" selected disabled>Choose format</option>
-  <option value="csv">Separated Values (CSV)</option><option value="xlsx">Microsoft Excel Record (XLSX)</option>
+  ${formats.map(format => `<option value="${format}">${FORMAT_LABELS[format]}</option>`).join('')}
 </select></label>
 <fieldset id="csv-options" hidden>
   <label>Delimiter <input id="Delimiter"></label><label>Separator <input id="Separator"></label>
@@ -81,11 +82,12 @@ ${iframe('report_iframe', `<p>${escapeMarkup(header)}</p>${empty ? `<p>${emptyMe
 }
 
 function readFilters(params, download) {
-  const fields = ['report', 'start_date', 'end_date', 'date_basis', ...(download ? ['format'] : [])];
-  if ([...params.keys()].some(key => key !== 'programs' && !fields.includes(key)) || fields.some(key => params.getAll(key).length > 1)) return null;
+  const billing = billingSpecs.get(params.get('report'));
+  const fields = ['report', 'start_date', 'end_date', billing ? 'check' : 'date_basis', ...(download ? ['format'] : [])];
+  if ([...params.keys()].some(key => !fields.includes(key) && (billing || key !== 'programs')) || fields.some(key => params.getAll(key).length > 1)) return null;
   const input = Object.fromEntries([...params].filter(([key]) => key !== 'programs'));
-  if (!reportSpecs.has(input.report) || (download && !input.format)) return null;
-  try { return validate({ ...input, programs: params.getAll('programs') }); }
+  if ((!billing && !reportSpecs.has(input.report)) || (download && !input.format)) return null;
+  try { return billing ? readBillingFilters(billing, input, download) : validate({ ...input, programs: params.getAll('programs') }); }
   catch (error) { if (error instanceof ReportError) return null; throw error; }
 }
 
