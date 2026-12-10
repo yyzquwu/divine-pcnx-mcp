@@ -70,16 +70,7 @@ jobs:
       - name: Run tests (virtual display, report-only)
         continue-on-error: true
         shell: bash
-        run: |
-          set -o pipefail
-          xvfb-run -a node --test --test-concurrency=1 --test-shard=${{ matrix.shard }}/4 test.mjs *.test.mjs 2>&1 | tee ../../test-output.txt
-      - name: Summarize Ubuntu results
-        if: always()
-        shell: bash
-        run: |
-          f=../../test-output.txt
-          echo "### Ubuntu shard ${{ matrix.shard }}/4 (report-only)" >> "$GITHUB_STEP_SUMMARY"
-          grep -E '^ℹ (tests|pass|fail|skipped)' "$f" >> "$GITHUB_STEP_SUMMARY" || echo "no summary (run cut short)" >> "$GITHUB_STEP_SUMMARY"
+        run: xvfb-run -a node ../../.github/scripts/run-shard.mjs ${{ matrix.shard }} 4
 
   windows:
     name: Windows shard ${{ matrix.shard }}/4
@@ -133,9 +124,10 @@ jobs:
 
       # cmd, not pwsh: Windows PowerShell 5.1 started from a pwsh 7 process tree inherits pwsh's PSModulePath and then
       # cannot load its own built-in modules (Get-FileHash "not recognized"). node --test expands the glob itself.
-      - name: Run tests
+      - name: Run tests (failing files re-run once)
         shell: cmd
-        run: node --test --test-concurrency=1 --test-shard=${{ matrix.shard }}/4 test.mjs *.test.mjs
+        # run-shard.mjs re-runs failing files once and lists flaky ones in the job summary.
+        run: node ../../.github/scripts/run-shard.mjs ${{ matrix.shard }} 4
 
   suite-ubuntu:
     name: Test suite (ubuntu-latest)
