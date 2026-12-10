@@ -55,15 +55,27 @@ jobs:
               if (missing.length) { why(`required checks not passed: ${missing.join(', ')}`); continue; }
               const notOk = [...latest.values()].filter(c => c.status !== 'completed' || !OK.has(c.conclusion));
               if (notOk.length) { why(`checks pending or failed: ${notOk.map(c => `${c.name}=${c.conclusion ?? c.status}`).join(', ')}`); continue; }
-              const q = await github.graphql(`query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){
-                headRefOid mergeable reviewDecision reviewThreads(first:100){nodes{isResolved isOutdated}}}}}`, { o: owner, r: repo, n });
-              const pr = q.repository.pullRequest;
+              // Every page of review threads; any unresolved thread blocks (branch protection also requires all
+              // conversations resolved, outdated ones included).
+              let pr, open = 0, after = null;
+              do {
+                const q = await github.graphql(`query($o:String!,$r:String!,$n:Int!,$a:String){repository(owner:$o,name:$r){pullRequest(number:$n){
+                  baseRefName headRefOid mergeable reviewDecision reviewThreads(first:100,after:$a){pageInfo{hasNextPage endCursor} nodes{isResolved}}}}}`,
+                  { o: owner, r: repo, n, a: after });
+                pr = q.repository.pullRequest;
+                open += pr.reviewThreads.nodes.filter(t => !t.isResolved).length;
+                after = pr.reviewThreads.pageInfo.hasNextPage ? pr.reviewThreads.pageInfo.endCursor : null;
+              } while (after && !open);
+              if (pr.baseRefName !== BASE) { why(`base is now ${pr.baseRefName}`); continue; }
               if (pr.headRefOid !== sha) { why('head moved while checking'); continue; }
               if (pr.mergeable !== 'MERGEABLE') { why(`mergeable=${pr.mergeable}`); continue; }
               if (pr.reviewDecision === 'CHANGES_REQUESTED') { why('changes requested'); continue; }
-              const open = pr.reviewThreads.nodes.filter(t => !t.isResolved && !t.isOutdated).length;
               if (open) { why(`${open} unresolved review thread(s)`); continue; }
               try {
+                // Last look at the base right before merging: pulls.merge merges into the PR's current base, and its sha
+                // argument guards only the head. This narrows a retarget race to the gap between two API calls.
+                const now = (await github.rest.pulls.get({ owner, repo, pull_number: n })).data;
+                if (now.base.ref !== BASE || now.head.sha !== sha) { why('base or head changed just before merge'); continue; }
                 await github.rest.pulls.merge({ owner, repo, pull_number: n, sha, merge_method: 'merge' });
                 core.notice(`#${n} merged into ${BASE} at ${sha.slice(0, 7)}`);
               } catch (e) { why(`merge refused: ${e.message}`); }
