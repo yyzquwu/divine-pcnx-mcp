@@ -1,8 +1,8 @@
 {
   "version": "0.19.1",
   "repository": "yyzquwu/divine-pcnx-mcp",
-  "built_at": "2026-12-08T12:58:21.0000000Z",
-  "source_date_epoch": 1796734701,
+  "built_at": "2026-12-09T23:39:55.0000000Z",
+  "source_date_epoch": 1796859595,
   "files": [
     {
       "path": ".gitignore",
@@ -38,7 +38,7 @@
     },
     {
       "path": "Test-PCNXInstall.ps1",
-      "sha256": "d6f826dcb58bc3f6d44985e1288a8af2da6667ca00b9992d94e8e1af7a962d16"
+      "sha256": "704f455da2b2a88da190594a08ed7cf04cdccaa62a66c7b53e54e0aae07d9a65"
     },
     {
       "path": "Update PCNX.cmd",
@@ -74,7 +74,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/README.md",
-      "sha256": "78b473450a1984fe723ec8908e791460742964a78f58c29d610c47cf09646502"
+      "sha256": "954db6428694064c317c11784c251c606fea73a02940b3bf8859a710c83de96b"
     },
     {
       "path": "outputs/pcnx-report-runner/Start PCNX Reports.cmd",
@@ -82,7 +82,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/Start.ps1",
-      "sha256": "196b6b301bfedbd3ae57363e81db85cf2ca6dc1164ed88d34ac8710b62978258"
+      "sha256": "7c5fb523816329f5570b4811d5effc55ce978bf95d397d918a462db946a24c4a"
     },
     {
       "path": "outputs/pcnx-report-runner/Vault.ps1",
@@ -226,7 +226,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/browser-workers.mjs",
-      "sha256": "3198f88f13328130c686d551f92427fc22f361a7b0a6926dbba14c87ffd579da"
+      "sha256": "f9c3c8f61d40968c68973b3957ce155999b2aa2a58d45fbcbaf634e3cf807c35"
     },
     {
       "path": "outputs/pcnx-report-runner/cached-fetch.mjs",
@@ -290,7 +290,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/client.mjs",
-      "sha256": "6d341284696cba374bcd651514a02f4d0d3f4bd1da01db6137d1f832b03284e0"
+      "sha256": "bb32c96f3ea35a9dfec8f1634be19336a38672b7589091af01b83e154c95a1fd"
     },
     {
       "path": "outputs/pcnx-report-runner/client.test.mjs",
@@ -646,7 +646,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/package-release.test.mjs",
-      "sha256": "98f02ea21a20ce9981c7d0d9c83880e1ec97344b1d9a07f3f4ab63fc7d09c30a"
+      "sha256": "51f43d6064db65b4c689a7f50d81ada711eeb98a041979946a37f7539baa4098"
     },
     {
       "path": "outputs/pcnx-report-runner/package.json",
@@ -662,7 +662,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/paths.mjs",
-      "sha256": "5fd55d02ebd257e6b4ffe46c421aafa6b5d2d09e3379cc4b9a49e200e23678dd"
+      "sha256": "0701c7f34c7f54eee520393ab9dd0fc4a07eb6a8523ccdeace08db5dbd2b65f2"
     },
     {
       "path": "outputs/pcnx-report-runner/paths.test.mjs",
@@ -706,7 +706,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/pcnx-release-paths.test.mjs",
-      "sha256": "5d9f1f6337051f29d11dc28ad5539771634d9a6c5f54b7533100e6d7609aae6b"
+      "sha256": "41d8039aef2444cd0a935bf0c41e6e33e604ac2be691b7e6e7d3e4405981c196"
     },
     {
       "path": "outputs/pcnx-report-runner/pdf-inspection.mjs",
@@ -1210,7 +1210,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/prop-testvault.test.mjs",
-      "sha256": "bc969a3f4d40222081d8353ab2d69c8f2147cbc21ea3554b6867952f37580990"
+      "sha256": "1029b16693fb27566558ad8c20da7dc5fd468dd1327ab6ca94ebd2326d36da18"
     },
     {
       "path": "outputs/pcnx-report-runner/prop-transport.test.mjs",
@@ -1354,7 +1354,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/report.mjs",
-      "sha256": "cbda991c38b30900bb65d8bee59ff6d66b1ef50a80adbc789480d74e2ab234d5"
+      "sha256": "22a9d90324d3dbbb39fe85b67c30e1a2d4ff10c8734a938786aa813129816dff"
     },
     {
       "path": "outputs/pcnx-report-runner/request-keys.test.mjs",
@@ -1402,7 +1402,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/server.mjs",
-      "sha256": "dadb8032b4a2392e2cf090fea0fd337fe03390fd98ed656de82fc1337e1ee140"
+      "sha256": "63a9da263ad6c638cc2178b13de8ee915e097f7aebfec514fe33ad7bf18768b4"
     },
     {
       "path": "outputs/pcnx-report-runner/session-reuse-only.test.mjs",
@@ -1439,6 +1439,10 @@
     {
       "path": "outputs/pcnx-report-runner/signin-overlay.test.mjs",
       "sha256": "afe7997877f6f199253f12e94b5a09d36ac0c9d8ecb4612baf70753f857f6cbf"
+    },
+    {
+      "path": "outputs/pcnx-report-runner/simulator.test.mjs",
+      "sha256": "cda0d3c9565ee3e2d30eb396874f21acebd04bcf1f27c04fff9558076fc1d22e"
     },
     {
       "path": "outputs/pcnx-report-runner/snapshot-bulk.mjs",
@@ -1530,7 +1534,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/test-vault.mjs",
-      "sha256": "a48b6abb87bbf0f37f7383a554ae38ada6d4d79d3d8fae86635c9649926bc3e8"
+      "sha256": "f6a7e64462c375af567e05855ba28b32dc7a029aa910fe789a381586f980c233"
     },
     {
       "path": "outputs/pcnx-report-runner/test.mjs",

@@ -1,5 +1,8 @@
 import path from 'node:path';
 
+export const SIMULATOR_MARKER = '.simulator';
+export const SIMULATOR_LOCK = '.simulator-lock';
+
 // Windows forms that name their location without the current drive or directory: X:\ or X:/ (drive-absolute),
 // \\server\share (UNC) and \\?\ (device). Same rule as Test-PCNXFullyQualifiedPath in PCNX-Common.ps1.
 // path.win32.isAbsolute is not enough: it also accepts \foo and /foo, which resolve against the current drive.

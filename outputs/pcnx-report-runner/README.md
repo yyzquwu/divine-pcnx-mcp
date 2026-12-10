@@ -346,5 +346,17 @@ Runtime order: Node `PCNX_NODE`, `$DIVINE_RUNTIME\node\bin\node.exe`, PATH, Code
 
 - `npm test` runs `node --test --test-concurrency=1 test.mjs *.test.mjs` serially with synthetic data. `prop.mjs` with `fast-check` supports property tests.
 - `mcp-compact-tools.snapshot.mjs` pins the tool surface (`mcp-compact-schema.test.mjs`).
+
+### Offline simulator (source checkout)
+
+Set `PCNX_SIMULATOR=1` and set `PCNX_STATE_DIR` to the absolute path of a dedicated
+scratch directory before running `npm start`. Start the MCP client with the same
+variables if you use it. Start the service directly from the checkout. Simulator
+mode uses its own connection file, keeps downloads under the simulator state
+directory, and refuses directories containing `login.dpapi` or `session.dpapi`.
+
+The local page shows a simulator banner and `pcnx_status` returns `simulator: true`.
+This first increment blocks all browser traffic. Simulated sign-in and report
+pages will be added in subsequent changes.
 - `Build-PCNX.ps1` packages the code with `README.md`, `package.json`, `package-lock.json`, `config.json` and `requirements-pdf.txt`; `Verify-PCNXPackage.ps1` checks each file against `manifest.json` (SHA-256); it runs under Windows PowerShell 5.1 and PowerShell 7, and `Update-PCNX.ps1` runs it on every download before changing anything. Update `manifest.json` when this file changes.
 - Browser fixtures cannot prove PCNX server behaviour; confirm it at rollout.

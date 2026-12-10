@@ -1,5 +1,5 @@
 #requires -Version 7.2
-param([Parameter(Mandatory)][string]$PackagePath, [int]$ExpectedTools=39)
+param([Parameter(Mandatory)][string]$PackagePath, [int]$ExpectedTools=32)
 $ErrorActionPreference = 'Stop'
 $state = Join-Path $PSScriptRoot 'work'
 $test = Join-Path $state ('install-check-' + [guid]::NewGuid().ToString('N'))
@@ -80,7 +80,7 @@ try{
  for(const id of ['before','after']){const r={patid:'00123',Program:'Synthetic',Status:id},b={id,report:'census',filters,generated_at:new Date().toISOString(),records:1,columns:Object.keys(r),sha256:'a'.repeat(64)};server.store.db.prepare('INSERT INTO batches VALUES (?,?,?,?,?)').run(id,'census',key(filters),b.generated_at,JSON.stringify(b));server.store.db.prepare('INSERT INTO rows VALUES (?,?,?,?,?,?,?,?)').run(id,0,'00123','Synthetic',id,'',null,JSON.stringify(r));}
  await client.connect(new StdioClientTransport({command:process.execPath,args:[path.join(app,'mcp.mjs')],env:{...process.env,PCNX_CONNECTION_FILE:path.join(stateDir,'private/connection.json')},stderr:'pipe'}));
  assert.equal(client.getServerVersion().version,process.argv[3]);assert.equal((await client.listTools()).tools.length,+process.argv[4]);
- const q=await client.callTool({name:'pcnx_snapshot_changes',arguments:{domain:'admissions',before_snapshot_id:'before',after_snapshot_id:'after'}});assert.ok(!q.isError,JSON.stringify(q));assert.equal(q.structuredContent.totals.changed_patients,1);assert.equal(q.structuredContent.patients[0].patid,'00123');
+ const q=await client.callTool({name:'pcnx_snapshot_changes',arguments:{domain:'admissions',before_snapshot_id:'before',after_snapshot_id:'after'}});assert.ok(!q.isError,JSON.stringify(q));const d=JSON.parse(q.content.find(c=>c.type==='text').text);assert.equal(d.totals.changed_patients,1);assert.equal(d.patients[0].patid,'00123');
  console.log(JSON.stringify({version:client.getServerVersion().version,tools:+process.argv[4],worker_comparison:true,live_browser_calls:0}));
 }finally{await client.close();await server.close();}
 '@

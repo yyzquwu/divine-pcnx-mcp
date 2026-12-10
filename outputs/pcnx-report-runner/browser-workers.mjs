@@ -1,4 +1,4 @@
-import {Runner,ReportError,origin} from './report.mjs';
+import {Runner,ReportError,origin,launchRunnerBrowser,newRunnerContext} from './report.mjs';
 import {captureSession,installSessionStorage} from './session.mjs';
 import {reportById} from './catalog.mjs';
 import {autoClose} from './harmless-close.mjs';
@@ -416,7 +416,7 @@ export class BrowserWorkers {
     if(this.browser?.isConnected())return this.browser;
     // A retained warning must stay in its original, operator-accessible surface.
     // The anchor can remain hidden; worker contexts use a separate visible browser.
-    if(!this.launching)this.launching=this.owner.pw.chromium.launch({channel:'chrome',headless:false,chromiumSandbox:true}).then(b=>this.browser=b).finally(()=>{this.launching=null;});
+    if(!this.launching)this.launching=launchRunnerBrowser(this.owner,this.owner.pw,{channel:'chrome',headless:false,chromiumSandbox:true}).then(b=>this.browser=b).finally(()=>{this.launching=null;});
     return this.launching;
   }
   async requireHome(r,transition){
@@ -478,7 +478,7 @@ export class BrowserWorkers {
       const browser=await this.reviewBrowser(seed);
       if(this.stopping)throw new ReportError('STOPPING','The worker pool is stopping.',503);
       if(occupied()>this.limit)throw full();
-      r.ctx=await browser.newContext({acceptDownloads:true,storageState:seed.snapshot.storage_state});
+      r.ctx=await newRunnerContext(owner,browser,{acceptDownloads:true,storageState:seed.snapshot.storage_state});
       // Dec 8 2026 (warm windows, only when on): the window's birth time, jobs served and the owner identity it was seeded from.
       if(this.warm){this.warmStats.opened++;r.warm={createdAt:this.warmNow(),jobs:1,seed:{browser:seed.browser,context:seed.context,page:seed.page}};r.warmReused=false;}
       // DEFECT-WORKERS-03 (Dec 3 2026): the worker's own close is installed as soon as its context exists. Before, a pool
