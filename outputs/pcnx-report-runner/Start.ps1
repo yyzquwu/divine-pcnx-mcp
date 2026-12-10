@@ -1,5 +1,6 @@
 param([switch]$NoOpen)
 $ErrorActionPreference = 'Stop'
+if ($env:PCNX_SIMULATOR -ceq '1') { throw 'Start the offline simulator directly with npm start to keep the installed service separate.' }
 . (Join-Path $PSScriptRoot 'PCNX-Common.ps1')
 $appDir = $PSScriptRoot
 $version = (Get-Content -LiteralPath (Join-Path $appDir 'package.json') -Raw | ConvertFrom-Json).version

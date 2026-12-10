@@ -245,7 +245,7 @@ export const explicitRequest = fn => explicitRequests.run(true, fn);
 const isExplicit = () => explicitRequests.getStore() === true;
 
 export class AutoReconnect {
-  constructor({ dir, config = {}, clock = () => Date.now(), uptime = () => os.uptime(), monotonic = () => performance.now(), fs = nodeFs, alert = () => {} } = {}) {
+  constructor({ dir, config = {}, simulator = false, clock = () => Date.now(), uptime = () => os.uptime(), monotonic = () => performance.now(), fs = nodeFs, alert = () => {} } = {}) {
     if (typeof dir !== 'string' || !dir) throw new Error('AutoReconnect requires a private directory.');
     Object.assign(this, { dir, clock, uptime, monotonic, fs, alert });
     this.file = path.join(dir, 'auto-reconnect.json');
@@ -257,6 +257,8 @@ export class AutoReconnect {
     this.anchorFile = path.join(dir, FAILURE_ANCHOR_FILE);
     this.failureAnchor = null; this.anchorWritten = null; this.loadedFailureUptime = null;
     this.config = reconnectConfig(config);
+    // Synthetic sign-in has no external prompts to rate-limit between attempts.
+    if (simulator === true) this.config.min_gap_minutes = 0;
     this.state = null; this.loaded = false;
     this.inFlight = 0; this.attemptSeq = 0;
     this.routesOpen = 0; this.lastAttemptMono = null; this.authorities = new WeakSet(); this.revokers = new Set();

@@ -1,0 +1,74 @@
+# Devin environment for divine-pcnx-mcp.
+# Ubuntu: code changes and the offline test suite. Windows: the same, plus live read-only PCNX checks.
+# Live checks use Anson's PCNX account. Anson signs in himself in the session's Desktop tab; no password,
+# MFA code or TOTP seed is ever stored as a Devin secret. See the "live-pcnx-rules" knowledge entry.
+runs-on: default
+initialize:
+  - name: Node.js 24
+    uses: github.com/actions/setup-node@v4
+    with:
+      node-version: "24"
+  - name: PDF readers for the PDF test suites
+    run: |
+      python3 -m pip install --user --disable-pip-version-check PyMuPDF==1.28.2 pypdf==5.4.0 reportlab==4.2.5
+maintenance: |
+  cd outputs/pcnx-report-runner && npm ci
+  export PCNX_PYTHON="$(command -v python3)" PCNX_PDF_PYTHON="$(command -v python3)" PCNX_PROOF_PYTHON="$(command -v python3)"
+knowledge:
+  - name: offline-tests
+    contents: |
+      Run the suite from outputs/pcnx-report-runner with `npm test` (on Ubuntu: `xvfb-run -a npm test`, since
+      the visible-worker tests open headed Chrome; a full git history is needed for the lifecycle guards).
+      Set PCNX_PYTHON, PCNX_PDF_PYTHON and
+      PCNX_PROOF_PYTHON to the local python3, and PCNX_POWERSHELL to pwsh when it is installed; otherwise
+      tests look for runtimes that exist only on Anson's PC. Eight test files and the Windows process
+      handling (taskkill, PowerShell, hidden windows) only run on Windows; say so in the PR when a change
+      touches server.mjs, client.mjs, vault-worker.mjs, billing-export.mjs, billing-kernel.mjs,
+      workflow-bridge.mjs, archive-bridge.mjs, document-pdf.mjs, document-printout.mjs or
+      proof-scripts-support.mjs. GitHub Actions ("Tests") runs Ubuntu and Windows on every PR.
+  - name: live-pcnx-rules
+    contents: |
+      Live PCNX checks run only in a Windows session, only through the connector, and only read.
+      1. Never operate the PCNX window yourself with computer use: no clicks, typing or closing in any
+         netsmartcloud.com or sign-in page. Only the connector touches PCNX.
+      2. Sign-in, MFA or any verification prompt: stop and message Anson. He finishes it in the Desktop tab.
+         Never ask for, store or type a password, code or TOTP seed.
+      3. Read-only tools only: pcnx_status, pcnx_reports, pcnx_connect, pcnx_report, pcnx_job and the saved
+         data reads. Never pcnx_billing_export, pcnx_billing_auth_probe or anything that writes.
+      4. One live export at a time, smallest date range that proves the point (one day or one week).
+      5. Patient data stays in the Devin session. Never put names, DOBs, PATIDs, rows, screenshots of
+         PCNX or exported files in GitHub (commits, PR bodies, comments, test fixtures) or in chat.
+         Report counts, timings, states and pass/fail only. `.devin/live-check.mjs` prints only those.
+      6. If the connector reports a hold, a form it did not open, or anything unexpected: stop and report
+         the state and code to Anson. Do not retry in a loop.
+---
+runs-on: windows
+initialize:
+  - name: Node.js 24
+    uses: github.com/actions/setup-node@v4
+    with:
+      node-version: "24"
+  - name: Python 3.12
+    uses: github.com/actions/setup-python@v5
+    with:
+      python-version: "3.12"
+  - name: PowerShell 7 and Google Chrome
+    run: |
+      command -v pwsh >/dev/null || choco install powershell-core -y --no-progress
+      [ -f "/c/Program Files/Google/Chrome/Application/chrome.exe" ] || choco install googlechrome -y --no-progress --ignore-checksums
+  - name: PDF readers for the PDF test suites
+    run: |
+      python -m pip install --disable-pip-version-check PyMuPDF==1.28.2 pypdf==5.4.0 reportlab==4.2.5
+maintenance: |
+  cd outputs/pcnx-report-runner && npm ci
+  export PCNX_POWERSHELL="$(command -v pwsh)" PCNX_PYTHON="$(command -v python)" PCNX_PDF_PYTHON="$(command -v python)" PCNX_PROOF_PYTHON="$(command -v python)"
+  # Live-check prerequisites (no PCNX contact): routing key from the secret and the routing flag. See .devin/setup-live.ps1.
+  pwsh -NoProfile -File ../../.devin/setup-live.ps1
+knowledge:
+  - name: live-check
+    contents: |
+      After Anson has signed in through the Desktop tab (`pwsh outputs/pcnx-report-runner/Connect-PCNX.ps1`
+      opens the PCNX window; he completes sign-in and MFA there), run from the repo root:
+        node .devin/live-check.mjs                 # readiness only, no export
+        node .devin/live-check.mjs --census-days 1 # plus one small read-only census export
+      It prints counts, states and timings only. Follow live-pcnx-rules.

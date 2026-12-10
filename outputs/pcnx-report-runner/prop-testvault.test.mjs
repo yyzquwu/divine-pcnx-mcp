@@ -82,16 +82,15 @@ test('TESTVAULT-01 | createServer without the vault option constructs the real V
   } finally { await injected.close(); }
 });
 
-// (b) Only a programmatic caller can supply the option. server.mjs names `vault` in exactly two places: the createServer
-// parameter list and the one line that secures it; the production entry point (the bottom of server.mjs, which
-// Start.ps1 runs) calls createServer with onStop, stateDir and downloads only; config.json is read into
-// reconnectConfig after the vault line and never spread into the options; no other product module calls createServer.
-test('TESTVAULT-02 | no HTTP route, environment variable or config key reaches the vault option: server.mjs uses it only in the parameter list and the secure line, and the production entry point does not pass it', async () => {
+// (b) Only a programmatic caller can supply the vault option. The explicitly enabled simulator supplies its own
+// vault, which cannot be overridden by a caller. The production entry point passes onStop, stateDir and downloads.
+test('TESTVAULT-02 | no HTTP route, environment variable or config key supplies the vault option', async () => {
   const src = await readFile(path.join(here, 'server.mjs'), 'utf8');
-  const lines = src.split(/\r?\n/), uses = lines.map((l, i) => [i + 1, l]).filter(([, l]) => /\bvault\b(?!\.mjs)/.test(l));
-  assert.equal(uses.length, 2, uses.map(([n, l]) => `${n}: ${l.trim().slice(0, 120)}`).join('\n'));
+  const lines = src.split(/\r?\n/), uses = lines.map((l, i) => [i + 1, l]).filter(([, l]) => !l.trimStart().startsWith('//') && /\bvault\b(?!\.mjs)/.test(l));
+  assert.equal(uses.length, 3, uses.map(([n, l]) => `${n}: ${l.trim().slice(0, 120)}`).join('\n'));
   assert.match(uses[0][1], /^export async function createServer\(\{.*\bautoReconnect, vault \} = \{\}\) \{$/);
-  assert.equal(uses[1][1].trim(), 'await (vault ?? new Vault(privateDir)).secure();');
+  assert.match(uses[1][1], /if \(runner \|\| vault .*\) throw new ReportError\(/);
+  assert.equal(uses.at(-1)[1].trim(), 'await (simulator?.vault ?? vault ?? new Vault(privateDir)).secure();');
   const entry = src.slice(src.lastIndexOf('if (process.argv[1]'));
   const calls = [...entry.matchAll(/createServer\((.*)\);$/gm)].map(m => m[1]);
   assert.deepEqual(calls, ['{ onStop: () => process.exit(0), stateDir, downloads }']);
