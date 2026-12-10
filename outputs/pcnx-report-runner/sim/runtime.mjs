@@ -5,7 +5,8 @@ import { envPath, SIMULATOR_MARKER, SIMULATOR_LOCK } from '../paths.mjs';
 import { ReportError } from '../report.mjs';
 import { TestKernel, TestVault } from '../test-vault.mjs';
 import { config } from '../vault.mjs';
-import { installSignInRoutes, simulatorIdentifierHash } from './sign-in.mjs';
+import { hasSimulatorSession, installSignInRoutes, simulatorIdentifierHash } from './sign-in.mjs';
+import { installReportRoutes } from './report-viewer.mjs';
 
 const invalid = message => new ReportError('INVALID_CONFIG', message);
 const missing = e => e.code === 'ENOENT';
@@ -115,6 +116,7 @@ export async function createSimulator({ root, defaultStateDir, stateDir, downloa
         await context.route('**/*', route => route.abort('blockedbyclient'));
         await context.routeWebSocket('**/*', socket => socket.close());
         await installSignInRoutes(context, ttlSeconds);
+        await installReportRoutes(context, () => hasSimulatorSession(context, ttlSeconds));
         return context;
       } catch (e) {
         await context.close().catch(() => {});
