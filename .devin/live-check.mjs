@@ -64,14 +64,22 @@ try {
   // Readiness comes from pcnx_status: signed in (state "ready") and the dedicated window at PCNX Home. pcnx_connect is
   // asked only when status is not ready; it answers BUSY while another open (e.g. Connect-PCNX.ps1) is still in flight,
   // so BUSY is retried a few times instead of being read as signed out (Dec 9 2026 first live run).
-  const isReady = s => !s.r.isError && s.data.state === 'ready' && s.data.session_surface?.at_home === true;
-  let ready = isReady(await call('pcnx_status'));
-  for (let i = 0; !ready && i < 4; i++) {
+  // Ready = signed in, at Home, no visible Discard (an open form) and no hold. A sign-in hold, MFA prompt or
+  // needs-person flag means a person must act, so the check stops without asking the connector to open anything.
+  const isReady = s => !s.r.isError && s.data.state === 'ready' && s.data.session_surface?.at_home === true
+    && s.data.session_surface?.discard_visible !== true && !s.data.hold;
+  const needsPerson = s => !s.r.isError && !!(s.data.paused_for_sign_in || s.data.paused_for_report_review || s.data.hold
+    || s.data.auth_session?.mfa_pending || s.data.auto_reconnect?.needs_person || s.data.session_surface?.discard_visible);
+  let status = await call('pcnx_status');
+  let ready = isReady(status);
+  for (let i = 0; !ready && !needsPerson(status) && i < 4; i++) {
     const conn = await call('pcnx_connect');
     if (conn.r.isError && conn.data.code !== 'BUSY') break;
     if (conn.r.isError) await new Promise(r => setTimeout(r, 15000));
-    ready = isReady(await call('pcnx_status'));
+    status = await call('pcnx_status');
+    ready = isReady(status);
   }
+  if (!ready && needsPerson(status)) console.log(JSON.stringify({ stop: 'needs_person', note: 'A sign-in, MFA, open form or hold needs Anson. Nothing was retried.' }));
   console.log(JSON.stringify({ readiness: ready ? 'ready_at_home' : 'not_ready' }));
   if (!ready) {
     console.log(JSON.stringify({ stop: 'not_signed_in', note: 'Ask Anson to finish sign-in in the Desktop tab (Connect-PCNX.ps1), then run again.' }));
