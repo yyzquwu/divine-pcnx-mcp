@@ -356,7 +356,12 @@ mode uses its own connection file, keeps downloads under the simulator state
 directory, and refuses directories containing `login.dpapi` or `session.dpapi`.
 
 The local page shows a simulator banner and `pcnx_status` returns `simulator: true`.
-This first increment blocks all browser traffic. Simulated sign-in and report
-pages will be added in subsequent changes.
+Call `pcnx_connect` to run the synthetic sign-in flow and reach Home without
+entering credentials. The simulator reuses the browser session for new windows
+while the service is running. Sessions expire after 12 hours by default. Set
+`PCNX_SIM_SESSION_TTL_SECONDS` to use a shorter lifetime in tests.
+
+Home has an empty search catalog. Report forms will be added in subsequent
+changes. The simulator fulfills its own browser routes and aborts other requests.
 - `Build-PCNX.ps1` packages the code with `README.md`, `package.json`, `package-lock.json`, `config.json` and `requirements-pdf.txt`; `Verify-PCNXPackage.ps1` checks each file against `manifest.json` (SHA-256); it runs under Windows PowerShell 5.1 and PowerShell 7, and `Update-PCNX.ps1` runs it on every download before changing anything. Update `manifest.json` when this file changes.
 - Browser fixtures cannot prove PCNX server behaviour; confirm it at rollout.

@@ -5,6 +5,7 @@ import { envPath, SIMULATOR_MARKER, SIMULATOR_LOCK } from '../paths.mjs';
 import { ReportError } from '../report.mjs';
 import { TestKernel, TestVault } from '../test-vault.mjs';
 import { config } from '../vault.mjs';
+import { installSignInRoutes, simulatorIdentifierHash } from './sign-in.mjs';
 
 const invalid = message => new ReportError('INVALID_CONFIG', message);
 const missing = e => e.code === 'ENOENT';
@@ -83,9 +84,18 @@ export async function createSimulator({ root, defaultStateDir, stateDir, downloa
   if (!inside(dir, exportDir) || inside(privateDir, exportDir) || path.relative(dir, exportDir) === '') {
     throw invalid('Simulator downloads must be in a separate subdirectory of PCNX_STATE_DIR.');
   }
+  const ttlSeconds = Number(process.env.PCNX_SIM_SESSION_TTL_SECONDS ?? 12 * 60 * 60);
+  // The Home page uses a browser timer whose maximum delay is a signed 32-bit integer.
+  if (!Number.isInteger(ttlSeconds) || ttlSeconds < 1 || ttlSeconds * 1000 > 0x7fffffff) {
+    throw invalid('PCNX_SIM_SESSION_TTL_SECONDS must be a positive integer within the browser timer range.');
+  }
 
   const vault = new TestVault(privateDir);
-  const localVault = async () => ({ cfg: { auto_sign_in: false, reuse_session: true, headless: true }, vault });
+  const cfgForSimulator = {
+    auto_sign_in: false, reuse_session: true, headless: true,
+    session_identifier_sha256: simulatorIdentifierHash
+  };
+  const localVault = async () => ({ cfg: cfgForSimulator, vault });
   return {
     stateDir: dir, downloads: exportDir, vault, kernel: new SimulatorKernel(),
     localVault,
@@ -101,9 +111,10 @@ export async function createSimulator({ root, defaultStateDir, stateDir, downloa
     async newContext(browser, options) {
       const context = await browser.newContext({ ...options, offline: true, serviceWorkers: 'block' });
       try {
-        // Later simulator routes may fulfill specific requests. There is no network fallback.
+        // Register synthetic routes after the abort so Playwright evaluates them first.
         await context.route('**/*', route => route.abort('blockedbyclient'));
         await context.routeWebSocket('**/*', socket => socket.close());
+        await installSignInRoutes(context, ttlSeconds);
         return context;
       } catch (e) {
         await context.close().catch(() => {});
