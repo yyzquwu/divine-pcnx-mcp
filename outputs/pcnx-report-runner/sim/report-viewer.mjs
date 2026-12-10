@@ -1,4 +1,5 @@
 import { dateText, programs, ReportError, validate } from '../report.mjs';
+import { isBlankProgramRequest } from '../program-scope.mjs';
 import { reportSpecs, viewerOrigin, viewerPath } from './report-forms.mjs';
 import { crystalCsv, escapeMarkup, workbook } from './report-format.mjs';
 
@@ -22,7 +23,8 @@ function reportOutput(filters) {
   const range = `${date(start)} to ${date(end)}`;
   const spec = reportSpecs.get(report);
   const inRange = day => start <= day && day <= end;
-  const included = site => site ? sites.includes(site) : sites.includes('BLANK');
+  const blankScope = isBlankProgramRequest(report, sites);
+  const included = site => blankScope || sites.includes(site);
   const isCensus = report === 'census';
   const header = isCensus ? `Provider Site Admission Dates: ${range}`
     : `Patient: All Patients; Date Selector: ${spec.date_bases[basis]}; Date Range: ${range}`;

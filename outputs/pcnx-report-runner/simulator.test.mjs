@@ -325,8 +325,8 @@ test('synthetic census and authorization CSVs go through MCP, report workers, do
     const review = await call('pcnx_authorization_review', { patids: ['000901'], as_of: '2026-10-31' });
     assert.equal(review.state, 'available');
     assert.deepEqual(review.groups.map(group => group.level_of_care), ['RBH']);
-    const providerOnly = await pull('authorization-status', { date_basis: 'authorization-entry', programs: ['BLANK'] });
-    assert.deepEqual(providerOnly.rows.map(row => row['Auth No.']), ['SIM-000902-PROVIDER']);
+    const blankScope = await pull('authorization-status', { date_basis: 'authorization-entry', programs: ['BLANK'] });
+    assert.deepEqual(blankScope.rows.map(row => row['Auth No.']), ['SIM-000901-SITE', 'SIM-000902-SITE', 'SIM-000902-PROVIDER']);
     const empty = await pull('authorization-status', { date_basis: 'authorization-entry', programs: [programs[1]] });
     assert.deepEqual(empty.rows, []);
   } finally {
