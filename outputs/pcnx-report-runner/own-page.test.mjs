@@ -291,8 +291,11 @@ test('F1 | limit 1 (default): three Sage lookups never run two at once, run in o
 test('F1 | limit 2: two Sage lookups run at once, the third waits in place',async t=>{
   const w=await world(t,{warm:true,limit:3,sage:2});assert.equal(sageLookupLimit(w.q.policy),2);
   const s=track(w,{hold:['Alpha','Bravo']});
-  const jobs=[sub(w,SAGE('Alpha')),sub(w,SAGE('Bravo')),sub(w,SAGE('Charlie'))];void w.q.pump();
-  await s.entered.get('Alpha').promise;await s.entered.get('Bravo').promise;
+  const first=sub(w,SAGE('Alpha'));void w.q.pump();
+  // Worker startup can finish in either order. Hold Alpha inside the lookup before filling the second slot.
+  await s.entered.get('Alpha').promise;
+  const jobs=[first,sub(w,SAGE('Bravo')),sub(w,SAGE('Charlie'))];void w.q.pump();
+  await s.entered.get('Bravo').promise;
   assert.equal(s.running,2);const third=w.store.job(jobs[2].id);assert.equal(third.state,'queued');assert.equal(third.message,SAGE_WAIT_MESSAGE);assert.equal(third.deferred_since,undefined);
   s.gates.get('Alpha').resolve();s.gates.get('Bravo').resolve();
   const done=await waitAll(w,jobs);assert.deepEqual(done.map(j=>j.state),['complete','complete','complete']);
