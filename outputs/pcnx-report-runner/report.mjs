@@ -316,7 +316,7 @@ export class Runner {
     return cfg.auto_sign_in && await vault.exists('login');
   }
   async canConnect(){
-    if(this.page&&!this.page.isClosed())return true;
+    if(this.simulator||this.page&&!this.page.isClosed())return true;
     const {cfg,vault}=this.auth||await this.localVault();
     return !!((cfg.reuse_session&&await vault.exists('session'))||(cfg.auto_sign_in&&await vault.exists('login')));
   }

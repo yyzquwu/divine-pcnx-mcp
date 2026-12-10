@@ -14,7 +14,7 @@ import { chromium } from 'playwright';
 
 async function isolated(t) {
   const dir = await mkdtemp(path.join(tmpdir(), 'pcnx-simulator-'));
-  const keys = ['PCNX_SIMULATOR', 'PCNX_STATE_DIR', 'PCNX_DOWNLOADS_DIR', 'PCNX_CONNECTION_FILE'];
+  const keys = ['PCNX_SIMULATOR', 'PCNX_STATE_DIR', 'PCNX_DOWNLOADS_DIR', 'PCNX_CONNECTION_FILE', 'PCNX_SIM_SESSION_TTL_SECONDS'];
   const saved = keys.map(key => process.env[key]);
   for (const key of keys) delete process.env[key];
   t.after(async () => {
@@ -187,4 +187,95 @@ test('simulator contexts serve local fixtures and block unhandled navigation and
     }
     assert.equal(requests, 0);
   } finally { await app.close(); }
+});
+
+test('MCP Connect reaches synthetic Home and reuses its session in worker and relaunched windows', { timeout: 60000 }, async t => {
+  const dir = await isolated(t);
+  const { createServer } = await import('./server.mjs');
+  const { buildServer } = await import('./mcp-server.mjs');
+  const { origin } = await import('./report.mjs');
+  process.env.PCNX_SIMULATOR = '1';
+  process.env.PCNX_STATE_DIR = dir;
+  const app = await createServer({ port: 0, browserWorkers: 2 });
+  const server = buildServer({ toolset: 'compact' });
+  const [ct, st] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: 'simulator-test', version: '1' });
+  try {
+    await server.connect(st);
+    await client.connect(ct);
+    const connect = async () => {
+      const result = await client.callTool({ name: 'pcnx_connect', arguments: {} });
+      assert.equal(result.isError, undefined, result.content[0].text);
+      return JSON.parse(result.content[0].text);
+    };
+    const connected = await connect();
+    assert.equal(connected.state, 'ready', JSON.stringify(connected.auth_session.last_task));
+    assert.deepEqual(connected.auth_session.last_task.actions, ['Enterprise', 'Next', 'DIVI']);
+    assert.equal(connected.auth_session.last_task.open_popups, 0);
+    assert.equal(connected.auth_session.session_saved, 1);
+    await assert.rejects(readFile(path.join(dir, 'private', 'session.dpapi')), { code: 'ENOENT' });
+    assert.equal(app.runner.page.url(), origin + '/#/home');
+    const search = app.runner.page.getByRole('textbox', { name: 'What can I help you find?' });
+    await search.fill('Synthetic report');
+    await app.runner.page.getByText('No matching forms in the simulator.').waitFor();
+    await search.clear();
+
+    const workers = await Promise.all(['synthetic-worker-a', 'synthetic-worker-b'].map(id => app.workers.acquire(id)));
+    assert.notEqual(workers[0].ctx, workers[1].ctx);
+    for (const worker of workers) {
+      assert.notEqual(worker.ctx, app.runner.ctx);
+      assert.equal(await worker.reportReviewResolved(), true);
+    }
+    await app.workers.release('synthetic-worker-a');
+    await app.workers.release('synthetic-worker-b');
+
+    await app.runner.close();
+    app.runner.auth = null; // Force the connector to reload its saved storageState.
+    const restored = await connect();
+    assert.equal(restored.state, 'ready');
+    assert.equal(restored.auth_session.session_restored, 1);
+    assert.equal(restored.auth_session.browser_launches, 2);
+    await app.runner.page.getByRole('button', { name: 'Logout', exact: true }).click();
+    await app.runner.page.getByRole('heading', { name: 'Locked' }).waitFor();
+    await app.runner.page.goto(origin + '/sim/select-system');
+    await app.runner.page.getByRole('heading', { name: 'Locked' }).waitFor();
+    assert.equal(await app.runner.isAuthenticated(), false);
+    const signedInAgain = await connect();
+    assert.equal(signedInAgain.state, 'ready');
+    assert.deepEqual(signedInAgain.auth_session.last_task.actions, ['Enterprise', 'Next', 'DIVI']);
+  } finally {
+    await client.close();
+    await server.close();
+    await app.close();
+  }
+});
+
+test('the simulator expires an open Home and blocks unmatched routes on the fixture origins', { timeout: 60000 }, async t => {
+  const dir = await isolated(t);
+  const { createServer } = await import('./server.mjs');
+  const { origin } = await import('./report.mjs');
+  process.env.PCNX_SIMULATOR = '1';
+  process.env.PCNX_STATE_DIR = dir;
+  process.env.PCNX_SIM_SESSION_TTL_SECONDS = '0';
+  await assert.rejects(createServer({ port: 0 }), { code: 'INVALID_CONFIG' });
+  process.env.PCNX_SIM_SESSION_TTL_SECONDS = '5';
+  const app = await createServer({ port: 0, browserWorkers: 1 });
+  try {
+    const status = await app.runner.connect({ interactive: false });
+    assert.equal(status.state, 'ready', JSON.stringify(status.auth_session.last_task));
+    await app.runner.page.getByRole('heading', { name: 'Locked' }).waitFor({ timeout: 15000 });
+    assert.equal(await app.runner.isAuthenticated(), false);
+    const response = await fetch(app.base + '/api/session/open', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-pcnx-token': app.token },
+      body: JSON.stringify({ interactive: false })
+    });
+    const renewed = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(renewed));
+    assert.equal(renewed.state, 'ready', JSON.stringify(renewed.auth_session.last_task));
+    assert.deepEqual(renewed.auth_session.last_task.actions, ['Enterprise', 'Next', 'DIVI']);
+    await assert.rejects(app.runner.page.goto(origin + '/sim/unhandled'), /ERR_BLOCKED_BY_CLIENT/);
+  } finally {
+    await app.close();
+  }
 });
