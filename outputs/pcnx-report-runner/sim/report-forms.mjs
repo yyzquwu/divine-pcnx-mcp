@@ -1,34 +1,48 @@
-import { reportById } from '../catalog.mjs';
+import { reports } from '../catalog.mjs';
 import { programs, provider } from '../report.mjs';
+import { billingSpecs, checks } from './report-billing.mjs';
 import { escapeMarkup } from './report-format.mjs';
 
-export const reportSpecs = new Map(['census', 'authorization-status'].map(id => [id, reportById(id)]));
+export const reportSpecs = new Map(reports.map(spec => [spec.id, spec]));
 export const viewerOrigin = 'https://lasapcnx.netsmartcloud.com';
 export const viewerPath = '/AvatarNX-ReportViewer/View.aspx';
 
-const option = (value, text) => `<button type="button" role="option" aria-selected="false" value="${escapeMarkup(value)}">${escapeMarkup(text)}</button>`;
+const option = (value, text, report) => `<button type="button" role="option" aria-selected="false" data-value="${escapeMarkup(value)}"${report ? ` data-report="${escapeMarkup(report)}"` : ''}>${escapeMarkup(text)}</button>`;
 const control = (label, name) => `<label>${escapeMarkup(label)}<input aria-label="${escapeMarkup(label)}" name="${name}"></label>`;
 const action = (label, action) => `<button type="button" aria-label="${escapeMarkup(label)} ${action}" data-action="${action}">${action}</button>`;
-const dropdown = (label, name, values) => `<div class="p-dropdown" data-field="${name}">
-<input role="combobox" aria-label="${label}" aria-expanded="false" readonly>
-<span class="p-dropdown-label"></span>
-<button type="button" aria-label="dropdown trigger">Choose ${label}</button>
-<div role="listbox" hidden>${values.map(([id, text]) => option(id, text)).join('')}</div>
+const dropdown = (label, name, values, initial = '') => `<div class="p-dropdown" data-field="${name}">
+<input role="combobox" aria-label="${escapeMarkup(label)}" aria-expanded="false"${name === 'check' ? ' aria-controls="sim-check-list"' : ''} readonly>
+<span class="p-dropdown-label">${escapeMarkup(initial)}</span>
+<button type="button" aria-label="dropdown trigger">Choose ${escapeMarkup(label)}</button>
+<div role="listbox"${name === 'check' ? ' id="sim-check-list"' : ''} hidden>${values.map(item => option(...item)).join('')}</div>
 </div>`;
 
-function reportForm(spec) {
-  const choices = spec.choices?.map(([label, value]) => dropdown(label, 'choice', [[value, value]])) ?? [];
+function reportForm(variants) {
+  const [spec] = variants;
+  const choices = spec.choices?.map(([label, value]) => {
+    const values = new Map(variants.flatMap(variant => variant.choices.filter(([name]) => name === label)
+      .map(([, text]) => [text, variant.id])));
+    return dropdown(label, 'choice', values.size > 1 ? [...values].map(([text, id]) => [text, text, id]) : [[value, value]]);
+  }) ?? [];
   if (spec.reporting_criteria) choices.push(dropdown('Report Criteria', 'criteria', [[spec.reporting_criteria, spec.reporting_criteria]]));
-  if (spec.date_bases) choices.push(dropdown('Date Selector', 'basis', Object.entries(spec.date_bases)));
-  return `<form>
-<h1>${spec.form}</h1>
-<fieldset data-field="provider"><legend>${spec.provider}</legend>${action(spec.provider, 'Clear')}
+  if (spec.date_bases) choices.push(dropdown(spec.basis_label ?? 'Date Selector', 'basis', Object.entries(spec.date_bases)));
+  if (spec.choice) choices.push(dropdown(spec.choice.group, 'choice', [['Detail', 'Detail'], ['Summary', 'Summary']]));
+  if (spec.mode) choices.push(dropdown(spec.mode.group, 'mode', [['All', 'All'], ['Date Range', 'Date Range']]));
+  if (spec.per_check) choices.push(dropdown(spec.checks, 'check', []));
+  const isBilling = billingSpecs.has(spec.id);
+  const programScope = spec.id === 'authorization-status' ? 'BLANK' : !spec.program || spec.all_blank ? 'ALL' : '';
+  return `<form data-blank-scope="${programScope}"${spec.future_dates ? ' data-future-dates' : ''}${isBilling ? ' data-billing' : ''}>
+<h1>${escapeMarkup(spec.form)}</h1>
+${isBilling ? dropdown(spec.provider, 'provider', [[provider, provider]]) : `<fieldset data-field="provider"><legend>${escapeMarkup(spec.provider)}</legend>${action(spec.provider, 'Clear')}
   <div role="listbox">${option(provider, provider)}</div>
-</fieldset>
-<fieldset data-field="programs" hidden><legend>${spec.program}</legend>${action(spec.program, 'Clear')}${action(spec.program, 'All')}
+</fieldset>`}
+${spec.program ? `<fieldset data-field="programs" hidden><legend>${escapeMarkup(spec.program)}</legend>${action(spec.program, 'Clear')}${action(spec.program, 'All')}
   <div role="listbox" aria-multiselectable="true">${programs.map(name => option(name, name)).join('')}</div>
-</fieldset>
-${control(spec.patient, 'patient')}${choices.join('')}
+</fieldset>` : ''}
+${spec.patient ? control(spec.patient, 'patient') : ''}
+${(spec.clear ?? []).map(label => action(label, 'Clear')).join('')}
+${choices.join('')}
+${Object.values(spec.default_controls ?? {}).map(label => dropdown(label, 'default', [], 'All')).join('')}
 ${control(spec.start, 'start')}${control(spec.end, 'end')}
 <button type="button" data-discard>Discard</button>
 <button type="submit" id="nxSubmitButton_${spec.form_id}">Process</button>
@@ -39,54 +53,88 @@ ${control(spec.start, 'start')}${control(spec.end, 'end')}
   <p data-fields></p><button type="button" id="nx-error-dialog-ok-button">OK</button>
 </div>
 <div role="alertdialog" aria-label="Form Return" data-return hidden>
-  <p>${spec.form} has completed. Do you wish to return to form?</p>
+  <p>${escapeMarkup(spec.form)} has completed. Do you wish to return to form?</p>
   <button type="button">Yes</button><button type="button">No</button>
 </div>
 </form>`;
 }
 
-function bindForm(form, report, viewer) {
+function bindForm(form, report, viewer, checks) {
   const field = name => form.querySelector(`[data-field="${name}"]`);
   const options = element => [...element.querySelectorAll('[role="option"]')];
-  const picked = element => options(element).filter(button => button.classList.contains('ui-state-highlight')).map(button => button.value);
+  const picked = element => options(element).filter(button => button.classList.contains('ui-state-highlight')).map(button => button.dataset.value);
   const select = (button, selected) => {
     button.classList.toggle('ui-state-highlight', selected);
     button.setAttribute('aria-selected', selected);
   };
   const provider = field('provider'), programs = field('programs');
-  const providerOption = options(provider)[0];
-  providerOption.onclick = () => {
-    select(providerOption, true);
-    programs.hidden = false;
-  };
-  provider.querySelector('[data-action="Clear"]').onclick = () => {
-    select(providerOption, false);
-    programs.hidden = true;
-    options(programs).forEach(button => select(button, false));
-  };
-  for (const button of options(programs)) button.onclick = () => select(button, !button.classList.contains('ui-state-highlight'));
-  for (const button of programs.querySelectorAll('[data-action]')) {
-    button.onclick = () => options(programs).forEach(item => select(item, button.dataset.action === 'All'));
+  const isBilling = form.hasAttribute('data-billing');
+  if (!isBilling) {
+    const providerOption = options(provider)[0];
+    providerOption.onclick = () => {
+      select(providerOption, true);
+      if (programs) programs.hidden = false;
+    };
+    provider.querySelector('[data-action="Clear"]').onclick = () => {
+      select(providerOption, false);
+      if (programs) {
+        programs.hidden = true;
+        options(programs).forEach(button => select(button, false));
+      }
+    };
   }
-  for (const dropdown of form.querySelectorAll('.p-dropdown')) {
-    const list = dropdown.querySelector('[role="listbox"]');
-    const show = open => {
-      list.hidden = !open;
-      dropdown.querySelector('[role="combobox"]').setAttribute('aria-expanded', open);
-    };
-    dropdown.querySelector('button').onclick = () => show(list.hidden);
-    for (const item of options(list)) item.onclick = () => {
-      dropdown.querySelector('.p-dropdown-label').textContent = item.textContent;
-      dropdown.dataset.value = item.value;
-      show(false);
-    };
+  if (programs) {
+    for (const button of options(programs)) button.onclick = () => select(button, !button.classList.contains('ui-state-highlight'));
+    for (const button of programs.querySelectorAll('[data-action]')) {
+      button.onclick = () => options(programs).forEach(item => select(item, button.dataset.action === 'All'));
+    }
   }
   const { start, end, patient } = form.elements;
   const iso = input => input.value.replace(/^(\d{2})\/(\d{2})\/(\d{4})$/, '$3-$1-$2');
+  for (const dropdown of form.querySelectorAll('.p-dropdown')) {
+    const list = dropdown.querySelector('[role="listbox"]');
+    const combo = dropdown.querySelector('[role="combobox"]');
+    const show = open => {
+      list.hidden = !open;
+      combo.setAttribute('aria-expanded', open);
+      dropdown.classList.toggle('p-dropdown-open', open);
+    };
+    const choose = item => {
+      dropdown.querySelector('.p-dropdown-label').textContent = item.textContent;
+      dropdown.dataset.value = item.dataset.value;
+      if (item.dataset.report) report = item.dataset.report;
+      show(false);
+    };
+    dropdown.querySelector('button').onclick = () => {
+      if (list.hidden && dropdown.dataset.field === 'check') {
+        const records = checks.filter(row => iso(start) <= row.date && row.date <= iso(end));
+        list.setAttribute('aria-setsize', records.length);
+        list.replaceChildren(...records.map(({ number }) => {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.setAttribute('role', 'option');
+          button.textContent = button.dataset.value = number;
+          button.onclick = () => choose(button);
+          return button;
+        }));
+        if (!records.length) {
+          const empty = document.createElement('p');
+          empty.className = 'p-dropdown-empty-message';
+          empty.textContent = 'No results found';
+          list.append(empty);
+        }
+      }
+      show(list.hidden);
+    };
+    combo.onkeydown = event => { if (event.key === 'Escape') show(false); };
+    for (const item of options(list)) item.onclick = () => choose(item);
+  }
   const warning = form.querySelector('[data-warning]');
   end.onchange = () => {
     const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
-    warning.hidden = !(field('basis')?.dataset.value === 'authorization-end' && iso(end) > today);
+    const future = form.hasAttribute('data-future-dates') ? [start, end].some(input => iso(input) > today)
+      : field('basis')?.dataset.value === 'authorization-end' && iso(end) > today;
+    warning.hidden = !future;
   };
   form.querySelector('[data-accept]').onclick = () => { warning.hidden = true; };
   form.querySelector('[data-cancel]').onclick = () => { warning.hidden = true; end.value = ''; };
@@ -106,18 +154,20 @@ function bindForm(form, report, viewer) {
       missing.hidden = false;
       return;
     }
-    if (!picked(provider).length || patient.value || [...form.querySelectorAll('.p-dropdown')].some(item => !item.dataset.value)) return;
-    const sites = picked(programs);
-    if (!sites.length && report !== 'authorization-status') return;
+    if ((!isBilling && !picked(provider).length) || patient?.value || [...form.querySelectorAll('.p-dropdown:not([data-field="default"])')].some(item => !item.dataset.value)) return;
+    const sites = programs ? picked(programs) : [];
+    const blankScope = form.dataset.blankScope;
+    if (!sites.length && !blankScope) return;
     const params = new URLSearchParams({ report, start_date: iso(start), end_date: iso(end) });
     if (field('basis')) params.set('date_basis', field('basis').dataset.value);
-    for (const site of sites.length ? sites : ['BLANK']) params.append('programs', site);
+    if (field('check')) params.set('check', field('check').dataset.value);
+    if (!isBilling) for (const site of sites.length ? sites : [blankScope]) params.append('programs', site);
     window.open(viewer + '?' + params, '_blank');
     returned.hidden = false;
   };
 }
 
-function bindHome(viewer) {
+function bindHome(viewer, checks) {
   const search = document.querySelector('#homeviewSearchText');
   const results = [...document.querySelectorAll('#report-results tr')];
   const noResults = document.querySelector('#home-results');
@@ -128,16 +178,15 @@ function bindHome(viewer) {
   };
   const surface = document.querySelector('#report-surface');
   const display = () => {
-    const id = location.hash.match(/^#\/form\/([a-z-]+)$/)?.[1];
+    const id = location.hash.match(/^#\/form\/([a-z0-9-]+)$/)?.[1];
     const template = id && document.querySelector(`#form-${id}`);
     document.querySelector('#sim-home').hidden = !!template;
+    search.value = '';
+    update();
     surface.replaceChildren();
     if (template) {
       surface.append(template.content.cloneNode(true));
-      bindForm(surface.querySelector('form'), id, viewer);
-    } else {
-      search.value = '';
-      update();
+      bindForm(surface.querySelector('form'), id, viewer, checks);
     }
   };
   search.addEventListener('input', update);
@@ -146,18 +195,18 @@ function bindHome(viewer) {
 }
 
 export function homeReports() {
-  const specs = [...reportSpecs.values()];
+  const groups = [...Map.groupBy([...reportSpecs.values(), ...billingSpecs.values()], spec => spec.form).values()];
   return `<section id="sim-home">
 <h1>Home</h1>
 <label for="homeviewSearchText">What can I help you find?</label>
 <input id="homeviewSearchText" type="text" placeholder="What can I help you find?">
 <p id="home-results" role="status" hidden>No matching forms in the simulator.</p>
-<table id="report-results"><tbody>${specs.map(spec => `<tr hidden><td>
-  <a href="#/form/${spec.id}">${spec.form}</a><button aria-label="Undock ${spec.form}">Undock</button>
+<table id="report-results"><tbody>${groups.map(([spec]) => `<tr hidden><td>
+  <a href="#/form/${spec.id}">${escapeMarkup(spec.form)}</a><button aria-label="Undock ${escapeMarkup(spec.form)}">Undock</button>
 </td></tr>`).join('')}</tbody></table>
 </section>
 <div id="report-surface"></div>
-${specs.map(spec => `<template id="form-${spec.id}">${reportForm(spec)}</template>`).join('')}
+${groups.map(group => `<template id="form-${group[0].id}">${reportForm(group)}</template>`).join('')}
 <script>${bindForm}
-(${bindHome})(${JSON.stringify(viewerOrigin + viewerPath)});</script>`;
+(${bindHome})(${JSON.stringify(viewerOrigin + viewerPath)}, ${JSON.stringify(checks.map(({ number, date }) => ({ number, date })))});</script>`;
 }

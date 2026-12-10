@@ -373,3 +373,105 @@ test('the synthetic viewer returns a scoped XLSX through the queued download API
     assert.ok(!bytes.includes(Buffer.from('SIM-000902-SITE')));
   } finally { await app.close(); }
 });
+
+test('the remaining catalog report forms export synthetic records through the connector', { timeout: 180000 }, async t => {
+  const dir = await isolated(t);
+  const { createServer } = await import('./server.mjs');
+  const { buildServer } = await import('./mcp-server.mjs');
+  const { programs, workbookVerdict } = await import('./report.mjs');
+  process.env.PCNX_SIMULATOR = '1';
+  process.env.PCNX_STATE_DIR = dir;
+  const app = await createServer({ port: 0, browserWorkers: 2 });
+  const server = buildServer({ toolset: 'compact' });
+  const [ct, st] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: 'simulator-test', version: '1' });
+  const call = async (name, args) => {
+    const result = await client.callTool({ name, arguments: args });
+    assert.equal(result.isError, undefined, result.content[0].text);
+    return JSON.parse(result.content[0].text);
+  };
+  const pull = async (report, filters) => {
+    const result = await call('pcnx_report', {
+      report, start_date: '2026-10-01', end_date: '2026-10-31', programs: ['ALL'],
+      max_age_minutes: 0, wait_ms: 20000, ...filters
+    });
+    assert.equal(result.state, 'complete', `${report}: ${JSON.stringify(result)}`);
+    return result.rows;
+  };
+  try {
+    await server.connect(st);
+    await client.connect(ct);
+    assert.equal((await call('pcnx_connect', {})).state, 'ready');
+    for (const [report, column, expected, filters] of [
+      ['progress-note-status', 'Patient ID', ['000901'], { programs: [programs[0]] }],
+      ['provider-services-closed', 'Status', ['Closed', 'Closed']],
+      ['provider-services-submitted', 'Status', ['Submitted', 'Submitted']],
+      ['discharge-reason', 'PATID', ['000902'], { start_date: '2026-11-10', end_date: '2026-11-10' }],
+      ['county-aid-code', 'Patid-Ep', ['000901-01', '000902-01']],
+      ['financial-eligibility-change', 'Audit Value', ['Add', 'Add']],
+      ['medication-history', 'Patient ID', ['000901', '000902']],
+      ['diagnosis-history', 'Record ID', ['000901'], { date_basis: 'diagnosis-entry', start_date: '2026-10-22', end_date: '2026-10-22' }],
+      ['problem-list-reminder', 'PATID', ['000901'], { date_basis: 'next-review', start_date: '2026-10-20', end_date: '2026-10-20' }],
+      ['documents-in-draft', 'Form Status', ['Draft', 'Draft']]
+    ]) {
+      assert.deepEqual((await pull(report, filters)).map(row => row[column]), expected, report);
+    }
+    const future = new Date();
+    future.setUTCDate(future.getUTCDate() + 2);
+    const futureDay = future.toISOString().slice(0, 10);
+    assert.deepEqual(await pull('problem-list-reminder', { date_basis: 'next-update', start_date: futureDay, end_date: futureDay }), []);
+
+    const response = await fetch(app.base + '/api/reports/download', {
+      method: 'POST', headers: { 'x-pcnx-token': app.token, 'content-type': 'application/json' },
+      body: JSON.stringify({ report: 'diagnosis-history', date_basis: 'diagnosis-date', start_date: '2026-10-20',
+        end_date: '2026-10-20', programs: ['ALL'], format: 'xlsx' })
+    });
+    assert.equal(response.status, 200, response.ok ? undefined : await response.text());
+    const bytes = Buffer.from(await response.arrayBuffer());
+    assert.equal(workbookVerdict(bytes).ok, true);
+    assert.ok(bytes.includes(Buffer.from('000901')));
+    assert.ok(!bytes.includes(Buffer.from('000902')));
+  } finally {
+    await client.close();
+    await server.close();
+    await app.close();
+  }
+});
+
+test('the synthetic billing forms export verified files through MCP', { timeout: 180000 }, async t => {
+  const dir = await isolated(t);
+  const { createServer } = await import('./server.mjs');
+  const { buildServer } = await import('./mcp-server.mjs');
+  process.env.PCNX_SIMULATOR = '1';
+  process.env.PCNX_STATE_DIR = dir;
+  const app = await createServer({ port: 0, browserWorkers: 1 });
+  const server = buildServer({ toolset: 'compact' });
+  const [ct, st] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: 'simulator-billing-test', version: '1' });
+  const call = async (name, args) => {
+    const result = await client.callTool({ name, arguments: args });
+    assert.equal(result.isError, undefined, result.content[0].text);
+    return JSON.parse(result.content[0].text);
+  };
+  try {
+    await server.connect(st);
+    await client.connect(ct);
+    assert.equal((await call('pcnx_connect', {})).state, 'ready');
+    for (const [report, format, count] of [['contract-performance-2023', 'csv', 1], ['eob-summary', 'xlsx', 1], ['check-eft', 'xlsx', 2]]) {
+      const job = await call('pcnx_billing_export', {
+        report, start_date: '2026-10-20', end_date: '2026-10-27', wait_ms: 45000
+      });
+      assert.equal(job.state, 'complete', `${report}: ${JSON.stringify(job)}`);
+      assert.equal(job.result.format, format, report);
+      assert.equal(job.result.file_count, count, report);
+      if (report === 'check-eft') {
+        assert.equal(job.result.checks.list_coverage, 'complete');
+        assert.equal(job.result.checks.list_evidence, 'declared_total');
+      }
+    }
+  } finally {
+    await client.close();
+    await server.close();
+    await app.close();
+  }
+});
