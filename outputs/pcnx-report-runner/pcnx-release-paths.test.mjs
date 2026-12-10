@@ -691,7 +691,7 @@ test('install refuses a quoted [mcp_servers."divine-pcnx"] header before any eff
  const before=[await readFile(claude,'utf8'),await readFile(codex,'utf8')];
  const refused=await ps(path.join(rel,'Install-PCNX.ps1'),installArgs(codex,claude),installEnv(dir)).then(()=>null,e=>e);
  assert.ok(refused,'install must refuse');
- assert.match(refused.stderr+refused.stdout,/unsupported Codex config layout under mcp_servers/);
+ assert.match((refused.stderr+refused.stdout).replace(/\s+/g,' '),/unsupported Codex config layout under mcp_servers/); // PowerShell 5.1 wraps error text at the console width (as at line 580)
  assert.deepEqual([await readFile(claude,'utf8'),await readFile(codex,'utf8')],before);
  assert.equal(await exists(path.join(rel,'mcp-config.toml')),false);
  assert.equal(await exists(path.join(rel,'work')),false);
@@ -715,7 +715,7 @@ test('rollback refuses an unsupported Codex layout before the handover, leaving 
  const before=[await readFile(cfg,'utf8'),await readFile(codexCfg,'utf8')];
  const refused=await ps(path.join(stage,'Rollback-PCNX.ps1'),['-To','0.15.0-bbbbbbb','-ReleasesRoot',releases,'-ClaudeConfigPath',cfg,'-CodexConfigPath',codexCfg,'-WaitSeconds','15'],{PCNX_NODE:process.execPath}).then(()=>null,e=>e);
  assert.ok(refused,'rollback must refuse');
- assert.match(refused.stderr+refused.stdout,/unsupported Codex config layout under mcp_servers/);
+ assert.match((refused.stderr+refused.stdout).replace(/\s+/g,' '),/unsupported Codex config layout under mcp_servers/); // PowerShell 5.1 wraps error text at the console width (as at line 580)
  assert.equal(await exists(marker),false,'the handover must not run');
  assert.deepEqual([await readFile(cfg,'utf8'),await readFile(codexCfg,'utf8')],before);
  assert.equal((await readdir(dir)).some(n=>n.startsWith('claude.json.bak-')),false);
