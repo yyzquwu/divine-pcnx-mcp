@@ -312,6 +312,10 @@ test('synthetic census and authorization CSVs go through MCP, report workers, do
     assert.deepEqual(census.rows.map(row => row['Patient ID']), ['000901', '000902']);
     const saved = await call('pcnx_job', { job_id: census.id, output: 'rows' });
     assert.deepEqual(saved.rows, census.rows);
+    const admissions = await call('pcnx_patient_data', {
+      patid: '000901', domain: 'admissions', date_field: 'last_billed_date', date_from: '2026-10-20', date_to: '2026-10-20'
+    });
+    assert.equal(admissions.records, 1);
     const censusFile = await fetch(`${app.base}/api/jobs/${census.id}/download`, { headers: { 'x-pcnx-token': app.token } });
     assert.equal(censusFile.status, 200);
     assert.match(await censusFile.text(), /Provider Site Admission Dates: 10\/01\/2026 to 10\/31\/2026/);

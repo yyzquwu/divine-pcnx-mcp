@@ -4,7 +4,7 @@ import { crystalCsv, escapeMarkup, workbook } from './report-format.mjs';
 
 const downloadPath = '/AvatarNX-ReportViewer/sim/export';
 const emptyMessage = 'No Data Found for Selected Parameters';
-const censusColumns = ['Patient ID', 'Patient Name', 'Program', 'Patient Status', 'Site Admission Date', 'Date of Discharge', 'Last Billed Service Date'];
+const censusColumns = ['Patient ID', 'Patient Name', 'Program', 'Patient Status', 'Site Admission Date', 'Date of Discharge', 'Last Billed Date of Service'];
 const authorizationColumns = ['Member ID', 'Client Name', 'Program', 'Authorization Level Of Care', 'Request Status', 'Begin Date', 'End Date', 'Auth No.', 'Data Entry Date'];
 const census = [
   { id: '000901', name: 'Synthetic, Alpha', site: programs[0], admission: '2026-09-15', discharge: '', billed: '2026-10-20' },
