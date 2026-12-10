@@ -38,7 +38,7 @@
     },
     {
       "path": "Test-PCNXInstall.ps1",
-      "sha256": "d6f826dcb58bc3f6d44985e1288a8af2da6667ca00b9992d94e8e1af7a962d16"
+      "sha256": "704f455da2b2a88da190594a08ed7cf04cdccaa62a66c7b53e54e0aae07d9a65"
     },
     {
       "path": "Update PCNX.cmd",
@@ -646,7 +646,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/package-release.test.mjs",
-      "sha256": "98f02ea21a20ce9981c7d0d9c83880e1ec97344b1d9a07f3f4ab63fc7d09c30a"
+      "sha256": "51f43d6064db65b4c689a7f50d81ada711eeb98a041979946a37f7539baa4098"
     },
     {
       "path": "outputs/pcnx-report-runner/package.json",
@@ -706,7 +706,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/pcnx-release-paths.test.mjs",
-      "sha256": "5d9f1f6337051f29d11dc28ad5539771634d9a6c5f54b7533100e6d7609aae6b"
+      "sha256": "41d8039aef2444cd0a935bf0c41e6e33e604ac2be691b7e6e7d3e4405981c196"
     },
     {
       "path": "outputs/pcnx-report-runner/pdf-inspection.mjs",
