@@ -67,8 +67,11 @@ jobs:
       # REPORT-ONLY for now: the connector ships only on Windows, and about 70 tests still assume Windows (vault
       # .dpapi paths, BillingKernel, PowerShell helpers). Failures show in the job log and summary but do not block;
       # the Windows shards are the gate. Remove continue-on-error once the Linux-portability issue is closed.
+      # Step-level limit: one Linux test file can hang (seen Dec 9, worker lifecycle); a hang then ends this report-only
+      # step instead of timing out the job, which would fail the required Test suite (ubuntu-latest) summary.
       - name: Run tests (virtual display, report-only)
         continue-on-error: true
+        timeout-minutes: 25
         shell: bash
         run: xvfb-run -a node ../../.github/scripts/run-shard.mjs ${{ matrix.shard }} 4
 
