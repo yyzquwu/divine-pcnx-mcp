@@ -20,14 +20,14 @@ function runTests(args) {
 }
 // node --test lists each failure under "failing tests:" as "test at <file>:<line>:<col>" followed by a line starting
 // with ✖ (a failure) or ⚠ (a todo / known open defect, which does not fail the run and is ignored here).
-// Returns the .test.mjs files with a ✖, or null when a ✖ points at a helper module (which file ran it is unknown, so a
+// Returns the test files (test.mjs or *.test.mjs) with a ✖, or null when a ✖ points at a helper module (which file ran it is unknown, so a
 // partial re-run could pass without re-running it).
 const failingFiles = out => {
   const tail = out.slice(out.lastIndexOf('failing tests:'));
   const files = new Set();
   for (const m of tail.matchAll(/test at (?:.*[\\/])?([\w.-]+\.m?js):\d+:\d+\s*\r?\n\s*(✖|⚠)/g)) {
     if (m[2] !== '✖') continue;
-    if (!m[1].endsWith('.test.mjs')) return null;
+    if (!(m[1] === 'test.mjs' || m[1].endsWith('.test.mjs'))) return null; // test.mjs is a test entry run by name
     files.add(m[1]);
   }
   return [...files];
