@@ -93,7 +93,7 @@ export async function createServer({ port = 4127, stateDir, downloads, runner, i
   // recovery or route can run, installed process-wide so every Runner in this process is gated, and attached to the
   // main runner. Its stop alert uses the existing alerts.jsonl writer (and webhook).
   let reconnectConfig={};if(!simulator)try{reconnectConfig=await readConfig();}catch{/* defaults */}
-  const reconnect=autoReconnect??await AutoReconnect.open({dir:privateDir,config:reconnectConfig,alert:payload=>alertHold(alerts,payload)});
+  const reconnect=autoReconnect??await AutoReconnect.open({dir:privateDir,config:reconnectConfig,simulator:!!simulator,alert:payload=>alertHold(alerts,payload)});
   configureFreshness(reconnectConfig);configureLiveReuse(reconnectConfig);ensureUsage(store); // 0.18.45: config.json freshness_policy; usage_events table
   configureCheckGroups(reconnectConfig); // workstream I: config.json check_eft_max_checks / check_eft_group_size (billing-check-groups.mjs)
   configureTitleOverrides(reconnectConfig); // workstream J: config.json report_title_overrides (report-title-overrides.mjs)

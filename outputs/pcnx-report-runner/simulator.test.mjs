@@ -240,6 +240,9 @@ test('MCP Connect reaches synthetic Home and reuses its session in worker and re
     await app.runner.page.goto(origin + '/sim/select-system');
     await app.runner.page.getByRole('heading', { name: 'Locked' }).waitFor();
     assert.equal(await app.runner.isAuthenticated(), false);
+    const signedInAgain = await connect();
+    assert.equal(signedInAgain.state, 'ready');
+    assert.deepEqual(signedInAgain.auth_session.last_task.actions, ['Enterprise', 'Next', 'DIVI']);
   } finally {
     await client.close();
     await server.close();
@@ -264,11 +267,8 @@ test('the simulator expires an open Home and blocks unmatched routes on the fixt
     assert.equal(await app.runner.isAuthenticated(), false);
     const response = await fetch(app.base + '/api/session/open', {
       method: 'POST',
-      headers: {
-        'content-type': 'application/json', 'x-pcnx-token': app.token,
-        origin: app.base, 'sec-fetch-site': 'same-origin'
-      },
-      body: JSON.stringify({ attended: true })
+      headers: { 'content-type': 'application/json', 'x-pcnx-token': app.token },
+      body: JSON.stringify({ interactive: false })
     });
     const renewed = await response.json();
     assert.equal(response.status, 200, JSON.stringify(renewed));
