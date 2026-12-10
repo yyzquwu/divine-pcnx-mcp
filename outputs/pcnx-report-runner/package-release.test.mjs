@@ -7,7 +7,8 @@ import {fileURLToPath} from 'node:url';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {createHash} from 'node:crypto';
-const run=promisify(execFile),root=fileURLToPath(new URL('../../',import.meta.url)),pwsh=process.env.PCNX_POWERSHELL??path.join(homedir(),'.cache/codex-runtimes/codex-primary-runtime/dependencies/native/powershell/pwsh.exe');
+import {existsSync} from 'node:fs';
+const run=promisify(execFile),root=fileURLToPath(new URL('../../',import.meta.url)),bundledPwsh=path.join(homedir(),'.cache/codex-runtimes/codex-primary-runtime/dependencies/native/powershell/pwsh.exe'),pwsh=process.env.PCNX_POWERSHELL||(existsSync(bundledPwsh)?bundledPwsh:'pwsh.exe'); // same resolution as proof-scripts-support.mjs
 const helpers=['.gitignore','README.md','Install-PCNX.ps1','Install PCNX.cmd','Start PCNX.cmd','Update-PCNX.ps1','Update PCNX.cmd','requirements.txt','Build-PCNX.ps1','Verify-PCNXPackage.ps1','Test-PCNXInstall.ps1','Rollback-PCNX.ps1','Prune-PCNXReleases.ps1'];
 const opts={timeout:30000,windowsHide:true,maxBuffer:1024*1024},hash=b=>createHash('sha256').update(b).digest('hex');
 test('source package is deterministic, complete and rejects altered manifests, undeclared data and private config',{skip:process.platform!=='win32'},async t=>{
