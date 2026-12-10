@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { ENTERPRISE } from '../billing-auth.mjs';
 import { origin, provider } from '../report.mjs';
+import { homeReports } from './report-forms.mjs';
 
 const identifier = 'operator.simulator@example.test';
 export const simulatorIdentifierHash = createHash('sha256').update(identifier).digest('hex');
@@ -55,17 +56,18 @@ function home(expires) {
   return `
 <p>AVPM | DIVI | Synthetic provider</p>
 <button onclick="location.assign('${signOut}')">Logout</button>
-<h1>Home</h1>
-<label for="homeviewSearchText">What can I help you find?</label>
-<input id="homeviewSearchText" type="text" aria-label="What can I help you find?" placeholder="What can I help you find?">
-<p id="home-results" role="status" hidden>No matching forms in the simulator.</p>
-<script>
-  const search = document.querySelector('#homeviewSearchText');
-  search.addEventListener('input', () => {
-    document.querySelector('#home-results').hidden = !search.value.trim();
-  });
-  setTimeout(() => location.reload(), Math.max(0, ${expires} - Date.now()));
-</script>`;
+${homeReports()}
+<script>setTimeout(() => location.reload(), Math.max(0, ${expires} - Date.now()));</script>`;
+}
+
+function activeSession(value, ttlSeconds) {
+  const expires = Number(value), remaining = expires - Date.now();
+  return Number.isSafeInteger(expires) && remaining > 0 && remaining <= ttlSeconds * 1000;
+}
+
+export async function hasSimulatorSession(context, ttlSeconds) {
+  const session = (await context.cookies(origin)).find(({ name }) => name === sessionCookie);
+  return activeSession(session?.value, ttlSeconds);
 }
 
 async function sessionValue(request) {
@@ -78,8 +80,7 @@ export async function installSignInRoutes(context, ttlSeconds) {
   const pages = new Map([
     [origin + '/', async request => {
       const expires = Number(await sessionValue(request));
-      const remaining = expires - Date.now();
-      return { body: Number.isSafeInteger(expires) && remaining > 0 && remaining <= ttlSeconds * 1000 ? home(expires) : locked };
+      return { body: activeSession(expires, ttlSeconds) ? home(expires) : locked };
     }],
     [identifierURL, () => ({ body: identify })],
     [ssoURL, () => ({ body: sso })],

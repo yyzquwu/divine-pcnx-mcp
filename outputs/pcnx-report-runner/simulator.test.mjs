@@ -279,3 +279,90 @@ test('the simulator expires an open Home and blocks unmatched routes on the fixt
     await app.close();
   }
 });
+
+test('synthetic census and authorization CSVs go through MCP, report workers, downloads and the saved store', { timeout: 90000 }, async t => {
+  const dir = await isolated(t);
+  const { createServer } = await import('./server.mjs');
+  const { buildServer } = await import('./mcp-server.mjs');
+  const { programs } = await import('./report.mjs');
+  process.env.PCNX_SIMULATOR = '1';
+  process.env.PCNX_STATE_DIR = dir;
+  const app = await createServer({ port: 0, browserWorkers: 2 });
+  const server = buildServer({ toolset: 'compact' });
+  const [ct, st] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: 'simulator-test', version: '1' });
+  const call = async (name, args) => {
+    const result = await client.callTool({ name, arguments: args });
+    assert.equal(result.isError, undefined, result.content[0].text);
+    return JSON.parse(result.content[0].text);
+  };
+  try {
+    await server.connect(st);
+    await client.connect(ct);
+    assert.equal((await call('pcnx_connect', {})).state, 'ready');
+    const pull = async (report, settings = {}) => {
+      const result = await call('pcnx_report', {
+        report, start_date: '2026-10-01', end_date: '2026-10-31', programs: ['ALL'],
+        max_age_minutes: 0, wait_ms: 20000, ...settings
+      });
+      assert.equal(result.state, 'complete', JSON.stringify(result));
+      return result;
+    };
+    const census = await pull('census');
+    assert.deepEqual(census.rows.map(row => row['Patient ID']), ['000901', '000902']);
+    const saved = await call('pcnx_job', { job_id: census.id, output: 'rows' });
+    assert.deepEqual(saved.rows, census.rows);
+    const censusFile = await fetch(`${app.base}/api/jobs/${census.id}/download`, { headers: { 'x-pcnx-token': app.token } });
+    assert.equal(censusFile.status, 200);
+    assert.match(await censusFile.text(), /Provider Site Admission Dates: 10\/01\/2026 to 10\/31\/2026/);
+
+    const authorization = await pull('authorization-status', { date_basis: 'authorization-entry' });
+    assert.deepEqual(authorization.rows.map(row => row['Member ID']), ['000901', '000902']);
+    const providerOnly = await pull('authorization-status', { date_basis: 'authorization-entry', programs: ['BLANK'] });
+    assert.deepEqual(providerOnly.rows.map(row => row['Auth No.']), ['SIM-000902-PROVIDER']);
+    const empty = await pull('authorization-status', { date_basis: 'authorization-entry', programs: [programs[1]] });
+    assert.deepEqual(empty.rows, []);
+  } finally {
+    await client.close();
+    await server.close();
+    await app.close();
+  }
+});
+
+test('the synthetic viewer returns a scoped XLSX through the queued download API', { timeout: 60000 }, async t => {
+  const dir = await isolated(t);
+  const { createServer } = await import('./server.mjs');
+  const { programs, workbookVerdict } = await import('./report.mjs');
+  process.env.PCNX_SIMULATOR = '1';
+  process.env.PCNX_STATE_DIR = dir;
+  const app = await createServer({ port: 0, browserWorkers: 1 });
+  try {
+    const { newRunnerContext } = await import('./report.mjs');
+    assert.equal((await app.runner.connect({ interactive: false })).state, 'ready');
+    const viewer = 'https://lasapcnx.netsmartcloud.com/AvatarNX-ReportViewer/View.aspx';
+    const params = new URLSearchParams({ report: 'authorization-status', date_basis: 'authorization-end',
+      start_date: '2026-11-20', end_date: '2026-12-01', programs: programs[0] });
+    const locked = await newRunnerContext(app.runner, app.runner.browser, {});
+    try {
+      const page = await locked.newPage();
+      await assert.rejects(page.goto(viewer + '?' + params), /ERR_BLOCKED_BY_CLIENT/);
+    } finally { await locked.close(); }
+
+    const end = new Date();
+    end.setUTCDate(end.getUTCDate() + 2);
+    const headers = { 'x-pcnx-token': app.token, 'content-type': 'application/json' };
+    const response = await fetch(app.base + '/api/reports/download', {
+      method: 'POST', headers, body: JSON.stringify({
+        report: 'authorization-status', date_basis: 'authorization-end', start_date: '2026-11-20',
+        end_date: [end.toISOString().slice(0, 10), '2026-12-01'].sort().at(-1),
+        programs: [programs[0]], format: 'xlsx'
+      })
+    });
+    assert.equal(response.status, 200, response.ok ? undefined : await response.text());
+    assert.match(response.headers.get('content-type'), /spreadsheetml/);
+    const bytes = Buffer.from(await response.arrayBuffer());
+    assert.equal(workbookVerdict(bytes).ok, true);
+    assert.ok(bytes.includes(Buffer.from('SIM-000901-SITE')));
+    assert.ok(!bytes.includes(Buffer.from('SIM-000902-SITE')));
+  } finally { await app.close(); }
+});
