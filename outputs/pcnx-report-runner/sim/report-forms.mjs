@@ -2,6 +2,8 @@ import { reports } from '../catalog.mjs';
 import { programs, provider } from '../report.mjs';
 import { billingSpecs, checks } from './report-billing.mjs';
 import { escapeMarkup } from './report-format.mjs';
+import { admissionEndpoint, admissionForm, admissionHash, admissionSurface, bindAdmission, clientSearchRows } from './client-search.mjs';
+import { bindChart, chartTemplates } from './client-chart.mjs';
 
 export const reportSpecs = new Map(reports.map(spec => [spec.id, spec]));
 export const viewerOrigin = 'https://lasapcnx.netsmartcloud.com';
@@ -167,28 +169,43 @@ function bindForm(form, report, viewer, checks) {
   };
 }
 
-function bindHome(viewer, checks) {
+function bindHome(viewer, checks, admission) {
   const search = document.querySelector('#homeviewSearchText');
-  const results = [...document.querySelectorAll('#report-results tr')];
+  const results = [...document.querySelectorAll('#home-search-results tr')];
   const noResults = document.querySelector('#home-results');
+  const unpad = value => value.replace(/^0+(?=\d)/, '');
   const update = () => {
     const query = search.value.trim().toLowerCase();
-    for (const row of results) row.hidden = !query || !row.querySelector('a').textContent.toLowerCase().includes(query);
+    for (const row of results) {
+      const label = row.querySelector('a').textContent.toLowerCase();
+      const id = row.dataset.client;
+      const name = id && label.replace(/ \(\d+\)$/, '');
+      row.hidden = !query || (id && /^\d+$/.test(query)
+        ? unpad(id) !== unpad(query)
+        : !label.includes(query) && !(name && name.split(', ').reverse().join(' ').includes(query)));
+    }
     noResults.hidden = !query || results.some(row => !row.hidden);
   };
   const surface = document.querySelector('#report-surface');
   const display = () => {
     const id = location.hash.match(/^#\/form\/([a-z0-9-]+)$/)?.[1];
-    const template = id && document.querySelector(`#form-${id}`);
+    const patid = location.hash.match(/^#\/clients\?patid=(\d+)$/)?.[1];
+    const template = location.hash === admission.hash ? document.querySelector('#admission-client-search')
+      : patid ? document.querySelector(`#client-${patid}`) : id && document.querySelector(`#form-${id}`);
     document.querySelector('#sim-home').hidden = !!template;
     search.value = '';
     update();
     surface.replaceChildren();
     if (template) {
       surface.append(template.content.cloneNode(true));
-      bindForm(surface.querySelector('form'), id, viewer, checks);
+      if (location.hash === admission.hash) bindAdmission(surface, admission.endpoint);
+      else if (patid) bindChart(surface);
+      else bindForm(surface.querySelector('form'), id, viewer, checks);
     }
   };
+  for (const row of results.filter(row => row.dataset.client || row.hasAttribute('data-admission'))) {
+    row.querySelector('td').onclick = () => { location.hash = row.querySelector('a').hash; };
+  }
   search.addEventListener('input', update);
   window.addEventListener('hashchange', display);
   display();
@@ -201,12 +218,20 @@ export function homeReports() {
 <label for="homeviewSearchText">What can I help you find?</label>
 <input id="homeviewSearchText" type="text" placeholder="What can I help you find?">
 <p id="home-results" role="status" hidden>No matching forms in the simulator.</p>
-<table id="report-results"><tbody>${groups.map(([spec]) => `<tr hidden><td>
+<table id="home-search-results"><tbody>${groups.map(([spec]) => `<tr hidden><td>
   <a href="#/form/${spec.id}">${escapeMarkup(spec.form)}</a><button aria-label="Undock ${escapeMarkup(spec.form)}">Undock</button>
-</td></tr>`).join('')}</tbody></table>
+</td></tr>`).join('')}
+<tr hidden data-admission><td><a href="${admissionHash}">${admissionForm}</a></td>
+  <td><button aria-label="Undock ${admissionForm}">Undock</button></td></tr>
+${clientSearchRows()}</tbody></table>
 </section>
 <div id="report-surface"></div>
 ${groups.map(group => `<template id="form-${group[0].id}">${reportForm(group)}</template>`).join('')}
+${admissionSurface()}
+${chartTemplates()}
 <script>${bindForm}
-(${bindHome})(${JSON.stringify(viewerOrigin + viewerPath)}, ${JSON.stringify(checks.map(({ number, date }) => ({ number, date })))});</script>`;
+${bindAdmission}
+${bindChart}
+(${bindHome})(${JSON.stringify(viewerOrigin + viewerPath)}, ${JSON.stringify(checks.map(({ number, date }) => ({ number, date })))},
+  ${JSON.stringify({ hash: admissionHash, endpoint: admissionEndpoint })});</script>`;
 }
