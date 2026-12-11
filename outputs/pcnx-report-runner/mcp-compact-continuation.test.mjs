@@ -125,6 +125,32 @@ test('a legacy tool reference from the server is rewritten to the compact name a
   } finally { await close(); }
 });
 
+test('verified source and evidence outside row arrays stay unchanged while guidance is compacted', async () => {
+  const indexId = randomUUID();
+  const source = { source_file: 'fixtures/pcnx_document/index.json', sha256: 'a'.repeat(64), parent_hash_verified: true };
+  const evidence = { message: 'Captured from pcnx_document', reference: { tool: 'pcnx_document', arguments: { snapshot_id: indexId } } };
+  const args = { patid: '123', action: 'index', limit: 1, offset: 1 };
+  const api = stubApi(url => {
+    assert.equal(url, '/api/patient/document-coverage');
+    return {
+      source,
+      results: [{ source, evidence }],
+      limitations: ['Use pcnx_source_readiness to check freshness.'],
+      next_query: { tool: 'pcnx_patient_snapshots', arguments: args },
+    };
+  });
+  const { client, close } = await connect(api);
+  try {
+    const { data } = await call(client, 'pcnx_document_coverage', { index_snapshot_id: indexId });
+    assert.deepEqual(data, {
+      source,
+      results: [{ source, evidence }],
+      limitations: ['Use pcnx_source_set (readiness true) to check freshness.'],
+      next_query: { tool: 'pcnx_snapshots', arguments: args },
+    });
+  } finally { await close(); }
+});
+
 test('every legacy-only name in prose or in a tool reference leaves the compact response', async () => {
   const names = await (async () => {
     const { client, close } = await connect(stubApi(() => ({})));

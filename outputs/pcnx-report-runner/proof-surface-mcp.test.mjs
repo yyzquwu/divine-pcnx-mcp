@@ -418,11 +418,11 @@ test('DEFECT-SURFACE-06 pinned: a source row mentioning a legacy tool name, or w
 });
 
 // Guard for DEFECT-SURFACE-06. Oracle: compactOnly exactly as at commit 1dda569 (frozen below, identifiers prefixed). The new
-// compact answer equals the oracle's for every response whose saved-data containers (rows, entries, items) hold no legacy tool
+// compact answer equals the oracle's for every response whose saved-data containers hold no legacy tool
 // name and whose objects with a legacy "tool" are continuations (keys tool and arguments), which is every response the service
 // produces today: its only legacy mentions are an error message, a limitations text and a pcnx_patient_snapshots next_query.
-// Generated over JSON with legacy names spliced into strings, keys and tool fields anywhere else. Inside rows / entries / items
-// the new answer is the input itself.
+// Generated over JSON with legacy names spliced into strings, keys and tool fields. Inside saved-data containers the answer is
+// the input itself.
 const OLD_legacyProse = {
   pcnx_fetch: 'pcnx_report (mode auto)', pcnx_refresh: 'pcnx_report (mode refresh)', pcnx_live_report: 'pcnx_report (mode live)',
   pcnx_jobs: 'pcnx_job (job_ids)', pcnx_export: 'pcnx_job (output file)', pcnx_source_readiness: 'pcnx_source_set (readiness true)',
@@ -449,7 +449,7 @@ const OLD_NAMES = Object.keys(OLD_legacyProse);
 test('DEFECT-SURFACE-06 guard | TESTED | the compact answer equals the 1dda569 answer for every response outside saved-data containers and non-continuation tool objects', async () => {
   const name = fc.constantFrom(...OLD_NAMES, 'pcnx_query', 'pcnx_connect', 'pcnx_patient_data');
   const text = fc.oneof(fc.string({maxLength: 6}), fc.tuple(fc.string({maxLength: 4}), name, fc.string({maxLength: 4})).map(([a, n, b]) => a + n + b));
-  const key = fc.constantFrom('message', 'limitations', 'note', 'next_query', 'example_query', 'patients', 'actions', 'results', 'review', 'sign_in', 'source', 'tool', 'arguments', 'x');
+  const key = fc.constantFrom('message', 'limitations', 'note', 'next_query', 'example_query', 'patients', 'actions', 'results', 'review', 'sign_in', 'source', 'evidence', 'tool', 'arguments', 'x');
   const value = fc.letrec(tie => ({
     v: fc.oneof({depthSize: 'small', maxDepth: 4},
       text, fc.integer(), fc.boolean(), fc.constant(null),
@@ -458,14 +458,15 @@ test('DEFECT-SURFACE-06 guard | TESTED | the compact answer equals the 1dda569 a
       fc.dictionary(key, tie('v'), {maxKeys: 3})),
   })).v;
   const hasLegacy = v => OLD_NAMES.some(n => JSON.stringify(v).includes(n));
-  const outside = (v, inside = false) => {
-    if (Array.isArray(v)) return v.every(x => outside(x, inside));
+  const savedKeys = ['rows', 'entries', 'items', 'source', 'evidence'];
+  const outside = v => {
+    if (Array.isArray(v)) return v.every(outside);
     if (v === null || typeof v !== 'object') return true;
     if (typeof v.tool === 'string' && OLD_NAMES.includes(v.tool) && !Object.keys(v).every(k => k === 'tool' || k === 'arguments')) return false;
-    return Object.entries(v).every(([k, x]) => ['rows', 'entries', 'items'].includes(k) ? !hasLegacy(x) : outside(x, inside));
+    return Object.entries(v).every(([k, x]) => savedKeys.includes(k) ? !hasLegacy(x) : outside(x));
   };
   const dataArb = fc.dictionary(key, value, {maxKeys: 5}).filter(d => !('_images' in d));
-  const savedArb = fc.record({rows: fc.array(fc.dictionary(fc.constantFrom('Notes', 'tool', 'Patient ID', 'message'), text, {maxKeys: 3}), {maxLength: 3}), entries: fc.array(value, {maxLength: 2}), items: fc.array(value, {maxLength: 2})}, {requiredKeys: []});
+  const savedArb = fc.record({rows: fc.array(fc.dictionary(fc.constantFrom('Notes', 'tool', 'Patient ID', 'message'), text, {maxKeys: 3}), {maxLength: 3}), entries: fc.array(value, {maxLength: 2}), items: fc.array(value, {maxLength: 2}), source: value, evidence: value}, {requiredKeys: []});
   let current, same = 0, savedKept = 0;
   const c = await surface('compact', () => current);
   try {
@@ -473,8 +474,8 @@ test('DEFECT-SURFACE-06 guard | TESTED | the compact answer equals the 1dda569 a
       current = {...d, ...saved};
       const got = JSON.parse(textOf((await c.call('pcnx_status', {})).result));
       if (outside(current)) { assert.deepEqual(got, JSON.parse(JSON.stringify(oldCompactOnly(current)))); same++; }
-      for (const k of ['rows', 'entries', 'items']) if (k in saved) { assert.deepEqual(got[k], JSON.parse(JSON.stringify(saved[k]))); savedKept++; }
-    }), {numRuns: 400});
+      for (const k of savedKeys) if (k in saved) { assert.deepEqual(got[k], JSON.parse(JSON.stringify(saved[k]))); savedKept++; }
+    }), {numRuns: 800});
     // The service texts that name legacy tools today, exactly as before.
     const texts = ['New note/service exports are limited to 31 inclusive days. Use pcnx_fetch for saved data and a nonoverlapping plan of missing windows; use those smaller requests for fresh data.', 'use pcnx_source_readiness for a stricter freshness requirement'];
     for (const t of texts) { current = {message: t, limitations: [t]}; assert.deepEqual(JSON.parse(textOf((await c.call('pcnx_status', {})).result)), oldCompactOnly(current)); }
