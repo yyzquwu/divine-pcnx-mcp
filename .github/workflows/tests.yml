@@ -10,6 +10,9 @@ name: Tests
 
 on:
   pull_request:
+    paths-ignore:
+      - '.github/workflows/tests.yml'
+      - '.github/workflows/pcnx-short-name-baseline.yml'
   push:
     branches: [main, devin/integration]
   workflow_dispatch:

@@ -1,0 +1,57 @@
+name: PCNX baseline short-name proof
+
+on:
+  pull_request:
+    branches: [devin/integration]
+    types: [opened, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  proof:
+    name: Windows short-name and junction proof
+    if: github.event.pull_request.draft && github.head_ref == 'devin/1797029200-pcnx-39-baseline-proof'
+    runs-on: windows-latest
+    timeout-minutes: 12
+    env:
+      BASELINE_SHA: 516dd74c30d4671fb6a646a0047284e6794a216d
+      EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BASELINE_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the baseline and set long-path fixture TEMP
+        shell: pwsh
+        run: |
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -or $actual -ne $env:BASELINE_SHA -or $actual -ne $env:EVENT_BASE_SHA) {
+            throw "Checkout and integration pins differ: checkout=$actual expected=$env:BASELINE_SHA event=$env:EVENT_BASE_SHA"
+          }
+          "Baseline commit: $actual"
+          "Baseline tree: $(git rev-parse 'HEAD^{tree}')"
+          $tmp = 'C:\pcnx-tests'
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          @("TEMP=$tmp", "TMP=$tmp") | Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8
+          "Fixture TEMP: $tmp"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install locked test dependencies
+        working-directory: outputs/pcnx-report-runner
+        run: npm ci --ignore-scripts
+
+      - name: Run unchanged INV-SCRIPTS-13
+        shell: cmd
+        working-directory: outputs/pcnx-report-runner
+        run: |
+          node --test --test-reporter=tap --test-name-pattern="^INV-SCRIPTS-13" proof-scripts-prune.test.mjs > "%RUNNER_TEMP%\short-name-proof.tap" 2>&1
+          set "PROOF_EXIT=%ERRORLEVEL%"
+          type "%RUNNER_TEMP%\short-name-proof.tap"
+          if not "%PROOF_EXIT%"=="0" exit /b %PROOF_EXIT%
+          findstr /R /C:"ok [0-9][0-9]* - INV-SCRIPTS-13 " "%RUNNER_TEMP%\short-name-proof.tap" | findstr /V /I /C:"# SKIP" /C:"# TODO" >nul || exit /b 1
