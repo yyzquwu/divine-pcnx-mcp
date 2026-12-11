@@ -8,7 +8,7 @@ import path from 'node:path';
 import {fc} from './prop.mjs';
 import {setServer, setServerFile, validateEntry} from './claude-config.mjs';
 import {FROZEN_PS} from './proof-scripts-frozen.mjs';
-import {isWin, fixture, cleanup, psBatch, PWSH, PS51, mcpOf, DEEP, runs, sampleOf, domainNote, once, onFileEnd, concurrentSuite, PROCS} from './proof-scripts-support.mjs';
+import {isWin, fixture, cleanup, psBatch, PWSH, PS51, mcpOf, runs, onFileEnd, concurrentSuite} from './proof-scripts-support.mjs';
 const T = concurrentSuite('proof-scripts-claude', test, describe, after);
 
 const SERVER = 'divine-pcnx';
