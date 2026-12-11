@@ -95,12 +95,12 @@ function readFilters(params, download) {
 export async function installReportRoutes(context, authenticated) {
   await context.route(url => url.origin === viewerOrigin && [viewerPath, downloadPath].includes(url.pathname), async route => {
     const request = route.request();
-    if (request.method() !== 'GET' || !request.isNavigationRequest() || !await authenticated()) return route.fallback();
+    if (request.method() !== 'GET' || !request.isNavigationRequest()) return route.fallback();
     const { pathname, searchParams } = new URL(request.url());
     const download = pathname === downloadPath;
     if (searchParams.has('printout')) {
       const filters = readPrintoutFilters(searchParams, download);
-      if (!filters) return route.fallback();
+      if (!filters || !await authenticated()) return route.fallback();
       const output = printoutOutput(filters);
       const headers = { 'cache-control': 'no-store' };
       if (!download) return route.fulfill({ headers, contentType: 'text/html; charset=utf-8', body: viewerPage(output, searchParams) });
@@ -108,7 +108,7 @@ export async function installReportRoutes(context, authenticated) {
       return route.fulfill({ headers, contentType: 'application/pdf', body: printoutPdf(output.lines) });
     }
     const filters = readFilters(searchParams, download);
-    if (!filters) return route.fallback();
+    if (!filters || !await authenticated()) return route.fallback();
     const output = reportOutput(filters);
     const headers = { 'cache-control': 'no-store' };
     if (!download) return route.fulfill({ headers, contentType: 'text/html; charset=utf-8', body: viewerPage(output, searchParams) });

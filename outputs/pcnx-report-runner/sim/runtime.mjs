@@ -5,7 +5,7 @@ import { envPath, SIMULATOR_MARKER, SIMULATOR_LOCK } from '../paths.mjs';
 import { ReportError } from '../report.mjs';
 import { TestKernel, TestVault } from '../test-vault.mjs';
 import { config } from '../vault.mjs';
-import { hasSimulatorSession, installSignInRoutes, simulatorIdentifierHash } from './sign-in.mjs';
+import { createSimulatorSessions, installSignInRoutes, simulatorIdentifierHash, useSimulatorSession } from './sign-in.mjs';
 import { installReportRoutes } from './report-viewer.mjs';
 import { installClientSearchRoutes } from './client-search.mjs';
 import { installWebnowRoutes } from './chart-documents.mjs';
@@ -87,11 +87,17 @@ export async function createSimulator({ root, defaultStateDir, stateDir, downloa
   if (!inside(dir, exportDir) || inside(privateDir, exportDir) || path.relative(dir, exportDir) === '') {
     throw invalid('Simulator downloads must be in a separate subdirectory of PCNX_STATE_DIR.');
   }
-  const ttlSeconds = Number(process.env.PCNX_SIM_SESSION_TTL_SECONDS ?? 12 * 60 * 60);
+  const sessionMode = process.env.PCNX_SIM_SESSION_MODE ?? 'absolute';
+  if (!['absolute', 'idle'].includes(sessionMode)) {
+    throw invalid('PCNX_SIM_SESSION_MODE must be absolute or idle.');
+  }
+  const idle = sessionMode === 'idle';
+  const ttlSeconds = Number(process.env.PCNX_SIM_SESSION_TTL_SECONDS ?? (idle ? 2 : 12) * 60 * 60);
   // The Home page uses a browser timer whose maximum delay is a signed 32-bit integer.
   if (!Number.isInteger(ttlSeconds) || ttlSeconds < 1 || ttlSeconds * 1000 > 0x7fffffff) {
     throw invalid('PCNX_SIM_SESSION_TTL_SECONDS must be a positive integer within the browser timer range.');
   }
+  const sessions = createSimulatorSessions(ttlSeconds, idle);
 
   const vault = new TestVault(privateDir);
   const cfgForSimulator = {
@@ -102,6 +108,7 @@ export async function createSimulator({ root, defaultStateDir, stateDir, downloa
   return {
     stateDir: dir, downloads: exportDir, vault, kernel: new SimulatorKernel(),
     localVault,
+    ...(idle ? { advanceTime: sessions.advanceTime } : {}),
     async prepareAuth() { return { ...await localVault(), saved: false, session: await vault.load('session') }; },
     launchBrowser(pw, options) {
       // Browser-level backstop for traffic that does not use Playwright's context router.
@@ -117,8 +124,8 @@ export async function createSimulator({ root, defaultStateDir, stateDir, downloa
         // Register synthetic routes after the abort so Playwright evaluates them first.
         await context.route('**/*', route => route.abort('blockedbyclient'));
         await context.routeWebSocket('**/*', socket => socket.close());
-        await installSignInRoutes(context, ttlSeconds);
-        const authenticated = () => hasSimulatorSession(context, ttlSeconds);
+        await installSignInRoutes(context, sessions);
+        const authenticated = () => useSimulatorSession(context, sessions);
         await installReportRoutes(context, authenticated);
         await installClientSearchRoutes(context, authenticated);
         await installWebnowRoutes(context, authenticated);

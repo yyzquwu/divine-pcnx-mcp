@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { ENTERPRISE } from '../billing-auth.mjs';
 import { origin, provider } from '../report.mjs';
 import { homeReports } from './report-forms.mjs';
@@ -13,7 +13,7 @@ const selectSystem = '/sim/select-system';
 const signOut = '/sim/sign-out';
 const sessionCookie = 'pcnx_sim_session';
 const cookie = (value, age) =>
-  `${sessionCookie}=${value}; Path=/; Max-Age=${age}; Secure; HttpOnly; SameSite=Lax`;
+  `${sessionCookie}=${value}; Path=/; Secure; HttpOnly; SameSite=Lax${age === undefined ? '' : `; Max-Age=${age}`}`;
 const openHome = "<script>location.replace('/#/home');</script>";
 
 const locked = `
@@ -57,17 +57,66 @@ function home(expires) {
 <p>AVPM | DIVI | Synthetic provider</p>
 <button onclick="location.assign('${signOut}')">Logout</button>
 ${homeReports()}
-<script>setTimeout(() => location.reload(), Math.max(0, ${expires} - Date.now()));</script>`;
+${expires === undefined ? '' : `<script>setTimeout(() => location.reload(), Math.max(0, ${expires} - Date.now()));</script>`}`;
 }
 
-function activeSession(value, ttlSeconds) {
-  const expires = Number(value), remaining = expires - Date.now();
-  return Number.isSafeInteger(expires) && remaining > 0 && remaining <= ttlSeconds * 1000;
+function expiredHome() {
+  return `<div inert aria-hidden="true">${home()}</div>
+<dialog aria-labelledby="expiry-title" aria-describedby="expiry-message">
+  <h2 id="expiry-title">Enterprise Login Error</h2>
+  <p id="expiry-message">Login session has expired.</p>
+  <button onclick="location.reload()">OK</button>
+</dialog>
+<script>
+  document.querySelector('dialog').showModal();
+  window.open(${JSON.stringify(identifierURL)}, '_blank');
+</script>`;
 }
 
-export async function hasSimulatorSession(context, ttlSeconds) {
+export function createSimulatorSessions(ttlSeconds, idle) {
+  const ttl = ttlSeconds * 1000;
+  if (!idle) return {
+    start: () => cookie(Date.now() + ttl, ttlSeconds),
+    use(value) {
+      const expires = Number(value), remaining = expires - Date.now();
+      return Number.isSafeInteger(expires) && remaining > 0 && remaining <= ttl ? 'active' : 'locked';
+    },
+    revoke() {}
+  };
+
+  const active = new Map();
+  let now = 0;
+  const expired = last => now - last >= ttl;
+  return {
+    advanceTime(ms) {
+      if (!Number.isSafeInteger(ms) || ms < 0 || !Number.isSafeInteger(now + ms)) {
+        throw new RangeError('Simulator time must advance by nonnegative whole milliseconds.');
+      }
+      now += ms;
+    },
+    start() {
+      for (const [id, last] of active) if (expired(last)) active.delete(id);
+      const id = 'idle-' + randomUUID();
+      active.set(id, now);
+      return cookie(id);
+    },
+    use(id) {
+      if (!/^idle-[0-9a-f-]{36}$/.test(id)) return 'locked';
+      const last = active.get(id);
+      if (last === undefined || expired(last)) {
+        active.delete(id);
+        return 'expired';
+      }
+      active.set(id, now);
+      return 'active';
+    },
+    revoke(id) { active.delete(id); }
+  };
+}
+
+export async function useSimulatorSession(context, sessions) {
   const session = (await context.cookies(origin)).find(({ name }) => name === sessionCookie);
-  return activeSession(session?.value, ttlSeconds);
+  return sessions.use(session?.value) === 'active';
 }
 
 async function sessionValue(request) {
@@ -76,21 +125,26 @@ async function sessionValue(request) {
   return header.split(';').map(part => part.trim()).find(part => part.startsWith(prefix))?.slice(prefix.length);
 }
 
-export async function installSignInRoutes(context, ttlSeconds) {
+export async function installSignInRoutes(context, sessions) {
   const pages = new Map([
     [origin + '/', async request => {
-      const expires = Number(await sessionValue(request));
-      return { body: activeSession(expires, ttlSeconds) ? home(expires) : locked };
+      const value = await sessionValue(request);
+      const status = sessions.use(value);
+      if (status === 'active') return { body: home(sessions.advanceTime ? undefined : Number(value)) };
+      if (status === 'expired') return { body: expiredHome(), setCookie: cookie('', 0) };
+      return { body: locked };
     }],
     [identifierURL, () => ({ body: identify })],
     [ssoURL, () => ({ body: sso })],
     [callbackURL, () => ({ body: complete, setCookie: cookie('pending', 120) })],
     [origin + selectSystem, async request => {
       if (await sessionValue(request) !== 'pending') return { body: openHome };
-      const expires = Date.now() + ttlSeconds * 1000;
-      return { body: openHome, setCookie: cookie(expires, ttlSeconds) };
+      return { body: openHome, setCookie: sessions.start() };
     }],
-    [origin + signOut, () => ({ body: openHome, setCookie: cookie('', 0) })]
+    [origin + signOut, async request => {
+      sessions.revoke(await sessionValue(request));
+      return { body: openHome, setCookie: cookie('', 0) };
+    }]
   ]);
   await context.route(url => pages.has(url.origin + url.pathname) && !url.search, async route => {
     const request = route.request();
