@@ -74,7 +74,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/README.md",
-      "sha256": "f3c18d5ba20b3d32f4a619e2e44201364e1e453ab3172c3de0cb69760603ca95"
+      "sha256": "4c60bf1494c1b5a0560db5a4aaedcae68fb0d6c6b746b3d7310d489f6d9a4249"
     },
     {
       "path": "outputs/pcnx-report-runner/Start PCNX Reports.cmd",
@@ -1442,7 +1442,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/simulator.test.mjs",
-      "sha256": "10578e62ddff7aaf4026edb4faefdee74d8ff8078ac5af7d780ff9adf262e759"
+      "sha256": "f51164207515a0abff4c7a172cb3786b4687cb78e14452b6ccdd298a9393824a"
     },
     {
       "path": "outputs/pcnx-report-runner/snapshot-bulk.mjs",

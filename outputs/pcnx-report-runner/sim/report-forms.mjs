@@ -221,7 +221,7 @@ function bindHome(viewer, checks, admission, documentCategory) {
   display();
 }
 
-export function homeReports() {
+export function homeReports(clients) {
   const groups = [...Map.groupBy([...reportSpecs.values(), ...billingSpecs.values()], spec => spec.form).values()];
   return `<section id="sim-home">
 <h1>Home</h1>
@@ -233,13 +233,13 @@ export function homeReports() {
 </td></tr>`).join('')}
 <tr hidden data-admission><td><a href="${admissionHash}">${admissionForm}</a></td>
   <td><button aria-label="Undock ${admissionForm}">Undock</button></td></tr>
-${clientSearchRows()}</tbody></table>
+${clientSearchRows(clients)}</tbody></table>
 </section>
 <div id="report-surface"></div>
 ${groups.map(group => `<template id="form-${group[0].id}">${reportForm(group)}</template>`).join('')}
 ${printoutSpecs.map(printoutTemplate).join('')}
 ${admissionSurface()}
-${chartTemplates()}
+${chartTemplates(clients)}
 <script>${bindForm}
 ${bindAdmission}
 ${bindChartDocuments}

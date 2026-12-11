@@ -7,8 +7,10 @@ import { TestKernel, TestVault } from '../test-vault.mjs';
 import { config } from '../vault.mjs';
 import { createSimulatorSessions, installSignInRoutes, simulatorIdentifierHash, useSimulatorSession } from './sign-in.mjs';
 import { installReportRoutes } from './report-viewer.mjs';
-import { installClientSearchRoutes } from './client-search.mjs';
+import { installClientSearchRoutes, weekdaySearchClients } from './client-search.mjs';
 import { installWebnowRoutes } from './chart-documents.mjs';
+import { homeReports } from './report-forms.mjs';
+import { generateWeekdayData } from './weekday-data.mjs';
 
 const invalid = message => new ReportError('INVALID_CONFIG', message);
 const missing = e => e.code === 'ENOENT';
@@ -98,6 +100,13 @@ export async function createSimulator({ root, defaultStateDir, stateDir, downloa
     throw invalid('PCNX_SIM_SESSION_TTL_SECONDS must be a positive integer within the browser timer range.');
   }
   const sessions = createSimulatorSessions(ttlSeconds, idle);
+  const seed = process.env.PCNX_SIM_DATA_SEED;
+  if (seed !== undefined && (!seed || /\D/.test(seed) || Number(seed) > 0xffff_ffff)) {
+    throw invalid('PCNX_SIM_DATA_SEED must be an unsigned 32-bit decimal integer.');
+  }
+  const weekday = seed === undefined ? undefined : generateWeekdayData(Number(seed));
+  const searchClients = weekday && weekdaySearchClients(weekday);
+  const reports = searchClients && homeReports(searchClients.home);
 
   const vault = new TestVault(privateDir);
   const cfgForSimulator = {
@@ -124,10 +133,10 @@ export async function createSimulator({ root, defaultStateDir, stateDir, downloa
         // Register synthetic routes after the abort so Playwright evaluates them first.
         await context.route('**/*', route => route.abort('blockedbyclient'));
         await context.routeWebSocket('**/*', socket => socket.close());
-        await installSignInRoutes(context, sessions);
+        await installSignInRoutes(context, sessions, reports);
         const authenticated = () => useSimulatorSession(context, sessions);
-        await installReportRoutes(context, authenticated);
-        await installClientSearchRoutes(context, authenticated);
+        await installReportRoutes(context, authenticated, weekday, searchClients?.home);
+        await installClientSearchRoutes(context, authenticated, searchClients?.admission);
         await installWebnowRoutes(context, authenticated);
         return context;
       } catch (e) {

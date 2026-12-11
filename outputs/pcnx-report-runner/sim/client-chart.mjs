@@ -17,13 +17,13 @@ function episodes(client) {
 }
 
 function episodeOptions(client) {
-  return episodes(client).map(({ id, admit, discharge }) =>
+  return (client.episodes ?? episodes(client)).map(({ id, admit, discharge }) =>
     `<option value="episode-${id}">Episode # ${id} Admit : ${dateText(admit)} Discharge : ${discharge ? dateText(discharge) : 'None'} Program : ${provider}</option>`
   ).join('') + '<option value="all">All Episodes</option>';
 }
 
-export function chartTemplates() {
-  return homeClients.map(client => {
+export function chartTemplates(clients = homeClients) {
+  return clients.map(client => {
     const { id, name, dob, day } = client;
     const options = episodeOptions(client);
     const documents = documentFixtures(client);

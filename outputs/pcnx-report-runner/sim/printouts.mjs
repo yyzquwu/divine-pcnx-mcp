@@ -52,12 +52,12 @@ export function bindPrintout(form, id, viewer, patient) {
   };
 }
 
-export function readPrintoutFilters(params, download) {
+export function readPrintoutFilters(params, download, clients = homeClients) {
   const keys = ['printout', 'patid', 'start_date', 'end_date', ...(download ? ['format'] : [])];
   if ([...params].length !== keys.length || keys.some(key => params.getAll(key).length !== 1)
     || (download && params.get('format') !== 'pdf')) return null;
   const spec = specs.get(params.get('printout'));
-  const client = homeClients.find(({ id }) => id === params.get('patid'));
+  const client = clients.find(({ id }) => id === params.get('patid'));
   const start = params.get('start_date'), end = params.get('end_date');
   const valid = value => /^\d{4}-\d{2}-\d{2}$/.test(value) && Number.isFinite(Date.parse(value))
     && new Date(value).toISOString().slice(0, 10) === value;

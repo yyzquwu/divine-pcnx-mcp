@@ -15,7 +15,8 @@ import { chromium } from 'playwright';
 
 async function isolated(t) {
   const dir = await mkdtemp(path.join(tmpdir(), 'pcnx-simulator-'));
-  const keys = ['PCNX_SIMULATOR', 'PCNX_STATE_DIR', 'PCNX_DOWNLOADS_DIR', 'PCNX_CONNECTION_FILE', 'PCNX_SIM_SESSION_MODE', 'PCNX_SIM_SESSION_TTL_SECONDS'];
+  const keys = ['PCNX_SIMULATOR', 'PCNX_STATE_DIR', 'PCNX_DOWNLOADS_DIR', 'PCNX_CONNECTION_FILE',
+    'PCNX_SIM_SESSION_MODE', 'PCNX_SIM_SESSION_TTL_SECONDS', 'PCNX_SIM_DATA_SEED'];
   const saved = keys.map(key => process.env[key]);
   for (const key of keys) delete process.env[key];
   t.after(async () => {
@@ -39,6 +40,7 @@ test('the production import graph excludes sim modules unless the switch is exac
   const { createTestServer } = await import('./test-vault.mjs');
   await import('./mcp-server.mjs');
   const localPage = await readFile(new URL('./index.html', import.meta.url), 'utf8');
+  process.env.PCNX_SIM_DATA_SEED = '42';
   for (const flag of [undefined, '0', 'true']) {
     if (flag === undefined) delete process.env.PCNX_SIMULATOR;
     else process.env.PCNX_SIMULATOR = flag;
@@ -356,6 +358,174 @@ test('idle expiry only appears on a server request and affects each seeded conte
     const renewed = await app.runner.connect({ interactive: false });
     assert.equal(renewed.state, 'ready', JSON.stringify(renewed.auth_session.last_task));
   } finally {
+    await app.close();
+  }
+});
+
+test('weekday data is seed-stable, linked by episode, and models census and identity edge cases', async () => {
+  const { generateWeekdayData, outpatientSite, weekdayCensus, weekdayDate } = await import('./sim/weekday-data.mjs');
+  const { weekdaySearchClients } = await import('./sim/client-search.mjs');
+  const data = generateWeekdayData(42);
+  const other = generateWeekdayData(0);
+  assert.deepEqual(generateWeekdayData(42), data);
+  assert.notDeepEqual(other.notes, data.notes);
+  assert.throws(() => generateWeekdayData(0x1_0000_0000), RangeError);
+  assert.equal(generateWeekdayData(0xffff_ffff).clients.size, data.clients.size);
+
+  for (const dataset of [data, other]) {
+    assert.equal(dataset.admissions.filter(row => row.site === outpatientSite && !row.discharge).length, 190);
+    const openHousing = dataset.admissions.filter(row => row.site !== outpatientSite && !row.discharge);
+    assert.equal(openHousing.length, 480);
+    assert.ok(new Set(openHousing.map(row => row.site)).size > 1);
+    assert.ok([...dataset.clients.values()].every(row => row.name.startsWith('Fixture ') && /^0\d{5}$/.test(row.id)));
+    const key = ({ id, episode }) => `${id}-${episode}`;
+    const episode = new Map(dataset.admissions.map(row => [key(row), row]));
+    assert.equal(episode.size, dataset.admissions.length);
+    for (const group of ['authorizations', 'notes', 'services', 'discharges', 'eligibility', 'eligibilityChanges', 'diagnoses', 'medications', 'plans', 'drafts']) {
+      assert.ok(dataset[group].length > 0, group);
+      assert.ok(dataset[group].every(row => dataset.clients.has(row.id) && episode.get(key(row))?.site === row.site), group);
+    }
+    assert.ok(dataset.drafts.every(row => dataset.notes.some(note => key(note) === key(row) && note.day === row.day && note.status === 'Draft')));
+    for (const status of ['Closed', 'Submitted']) assert.ok(dataset.services.some(row => row.status === status));
+    assert.ok(dataset.services.every(row => dataset.notes.some(note => key(note) === key(row) && note.day === row.day && note.status === 'Final')));
+    assert.ok(dataset.notes.some(row => row.status === 'Final'));
+    assert.ok(dataset.eligibility.some(row => row.status === 'Inactive'));
+    assert.ok(dataset.eligibility.some(row => row.status === 'Active Coverage' && row.day > row.periodEnd));
+    assert.ok(dataset.admissions.some(row => !row.discharge && !dataset.eligibility.some(reply => key(reply) === key(row))));
+    assert.ok(dataset.authorizations.some(row => row.loc.startsWith('RBH') && row.site !== outpatientSite));
+    for (const loc of ['ASAM', 'RSS']) assert.ok(dataset.authorizations.some(row => row.loc.startsWith(loc) && row.site === outpatientSite));
+    assert.equal(new Set(dataset.authorizations.map(row => row.number)).size, dataset.authorizations.length);
+    assert.ok(dataset.authorizations.some(row => row.start > weekdayDate && row.status === 'Requested'));
+    assert.ok(dataset.authorizations.some(row => row.status === 'Approved' && dataset.authorizations.some(next =>
+      key(next) === key(row) && next.status === 'Approved' && row.start < next.start && next.start < row.end && row.end < next.end)));
+    const days = (from, to) => (Date.parse(to) - Date.parse(from)) / 86_400_000;
+    assert.ok(dataset.plans.every(row => row.site === outpatientSite
+      ? days(row.signed, row.day) === 30 && days(row.signed, row.alternate) === 90
+      : days(row.signed, row.day) === 15 && days(row.signed, row.alternate) === 30));
+  }
+
+  const { home, admission } = weekdaySearchClients(data);
+  const [canonical] = home;
+  const exact = rows => rows.filter(row => row.name === canonical.name && row.dob === canonical.dob);
+  assert.deepEqual(exact(home).map(row => row.id), [canonical.id]);
+  assert.deepEqual(exact(admission).map(row => row.id), [canonical.id, String(Number(canonical.id))]);
+  assert.ok(admission.some(row => row.name === canonical.name + ' Q' && row.dob === canonical.dob));
+  assert.ok(admission.some(row => row.name === canonical.name && row.dob !== canonical.dob));
+
+  const final = data.discharges.find(row => row.day === '2026-10-17');
+  const rangeStart = '2026-10-01';
+  const asOf = end => weekdayCensus(data.admissions, rangeStart, end);
+  const main = rows => rows.find(row => row.id === final.id && row.site === outpatientSite);
+  assert.equal(main(asOf('2026-10-22')).discharge, final.day);
+  assert.equal(main(asOf('2026-10-23')).discharge, '');
+  assert.ok(main(asOf(weekdayDate)).admission < rangeStart);
+  assert.ok(asOf(weekdayDate).some(row => row.id === final.id && row.site !== outpatientSite && !row.discharge));
+  const referral = data.discharges.find(row => row.reason.includes('Referral'));
+  assert.equal(asOf(weekdayDate).find(row => row.id === referral.id && row.episode === referral.episode).discharge, '');
+});
+
+test('seeded catalog exports preserve linked record counts and service batch separation', async () => {
+  const { generateWeekdayData } = await import('./sim/weekday-data.mjs');
+  const { catalogOutput } = await import('./sim/report-data.mjs');
+  const { crystalCsv } = await import('./sim/report-format.mjs');
+  const { reportById } = await import('./catalog.mjs');
+  const { inspectCsv } = await import('./csv.mjs');
+  const data = generateWeekdayData(42);
+  for (const [report, source, date_basis] of [
+    ['progress-note-status', data.notes],
+    ['provider-services-closed', data.services.filter(row => row.status === 'Closed')],
+    ['provider-services-submitted', data.services.filter(row => row.status === 'Submitted')],
+    ['discharge-reason', data.discharges],
+    ['county-aid-code', data.eligibility],
+    ['financial-eligibility-change', data.eligibilityChanges],
+    ['diagnosis-history', data.diagnoses, 'diagnosis-entry'],
+    ['medication-history', data.medications],
+    ['problem-list-reminder', data.plans, 'next-update'],
+    ['documents-in-draft', data.drafts]
+  ]) {
+    const spec = reportById(report);
+    const filters = { report, start_date: '2026-10-01', end_date: '2027-03-01', date_basis, programs: ['ALL'], format: 'csv' };
+    const { rows } = catalogOutput(spec, filters, 'No Data Found for Selected Parameters', data);
+    assert.equal(inspectCsv(crystalCsv(rows), spec, filters).records, source.length, report);
+  }
+});
+
+test('weekday census exports and identity searches use the configured seed through the unchanged connector', { timeout: 90000 }, async t => {
+  const dir = await isolated(t);
+  const { createServer } = await import('./server.mjs');
+  const { buildServer } = await import('./mcp-server.mjs');
+  const { generateWeekdayData, outpatientSite, weekdayCensus, weekdayDate } = await import('./sim/weekday-data.mjs');
+  process.env.PCNX_SIMULATOR = '1';
+  process.env.PCNX_STATE_DIR = dir;
+  for (const seed of ['', '-1', '4294967296', '0x42', '42\n']) {
+    process.env.PCNX_SIM_DATA_SEED = seed;
+    await assert.rejects(createServer({ port: 0 }), { code: 'INVALID_CONFIG' });
+  }
+  process.env.PCNX_SIM_DATA_SEED = '42';
+  const data = generateWeekdayData(42);
+  const [primary] = data.clients.values();
+  const [last_name, first_name] = primary.name.split(', ');
+  const [mm, dd, yyyy] = primary.dob.split('/');
+  const app = await createServer({ port: 0, browserWorkers: 2 });
+  const server = buildServer({ toolset: 'compact' });
+  const [ct, st] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: 'weekday-simulator-test', version: '1' });
+  const call = async (name, args) => {
+    const result = await client.callTool({ name, arguments: args });
+    assert.equal(result.isError, undefined, result.content[0].text);
+    return JSON.parse(result.content[0].text);
+  };
+  const capture = async (name, args, selection = {}) => {
+    const queued = await call(name, args);
+    const job = await call('pcnx_job', { job_id: queued.id, wait_ms: 25000 });
+    assert.equal(job.state, 'complete', name);
+    return call(name, { snapshot_id: job.id, ...selection });
+  };
+
+  try {
+    await server.connect(st);
+    await client.connect(ct);
+    assert.equal((await call('pcnx_connect', {})).state, 'ready');
+    const start = '2026-10-01';
+    const pull = async (report, options) => {
+      const job = await call('pcnx_report', { report, start_date: start, end_date: weekdayDate,
+        programs: ['ALL'], max_age_minutes: 0, wait_ms: 45000, ...options });
+      assert.equal(job.state, 'complete', report);
+      return job;
+    };
+    const census = await pull('census', { limit: 500 });
+    const tail = await call('pcnx_job', { job_id: census.id, output: 'rows', offset: census.rows.length, limit: 500 });
+    const rows = [...census.rows, ...tail.rows];
+    const expected = weekdayCensus(data.admissions, start, weekdayDate);
+    assert.equal(rows.length, expected.length);
+    assert.equal(rows.filter(row => row.Program !== outpatientSite && row['Patient Status'] === 'Active').length, 480);
+    assert.ok(rows.some(row => row['Patient ID'] === primary.id && row['Patient Name'] === primary.name));
+    assert.ok(census.result.date_scope.before_start > 0);
+    const carried = data.discharges.find(row => row.day === '2026-10-17');
+    assert.equal(rows.find(row => row['Patient ID'] === carried.id && row.Program === outpatientSite)['Patient Status'], 'Active');
+    const discharge = await pull('discharge-reason', { limit: 100 });
+    assert.ok(discharge.rows.some(row => row.PATID === carried.id && row['Form Status'] === 'Final'));
+    const [authorizations, coverage] = await Promise.all([
+      pull('authorization-status', { limit: 500, date_basis: 'authorization-entry' }),
+      pull('county-aid-code', { limit: 500 })
+    ]);
+    const forPrimary = authorizations.rows.filter(row => row['Member ID'] === primary.id);
+    assert.ok(forPrimary.some(row => row['Authorization Level Of Care'].startsWith('RSS')));
+    assert.ok(forPrimary.some(row => row['Authorization Level Of Care'].startsWith('RBH')));
+    assert.ok(coverage.rows.some(row => row['Patid-Ep'] === `${primary.id}-01` && row.Name === primary.name));
+
+    const home = await capture('pcnx_patient_search', { query: String(Number(primary.id)) });
+    assert.deepEqual(home.rows.map(row => row.source_patid), [primary.id]);
+    const lookup = await capture('pcnx_sage_client_lookup', { last_name, first_name, dob: `${yyyy}-${mm}-${dd}` });
+    assert.equal(lookup.source.identity_match.status, 'ambiguous_ids');
+    assert.deepEqual(lookup.source.identity_match.exact_source_patids, [primary.id, String(Number(primary.id))]);
+    assert.ok(lookup.source.identity_match.near_candidates.some(row => row.reason === 'middle_initial'));
+    const chart = await capture('pcnx_patient_chart', { parts: ['profile'], patid: primary.id, expected_name: primary.name }, { parts: ['profile'] });
+    assert.equal(chart.source.identity.source_patid, primary.id);
+    assert.equal(chart.source.profile.identity.header_verified, true);
+  } finally {
+    await client.close();
+    await server.close();
     await app.close();
   }
 });
