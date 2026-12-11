@@ -5,7 +5,7 @@ import { replayPython } from './replay-python.mjs';
 
 const jobTools = new Set(['pcnx_report', 'pcnx_billing_export', 'pcnx_patient_chart', 'pcnx_sage_client_lookup']);
 
-async function replay() {
+async function replay(day) {
   const python = replayPython();
   const state = await mkdtemp(path.join(tmpdir(), 'pcnx-weekday-'));
   let app, server, client, finishActivity;
@@ -16,7 +16,7 @@ async function replay() {
     process.env.PCNX_SIMULATOR = '1';
     process.env.PCNX_STATE_DIR = state;
     process.env.PCNX_PYTHON = python;
-    const { dispatchWeekdayWaves, weekdaySchedule, replaySeed, morning } = await import('./replay-profile.mjs');
+    const { dispatchWeekdayWaves, weekdaySchedule, shortSchedule, replaySeed, morning } = await import('./replay-profile.mjs');
     process.env.PCNX_SIM_DATA_SEED = String(replaySeed);
     const [{ createServer }, { createClient }, { buildServer }, { Client }, { InMemoryTransport },
       { sampleActivity, scorecard }, { pacificDay }] = await Promise.all([
@@ -38,7 +38,7 @@ async function replay() {
       start: async () => { throw new Error('Replay cannot start a different service.'); }
     });
     server = buildServer({ api, toolset: 'compact' });
-    client = new Client({ name: 'sim-weekday', version: '1' });
+    client = new Client({ name: `sim-${day}`, version: '1' });
     const [ct, st] = InMemoryTransport.createLinkedPair();
     await server.connect(st);
     await client.connect(ct);
@@ -61,7 +61,7 @@ async function replay() {
     };
     const started = performance.now();
     const firstDay = pacificDay(Date.now());
-    const scheduled = weekdaySchedule();
+    const scheduled = day === 'short' ? shortSchedule() : weekdaySchedule();
     const morningRequests = new Map();
     const scheduledCalls = scheduled.reduce((total, group) => total + group.requests.length, 1);
     let readyMs = null, catalogRequests = 0, dispatchedCalls = 1;
@@ -90,8 +90,10 @@ async function replay() {
       usage: usage?.by_day_caller_kind ?? [],
       elapsedMs: performance.now() - started, readyMs, browserLaunches, telemetry: finishActivity(), mcpErrors
     });
-    const { failed, unfinished } = report.jobs;
-    return { report, ok: readyMs !== null && dispatchedCalls === scheduledCalls && !failed && !unfinished && !Object.keys(mcpErrors).length };
+    const { failed, unfinished, complete } = report.jobs;
+    // Every short-profile call after connecting is expected to produce one distinct job.
+    const completedShortWork = day !== 'short' || complete === scheduledCalls - 1;
+    return { report, ok: readyMs !== null && dispatchedCalls === scheduledCalls && !failed && !unfinished && !Object.keys(mcpErrors).length && completedShortWork };
   } finally {
     finishActivity?.();
     try {
@@ -104,12 +106,12 @@ async function replay() {
 }
 
 const [option, day, ...rest] = process.argv.slice(2);
-if (process.env.PCNX_SIMULATOR !== '1' || option !== '--day' || day !== 'weekday' || rest.length) {
-  console.error('SIM_REPLAY_INVALID_CONFIG: Set PCNX_SIMULATOR=1 and pass --day weekday.');
+if (process.env.PCNX_SIMULATOR !== '1' || option !== '--day' || !['weekday', 'short'].includes(day) || rest.length) {
+  console.error('SIM_REPLAY_INVALID_CONFIG: Set PCNX_SIMULATOR=1 and pass --day weekday or --day short.');
   process.exitCode = 1;
 } else {
   try {
-    const { report, ok } = await replay();
+    const { report, ok } = await replay(day);
     console.log(JSON.stringify(report, null, 2));
     if (!ok) process.exitCode = 1;
   } catch {

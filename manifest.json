@@ -74,7 +74,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/README.md",
-      "sha256": "a57053d442ca9fbfc5d2ec9bba3341ce21979460503eeb117423ec8aeb53e730"
+      "sha256": "a9145117f662e46e1588e1ccea41075f1edfb3ed1bab70982d702e5354faf006"
     },
     {
       "path": "outputs/pcnx-report-runner/Start PCNX Reports.cmd",
@@ -911,6 +911,10 @@
     {
       "path": "outputs/pcnx-report-runner/proof-scripts-tomloracle.py",
       "sha256": "28d1fe11a5efcc0186c6bac638139c65b2855e2fa69d418b186360105f6cb334"
+    },
+    {
+      "path": "outputs/pcnx-report-runner/proof-sim-replay-short.test.mjs",
+      "sha256": "d0e92fb25357a4f20984e454f496108127e91c669fc2ed45467e125bff175f96"
     },
     {
       "path": "outputs/pcnx-report-runner/proof-store-bridges.test.mjs",
