@@ -507,11 +507,13 @@ test('status messages say plainly that automatic sign-in retries by itself, and 
 });
 
 // ---- ending a streak through the server: any verified clean Home ------------------------------------------------------
-test('status reads only observe: they never route and never reset the streak by themselves', async () => {
+test('status reads only observe: they never route and never reset the streak by themselves', async t => {
   const c = clock(), dir = await tempDir(), g = await guardIn(dir, c);
   await g.settle(await g.reserve('sign_in'), { ok: false, stop_code: 'credentials_required' });
   const x = makeRunner({ guard: g, signed: true });
   x.r.idleReloadPage = x.r.page;
+  // Advance the reconnect clock without letting the independent Home watcher run.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const { app, done } = await serve({ runner: x.r, autoReconnect: g });
   try {
     c.advance(24 * 3600000);
