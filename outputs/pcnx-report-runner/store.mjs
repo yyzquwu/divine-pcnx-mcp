@@ -49,8 +49,11 @@ export class Store {
       CREATE INDEX IF NOT EXISTS jobs_document_parent ON jobs(json_extract(d,'$.filters.index_snapshot_id')) WHERE json_extract(d,'$.filters.report')='patient-documents' AND json_extract(d,'$.filters.action')='document';
       CREATE INDEX IF NOT EXISTS batches_k_at ON batches(k,at);
       CREATE INDEX IF NOT EXISTS batches_all ON batches(report,json_extract(d,'$.filters.programs'));
-      CREATE INDEX IF NOT EXISTS rows_patient_nocase ON rows(batch,patid COLLATE NOCASE);
+      DROP INDEX IF EXISTS rows_patient_nocase;
+      CREATE INDEX IF NOT EXISTS rows_patient_query ON rows(batch,patid COLLATE NOCASE,seq,site,status) WHERE patid != '';
       CREATE INDEX IF NOT EXISTS rows_site_status ON rows(batch,site COLLATE NOCASE,status COLLATE NOCASE);
+      CREATE INDEX IF NOT EXISTS rows_end_date_query ON rows(batch,end_date,seq,patid,site,status) WHERE end_date IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS rows_loc_query ON rows(batch,loc COLLATE NOCASE,seq,patid,site,status) WHERE loc IS NOT NULL AND loc != '';
       CREATE INDEX IF NOT EXISTS history_site_status ON history_entries(batch,site COLLATE NOCASE,status COLLATE NOCASE);`);
     // JSON field order is not request scope. Migrate internal lookup keys atomically;
     // original filters, source metadata, IDs, rowids and evidence bytes are retained.
@@ -102,8 +105,11 @@ export class Store {
     return value;
   }
   stmt(sql) {
-    if (!this.stmts.has(sql)) { if (this.stmts.size >= 64) this.stmts.delete(this.stmts.keys().next().value); this.stmts.set(sql,this.db.prepare(sql)); }
-    return this.stmts.get(sql);
+    let s = this.stmts.get(sql);
+    if (s) { this.stmts.delete(sql); this.stmts.set(sql, s); return s; }
+    if (this.stmts.size >= 128) this.stmts.delete(this.stmts.keys().next().value);
+    s = this.db.prepare(sql); this.stmts.set(sql, s);
+    return s;
   }
   job(id) { const r = this.stmt('SELECT d FROM jobs WHERE id=?').get(id); return r ? JSON.parse(r.d) : null; }
   // The first hold keeps its original metadata; repeated holds do not move hold_since or the triggering job.
@@ -130,15 +136,22 @@ export class Store {
     if(!Number.isFinite(Date.parse(b.generated_at))||Date.parse(b.generated_at)>Date.now()+60000||reportById(b.report)?.history&&!b.quality||last&&last.id!==b.id&&['failed','waiting_sign_in'].includes(last.state))return null;
     return this.job(b.id);
   }
-  snapshots() { return this.stmt('SELECT d FROM batches ORDER BY rowid DESC LIMIT 100').all().map(r => this.fresh(JSON.parse(r.d))); }
+  snapshots() {
+    const attempts = new Map();
+    return this.stmt('SELECT d FROM batches ORDER BY rowid DESC LIMIT 100').all().map(r => this.fresh(JSON.parse(r.d), attempts));
+  }
   latest(report, history=false) {
     for (const r of this.stmt("SELECT d FROM batches WHERE report=? AND json_extract(d,'$.filters.programs')='[\"ALL\"]' ORDER BY rowid DESC").iterate(report)) { const b=JSON.parse(r.d); if (!history || b.quality) return b; }
   }
-  fresh(b) {
-    const f=b.filters,r=this.stmt(`SELECT d FROM jobs WHERE ${scopeWhere} ORDER BY rowid DESC LIMIT 1`).get(f.report,JSON.stringify([...f.programs].sort()),f.date_basis||'');
-    const attempt = r && JSON.parse(r.d);
+  fresh(b, attempts) {
+    const f=b.filters,progs=JSON.stringify([...f.programs].sort()),basis=f.date_basis||'';
+    const scopeKey=attempts?`${f.report}\0${progs}\0${basis}`:null;
+    let attempt;
+    if(attempts&&attempts.has(scopeKey))attempt=attempts.get(scopeKey);
+    else{const r=this.stmt(`SELECT d FROM jobs WHERE ${scopeWhere} ORDER BY rowid DESC LIMIT 1`).get(f.report,progs,basis);attempt=r&&JSON.parse(r.d);if(attempts)attempts.set(scopeKey,attempt);}
     const failed = attempt && ['failed','waiting_sign_in'].includes(attempt.state) && attempt.id !== b.id;
-    return { ...b, age_minutes: Math.round((Date.now() - Date.parse(b.generated_at)) / 60000), stale: Date.now() - Date.parse(b.generated_at) > 86400000 || !!failed, last_refresh: attempt ? { id: attempt.id, state: attempt.state, code: attempt.code, message: attempt.message } : null };
+    const ts = Date.now(), gen = Date.parse(b.generated_at);
+    return { ...b, age_minutes: Math.round((ts - gen) / 60000), stale: ts - gen > 86400000 || !!failed, last_refresh: attempt ? { id: attempt.id, state: attempt.state, code: attempt.code, message: attempt.message } : null };
   }
   async ingest(j, dir) {
     const f = path.join(dir, j.result.name);
@@ -251,6 +264,8 @@ export class Store {
     registerReadFunctions(this.db); // DEFECT-DATAIN-08: the fallback normalises whitespace exactly as ingest does
     const siteSql = fallbackSql(report,'site'), statusSql = fallbackSql(report,'status'); // L: derived-columns.mjs read-time fallback for captures stored with an empty column
     for (const [k,c] of [['patid','patid'],['site',siteSql],['status',statusSql],['level_of_care','loc']]) if (v[k]) { w.push(`${c}=? COLLATE NOCASE`); args.push(v[k].trim()); }
+    if (v.patid) w.push("patid!=''");
+    if (v.level_of_care) w.push("loc!=''");
     if (v.end_from) { w.push('end_date>=?'); args.push(v.end_from); }
     if (v.end_to) { w.push('end_date<=?'); args.push(v.end_to); }
     const where = w.join(' AND ');
@@ -258,11 +273,11 @@ export class Store {
       totals:this.stmt(`SELECT COUNT(*) records,COUNT(DISTINCT patid) unique_clients FROM rows WHERE ${where}`).get(...args),
       groups:this.stmt(`SELECT ${siteSql} site,${statusSql} status,COUNT(*) records,COUNT(DISTINCT patid) unique_clients FROM rows WHERE ${where} GROUP BY 1,2 ORDER BY 1,2`).all(...args)
     })),{totals,groups}=summary;
-    const rows = this.db.prepare(`SELECT d FROM rows WHERE ${where} ORDER BY seq LIMIT ? OFFSET ?`).all(...args,limit,offset).map(r => JSON.parse(r.d));
+    const rows = this.stmt(`SELECT d FROM rows WHERE ${where} ORDER BY seq LIMIT ? OFFSET ?`).all(...args,limit,offset).map(r => JSON.parse(r.d));
     const snapshot=this.fresh(b);this.sourceUnchanged(revision);
     const next = offset + rows.length < totals.records ? offset + rows.length : null;
     this.servedPage(listing, v, b, next);
-    return { snapshot, filters: v, ...totals, groups:structuredClone(groups), rows, offset, limit, next_offset: next, ...(next !== null ? {next_query: {...v, snapshot_id: b.id, limit, offset: next}} : {}) };
+    return { snapshot, filters: v, ...totals, groups:groups.map(g=>({...g})), rows, offset, limit, next_offset: next, ...(next !== null ? {next_query: {...v, snapshot_id: b.id, limit, offset: next}} : {}) };
   }
   history(report,v={}) {
     const med=report==='medication-history', dates=med?['review_date','start_date','end_date']:['diagnosis_date','entry_date','submission_date','resolved_date'];
@@ -285,7 +300,7 @@ export class Store {
     if(v.date_from){w.push(`json_extract(d,'$.${v.date_field}')>=?`);args.push(v.date_from);}
     if(v.date_to){w.push(`json_extract(d,'$.${v.date_field}')<=?`);args.push(v.date_to);}
     const where=w.join(' AND '),counts=this.calculation(JSON.stringify(['history-summary-v1',b.id,b.sha256,where,args]),()=>this.stmt(`SELECT COUNT(*) records,COUNT(DISTINCT patid) unique_clients,COUNT(DISTINCT seq) source_rows FROM history_entries WHERE ${where}`).get(...args));
-    const rows=this.db.prepare(`SELECT d FROM history_entries WHERE ${where} ORDER BY seq,slot LIMIT ? OFFSET ?`).all(...args,limit,offset).map(r=>JSON.parse(r.d));
+    const rows=this.stmt(`SELECT d FROM history_entries WHERE ${where} ORDER BY seq,slot LIMIT ? OFFSET ?`).all(...args,limit,offset).map(r=>JSON.parse(r.d));
     const snapshot=this.fresh(b);this.sourceUnchanged(revision);
     const next=offset+rows.length<counts.records?offset+rows.length:null;
     this.servedPage(listing,v,b,next);
