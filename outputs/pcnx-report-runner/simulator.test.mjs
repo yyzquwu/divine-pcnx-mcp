@@ -27,6 +27,103 @@ async function isolated(t) {
   return dir;
 }
 
+test('the weekday replay CLI requires both an explicit simulator switch and the weekday profile', async t => {
+  const dir = await isolated(t);
+  for (const [enabled, profile] of [['0', 'weekday'], ['1', 'unknown']]) {
+    const child = spawn(process.execPath, [
+      fileURLToPath(new URL('./sim/replay.mjs', import.meta.url)), '--day', profile
+    ], {
+      env: { ...process.env, PCNX_SIMULATOR: enabled, PCNX_STATE_DIR: dir },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 10000
+    });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    assert.deepEqual(await once(child, 'close'), [1, null]);
+    assert.equal(stdout, '');
+    assert.match(stderr, /^SIM_REPLAY_INVALID_CONFIG:/);
+  }
+});
+
+test('the replay profile has distinct callers, overlapping morning demand and realistic date windows', async () => {
+  const { weekdaySchedule, msPerMinute } = await import('./sim/replay-profile.mjs');
+  const groups = weekdaySchedule();
+  assert.deepEqual(groups, weekdaySchedule());
+  assert.equal(new Set(groups.map(group => group.caller)).size, groups.length);
+  const at = time => groups.find(group => group.caller.endsWith(time));
+  assert.equal(at('0645').requests.length, 15);
+  assert.equal(at('0730').requests.filter(r => r.name === 'pcnx_report').length, 12);
+  assert.deepEqual(at('0815').requests, at('0825').requests);
+  assert.equal(at('0825').delay - at('0815').delay, 10 * msPerMinute);
+  assert.deepEqual(at('1045').requests, at('1630').requests);
+  assert.ok(at('0930').requests.every(r => r.name === 'pcnx_query'));
+  assert.equal(at('1300').requests.filter(r => r.name === 'pcnx_billing_export').length, 3);
+});
+
+test('the replay scorecard separates repeats, joins, waits and kept windows without copying payloads', async () => {
+  const { scorecard } = await import('./sim/replay-scorecard.mjs');
+  const stamp = ms => new Date(ms).toISOString();
+  const filters = { report: 'census', start_date: '2026-01-01', end_date: '2026-01-02', programs: ['ALL', 'private-test-value'] };
+  const complete = { filters, state: 'complete', created_at: stamp(0), started_at: stamp(40), finished_at: stamp(250) };
+  const output = scorecard({
+    jobs: [
+      { ...complete, result: { rows: ['private-test-value'] }, performance: { worker_reused: false, worker_acquire_ms: 100 } },
+      { ...complete, filters: { ...filters, programs: [...filters.programs].reverse() }, finished_at: stamp(600),
+        performance: { worker_reused: true, worker_acquire_ms: 20 } },
+      { ...complete, state: 'failed', code: 'REPORT_DATE_REVIEW_REQUIRED' },
+      { filters, state: 'waiting_sign_in', created_at: stamp(0) }
+    ],
+    catalogRequests: 6, morningRequests: new Map([['caseload', 4]]),
+    usage: [
+      { kind: 'census', requested_by: 'caseload', reused: 1, joined: 1 },
+      { kind: 'census', requested_by: 'leadership', reused: 1, joined: 0 },
+      { kind: 'patient-documents:index', requested_by: 'caseload', reused: 99, joined: 99 }
+    ],
+    telemetry: { workMs: 60000, heldMs: 6000, heldJobs: new Set(['a', 'b']), personJobs: new Set(['a']) },
+    readyMs: null, elapsedMs: 66000, browserLaunches: 2, scheduledCalls: 8, dispatchedCalls: 7, mcpErrors: {}
+  });
+  assert.deepEqual(output.catalog_exports, {
+    completed: 2, distinct_windows: 1, repeated: 1, windows_by_export_count: { 2: 1 },
+    exports_per_window_by_report: { census: [2] }
+  });
+  assert.deepEqual(output.catalog_requests, { all: 6, reused: 2, joined: 1, morning: 4, morning_reused: 1, morning_joined: 1 });
+  assert.deepEqual(output.jobs, {
+    submitted: 4, complete: 2, failed: 1, unfinished: 1, held: 2, needed_person: 1,
+    failed_by_code: { REPORT_DATE_REVIEW_REQUIRED: 1 }
+  });
+  assert.deepEqual(output.by_report.census.latency_ms, { count: 3, p50: 250, p95: 600 });
+  assert.deepEqual(output.queue_wait_ms, { count: 3, p50: 40, p95: 40 });
+  assert.deepEqual(output.worker_acquire_ms, {
+    kept_window: { count: 1, p50: 20, p95: 20 },
+    new_window: { count: 1, p50: 100, p95: 100 },
+    unclassified: { count: 0, p50: null, p95: null }
+  });
+  assert.equal(output.held_minutes, 0.1);
+  assert.equal(output.work_minutes, 1);
+  assert.equal(output.ready_at_home_ms, null);
+  assert.doesNotMatch(JSON.stringify(output), /private-test-value|2026-01-/);
+});
+
+test('weekday wave timers start only at verified Home and retain their scheduled offsets', async () => {
+  const { dispatchWeekdayWaves, msPerMinute, weekdaySchedule } = await import('./sim/replay-profile.mjs');
+  const groups = weekdaySchedule().slice(0, 2);
+  const offsets = [];
+  const callers = [];
+  const wait = async offset => { offsets.push(offset); };
+  const dispatch = async ({ caller }) => { callers.push(caller); };
+  const { promise: ready, resolve: markReady } = Promise.withResolvers();
+  const running = dispatchWeekdayWaves(groups, ready, dispatch, wait);
+  await Promise.resolve();
+  assert.deepEqual(offsets, []);
+  markReady(true);
+  assert.deepEqual(await running, groups.map(() => ({ status: 'fulfilled', value: undefined })));
+  assert.deepEqual(offsets, [5 * msPerMinute, 10 * msPerMinute]);
+  assert.deepEqual(callers, groups.map(({ caller }) => caller));
+  assert.deepEqual(await dispatchWeekdayWaves(groups, Promise.resolve(false), dispatch, wait), []);
+  assert.equal(offsets.length, 2);
+});
+
 test('the production import graph excludes sim modules unless the switch is exactly 1', async t => {
   const dir = await isolated(t);
   const simulatorRoot = new URL('./sim/', import.meta.url).href;
