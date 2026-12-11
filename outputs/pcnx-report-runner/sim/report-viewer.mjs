@@ -116,18 +116,19 @@ export async function installReportRoutes(context, authenticated, weekday, searc
     }
     const filters = readFilters(searchParams, download);
     if (!filters || !await authenticated()) return route.fallback();
+    const catalogFault = reportSpecs.has(filters.report) ? fault?.name : undefined;
     const headers = { 'cache-control': 'no-store' };
     if (!download) {
-      if (fault?.name === 'browser-disconnect') return route.abort('connectionaborted');
-      if (fault?.name === 'stuck-processing') {
+      if (catalogFault === 'browser-disconnect') return route.abort('connectionaborted');
+      if (catalogFault === 'stuck-processing') {
         return route.fulfill({ headers, contentType: 'text/html; charset=utf-8', body: html('<p role="status">Processing Report</p>') });
       }
-      if (fault?.name === 'slow-report') await fault.wait();
+      if (catalogFault === 'slow-report') await fault.wait();
       return route.fulfill({ headers, contentType: 'text/html; charset=utf-8', body: viewerPage(reportOutput(filters, weekday), searchParams) });
     }
-    if (fault?.name === 'interrupted-download') return route.abort('connectionreset');
+    if (catalogFault === 'interrupted-download') return route.abort('connectionreset');
     headers['content-disposition'] = `attachment; filename="${filters.report}.${filters.format}"`;
-    const corrupt = fault?.name === 'corrupt-download';
+    const corrupt = catalogFault === 'corrupt-download';
     const output = corrupt ? undefined : reportOutput(filters, weekday);
     return route.fulfill({
       headers,

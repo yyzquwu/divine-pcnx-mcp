@@ -403,7 +403,7 @@ test('the simulator cycles delay schedules without random sampling', async t => 
 test('named simulator faults produce deterministic local browser states', { timeout: 120000 }, async t => {
   const dir = await isolated(t);
   const { createServer } = await import('./server.mjs');
-  const { launchRunnerBrowser, newRunnerContext, origin } = await import('./report.mjs');
+  const { launchRunnerBrowser, newRunnerContext, origin, workbookVerdict } = await import('./report.mjs');
   const { viewerOrigin, viewerPath } = await import('./sim/report-forms.mjs');
   const { webnowOrigin, webnowPath } = await import('./sim/chart-documents.mjs');
   const home = origin + '/#/home';
@@ -411,6 +411,9 @@ test('named simulator faults produce deterministic local browser states', { time
     report: 'census', start_date: '2026-10-01', end_date: '2026-10-31', programs: 'ALL'
   });
   const viewer = viewerOrigin + viewerPath + '?' + params;
+  const billingParams = new URLSearchParams({ report: 'eob-summary', start_date: '2026-10-20', end_date: '2026-10-27' });
+  const billingViewer = viewerOrigin + viewerPath + '?' + billingParams;
+  const exportUrl = query => viewerOrigin + '/AvatarNX-ReportViewer/sim/export?' + query;
   process.env.PCNX_SIMULATOR = '1';
   process.env.PCNX_STATE_DIR = path.join(dir, 'baseline');
   const baseline = await createServer({ port: 0 });
@@ -499,6 +502,8 @@ test('named simulator faults produce deterministic local browser states', { time
     await page.goto(viewer);
     assert.equal(await page.getByRole('status').textContent(), 'Processing Report');
     assert.equal(await page.locator('#Viewer').count(), 0);
+    assert.equal((await page.goto(billingViewer)).ok(), true);
+    assert.equal(await page.locator('#Viewer').count(), 1);
   }, { signed: true });
   await scenario('browser-disconnect', async page => {
     await assert.rejects(page.goto(viewer), /ERR_CONNECTION_ABORTED/);
@@ -508,6 +513,11 @@ test('named simulator faults produce deterministic local browser states', { time
   await scenario('interrupted-download', async page => {
     assert.equal((await page.goto(viewer)).ok(), true);
     await assert.rejects(page.goto(viewerOrigin + '/AvatarNX-ReportViewer/sim/export?' + params + '&format=csv'), /ERR_CONNECTION_RESET/);
+    const [download] = await Promise.all([
+      page.waitForEvent('download'),
+      assert.rejects(page.goto(exportUrl(billingParams + '&format=xlsx')), /Download is starting|ERR_ABORTED/)
+    ]);
+    assert.equal(workbookVerdict(await readFile(await download.path())).ok, true);
   }, { signed: true });
   await scenario('webnow-delay', async page => {
     const begin = performance.now();
