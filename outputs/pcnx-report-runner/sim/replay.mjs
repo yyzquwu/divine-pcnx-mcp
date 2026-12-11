@@ -1,15 +1,12 @@
-import { execFileSync } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { replayPython } from './replay-python.mjs';
 
 const jobTools = new Set(['pcnx_report', 'pcnx_billing_export', 'pcnx_patient_chart', 'pcnx_sage_client_lookup']);
 
 async function replay() {
-  const python = process.env.PCNX_PYTHON || execFileSync(process.platform === 'win32' ? 'python.exe' : 'python3',
-    ['-I', '-B', '-c', 'import sys; print(sys.executable)'],
-    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 10000, windowsHide: true }).trim();
-  if (!path.isAbsolute(python)) throw new Error('Replay requires an absolute Python executable path.');
+  const python = replayPython();
   const state = await mkdtemp(path.join(tmpdir(), 'pcnx-weekday-'));
   let app, server, client, finishActivity;
   try {
