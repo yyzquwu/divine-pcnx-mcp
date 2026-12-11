@@ -8,8 +8,9 @@ export function parseCsv(text) {
   const rows = []; let row = [], value = '', closed = false, i = 0;
   text = text.replace(/^\uFEFF/, '');
   const n = text.length;
+  const bareCell = /[^,"\r\n]*/y;
   while (i < n) {
-    let c = text.charCodeAt(i);
+    const c = text.charCodeAt(i);
     if (c === 34 && !value && !closed) {
       let j = i + 1;
       for (;;) {
@@ -27,9 +28,9 @@ export function parseCsv(text) {
       continue;
     }
     if (closed || c === 34) throw new Error('Malformed CSV.');
-    let j = i + 1;
-    while (j < n) { c = text.charCodeAt(j); if (c === 44 || c === 13 || c === 10 || c === 34) break; j++; }
-    value += text.slice(i, j); i = j;
+    bareCell.lastIndex = i;
+    bareCell.test(text); // Advances lastIndex without allocating a match array.
+    value += text.slice(i, bareCell.lastIndex); i = bareCell.lastIndex;
   }
   if (value || closed || row.length) { row.push(value); rows.push(row); }
   return rows;
