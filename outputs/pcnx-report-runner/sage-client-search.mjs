@@ -66,8 +66,8 @@ export function sageNearReason(request,c){
 // printed, sorted. Two printed Patient IDs are never merged into one match, even when they differ only by leading zeros
 // (DEFECT-DATAIN-04, Dec 3 2026; pcnx_match follows the same rule). near_candidates is sorted by Patient ID and name.
 export function sageIdentityMatch(request,candidates,exhausted){
- const full=request.first_name&&request.dob,whole=c=>full&&nameKey(c.name)===nameKey(`${request.first_name} ${request.last_name}`)&&c.dob===request.dob;
- const ids=new Set(),exact=candidates.filter(c=>whole(c)&&!sageSplitDiffers(request,c.name));
+ const full=request.first_name&&request.dob,whole=full?nameKey(`${request.first_name} ${request.last_name}`):null;
+ const ids=new Set(),exact=full?candidates.filter(c=>c.dob===request.dob&&nameKey(c.name)===whole&&!sageSplitDiffers(request,c.name)):[];
  for(const c of exact)ids.add(c.patid);
  const sources=[...new Set(exact.map(c=>c.source_patid))].sort();
  const conflicting=exact.some(c=>candidates.some(x=>x.patid===c.patid&&(x.dob!==c.dob||nameKey(x.name)!==nameKey(c.name))));
