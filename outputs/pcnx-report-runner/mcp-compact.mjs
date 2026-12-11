@@ -59,13 +59,28 @@ const SAVED_DATA_KEYS = new Set(['rows', 'entries', 'items']);
 const isContinuation = value => typeof value.tool === 'string' && Object.keys(value).every(k => k === 'tool' || k === 'arguments');
 const compactOnly = value => {
   if (typeof value === 'string') return value.replace(legacyText, m => legacyProse[m]);
-  if (Array.isArray(value)) return value.map(compactOnly);
+  if (Array.isArray(value)) {
+    let copy;
+    for (let i = 0; i < value.length; i++) {
+      const original = value[i];
+      const rewritten = compactOnly(original);
+      if (rewritten !== original) (copy ??= value.slice())[i] = rewritten;
+    }
+    return copy ?? value;
+  }
   if (value === null || typeof value !== 'object') return value;
   if (isContinuation(value) && Object.hasOwn(legacyProse, value.tool)) {
     const { tool, ...rest } = value;
     return legacyRefs[tool] ? { tool: legacyRefs[tool], ...compactOnly(rest) } : { note: 'No compact continuation for this result; use the compact tool list.' };
   }
-  return Object.fromEntries(Object.entries(value).map(([k, x]) => [k, SAVED_DATA_KEYS.has(k) ? x : compactOnly(x)]));
+  let copy;
+  for (const key of Object.keys(value)) {
+    if (SAVED_DATA_KEYS.has(key)) continue;
+    const original = value[key];
+    const rewritten = compactOnly(original);
+    if (rewritten !== original) (copy ??= { ...value })[key] = rewritten;
+  }
+  return copy ?? value;
 };
 
 export function registerCompact(server, { api, readFile }) {
@@ -74,6 +89,7 @@ export function registerCompact(server, { api, readFile }) {
   }, async v => {
     try {
       const { _images = [], ...data } = await fn(v);
+      // Shared branches are only used for this synchronous serialization, never returned to clients.
       return { content: [{ type: 'text', text: JSON.stringify(compactOnly(data)) }, ..._images] };
     } catch (e) { return errorResult({ ...e, message: compactOnly(e.message) }); }
   });
