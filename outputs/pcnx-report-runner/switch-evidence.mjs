@@ -156,14 +156,25 @@ export function flushSwitchEvidence(){try{return current?current.flush():Promise
 
 // ---- Fact builders (pure): the stricter rule's verdict from what the call site already holds ----
 const allZero=c=>!!c&&EVIDENCE_HOME_FORMS.every(f=>c[f]===0);
+const homeFacts=counts=>{
+  const facts={};
+  if(counts)for(const f of EVIDENCE_HOME_FORMS)facts[f]=counts[f];
+  return facts;
+};
 // pageKind's observer value {home_clean, seen, blocking}.
 export function homeClassifyFacts(o){
   const seen=o?.seen&&typeof o.seen==='object'?o.seen:null,today=o?.home_clean===true?'home_clean':'unknown';
-  return {...(seen?Object.fromEntries(EVIDENCE_HOME_FORMS.map(f=>[f,seen[f]])):{}),read:seen?'ok':'unreadable',today,stricter:today==='home_clean'&&allZero(seen)?'home_clean':'unknown'};
+  const facts=homeFacts(seen);
+  facts.read=seen?'ok':'unreadable';
+  facts.today=today;
+  facts.stricter=today==='home_clean'&&allZero(seen)?'home_clean':'unknown';
+  return facts;
 }
 // homeProof: counts (homeFormCounts result or null), read ('ok','unreadable','closed') and today's final state.
 export function homeTeardownFacts(counts,read,today){
-  const facts={...(counts?Object.fromEntries(EVIDENCE_HOME_FORMS.map(f=>[f,counts[f]])):{}),read,today};
+  const facts=homeFacts(counts);
+  facts.read=read;
+  facts.today=today;
   // The stricter proof refuses at the content point (before authentication) when any form is counted or the count cannot
   // be read; otherwise it ends as today's. A read that lost to a closing page decides nothing.
   if(read!=='closed')facts.stricter=read==='ok'&&allZero(counts)?today:'home_content';

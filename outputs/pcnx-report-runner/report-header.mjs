@@ -52,7 +52,9 @@ const ALL_PATIENTS = /^(?:all\b|n\/a\b|none\b)/i;
 export const HEADER_BASIS_NAMES = Object.freeze({ 'diagnosis-date': 'Diagnosis Date', 'diagnosis-entry': 'Submission Date' });
 const iso = (m, d, y) => `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
 const norm = s => s.replace(/\s+/g, ' ').trim().toLowerCase();
-const titlesOf = r => r ? [r.form, ...(r.csv_titles || [])].filter(t => typeof t === 'string' && t.trim().split(/\s+/).length >= 2).map(norm) : [];
+const normalizedTitle = t => typeof t === 'string' && t.trim().split(/\s+/).length >= 2 ? norm(t) : null;
+const catalogTitles = new Map(reports.flatMap(r => [r.form, ...(r.csv_titles || [])]).map(t => [t, normalizedTitle(t)]));
+const titlesOf = r => r ? [r.form, ...(r.csv_titles || [])].map(t => catalogTitles.has(t) ? catalogTitles.get(t) : normalizedTitle(t)).filter(t => t !== null) : [];
 // The verdict on one header text for one request. Pure: no browser, clock or file access; the same input always gives the same
 // output. Returns { ok, legacy, recognised: [{ rule, contradicts }], contradictions: [rule] } and never any header text, so it can
 // be replayed over saved headers with counts only. legacy is today's rule (with date_boundaries applied when that rule is on).
@@ -188,8 +190,8 @@ export function headerShape(h) {
 export const MAX_PARENT_LINES = 24;
 export function headerPart(text, spec) {
   const marks = new Set([...(requiredColumns[spec?.id] || []), ...(typeof spec?.date_field === 'string' ? [spec.date_field] : Object.values(spec?.date_field || {}))].map(s => String(s).trim().toLowerCase()));
-  const lines = String(text ?? '').slice(0, MAX_TEXT).split(/\r?\n/), cut = lines.findIndex(l => marks.has(l.replace(/\s+/g, ' ').trim().toLowerCase()));
-  return (cut < 0 ? lines : lines.slice(0, cut)).slice(0, MAX_PARENT_LINES).join('\n');
+  const lines = String(text ?? '').slice(0, MAX_TEXT).split(/\r?\n/, MAX_PARENT_LINES), cut = lines.findIndex(l => marks.has(l.replace(/\s+/g, ' ').trim().toLowerCase()));
+  return (cut < 0 ? lines : lines.slice(0, cut)).join('\n');
 }
 // Reads the header region of the opened report viewer (content: the report iframe locator) and returns the verdict, the
 // legacy log fields and the raw diagnostic. Throws only on a Playwright failure (the caller's existing timeout handling applies).
