@@ -191,6 +191,23 @@ test('pcnx_job sends a long wait as one request of up to 50 s, with its own clie
   } finally { await close(); t.mock.timers.reset(); }
 });
 
+test('pcnx_job never sends a negative wait_ms when the budget runs out between clock reads', async t => {
+  // Every clock read advances 3 ms and the server returns early while the job stays running, so the
+  // 10 ms budget can run out between the loop check and the wait computation of one iteration.
+  let now = 0;
+  t.mock.method(Date, 'now', () => (now += 3) - 3);
+  const api = fakeApi(async (url) => ({ id: JOB, state: 'running', polled_ms: Number(new URL(url, 'http://x').searchParams.get('wait_ms')) }));
+  const { client, close } = await connect(api);
+  try {
+    const out = await call(client, 'pcnx_job', { job_id: JOB, wait_ms: 10 });
+    const waits = api.calls.map(c => Number(new URL(c.url, 'http://x').searchParams.get('wait_ms')));
+    assert.ok(waits.every(ms => ms > 0), `wait_ms values: ${waits}`);
+    assert.deepEqual(waits, [10, 7, 4, 1]);
+    assert.equal(out.state, 'running');
+    assert.equal(out.polled_ms, 1);
+  } finally { await close(); }
+});
+
 test('pcnx_job waits return as soon as the job leaves queued/running', async () => {
   const api = fakeApi((url, body, opts, calls) => calls.length < 2 ? { id: JOB, state: 'running' } : { id: JOB, state: 'complete' });
   const { client, close } = await connect(api);
