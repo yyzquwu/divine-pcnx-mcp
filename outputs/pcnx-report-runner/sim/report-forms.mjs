@@ -176,13 +176,15 @@ function bindHome(viewer, checks, admission) {
   const unpad = value => value.replace(/^0+(?=\d)/, '');
   const update = () => {
     const query = search.value.trim().toLowerCase();
+    const clientQuery = query.replace(/\s*,\s*/g, ', ');
     for (const row of results) {
       const label = row.querySelector('a').textContent.toLowerCase();
       const id = row.dataset.client;
       const name = id && label.replace(/ \(\d+\)$/, '');
       row.hidden = !query || (id && /^\d+$/.test(query)
         ? unpad(id) !== unpad(query)
-        : !label.includes(query) && !(name && name.split(', ').reverse().join(' ').includes(query)));
+        : !label.includes(id ? clientQuery : query) &&
+          !(name && name.split(', ').reverse().join(' ').includes(clientQuery)));
     }
     noResults.hidden = !query || results.some(row => !row.hidden);
   };

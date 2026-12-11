@@ -508,6 +508,8 @@ test('synthetic client searches and chart navigation go through MCP and saved sn
     await server.connect(st);
     await client.connect(ct);
     assert.equal((await call('pcnx_connect', {})).state, 'ready');
+    const { proveHomeCommaSpacing } = await import('./sim/proof-client-search.test.mjs');
+    await proveHomeCommaSpacing(app.runner.page);
     const probe = (page, method) => page.evaluate(async method => {
       try {
         await fetch('/sim/client-search?last=Synthetic', { method });
