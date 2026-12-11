@@ -4,7 +4,7 @@ import {mkdtemp,readFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {chromium} from 'playwright';
-import {dates,inquire} from './inquiry.mjs';
+import {dates,inquire,selectGeneric} from './inquiry.mjs';
 import {Runner,dateText,origin} from './report.mjs';
 import {createServer} from './server.mjs';
 import {AutoReconnect} from './auto-reconnect.mjs';
@@ -60,7 +60,15 @@ async function fixture(t,{signedIn=true,taskLogin=false,surface='normal'}={}){
  const markup=`${banner}<div id="page"></div><script>
  const area=document.getElementById('page'), mode=${JSON.stringify(surface)};
  function showHome(){location.hash='/home';area.innerHTML=${JSON.stringify(search)};area.querySelector('input').oninput=()=>{area.insertAdjacentHTML('beforeend',${JSON.stringify(`<table><tr><td onclick="open270()">${title}</td></tr></table>`)});};}
- function open270(){record('open_270');location.hash='/inquiry270';area.innerHTML=${JSON.stringify(formHtml)};}
+ function open270(){record('open_270');location.hash='/inquiry270';area.innerHTML=${JSON.stringify(formHtml)};if(mode==='slow-generic')slowGeneric();}
+ // 'slow-generic': background long-polling never lets the page go network-idle, and the Generic radio checks and
+ // unlocks the date fields only after a delay.
+ function slowGeneric(){
+  const dates=[...area.querySelectorAll('input[aria-label$="Date"]')],radio=area.querySelector('input[type="radio"]');
+  for(const d of dates)d.disabled=true;
+  const poll=()=>fetch('/poll').catch(()=>{}).finally(()=>{if(area.contains(radio))poll();});poll();
+  radio.onclick=e=>{e.preventDefault();setTimeout(()=>{radio.checked=true;},300);setTimeout(()=>{for(const d of dates)d.disabled=false;},600);};
+ }
  function patient(id){document.getElementById('results').innerHTML='<tr onclick="selectPatient(this)"><td>Client Name</td><td>Synthetic ('+id+')</td><td>${dob}</td></tr>';}
  function selectPatient(row){area.querySelector('input').value=row.cells[1].textContent;row.remove();}
  function options(which){const box=document.getElementById('options');box.innerHTML='<div role="option"></div>';box.firstChild.textContent=which==='episode'?${JSON.stringify(ep)}:'(1)DMC Medi-Cal';box.firstChild.onclick=()=>{if(which==='guarantor')document.getElementById('guarantor').textContent=box.firstChild.textContent;box.replaceChildren();};}
@@ -86,6 +94,7 @@ async function fixture(t,{signedIn=true,taskLogin=false,surface='normal'}={}){
   const url=new URL(route.request().url());
   assert.equal(url.origin,origin);
   if(url.pathname==='/handleComponentEvent')return route.fulfill({status:204});
+  if(url.pathname==='/poll'){await new Promise(r=>setTimeout(r,1000));return route.fulfill({status:204}).catch(()=>{});}
   routes.push(url.href);
   await route.fulfill({contentType:'text/html',body:!signedIn||routes.length>1&&(taskLogin||!grant)?login:markup});
  });
@@ -207,4 +216,59 @@ for(const [surface,c] of Object.entries(refused))test(`after a verified response
  assertProbe(evidence.cleanup_probe,c.decision??'declined',c.probe);
  const cached=await inquire({PATID:'00123',month},null,f.dir);
  assert.equal(cached.cached,true);assert.equal(cached.coverage,'Active Medicaid');assert.equal(f.events.length,4+c.events.length);
+});
+
+test('an inquiry under constant background traffic proceeds once Generic and the date fields are ready',{timeout:60000},async t=>{
+ const f=await fixture(t,{surface:'slow-generic'}),started=performance.now();
+ const result=await inquire({PATID:'00123',month},f.runner,f.dir);
+ assert.equal(result.status,'Response captured and identity/date checked',result.error);
+ assert.equal(result.coverage,'Active Medicaid');assert.equal(result.request_scope_verified,true);
+ assert.deepEqual(f.events,['acquire','propagate','open_270','process','ok','discard','release']);
+ // A page-wide networkidle wait would stall for its full 10 s timeout here.
+ assert.ok(performance.now()-started<8000,'inquiry was not held by background traffic');
+});
+
+async function genericPage(t,{checkAfter=300,enableAfter=600,ignoreClicks=0,check=true,enable=true}={}){
+ const browser=await chromium.launch({channel:'chrome',chromiumSandbox:true,headless:true});t.after(()=>browser.close());
+ const page=await browser.newPage(),clicks=[];
+ await page.exposeFunction('clicked',()=>clicks.push(performance.now()));
+ await page.route('**/*',async route=>{
+  if(new URL(route.request().url()).pathname==='/poll'){await new Promise(r=>setTimeout(r,1000));return route.fulfill({status:204}).catch(()=>{});}
+  await route.fulfill({contentType:'text/html',body:`<label><input type="radio">Generic</label>
+<input aria-label="From Date" disabled><input aria-label="Through Date" disabled>
+<script>
+ const poll=()=>fetch('/poll').catch(()=>{}).finally(poll);poll();
+ const radio=document.querySelector('input[type="radio"]'),dates=[...document.querySelectorAll('input[aria-label$="Date"]')];let ignored=${ignoreClicks};
+ radio.onclick=e=>{clicked();e.preventDefault();if(ignored-->0)return;
+  if(${check})setTimeout(()=>{radio.checked=true;},${checkAfter});
+  if(${enable})setTimeout(()=>{for(const d of dates)d.disabled=false;},${enableAfter});};
+</script>`});
+ });
+ await page.goto(origin+'/generic');
+ const start=page.getByRole('textbox',{name:/^From Date/}),end=page.getByRole('textbox',{name:/Through Date/});
+ return {page,start,end,clicks};
+}
+
+test('Generic readiness waits for the delayed radio and date fields despite background traffic',async t=>{
+ const g=await genericPage(t),began=performance.now();
+ await selectGeneric(g.page,g.start,g.end);
+ assert.equal(g.clicks.length,1);
+ assert.equal(await g.page.getByRole('radio').isChecked(),true);
+ assert.equal(await g.start.isEditable(),true);assert.equal(await g.end.isEditable(),true);
+ const took=performance.now()-began;assert.ok(took>=550&&took<3000,`ready after ${Math.round(took)} ms`);
+});
+
+test('Generic readiness retries a click the page ignored',async t=>{
+ const g=await genericPage(t,{ignoreClicks:1});
+ await selectGeneric(g.page,g.start,g.end,{timeoutMs:1000});
+ assert.equal(g.clicks.length,2);assert.equal(await g.page.getByRole('radio').isChecked(),true);
+});
+
+test('Generic readiness gives up after two bounded attempts',async t=>{
+ const missing=await genericPage(t,{check:false,enable:false});let began=performance.now();
+ await assert.rejects(selectGeneric(missing.page,missing.start,missing.end,{timeoutMs:400}),{message:'Generic inquiry type missing'});
+ assert.equal(missing.clicks.length,2);assert.ok(performance.now()-began<3000);
+ const locked=await genericPage(t,{enable:false});began=performance.now();
+ await assert.rejects(selectGeneric(locked.page,locked.start,locked.end,{timeoutMs:600}),{message:'Inquiry date fields not ready'});
+ assert.equal(locked.clicks.length,2);assert.ok(performance.now()-began<3000);
 });
