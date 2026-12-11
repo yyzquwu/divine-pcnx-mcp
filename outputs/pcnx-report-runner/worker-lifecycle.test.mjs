@@ -22,23 +22,33 @@ async function until(fn){const end=Date.now()+10000;while(Date.now()<end&&!fn())
 // the first error, so a slow close is reported, not hidden.
 async function releaseRetained(app){const end=Date.now()+60000;for(;;){try{await app.close();return;}catch(e){if(e?.code!=='SHUTDOWN_INCOMPLETE'||Date.now()>end)throw e;await new Promise(r=>setTimeout(r,250));}}}
 async function closeFixture(app,browsers){
-  let failure=null;try{await app.close();}catch(e){failure=e;}finally{for(const b of browsers())await b?.close();}
+  let failure=null;try{await app?.close();}catch(e){failure=e;}finally{for(const b of browsers())await b?.close();}
   if(!failure)return;
   if(failure.code==='SHUTDOWN_INCOMPLETE'){try{await releaseRetained(app);}catch(e){throw new AggregateError([failure,e],'app.close stayed incomplete after the browsers were closed');}}
   throw failure;
 }
 async function fixture(t,{visible=false,...options}={}){
   const dir=await mkdtemp(path.join(os.tmpdir(),'pcnx-worker-life-')),browser=await chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true});
+  let app,workerBrowser,launches=0;
+  t.after(()=>closeFixture(app,()=>[workerBrowser,browser]));
   const route=r=>r.fulfill({contentType:'text/html',body:home});
   const configure=b=>{const nc=b.newContext.bind(b);b.newContext=async opts=>{const c=await nc(opts);await c.route('**/*',route);return c;};};configure(browser);
   const ctx=await browser.newContext(),page=await ctx.newPage();await page.goto(origin+'/#/home');
-  let workerBrowser,launches=0;
   const pw={chromium:{launch:async opts=>{assert.equal(opts.headless,false);launches++;if(!visible)return browser;workerBrowser=await chromium.launch(opts);configure(workerBrowser);return workerBrowser;}}};
   const r=new Runner(dir,pw);Object.assign(r,{ctx,page,browser,headless:true,auth:{cfg:{reuse_session:false,auto_sign_in:false,headless:true}}});r.open=async()=>r.status();
-  const app=await createServer({port:0,stateDir:dir,downloads:dir,runner:r,browserWorkers:4,alertWebhook:'',...options});
-  t.after(()=>closeFixture(app,()=>[workerBrowser,browser]));
+  app=await createServer({port:0,stateDir:dir,downloads:dir,runner:r,browserWorkers:4,alertWebhook:'',...options});
   return {app,r,page,browser,dir,workerBrowser:()=>workerBrowser,launches:()=>launches};
 }
+test('fixture closes Chrome when server startup rejects',async t=>{
+  const failure=Error('Synthetic billing lease failure'),launch=chromium.launch.bind(chromium);
+  let browser;
+  t.mock.method(chromium,'launch',async opts=>{browser=await launch(opts);return browser;});
+  t.after(()=>browser?.close());
+  await t.test('startup rejection is preserved',async setup=>{
+    await assert.rejects(fixture(setup,{ownershipKernel:{lease:async()=>{throw failure;}}}),e=>e===failure);
+  });
+  assert.equal(browser.isConnected(),false);
+});
 test('a headless anchor uses a real visible original worker window that can be reviewed and resumed',async t=>{
   const f=await fixture(t,{visible:true});let worker;
   f.app.queue.documents=async(v,id,u,w)=>{worker=w;await w.page.evaluate(()=>document.body.insertAdjacentHTML('beforeend','<div role="dialog">Start Date missing</div>'));return {cleanup_warning:'Synthetic warning'};};
