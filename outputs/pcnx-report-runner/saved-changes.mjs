@@ -68,17 +68,28 @@ const disjointText=(before,after,what)=>`${what} share no day: the earlier captu
 // pair with no fair window.
 export function selectChangePair(records,domain,v={}) {
   const all=records.filter(b=>obj(b?.filters)&&Array.isArray(b.filters.programs));
-  const allSites=all.filter(b=>b.filters.programs.length===1&&b.filters.programs[0]==='ALL'&&pacificDay(b.generated_at)&&(v.start_date===undefined||b.filters.start_date===v.start_date));
-  if(!allSites.length)return {state:'missing',error:{code:'NO_SNAPSHOT',message:'No saved ALL-sites snapshot of this report'+(v.start_date?' with that start_date':'')+'. Missing saved data is unknown, not "no changes".'}};
   const skipped=[];let fallback=null;
-  for(const after of allSites.slice(0,10)) {
-    const day=pacificDay(after.generated_at),idx=all.indexOf(after);
-    const earlier=all.slice(idx+1).filter(b=>sameScope(b,after)&&(v.start_date===undefined||b.filters.start_date===v.start_date)&&pacificDay(b.generated_at)&&pacificDay(b.generated_at)<day&&(v.since===undefined||pacificDay(b.generated_at)<=v.since));
-    let disjoint=0;
-    for(const before of earlier){const fw=fairWindow(domain,before,after);if(sharesNoDay(fw,before,after)){disjoint++;continue;}if(fw)return {state:'selected',after,before,...fw,skipped_newer:skipped};}
-    if(earlier.length&&!fallback)fallback={after,before:earlier[0]};
-    skipped.push({...meta(after),reason:!earlier.length?'no_earlier_day_capture':disjoint?'earlier_capture_windows_do_not_overlap':'no_earlier_capture_with_a_comparable_window'});
+  const matchesStart=b=>v.start_date===undefined||b.filters.start_date===v.start_date;
+  for(const after of all) {
+    if(skipped.length===10)break;
+    if(after.filters.programs.length!==1||after.filters.programs[0]!=='ALL'||!matchesStart(after))continue;
+    const day=pacificDay(after.generated_at);
+    if(!day)continue;
+    let firstEarlier=null,disjoint=false;
+    for(let i=all.indexOf(after)+1;i<all.length;i++){
+      const before=all[i];
+      if(!matchesStart(before)||!sameScope(before,after))continue;
+      const earlierDay=pacificDay(before.generated_at);
+      if(!earlierDay||earlierDay>=day||(v.since!==undefined&&!(earlierDay<=v.since)))continue;
+      firstEarlier??=before;
+      const fw=fairWindow(domain,before,after);
+      if(sharesNoDay(fw,before,after)){disjoint=true;continue;}
+      if(fw)return {state:'selected',after,before,...fw,skipped_newer:skipped};
+    }
+    if(firstEarlier&&!fallback)fallback={after,before:firstEarlier};
+    skipped.push({...meta(after),reason:!firstEarlier?'no_earlier_day_capture':disjoint?'earlier_capture_windows_do_not_overlap':'no_earlier_capture_with_a_comparable_window'});
   }
+  if(!skipped.length)return {state:'missing',error:{code:'NO_SNAPSHOT',message:'No saved ALL-sites snapshot of this report'+(v.start_date?' with that start_date':'')+'. Missing saved data is unknown, not "no changes".'}};
   if(fallback&&v.allow_scope_difference)return {state:'selected',...fallback,rule:'different_window_allowed',window:null,skipped_newer:skipped.slice(0,skipped.findIndex(s=>s.snapshot_id===fallback.after.id))};
   const fallbackWindow=fallback?fairWindow(domain,fallback.before,fallback.after):null;
   return {state:fallback?'not_comparable':'no_previous_capture',skipped_newer:skipped,...(fallback?{candidate:{after:meta(fallback.after),before:meta(fallback.before)}}:{}),error:fallback?{code:'COMPARISON_SCOPE_MISMATCH',message:sharesNoDay(fallbackWindow,fallback?.before,fallback?.after)?`${disjointText(fallback.before,fallback.after,'The previous capture\'s and this capture\'s export windows')} No earlier capture shares a day with it. Set allow_scope_difference to compare the whole captures after reviewing both windows, or pass start_date.`:'The previous capture has a different start date and this report has no row date to align windows. Set allow_scope_difference after reviewing both windows, or pass start_date.'}:{code:'NO_SNAPSHOT',message:'No earlier-day capture with the same report, sites and date basis'+(v.since?' on or before since':'')+'. Missing saved data is unknown, not "no changes".'}};
