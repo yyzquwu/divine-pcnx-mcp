@@ -8,6 +8,7 @@ import { config } from '../vault.mjs';
 import { hasSimulatorSession, installSignInRoutes, simulatorIdentifierHash } from './sign-in.mjs';
 import { installReportRoutes } from './report-viewer.mjs';
 import { installClientSearchRoutes } from './client-search.mjs';
+import { installWebnowRoutes } from './chart-documents.mjs';
 
 const invalid = message => new ReportError('INVALID_CONFIG', message);
 const missing = e => e.code === 'ENOENT';
@@ -120,6 +121,7 @@ export async function createSimulator({ root, defaultStateDir, stateDir, downloa
         const authenticated = () => hasSimulatorSession(context, ttlSeconds);
         await installReportRoutes(context, authenticated);
         await installClientSearchRoutes(context, authenticated);
+        await installWebnowRoutes(context, authenticated);
         return context;
       } catch (e) {
         await context.close().catch(() => {});

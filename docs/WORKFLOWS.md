@@ -376,7 +376,8 @@ Not priorities: the census download itself (about 230 s is PCNX's own and does n
 **Offline (any session).**
 
 - The offline simulator covers all 12 catalog reports and three billing exports (FY2023+ Contract Performance, EOB Summary by Date, and Check/EFT Number). It uses fixed synthetic records to exercise the export workflows, not daily workload volumes.
-- It also exercises Home patient search, read-only Admission Client Search with duplicate and near-match candidates, and verified chart profile and episode-scoped ASAM reads. Document indexes, previews, WebNow, and printouts remain out of scope for this milestone.
+- It exercises Home patient search, read-only Admission Client Search with duplicate and near-match candidates, and verified chart profile and episode-scoped ASAM reads.
+- Document coverage includes paged All Doc indexes, exact read-only text and WebNow image previews, and synthetic Progress Note and Patient Medications PDF printouts. These fixtures do not prove live viewer behavior, chart completeness, or OCR.
 - Run `npm test` in `outputs/pcnx-report-runner` (on Ubuntu under `xvfb-run -a`). See the `offline-tests` knowledge entry in `.devin/blueprint.yaml` for the Python and PowerShell environment variables and the Windows-only files.
 - Add property tests (`prop-*.test.mjs`) and proofs (`proof-*.test.mjs`) for each fix; pin the bug so reverting the fix fails a test.
 - Tests that depend on the wall clock can fail just after midnight Pacific; avoid running full suites from 00:00 to 00:30 Pacific.

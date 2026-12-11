@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
@@ -575,6 +576,120 @@ test('synthetic client searches and chart navigation go through MCP and saved sn
     const invalid = await run('pcnx_patient_chart', { parts: ['loc'], patid: '000901', episode: '02' });
     assert.equal(invalid.state, 'failed');
     assert.equal(invalid.code, 'EPISODE_SELECTION_REQUIRED');
+  } finally {
+    await client.close();
+    await server.close();
+    await app.close();
+  }
+});
+
+test('synthetic document index, WebNow previews and PDF printouts go through MCP', { timeout: 180000 }, async t => {
+  const dir = await isolated(t);
+  const { createServer } = await import('./server.mjs');
+  const { buildServer } = await import('./mcp-server.mjs');
+  const { newRunnerContext } = await import('./report.mjs');
+  const { viewerOrigin, viewerPath } = await import('./sim/report-forms.mjs');
+  const { webnowOrigin, webnowPath } = await import('./sim/chart-documents.mjs');
+  process.env.PCNX_SIMULATOR = '1';
+  process.env.PCNX_STATE_DIR = dir;
+  const app = await createServer({ port: 0, browserWorkers: 2 });
+  const server = buildServer({ toolset: 'compact' });
+  const [ct, st] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: 'simulator-document-test', version: '1' });
+  const raw = (name, args) => client.callTool({ name, arguments: args });
+  const call = async (name, args) => {
+    const result = await raw(name, args);
+    assert.equal(result.isError, undefined, result.content[0].text);
+    return JSON.parse(result.content[0].text);
+  };
+  const capture = async (name, args) => {
+    const queued = await call(name, args);
+    const job = await call('pcnx_job', { job_id: queued.id, wait_ms: 45000 });
+    assert.equal(job.state, 'complete', `${name}: ${JSON.stringify(job)}`);
+    return job.id;
+  };
+  const rejected = async (name, args, code) => {
+    const result = await raw(name, args);
+    assert.equal(result.isError, true);
+    assert.equal(JSON.parse(result.content[0].text).code, code);
+  };
+  const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+  try {
+    await server.connect(st);
+    await client.connect(ct);
+    assert.equal((await call('pcnx_connect', {})).state, 'ready');
+    const locked = await newRunnerContext(app.runner, app.runner.browser, {});
+    try {
+      const page = await locked.newPage();
+      for (const url of [webnowOrigin + webnowPath + '?document=synthetic-plan',
+        viewerOrigin + viewerPath + '?printout=progress-note-printout&patid=000901&start_date=2026-10-19&end_date=2026-10-21']) {
+        await assert.rejects(page.goto(url), /ERR_BLOCKED_BY_CLIENT/);
+      }
+    } finally { await locked.close(); }
+    const patient = { patid: '000901', expected_name: 'Synthetic, Alpha' };
+    const indexId = await capture('pcnx_patient_chart', { ...patient, parts: ['documents'] });
+    const index = await call('pcnx_patient_chart', { snapshot_id: indexId, parts: ['documents'] });
+    assert.equal(index.source.identity.episode_scope, 'All Episodes');
+    assert.equal(index.source.identity_verified, true);
+    assert.equal(index.source.coverage.all_visible_category_pages_captured, true);
+    assert.equal(index.source.sections.length, 8);
+    const section = index.source.sections.find(x => x.category === 'Clinical Documentation');
+    assert.equal(section.captured_pages, 2);
+    assert.equal(section.captured_rows, 2);
+    const [textDoc, scan] = index.rows;
+    assert.deepEqual(index.rows.map(row => row.document_type), ['Synthetic Progress Note', 'Problem List/Treatment Plan']);
+    assert.equal(new Set(index.rows.map(row => row.document_id)).size, 2);
+    const missing = await call('pcnx_document_detail', { index_snapshot_id: indexId, document_id: `${indexId}:999` });
+    const missed = await call('pcnx_job', { job_id: missing.id, wait_ms: 45000 });
+    assert.equal(missed.state, 'failed');
+    assert.equal(missed.code, 'DOCUMENT_NOT_FOUND');
+
+    const detailId = await capture('pcnx_document_detail', { index_snapshot_id: indexId, document_id: textDoc.document_id });
+    const detail = await call('pcnx_document_detail', { snapshot_id: detailId });
+    assert.equal(detail.source.document.source_selection_verified, true);
+    assert.equal(detail.source.document.document.document_id, textDoc.document_id);
+    assert.equal(detail.source.changed_clinical_records, false);
+    assert.match(detail.rows.map(row => row.text).join('\n'), /Synthetic read-only preview/);
+    const batchId = await capture('pcnx_document_batch', {
+      index_snapshot_id: indexId, document_ids: [textDoc.document_id, scan.document_id]
+    });
+    const batch = await call('pcnx_document_batch', { snapshot_id: batchId });
+    assert.equal(batch.source.batch_status, 'complete', JSON.stringify(batch.source.stop_error));
+    assert.deepEqual(batch.rows.map(row => row.document_id), [textDoc.document_id, scan.document_id]);
+    assert.deepEqual(batch.rows.map(row => row.cleanup_state), ['closed', 'not_needed_final_item']);
+    assert.equal(batch.rows[1].final_preview_verified, true);
+    const scanArgs = { snapshot_id: batch.rows[1].snapshot_id, max_images: 2 };
+    const images = await raw('pcnx_document_detail', scanArgs);
+    assert.equal(images.isError, undefined, images.content[0].text);
+    const saved = JSON.parse(images.content[0].text);
+    assert.equal(saved.source.document.source_extraction.viewer_kind, 'netsmart_contentapps');
+    assert.equal(saved.records, 2);
+    assert.deepEqual(images.content.slice(1).map(image => {
+      assert.equal(image.mimeType, 'image/png');
+      return sha256(Buffer.from(image.data, 'base64'));
+    }), saved.rows.map(row => row.sha256));
+    await writeFile(saved.rows[0].source_file, 'tampered synthetic image');
+    await rejected('pcnx_document_detail', scanArgs, 'SOURCE_CHANGED');
+
+    for (const [kind, dateLabel] of [['progress-note', 'Date of Service'], ['medications', 'Medication Review Date']]) {
+      const id = await capture('pcnx_printout', {
+        ...patient, kind, start_date: '2026-10-19', end_date: '2026-10-21'
+      });
+      const printout = await call('pcnx_printout', { snapshot_id: id });
+      assert.equal(printout.source.document_identity_verified, true);
+      assert.equal(printout.source.document_dates_verified, true);
+      assert.equal(printout.source.request.verified_before_generation, true);
+      assert.equal(printout.source.pdf.source_origin, viewerOrigin);
+      const text = printout.rows.map(row => row.text).join('\n');
+      assert.match(text, new RegExp(`${dateLabel}: 10/20/2026`));
+      assert.match(text, /10\/19\/2026 - 10\/21\/2026/);
+      assert.match(text, /DIVINE HEALTHCARE SERVICES, INC\./);
+      const pdf = await readFile(printout.source.pdf.source_file);
+      assert.equal(pdf.subarray(0, 5).toString(), '%PDF-');
+      assert.equal(sha256(pdf), printout.source.pdf.sha256);
+      await writeFile(printout.source.pdf.source_file, 'tampered synthetic PDF');
+      await rejected('pcnx_printout', { snapshot_id: id }, 'SOURCE_CHANGED');
+    }
   } finally {
     await client.close();
     await server.close();

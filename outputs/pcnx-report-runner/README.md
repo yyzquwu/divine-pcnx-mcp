@@ -374,8 +374,14 @@ Home also finds fixed synthetic clients by name or patient ID. Admission
 (Outpatient) Client Search runs read-only and includes leading-zero variants
 and same-DOB near matches that Home does not show. From Home results, the
 connector can verify the chart header, capture the profile across All Episodes,
-and read synthetic ASAM records for an exact episode. Document indexes,
-previews, WebNow, and printouts are not simulated yet.
+and read synthetic ASAM records for an exact episode. The All Doc index
+includes a two-page synthetic category. The connector verifies exact indexed
+rows and reads either a text preview or two image pages from the simulated
+WebNow frame. Image previews are not original documents and have no OCR.
+Progress Note and Patient Medications printouts use the verified patient and
+date range and export a synthetic PDF through the read-only report viewer.
+To run the simulator tests, set `PCNX_PYTHON` to the absolute path of a
+Python interpreter with `requirements-pdf.txt` installed.
 
 The simulator fulfills its own browser routes and aborts other requests.
 - `Build-PCNX.ps1` packages the code with `README.md`, `package.json`, `package-lock.json`, `config.json` and `requirements-pdf.txt`; `Verify-PCNXPackage.ps1` checks each file against `manifest.json` (SHA-256); it runs under Windows PowerShell 5.1 and PowerShell 7, and `Update-PCNX.ps1` runs it on every download before changing anything. Update `manifest.json` when this file changes.

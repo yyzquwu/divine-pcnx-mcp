@@ -5,6 +5,7 @@ import { billingOutput, billingSpecs, readBillingFilters } from './report-billin
 import { FORMAT_LABELS } from '../billing-expected.mjs';
 import { reportSpecs, viewerOrigin, viewerPath } from './report-forms.mjs';
 import { crystalCsv, escapeMarkup, workbook } from './report-format.mjs';
+import { printoutOutput, printoutPdf, readPrintoutFilters } from './printouts.mjs';
 
 const downloadPath = '/AvatarNX-ReportViewer/sim/export';
 const emptyMessage = 'No Data Found for Selected Parameters';
@@ -97,6 +98,15 @@ export async function installReportRoutes(context, authenticated) {
     if (request.method() !== 'GET' || !request.isNavigationRequest() || !await authenticated()) return route.fallback();
     const { pathname, searchParams } = new URL(request.url());
     const download = pathname === downloadPath;
+    if (searchParams.has('printout')) {
+      const filters = readPrintoutFilters(searchParams, download);
+      if (!filters) return route.fallback();
+      const output = printoutOutput(filters);
+      const headers = { 'cache-control': 'no-store' };
+      if (!download) return route.fulfill({ headers, contentType: 'text/html; charset=utf-8', body: viewerPage(output, searchParams) });
+      headers['content-disposition'] = `attachment; filename="${filters.spec.id}.pdf"`;
+      return route.fulfill({ headers, contentType: 'application/pdf', body: printoutPdf(output.lines) });
+    }
     const filters = readFilters(searchParams, download);
     if (!filters) return route.fallback();
     const output = reportOutput(filters);
