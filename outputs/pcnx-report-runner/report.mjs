@@ -193,13 +193,25 @@ export async function findReport(r,p,spec,{timeout=8000}={}){
 async function liveAuthenticated(page){
   return !!page&&!page.isClosed()&&new URL(page.url()).origin===origin&&await page.locator('#app-login-niam-unlock-button:visible,#app-login-niam-login-button:visible').count()===0&&await page.getByRole('button',{name:'Logout',exact:true}).isVisible()&&/AVPM\s*\|\s*DIVI\s*\|/.test(await page.locator('body').innerText());
 }
-function editedTaskField(page,ownedSearch){
-  return page.locator('input:visible,textarea:visible,select:visible,[contenteditable]:visible').evaluateAll((fields,ownedSearch)=>fields.some(field=>{
+// Dec 11 2026 (ownedPdfPage): a verified PDF preview of more than one page is left on its final page, and the preview's own
+// "Page" number box then shows that page against a default of 1. Before this, that box counted as an edited field and every
+// multi-page PDF read ended WORKER_REVIEW_REQUIRED at cleanup (22 of 22, Dec 8 to Dec 11). The document task now names the
+// page it left the verified preview on. Only that box is not counted, and only when it is the one visible Page number box,
+// shows exactly that page, and has min 1 and max that page (the toolbar shape document-viewer.mjs verified before reading).
+// Any other field, a second Page box, or a box on any other page is checked exactly as before.
+function editedTaskField(page,ownedSearch,ownedPdfPage){
+  const pdfPage=Number.isInteger(ownedPdfPage)&&ownedPdfPage>=1&&ownedPdfPage<=100?ownedPdfPage:null;
+  return page.locator('input:visible,textarea:visible,select:visible,[contenteditable]:visible').evaluateAll((fields,{ownedSearch,pdfPage})=>{
+    const label=field=>(field.getAttribute('aria-labelledby')?.split(/\s+/).map(id=>document.getElementById(id)?.textContent).join(' ')||
+      field.getAttribute('aria-label')||[...(field.labels||[])].map(label=>label.textContent).join(' ')).trim();
+    const pageBoxes=fields.filter(field=>field.tagName==='INPUT'&&field.type==='number'&&(label(field)||field.getAttribute('title')||'').trim()==='Page');
+    const ownedPageBox=pdfPage!==null&&pageBoxes.length===1&&pageBoxes[0].value===String(pdfPage)&&pageBoxes[0].getAttribute('min')==='1'&&pageBoxes[0].getAttribute('max')===String(pdfPage)?pageBoxes[0]:null;
+    return fields.some(field=>{
     if(field.disabled||field.readOnly)return false;
     if(field.isContentEditable)return !!field.innerHTML.trim();
     if(field.tagName==='TEXTAREA')return !!field.value;
-    const name=(field.getAttribute('aria-labelledby')?.split(/\s+/).map(id=>document.getElementById(id)?.textContent).join(' ')||
-      field.getAttribute('aria-label')||[...(field.labels||[])].map(label=>label.textContent).join(' ')).trim();
+    if(field===ownedPageBox)return false;
+    const name=label(field);
     if(field.tagName==='SELECT'){
       if(['Header Episode','Chart View Episode'].includes(name))return false;
       const options=[...field.options],defaults=options.filter(option=>option.defaultSelected);
@@ -212,11 +224,12 @@ function editedTaskField(page,ownedSearch){
     if(field.type==='file')return !!field.files?.length;
     if(name==='What can I help you find?'&&field.value===ownedSearch)return false;
     return field.value!==field.defaultValue;
-  }),ownedSearch).catch(()=>true);
+    });
+  },{ownedSearch,pdfPage}).catch(()=>true);
 }
 // The owned task surface review of Runner.acquireTaskPage, moved here unchanged (Dec 8 2026) so the window's own page
 // (acquireOwnTaskPage) runs the same review. s: the task's page, anchor, context, readOnly, reuseOnly, acquired, annotate.
-async function taskReview(r,{page,anchor,context,readOnly,reuseOnly,acquired,annotate},{finish=false,ownedSubmitId,requiredHome=false,ownedSearch}={}){
+async function taskReview(r,{page,anchor,context,readOnly,reuseOnly,acquired,annotate},{finish=false,ownedSubmitId,requiredHome=false,ownedSearch,ownedPdfPage}={}){
       if(page.isClosed())return null;
       if(requiredHome){
         let safe=false;
@@ -227,7 +240,7 @@ async function taskReview(r,{page,anchor,context,readOnly,reuseOnly,acquired,ann
       const modal=await r.modalError(page),authenticated=await r.isAuthenticated(page);
       const submits=await page.locator('[id^="nxSubmitButton_"]:visible').evaluateAll(es=>es.map(e=>e.id)),ownedForm=finish&&ownedSubmitId&&submits.length===1&&submits[0]===ownedSubmitId;
       if((reuseOnly||finish&&acquired)&&new URL(page.url()).origin!==origin||modal&&modal.code!=='SIGN_IN_REQUIRED'||!ownedForm&&(await page.getByRole('button',{name:'Discard',exact:true}).isVisible()||submits.length)||!finish&&authenticated&&page.url()!==`${origin}/#/home`||context.pages().some(p=>p!==anchor&&p!==page&&!p.isClosed())||
-        finish&&readOnly&&await editedTaskField(page,ownedSearch)){
+        finish&&readOnly&&await editedTaskField(page,ownedSearch,ownedPdfPage)){
         const e=!reuseOnly&&modal&&modal.code!=='SIGN_IN_REQUIRED'?modal:new ReportError('WORKER_REVIEW_REQUIRED',reuseOnly?'The owned task opened an unexpected form or popup. Review its original window before continuing.':'The document task opened an unexpected form or popup. Review its original window before continuing.',409);e.worker_review_required=true;return annotate(e,finish);
       }
       return null;
@@ -428,10 +441,10 @@ export class Runner {
     };
     // Dec 8 2026: the review itself moved unchanged into taskReview (above the class) so the own-page path runs the same one.
     const reviewError=o=>taskReview(this,{page,anchor,context,readOnly,reuseOnly,acquired,annotate},o);
-    const release=async({ownedSubmitId,ownedForm,requiredHome=false,ownedSearch}={})=>{
+    const release=async({ownedSubmitId,ownedForm,requiredHome=false,ownedSearch,ownedPdfPage}={})=>{
       if(released||preserved)return;released=true;
       if(this.preserveTaskReview&&this.ctx===context&&this.page===page&&context.pages().every(p=>p===anchor||p===page||p.isClosed())&&await returnOwnedPrintout(page,DIALOG_SELECTOR,origin,{form:ownedForm,submitId:ownedSubmitId})&&!await this.waitAuthenticated(page))fail('SIGN_IN_REQUIRED','The owned printout page did not return to its authenticated state.',409);
-      const review=await reviewError({finish:true,ownedSubmitId,requiredHome,ownedSearch});if(review){released=false;preserved=true;throw review;}
+      const review=await reviewError({finish:true,ownedSubmitId,requiredHome,ownedSearch,ownedPdfPage});if(review){released=false;preserved=true;throw review;}
       try{
         if(this.ctx===context){
           let candidate=null,authLost=false;
@@ -451,7 +464,7 @@ export class Runner {
         }
       }finally{
         if(readOnly){
-          const confirm=await reviewError({finish:true,ownedSubmitId,requiredHome,ownedSearch});
+          const confirm=await reviewError({finish:true,ownedSubmitId,requiredHome,ownedSearch,ownedPdfPage});
           if(confirm){preserved=true;throw confirm;}
         }
         if(this.page===page)this.page=anchor&&!anchor.isClosed()?anchor:null;

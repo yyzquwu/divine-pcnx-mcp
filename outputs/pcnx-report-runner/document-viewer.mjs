@@ -34,6 +34,14 @@ async function sameBinding(binding,handles){
   return binding.ready&&await binding.page.evaluate((node,original)=>node===original&&node.isConnected,handles.page)&&await binding.layer.evaluate((node,original)=>node===original&&node.isConnected,handles.layer);
 }
 
+// Dec 11 2026: the page a verified paginated PDF preview was left on after capturePagedPreview read every reported page
+// (its final page), or undefined for any other capture. The document task hands it to its page release so that the
+// preview's own Page box, moved there by Next Page, is not taken for a person's edited field (report.mjs editedTaskField).
+export function ownedPdfPreviewPage(captured){
+  const x=captured?.source_extraction,total=x?.reported_page_count;
+  return x?.method==='verified_paginated_pdf_preview'&&x.page_binding==='unique_data_page_number_text_layer'&&Number.isInteger(total)&&total>=1&&total<=100&&x.captured_page_count===total&&x.all_reported_pages_captured===true?total:undefined;
+}
+
 // Read-only cleanup gate. Caller must separately recheck patient, source
 // selection, exact panel title and viewer readiness before and after this call.
 export async function verifyCapturedPdfPreview({content,source,inspect}){
