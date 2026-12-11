@@ -11,6 +11,7 @@ import { installClientSearchRoutes, weekdaySearchClients } from './client-search
 import { installWebnowRoutes } from './chart-documents.mjs';
 import { homeReports } from './report-forms.mjs';
 import { generateWeekdayData } from './weekday-data.mjs';
+import { simulatorFault } from './faults.mjs';
 
 const invalid = message => new ReportError('INVALID_CONFIG', message);
 const missing = e => e.code === 'ENOENT';
@@ -115,9 +116,11 @@ export async function createSimulator({ root, defaultStateDir, stateDir, downloa
     throw invalid('PCNX_SIM_DATA_SEED must be an unsigned 32-bit decimal integer.');
   }
   const numericSeed = seed === undefined ? undefined : Number(seed);
+  const fault = simulatorFault(process.env.PCNX_SIM_FAULT, process.env.PCNX_SIM_FAULT_DELAYS_MS);
   const weekday = numericSeed === undefined ? undefined : generateWeekdayData(numericSeed);
   const searchClients = weekday && weekdaySearchClients(weekday);
-  const reports = searchClients && homeReports(searchClients.home);
+  const formFault = fault?.name === 'report-date-warning' || fault?.name === 'discard-form' ? fault.name : undefined;
+  const reports = (searchClients || formFault) && homeReports(searchClients?.home, formFault);
 
   const vault = new TestVault(privateDir);
   const cfgForSimulator = {
@@ -144,11 +147,11 @@ export async function createSimulator({ root, defaultStateDir, stateDir, downloa
         // Register synthetic routes after the abort so Playwright evaluates them first.
         await context.route('**/*', route => route.abort('blockedbyclient'));
         await context.routeWebSocket('**/*', socket => socket.close());
-        await installSignInRoutes(context, sessions, reports);
+        await installSignInRoutes(context, sessions, reports, fault);
         const authenticated = () => useSimulatorSession(context, sessions);
-        await installReportRoutes(context, authenticated, weekday, searchClients?.home);
+        await installReportRoutes(context, authenticated, weekday, searchClients?.home, fault);
         await installClientSearchRoutes(context, authenticated, searchClients?.admission);
-        await installWebnowRoutes(context, authenticated);
+        await installWebnowRoutes(context, authenticated, fault);
         return context;
       } catch (e) {
         await context.close().catch(() => {});

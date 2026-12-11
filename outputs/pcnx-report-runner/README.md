@@ -389,6 +389,31 @@ can still appear outside the requested date range. Use a separate
 never mix cohorts. Keep the seed unset to use the small smoke-test
 fixtures, including the fixed WebNow previews.
 
+Set `PCNX_SIM_FAULT` before startup to select one offline fault. Leave it
+unset for normal simulator behavior. Use a fresh simulator state directory
+when exercising a fault so a cached export cannot skip the affected request.
+
+| `PCNX_SIM_FAULT` | Synthetic behavior |
+|---|---|
+| `mfa-push`, `mfa-code` | Locked Home shows an inert verification marker with no input or action. |
+| `login-expired`, `enterprise-overlay`, `login-stall` | Locked Home shows the expiry dialog, Enterprise authentication overlay, or “Logging you in...” stall. These are static and do not complete sign-in. |
+| `signin-unstyled` | Locked Home renders an unstyled sign-in marker with a disabled button. |
+| `popup-left-open` | The Enterprise button opens an inert same-origin popup that stays open. |
+| `discard-form` | A fresh authenticated Home document opens a census form with Discard visible. |
+| `report-date-warning` | The first complete end date entered on each open catalog form shows the future-date warning, even for a past date. |
+| `slow-report` | Valid catalog viewer requests cycle through delays of 250, 500, and 1000 ms. |
+| `stuck-processing` | The catalog viewer shows “Processing Report” without export controls. |
+| `interrupted-download`, `corrupt-download` | The catalog export request resets, or returns a short invalid file. |
+| `browser-disconnect` | The catalog viewer request aborts mid-job; Chrome remains connected and is not crashed or closed. |
+| `webnow-delay` | The synthetic two-page WebNow preview waits 250 ms before loading. |
+
+With `slow-report` or `webnow-delay`, set `PCNX_SIM_FAULT_DELAYS_MS` to
+a comma-separated schedule such as `100,500,0`. Supply 1 to 16 integers
+from 0 to 10000 ms. Matching requests consume the schedule in sequence.
+It repeats and resets on restart. Unknown names or invalid schedules fail startup.
+Sign-in markers replace the synthetic sign-in route for unauthenticated pages;
+they do not let the browser submit credentials, codes or a sign-in callback.
+
 Home search also supports the three billing exports. FY2023+ Contract
 Performance offers CSV and XLSX, and the connector prefers CSV. EOB Summary
 by Date is XLSX-only, and Check/EFT Number is XLSX-only with one workbook per

@@ -99,7 +99,7 @@ function readFilters(params, download) {
   catch (error) { if (error instanceof ReportError) return null; throw error; }
 }
 
-export async function installReportRoutes(context, authenticated, weekday, searchClients) {
+export async function installReportRoutes(context, authenticated, weekday, searchClients, fault) {
   await context.route(url => url.origin === viewerOrigin && [viewerPath, downloadPath].includes(url.pathname), async route => {
     const request = route.request();
     if (request.method() !== 'GET' || !request.isNavigationRequest()) return route.fallback();
@@ -116,14 +116,23 @@ export async function installReportRoutes(context, authenticated, weekday, searc
     }
     const filters = readFilters(searchParams, download);
     if (!filters || !await authenticated()) return route.fallback();
-    const output = reportOutput(filters, weekday);
     const headers = { 'cache-control': 'no-store' };
-    if (!download) return route.fulfill({ headers, contentType: 'text/html; charset=utf-8', body: viewerPage(output, searchParams) });
+    if (!download) {
+      if (fault?.name === 'browser-disconnect') return route.abort('connectionaborted');
+      if (fault?.name === 'stuck-processing') {
+        return route.fulfill({ headers, contentType: 'text/html; charset=utf-8', body: html('<p role="status">Processing Report</p>') });
+      }
+      if (fault?.name === 'slow-report') await fault.wait();
+      return route.fulfill({ headers, contentType: 'text/html; charset=utf-8', body: viewerPage(reportOutput(filters, weekday), searchParams) });
+    }
+    if (fault?.name === 'interrupted-download') return route.abort('connectionreset');
     headers['content-disposition'] = `attachment; filename="${filters.report}.${filters.format}"`;
+    const corrupt = fault?.name === 'corrupt-download';
+    const output = corrupt ? undefined : reportOutput(filters, weekday);
     return route.fulfill({
       headers,
       contentType: filters.format === 'csv' ? 'text/csv; charset=utf-8' : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      body: filters.format === 'csv' ? crystalCsv(output.rows) : workbook(output.rows)
+      body: corrupt ? 'Synthetic incomplete export\r\n' : filters.format === 'csv' ? crystalCsv(output.rows) : workbook(output.rows)
     });
   });
 }
