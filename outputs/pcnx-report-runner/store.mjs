@@ -173,7 +173,13 @@ export class Store {
     if (!spec.history && csv.header >= 0 && csv.rows.slice(csv.header + 1).some(r => idPattern.test(norm(r[id])) && r.length !== h.length)) err('IMPORT_INVALID', 'A client record has an unexpected column count.', 502);
     if (csv.empty && csv.records) err('IMPORT_INVALID', 'Report has contradictory empty-result and client rows.', 502);
     if (!csv.records && !csv.empty_marker && !/no data found|no records found/i.test(csv.rows.flat().join(' '))) err('IMPORT_INVALID','Zero rows without an explicit PCNX empty-result marker. Previous data retained.',502);
-    const data = csv.dataRows.map(r => Object.fromEntries(h.map((k,i) => [k, r[i]])));
+    const rowShape = Object.fromEntries(h.map(k => [k, undefined]));
+    const data = csv.dataRows.map(cells => {
+      // Spread creates own data properties, even for a header named '__proto__'.
+      const row = { ...rowShape };
+      for (let i = 0; i < h.length; i++) row[h[i]] = cells[i];
+      return row;
+    });
     // DEFECT-DATAIN-12 (fixed Dec 3 2026): the same site check refuses a census requested for named sites when a row's Program
     // names another site (a blank Program is not another site). An ALL census is untouched. Switch: csv.mjs CENSUS_SITE_CHECK.
     const census = CENSUS_SITE_CHECK && spec.id === 'census';

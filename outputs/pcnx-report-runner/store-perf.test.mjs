@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Store, key } from './store.mjs';
 import { patientSnapshots } from './document-store.mjs';
+import { provider } from './report.mjs';
 
 const f = { report:'census',programs:['ALL'],start_date:'2000-01-01',end_date:'2026-09-30',format:'csv' };
 const job = (id,filters=f,state='complete') => ({id,filters,state,message:id});
@@ -22,6 +23,24 @@ const oldFresh = (s,b) => {
   return {...b,age_minutes:Math.round((Date.now()-Date.parse(b.generated_at))/60000),stale:Date.now()-Date.parse(b.generated_at)>86400000||!!(a&&['failed','waiting_sign_in'].includes(a.state)&&a.id!==b.id),last_refresh:a?{id:a.id,state:a.state,code:a.code,message:a.message}:null};
 };
 const memory = t => { const s=new Store(':memory:'); t.after(()=>s.close()); return s; };
+
+test('CSV ingest saves the same row JSON for literal property names and empty cells',async t=>{
+  const dir=await mkdtemp(path.join(tmpdir(),'pcnx-ingest-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const s=memory(t),name='census.csv',file=path.join(dir,name);
+  const columns=['Patient ID','Program','__proto__','Patient Status','Site Admission Date','Date of Discharge','constructor','2','Note'];
+  const cells=[['00123','Site A','literal','Active','9/1/2026','','ctor','two','comma, and "quotes"'],['00123','Site B','','Discharged','9/2/2026','9/3/2026','','','']];
+  const line=row=>row.map(cell=>'"'+cell.replaceAll('"','""')+'"').join(',');
+  await writeFile(file,['Census Report',line(columns),...cells.map(line)].join('\r\n'));
+  await writeFile(file+'.json',JSON.stringify({...f,provider,records:cells.length,generated_at:new Date().toISOString()}));
+  const j={...job('csv',f,'running'),result:{name,records:cells.length}};
+  const b=await s.ingest(j,dir);
+  const expected=cells.map(row=>Object.fromEntries(columns.map((key,i)=>[key,row[i]])));
+  assert.deepEqual(b.columns,columns);
+  assert.equal(b.unique_clients,1);
+  assert.deepEqual(s.query('census',{snapshot_id:b.id}).rows,expected);
+  assert.deepEqual(s.db.prepare('SELECT d FROM rows WHERE batch=? ORDER BY seq').all(b.id).map(r=>r.d),expected.map(row=>JSON.stringify(row)));
+});
 
 test('old database upgrades retain rows, source hashes, insertion order and legacy insert compatibility',async t=>{
   const dir=await mkdtemp(path.join(tmpdir(),'pcnx-store-')),file=path.join(dir,'old.sqlite');
