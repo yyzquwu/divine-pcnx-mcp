@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, readdir, realpath, rmdir, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, realpath, rmdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { envPath, SIMULATOR_MARKER, SIMULATOR_LOCK } from '../paths.mjs';
 import { ReportError } from '../report.mjs';
@@ -35,6 +35,11 @@ function inside(parent, file) {
 }
 
 class SimulatorKernel extends TestKernel {
+  constructor(seed) {
+    super();
+    this.seed = seed === undefined ? '' : String(seed);
+  }
+
   async lease(dir) {
     const lock = path.join(dir, SIMULATOR_LOCK);
     await mkdir(dir, { recursive: true, mode: 0o700 });
@@ -54,7 +59,12 @@ class SimulatorKernel extends TestKernel {
       }
       if (!contents.includes(SIMULATOR_MARKER)) {
         await mkdir(privateDir, { recursive: true, mode: 0o700 });
-        await writeFile(marker, '', { flag: 'wx', mode: 0o600 });
+        await writeFile(marker, this.seed, { flag: 'wx', mode: 0o600 });
+      } else {
+        const info = await lstat(marker);
+        if (!info.isFile() || info.size !== this.seed.length || await readFile(marker, 'utf8') !== this.seed) {
+          throw invalid('Use a separate simulator state directory when changing PCNX_SIM_DATA_SEED.');
+        }
       }
     } catch (e) {
       await rmdir(lock);
@@ -104,7 +114,8 @@ export async function createSimulator({ root, defaultStateDir, stateDir, downloa
   if (seed !== undefined && (!seed || /\D/.test(seed) || Number(seed) > 0xffff_ffff)) {
     throw invalid('PCNX_SIM_DATA_SEED must be an unsigned 32-bit decimal integer.');
   }
-  const weekday = seed === undefined ? undefined : generateWeekdayData(Number(seed));
+  const numericSeed = seed === undefined ? undefined : Number(seed);
+  const weekday = numericSeed === undefined ? undefined : generateWeekdayData(numericSeed);
   const searchClients = weekday && weekdaySearchClients(weekday);
   const reports = searchClients && homeReports(searchClients.home);
 
@@ -115,7 +126,7 @@ export async function createSimulator({ root, defaultStateDir, stateDir, downloa
   };
   const localVault = async () => ({ cfg: cfgForSimulator, vault });
   return {
-    stateDir: dir, downloads: exportDir, vault, kernel: new SimulatorKernel(),
+    stateDir: dir, downloads: exportDir, vault, kernel: new SimulatorKernel(numericSeed),
     localVault,
     ...(idle ? { advanceTime: sessions.advanceTime } : {}),
     async prepareAuth() { return { ...await localVault(), saved: false, session: await vault.load('session') }; },

@@ -384,8 +384,10 @@ medications, plans and drafts. Search includes an Admission-only duplicate
 with a leading-zero ID variant, plus same-DOB near matches. For census
 windows ending October 23, 2026 or later, an outpatient discharge can
 disappear when the latest episode is a housing stay; earlier admissions
-can still appear outside the requested date range. Keep the seed unset
-to use the small smoke-test fixtures, including the fixed WebNow previews.
+can still appear outside the requested date range. Use a separate
+`PCNX_STATE_DIR` for each seed and for unseeded runs so saved reports
+never mix cohorts. Keep the seed unset to use the small smoke-test
+fixtures, including the fixed WebNow previews.
 
 Home search also supports the three billing exports. FY2023+ Contract
 Performance offers CSV and XLSX, and the connector prefers CSV. EOB Summary

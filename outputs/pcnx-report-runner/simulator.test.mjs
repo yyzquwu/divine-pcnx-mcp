@@ -362,6 +362,21 @@ test('idle expiry only appears on a server request and affects each seeded conte
   }
 });
 
+test('simulator state can reopen for the same seed but cannot mix cohorts', async t => {
+  const state = await isolated(t);
+  const { createServer } = await import('./server.mjs');
+  process.env.PCNX_SIMULATOR = '1';
+  process.env.PCNX_STATE_DIR = state;
+  process.env.PCNX_SIM_DATA_SEED = '42';
+  await (await createServer({ port: 0 })).close();
+  process.env.PCNX_SIM_DATA_SEED = '43';
+  await assert.rejects(createServer({ port: 0 }), { code: 'INVALID_CONFIG' });
+  delete process.env.PCNX_SIM_DATA_SEED;
+  await assert.rejects(createServer({ port: 0 }), { code: 'INVALID_CONFIG' });
+  process.env.PCNX_SIM_DATA_SEED = '00042';
+  await (await createServer({ port: 0 })).close();
+});
+
 test('weekday data is seed-stable, linked by episode, and models census and identity edge cases', async () => {
   const { generateWeekdayData, outpatientSite, weekdayCensus, weekdayDate } = await import('./sim/weekday-data.mjs');
   const { weekdaySearchClients } = await import('./sim/client-search.mjs');
