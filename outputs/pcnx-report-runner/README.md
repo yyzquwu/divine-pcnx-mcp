@@ -374,6 +374,21 @@ Home search supports all 12 catalog reports. The forms use fixed synthetic
 records, honor each report's date and site choices (including the blank
 authorization scope), and download CSV or XLSX through the report viewer.
 
+To use weekday-sized data instead of the small catalog and client-search
+fixtures, set `PCNX_SIM_DATA_SEED=42` (any unsigned 32-bit decimal integer).
+The same seed recreates the same linked records without reading local data
+or the current clock. The dataset is anchored to December 11, 2026: it has
+190 open outpatient admissions and 480 open housing stays, plus discharged
+episodes and linked authorizations, notes, 271 responses, diagnoses,
+medications, plans and drafts. Search includes an Admission-only duplicate
+with a leading-zero ID variant, plus same-DOB near matches. For census
+windows ending October 23, 2026 or later, an outpatient discharge can
+disappear when the latest episode is a housing stay; earlier admissions
+can still appear outside the requested date range. Use a separate
+`PCNX_STATE_DIR` for each seed and for unseeded runs so saved reports
+never mix cohorts. Keep the seed unset to use the small smoke-test
+fixtures, including the fixed WebNow previews.
+
 Home search also supports the three billing exports. FY2023+ Contract
 Performance offers CSV and XLSX, and the connector prefers CSV. EOB Summary
 by Date is XLSX-only, and Check/EFT Number is XLSX-only with one workbook per

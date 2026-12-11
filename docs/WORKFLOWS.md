@@ -375,7 +375,7 @@ Not priorities: the census download itself (about 230 s is PCNX's own and does n
 
 **Offline (any session).**
 
-- The offline simulator covers all 12 catalog reports and three billing exports (FY2023+ Contract Performance, EOB Summary by Date, and Check/EFT Number). It uses fixed synthetic records to exercise the export workflows, not daily workload volumes.
+- The offline simulator covers all 12 catalog reports and three billing exports (FY2023+ Contract Performance, EOB Summary by Date, and Check/EFT Number). Smoke tests use fixed records by default. With `PCNX_SIM_DATA_SEED` set, the catalog and client search use a repeatable weekday-sized cohort: 190 open outpatient admissions, 480 open housing stays, and linked evidence for the report and identity workflows. This is input data, not a weekday replay or a throughput measurement.
 - It exercises Home patient search, read-only Admission Client Search with duplicate and near-match candidates, and verified chart profile and episode-scoped ASAM reads.
 - Document coverage includes paged All Doc indexes, exact read-only text and WebNow image previews, and synthetic Progress Note and Patient Medications PDF printouts. These fixtures do not prove live viewer behavior, chart completeness, or OCR.
 - The opt-in idle-expiry fixture uses simulated server time. An expired session leaves an open Home unchanged until a Home request, but shows an expiry dialog and a synthetic sign-in popup when a new context loads Home from the old session. It does not change connector dispatch or recovery.

@@ -52,16 +52,16 @@ const complete = `
   window.close();
 </script>`;
 
-function home(expires) {
+function home(expires, reports = homeReports()) {
   return `
 <p>AVPM | DIVI | Synthetic provider</p>
 <button onclick="location.assign('${signOut}')">Logout</button>
-${homeReports()}
+${reports}
 ${expires === undefined ? '' : `<script>setTimeout(() => location.reload(), Math.max(0, ${expires} - Date.now()));</script>`}`;
 }
 
-function expiredHome() {
-  return `<div inert aria-hidden="true">${home()}</div>
+function expiredHome(reports) {
+  return `<div inert aria-hidden="true">${home(undefined, reports)}</div>
 <dialog aria-labelledby="expiry-title" aria-describedby="expiry-message">
   <h2 id="expiry-title">Enterprise Login Error</h2>
   <p id="expiry-message">Login session has expired.</p>
@@ -125,13 +125,13 @@ async function sessionValue(request) {
   return header.split(';').map(part => part.trim()).find(part => part.startsWith(prefix))?.slice(prefix.length);
 }
 
-export async function installSignInRoutes(context, sessions) {
+export async function installSignInRoutes(context, sessions, reports) {
   const pages = new Map([
     [origin + '/', async request => {
       const value = await sessionValue(request);
       const status = sessions.use(value);
-      if (status === 'active') return { body: home(sessions.advanceTime ? undefined : Number(value)) };
-      if (status === 'expired') return { body: expiredHome(), setCookie: cookie('', 0) };
+      if (status === 'active') return { body: home(sessions.advanceTime ? undefined : Number(value), reports) };
+      if (status === 'expired') return { body: expiredHome(reports), setCookie: cookie('', 0) };
       return { body: locked };
     }],
     [identifierURL, () => ({ body: identify })],

@@ -205,7 +205,7 @@ function bindHome(viewer, checks, admission, documentCategory) {
     surface.replaceChildren();
     if (template) {
       surface.append(template.content.cloneNode(true));
-      if (location.hash === admission.hash) bindAdmission(surface, admission.endpoint);
+      if (location.hash === admission.hash) bindAdmission(surface, admission.endpoint, admission.pageSize);
       else if (patid) {
         patient = { id: patid, label: surface.querySelector('[aria-label="Client Name"]').textContent };
         bindChart(surface, documentCategory);
@@ -221,8 +221,9 @@ function bindHome(viewer, checks, admission, documentCategory) {
   display();
 }
 
-export function homeReports() {
+export function homeReports(clients) {
   const groups = [...Map.groupBy([...reportSpecs.values(), ...billingSpecs.values()], spec => spec.form).values()];
+  const admission = { hash: admissionHash, endpoint: admissionEndpoint, pageSize: clients === undefined ? 1 : 50 };
   return `<section id="sim-home">
 <h1>Home</h1>
 <label for="homeviewSearchText">What can I help you find?</label>
@@ -233,18 +234,18 @@ export function homeReports() {
 </td></tr>`).join('')}
 <tr hidden data-admission><td><a href="${admissionHash}">${admissionForm}</a></td>
   <td><button aria-label="Undock ${admissionForm}">Undock</button></td></tr>
-${clientSearchRows()}</tbody></table>
+${clientSearchRows(clients)}</tbody></table>
 </section>
 <div id="report-surface"></div>
 ${groups.map(group => `<template id="form-${group[0].id}">${reportForm(group)}</template>`).join('')}
 ${printoutSpecs.map(printoutTemplate).join('')}
 ${admissionSurface()}
-${chartTemplates()}
+${chartTemplates(clients)}
 <script>${bindForm}
 ${bindAdmission}
 ${bindChartDocuments}
 ${bindChart}
 ${bindPrintout}
 (${bindHome})(${JSON.stringify(viewerOrigin + viewerPath)}, ${JSON.stringify(checks.map(({ number, date }) => ({ number, date })))},
-  ${JSON.stringify({ hash: admissionHash, endpoint: admissionEndpoint })}, ${JSON.stringify(documentCategory)});</script>`;
+  ${JSON.stringify(admission)}, ${JSON.stringify(documentCategory)});</script>`;
 }

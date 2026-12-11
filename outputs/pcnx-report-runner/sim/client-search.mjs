@@ -16,8 +16,19 @@ const admissionClients = [
   { id: '000904', name: alpha.name, dob: '04/05/1993' }
 ];
 
-export function clientSearchRows() {
-  return homeClients.map(({ id, name }) => `<tr hidden data-client="${id}">
+export function weekdaySearchClients({ clients, admissionOnly, admissions, notes }) {
+  const episodes = Map.groupBy(admissions, row => row.id);
+  const activity = Map.groupBy(notes, row => row.id);
+  const home = [...clients.values()].map(client => ({
+    ...client,
+    episodes: episodes.get(client.id).map(({ episode, admission, discharge }) => ({ id: episode, admit: admission, discharge })),
+    day: activity.get(client.id)?.map(row => row.day).sort().at(-1) ?? episodes.get(client.id).at(-1).billed
+  }));
+  return { home, admission: [...home, ...admissionOnly] };
+}
+
+export function clientSearchRows(rows = homeClients) {
+  return rows.map(({ id, name }) => `<tr hidden data-client="${id}">
 <td><a href="#/clients?patid=${id}">${escapeMarkup(name)} (${id})</a></td></tr>`).join('');
 }
 
@@ -40,7 +51,7 @@ export function admissionSurface() {
 </template>`;
 }
 
-export function bindAdmission(surface, endpoint) {
+export function bindAdmission(surface, endpoint, pageSize) {
   const form = surface.querySelector('form');
   const table = surface.querySelector('table');
   const body = table.tBodies[0];
@@ -49,19 +60,19 @@ export function bindAdmission(surface, endpoint) {
   let rows = [], index = 0;
   const render = () => {
     body.replaceChildren();
-    const row = rows[index];
-    if (row) {
+    for (const row of rows.slice(index, index + pageSize)) {
       const tr = body.insertRow();
       for (const value of [row.name, row.id, row.dob]) tr.insertCell().textContent = value;
-    } else {
+    }
+    if (!rows.length) {
       const cell = body.insertRow().insertCell();
       cell.colSpan = 3;
       cell.textContent = 'No records found';
     }
-    pager.hidden = rows.length < 2;
-    next.disabled = index + 1 >= rows.length;
+    pager.hidden = rows.length <= pageSize;
+    next.disabled = index + pageSize >= rows.length;
   };
-  next.onclick = () => { index++; render(); };
+  next.onclick = () => { index += pageSize; render(); };
   form.querySelector('#nx-admission-search-cancel').onclick = () => { location.hash = '#/home'; };
   form.onsubmit = async event => {
     event.preventDefault();
@@ -81,7 +92,7 @@ export function bindAdmission(surface, endpoint) {
 
 export const admissionEndpoint = origin + searchPath;
 
-export async function installClientSearchRoutes(context, authenticated) {
+export async function installClientSearchRoutes(context, authenticated, searchClients = admissionClients) {
   await context.route(url => url.origin === origin && url.pathname === searchPath, async route => {
     const request = route.request();
     if (request.method() !== 'GET' || !['fetch', 'xhr'].includes(request.resourceType()) ||
@@ -90,7 +101,7 @@ export async function installClientSearchRoutes(context, authenticated) {
     const last = (query.get('last') ?? '').trim().toLowerCase();
     const first = (query.get('first') ?? '').trim().toLowerCase();
     const dob = (query.get('dob') ?? '').trim();
-    const rows = admissionClients.filter(client => {
+    const rows = searchClients.filter(client => {
       const [surname, given] = client.name.toLowerCase().split(', ');
       return last && surname.startsWith(last) && given.startsWith(first) && (!dob || client.dob === dob);
     }).map(({ name, id, dob }) => ({ name, id, dob }));

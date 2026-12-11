@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, readdir, realpath, rmdir, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, realpath, rmdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { envPath, SIMULATOR_MARKER, SIMULATOR_LOCK } from '../paths.mjs';
 import { ReportError } from '../report.mjs';
@@ -7,8 +7,10 @@ import { TestKernel, TestVault } from '../test-vault.mjs';
 import { config } from '../vault.mjs';
 import { createSimulatorSessions, installSignInRoutes, simulatorIdentifierHash, useSimulatorSession } from './sign-in.mjs';
 import { installReportRoutes } from './report-viewer.mjs';
-import { installClientSearchRoutes } from './client-search.mjs';
+import { installClientSearchRoutes, weekdaySearchClients } from './client-search.mjs';
 import { installWebnowRoutes } from './chart-documents.mjs';
+import { homeReports } from './report-forms.mjs';
+import { generateWeekdayData } from './weekday-data.mjs';
 
 const invalid = message => new ReportError('INVALID_CONFIG', message);
 const missing = e => e.code === 'ENOENT';
@@ -33,6 +35,11 @@ function inside(parent, file) {
 }
 
 class SimulatorKernel extends TestKernel {
+  constructor(seed) {
+    super();
+    this.seed = seed === undefined ? '' : String(seed);
+  }
+
   async lease(dir) {
     const lock = path.join(dir, SIMULATOR_LOCK);
     await mkdir(dir, { recursive: true, mode: 0o700 });
@@ -52,7 +59,12 @@ class SimulatorKernel extends TestKernel {
       }
       if (!contents.includes(SIMULATOR_MARKER)) {
         await mkdir(privateDir, { recursive: true, mode: 0o700 });
-        await writeFile(marker, '', { flag: 'wx', mode: 0o600 });
+        await writeFile(marker, this.seed, { flag: 'wx', mode: 0o600 });
+      } else {
+        const info = await lstat(marker);
+        if (!info.isFile() || info.size !== this.seed.length || await readFile(marker, 'utf8') !== this.seed) {
+          throw invalid('Use a separate simulator state directory when changing PCNX_SIM_DATA_SEED.');
+        }
       }
     } catch (e) {
       await rmdir(lock);
@@ -98,6 +110,14 @@ export async function createSimulator({ root, defaultStateDir, stateDir, downloa
     throw invalid('PCNX_SIM_SESSION_TTL_SECONDS must be a positive integer within the browser timer range.');
   }
   const sessions = createSimulatorSessions(ttlSeconds, idle);
+  const seed = process.env.PCNX_SIM_DATA_SEED;
+  if (seed !== undefined && (!seed || /\D/.test(seed) || Number(seed) > 0xffff_ffff)) {
+    throw invalid('PCNX_SIM_DATA_SEED must be an unsigned 32-bit decimal integer.');
+  }
+  const numericSeed = seed === undefined ? undefined : Number(seed);
+  const weekday = numericSeed === undefined ? undefined : generateWeekdayData(numericSeed);
+  const searchClients = weekday && weekdaySearchClients(weekday);
+  const reports = searchClients && homeReports(searchClients.home);
 
   const vault = new TestVault(privateDir);
   const cfgForSimulator = {
@@ -106,7 +126,7 @@ export async function createSimulator({ root, defaultStateDir, stateDir, downloa
   };
   const localVault = async () => ({ cfg: cfgForSimulator, vault });
   return {
-    stateDir: dir, downloads: exportDir, vault, kernel: new SimulatorKernel(),
+    stateDir: dir, downloads: exportDir, vault, kernel: new SimulatorKernel(numericSeed),
     localVault,
     ...(idle ? { advanceTime: sessions.advanceTime } : {}),
     async prepareAuth() { return { ...await localVault(), saved: false, session: await vault.load('session') }; },
@@ -124,10 +144,10 @@ export async function createSimulator({ root, defaultStateDir, stateDir, downloa
         // Register synthetic routes after the abort so Playwright evaluates them first.
         await context.route('**/*', route => route.abort('blockedbyclient'));
         await context.routeWebSocket('**/*', socket => socket.close());
-        await installSignInRoutes(context, sessions);
+        await installSignInRoutes(context, sessions, reports);
         const authenticated = () => useSimulatorSession(context, sessions);
-        await installReportRoutes(context, authenticated);
-        await installClientSearchRoutes(context, authenticated);
+        await installReportRoutes(context, authenticated, weekday, searchClients?.home);
+        await installClientSearchRoutes(context, authenticated, searchClients?.admission);
         await installWebnowRoutes(context, authenticated);
         return context;
       } catch (e) {

@@ -6,6 +6,7 @@ import { FORMAT_LABELS } from '../billing-expected.mjs';
 import { reportSpecs, viewerOrigin, viewerPath } from './report-forms.mjs';
 import { crystalCsv, escapeMarkup, workbook } from './report-format.mjs';
 import { printoutOutput, printoutPdf, readPrintoutFilters } from './printouts.mjs';
+import { weekdayCensus } from './weekday-data.mjs';
 
 const downloadPath = '/AvatarNX-ReportViewer/sim/export';
 const emptyMessage = 'No Data Found for Selected Parameters';
@@ -18,12 +19,12 @@ const authorizations = [
 ];
 const date = iso => iso ? dateText(iso) : '';
 
-function reportOutput(filters) {
+function reportOutput(filters, weekday) {
   const { report, start_date: start, end_date: end, date_basis: basis, programs: sites } = filters;
   if (billingSpecs.has(report)) return billingOutput(billingSpecs.get(report), filters, emptyMessage);
   const range = `${date(start)} to ${date(end)}`;
   const spec = reportSpecs.get(report);
-  if (report !== 'census' && report !== 'authorization-status') return catalogOutput(spec, filters, emptyMessage);
+  if (report !== 'census' && report !== 'authorization-status') return catalogOutput(spec, filters, emptyMessage, weekday);
   const inRange = day => start <= day && day <= end;
   const blankScope = isBlankProgramRequest(report, sites);
   const included = site => blankScope || sites.includes(site);
@@ -31,11 +32,17 @@ function reportOutput(filters) {
   const header = isCensus ? `Provider Site Admission Dates: ${range}`
     : `Patient: All Patients; Date Selector: ${spec.date_bases[basis]}; Date Range: ${range}`;
   const basisField = { 'authorization-end': 'end', 'authorization-start': 'start', 'authorization-entry': 'entry' }[basis];
-  const records = isCensus ? clients.filter(row => included(row.site) && row.admission <= end && (!row.discharge || row.discharge >= start))
-    .map(row => [row.id, row.name, row.site, row.discharge && row.discharge <= end ? 'Discharged' : 'Active', date(row.admission),
+  const census = () => weekday ? weekdayCensus(weekday.admissions, start, end)
+    : clients.filter(row => row.admission <= end && (!row.discharge || row.discharge >= start));
+  const records = isCensus ? census().filter(row => included(row.site))
+    .map(row => [row.id, row.name ?? weekday.clients.get(row.id).name, row.site, row.discharge && row.discharge <= end ? 'Discharged' : 'Active', date(row.admission),
       row.discharge <= end ? date(row.discharge) : '', row.billed <= end ? date(row.billed) : ''])
-    : authorizations.filter(row => included(row.site) && inRange(row[basisField]))
-      .map(row => [row.client.id, row.client.name, row.site, row.loc, 'Approved', date(row.start), date(row.end), `SIM-${row.client.id}-${row.site ? 'SITE' : 'PROVIDER'}`, date(row.entry)]);
+    : (weekday?.authorizations ?? authorizations).filter(row => included(row.site) && inRange(row[basisField]))
+      .map(row => {
+        const { id, name } = row.client ?? weekday.clients.get(row.id);
+        return [id, name, row.site, row.loc, row.status ?? 'Approved', date(row.start), date(row.end),
+          row.number ?? `SIM-${id}-${row.site ? 'SITE' : 'PROVIDER'}`, date(row.entry)];
+      });
   const rows = [[isCensus ? 'Census Report' : spec.form], [header], isCensus ? censusColumns : authorizationColumns,
     ...(records.length ? records : [[emptyMessage]])];
   return { header, empty: !records.length, rows };
@@ -92,16 +99,16 @@ function readFilters(params, download) {
   catch (error) { if (error instanceof ReportError) return null; throw error; }
 }
 
-export async function installReportRoutes(context, authenticated) {
+export async function installReportRoutes(context, authenticated, weekday, searchClients) {
   await context.route(url => url.origin === viewerOrigin && [viewerPath, downloadPath].includes(url.pathname), async route => {
     const request = route.request();
     if (request.method() !== 'GET' || !request.isNavigationRequest()) return route.fallback();
     const { pathname, searchParams } = new URL(request.url());
     const download = pathname === downloadPath;
     if (searchParams.has('printout')) {
-      const filters = readPrintoutFilters(searchParams, download);
+      const filters = readPrintoutFilters(searchParams, download, searchClients);
       if (!filters || !await authenticated()) return route.fallback();
-      const output = printoutOutput(filters);
+      const output = printoutOutput(filters, weekday);
       const headers = { 'cache-control': 'no-store' };
       if (!download) return route.fulfill({ headers, contentType: 'text/html; charset=utf-8', body: viewerPage(output, searchParams) });
       headers['content-disposition'] = `attachment; filename="${filters.spec.id}.pdf"`;
@@ -109,7 +116,7 @@ export async function installReportRoutes(context, authenticated) {
     }
     const filters = readFilters(searchParams, download);
     if (!filters || !await authenticated()) return route.fallback();
-    const output = reportOutput(filters);
+    const output = reportOutput(filters, weekday);
     const headers = { 'cache-control': 'no-store' };
     if (!download) return route.fulfill({ headers, contentType: 'text/html; charset=utf-8', body: viewerPage(output, searchParams) });
     headers['content-disposition'] = `attachment; filename="${filters.report}.${filters.format}"`;
