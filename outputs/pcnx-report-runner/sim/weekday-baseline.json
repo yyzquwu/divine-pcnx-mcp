@@ -1,0 +1,307 @@
+{
+  "elapsed_ms": 142227,
+  "ready_at_home_ms": 2545,
+  "chrome_launches": 2,
+  "work_minutes": 1.929,
+  "held_minutes": 0.04,
+  "jobs": {
+    "submitted": 62,
+    "complete": 62,
+    "failed": 0,
+    "unfinished": 0,
+    "held": 0,
+    "needed_person": 0,
+    "failed_by_code": {}
+  },
+  "mcp": {
+    "scheduled": 96,
+    "dispatched": 96,
+    "errors_by_code": {}
+  },
+  "catalog_requests": {
+    "all": 76,
+    "reused": 15,
+    "joined": 11,
+    "morning": 31,
+    "morning_reused": 8,
+    "morning_joined": 8
+  },
+  "catalog_exports": {
+    "completed": 50,
+    "distinct_windows": 15,
+    "repeated": 35,
+    "windows_by_export_count": {
+      "3": 10,
+      "4": 5
+    },
+    "exports_per_window_by_report": {
+      "authorization-status": [
+        3
+      ],
+      "census": [
+        4
+      ],
+      "county-aid-code": [
+        3
+      ],
+      "diagnosis-history": [
+        3
+      ],
+      "discharge-reason": [
+        4
+      ],
+      "documents-in-draft": [
+        3
+      ],
+      "financial-eligibility-change": [
+        3
+      ],
+      "medication-history": [
+        3
+      ],
+      "problem-list-reminder": [
+        3
+      ],
+      "progress-note-status": [
+        4,
+        3
+      ],
+      "provider-services-closed": [
+        4,
+        3
+      ],
+      "provider-services-submitted": [
+        4,
+        3
+      ]
+    }
+  },
+  "worker_acquire_ms": {
+    "kept_window": {
+      "count": 55,
+      "p50": 139,
+      "p95": 236
+    },
+    "new_window": {
+      "count": 4,
+      "p50": 761,
+      "p95": 799
+    },
+    "unclassified": {
+      "count": 0,
+      "p50": null,
+      "p95": null
+    }
+  },
+  "queue_wait_ms": {
+    "count": 62,
+    "p50": 6090,
+    "p95": 14339
+  },
+  "by_report": {
+    "authorization-status": {
+      "latency_ms": {
+        "count": 3,
+        "p50": 4755,
+        "p95": 5308
+      },
+      "queue_wait_ms": {
+        "count": 3,
+        "p50": 13,
+        "p95": 14
+      }
+    },
+    "census": {
+      "latency_ms": {
+        "count": 4,
+        "p50": 4853,
+        "p95": 15732
+      },
+      "queue_wait_ms": {
+        "count": 4,
+        "p50": 6,
+        "p95": 10992
+      }
+    },
+    "check-eft": {
+      "latency_ms": {
+        "count": 1,
+        "p50": 33510,
+        "p95": 33510
+      },
+      "queue_wait_ms": {
+        "count": 1,
+        "p50": 11714,
+        "p95": 11714
+      }
+    },
+    "contract-performance-2023": {
+      "latency_ms": {
+        "count": 1,
+        "p50": 6070,
+        "p95": 6070
+      },
+      "queue_wait_ms": {
+        "count": 1,
+        "p50": 3,
+        "p95": 3
+      }
+    },
+    "county-aid-code": {
+      "latency_ms": {
+        "count": 3,
+        "p50": 9220,
+        "p95": 9766
+      },
+      "queue_wait_ms": {
+        "count": 3,
+        "p50": 4791,
+        "p95": 5363
+      }
+    },
+    "diagnosis-history": {
+      "latency_ms": {
+        "count": 3,
+        "p50": 13881,
+        "p95": 14379
+      },
+      "queue_wait_ms": {
+        "count": 3,
+        "p50": 9293,
+        "p95": 9797
+      }
+    },
+    "discharge-reason": {
+      "latency_ms": {
+        "count": 4,
+        "p50": 9319,
+        "p95": 12548
+      },
+      "queue_wait_ms": {
+        "count": 4,
+        "p50": 4762,
+        "p95": 8007
+      }
+    },
+    "documents-in-draft": {
+      "latency_ms": {
+        "count": 3,
+        "p50": 13901,
+        "p95": 14435
+      },
+      "queue_wait_ms": {
+        "count": 3,
+        "p50": 9379,
+        "p95": 9906
+      }
+    },
+    "eob-summary": {
+      "latency_ms": {
+        "count": 1,
+        "p50": 11715,
+        "p95": 11715
+      },
+      "queue_wait_ms": {
+        "count": 1,
+        "p50": 6057,
+        "p95": 6057
+      }
+    },
+    "financial-eligibility-change": {
+      "latency_ms": {
+        "count": 3,
+        "p50": 9274,
+        "p95": 9751
+      },
+      "queue_wait_ms": {
+        "count": 3,
+        "p50": 4837,
+        "p95": 5383
+      }
+    },
+    "medication-history": {
+      "latency_ms": {
+        "count": 3,
+        "p50": 13763,
+        "p95": 14283
+      },
+      "queue_wait_ms": {
+        "count": 3,
+        "p50": 9235,
+        "p95": 9792
+      }
+    },
+    "patient-documents:index": {
+      "latency_ms": {
+        "count": 1,
+        "p50": 27633,
+        "p95": 27633
+      },
+      "queue_wait_ms": {
+        "count": 1,
+        "p50": 10084,
+        "p95": 10084
+      }
+    },
+    "patient-documents:sage_lookup": {
+      "latency_ms": {
+        "count": 8,
+        "p50": 4412,
+        "p95": 10060
+      },
+      "queue_wait_ms": {
+        "count": 8,
+        "p50": 3438,
+        "p95": 9086
+      }
+    },
+    "problem-list-reminder": {
+      "latency_ms": {
+        "count": 3,
+        "p50": 13932,
+        "p95": 14313
+      },
+      "queue_wait_ms": {
+        "count": 3,
+        "p50": 9321,
+        "p95": 9850
+      }
+    },
+    "progress-note-status": {
+      "latency_ms": {
+        "count": 7,
+        "p50": 18347,
+        "p95": 19879
+      },
+      "queue_wait_ms": {
+        "count": 7,
+        "p50": 13785,
+        "p95": 15445
+      }
+    },
+    "provider-services-closed": {
+      "latency_ms": {
+        "count": 7,
+        "p50": 18408,
+        "p95": 19957
+      },
+      "queue_wait_ms": {
+        "count": 7,
+        "p50": 13824,
+        "p95": 15508
+      }
+    },
+    "provider-services-submitted": {
+      "latency_ms": {
+        "count": 7,
+        "p50": 17176,
+        "p95": 18923
+      },
+      "queue_wait_ms": {
+        "count": 7,
+        "p50": 12496,
+        "p95": 14401
+      }
+    }
+  }
+}

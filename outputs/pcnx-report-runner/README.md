@@ -389,6 +389,42 @@ can still appear outside the requested date range. Use a separate
 never mix cohorts. Keep the seed unset to use the small smoke-test
 fixtures, including the fixed WebNow previews.
 
+#### Weekday replay
+
+Run from this directory in a source checkout with Node 24, the installed npm
+dependencies, Chrome, and Python 3 on PATH for billing verification. Bash:
+
+```sh
+PCNX_SIMULATOR=1 npm run --silent sim:replay -- --day weekday
+```
+
+PowerShell:
+
+```powershell
+$env:PCNX_SIMULATOR = '1'
+npm run --silent sim:replay -- --day weekday
+```
+
+The command requires the simulator switch. It ignores other inherited PCNX
+environment variables except an optional absolute `PCNX_PYTHON` executable
+path, starts its own loopback service in a new temporary
+directory and removes that directory after shutdown. The browser stays offline.
+It runs seed 42 through the real MCP tools, queue, browser workers and saved
+store. Weekday request waves from [WORKFLOWS §4](../../docs/WORKFLOWS.md#4-daily-schedule-at-a-glance)
+start 200 ms apart per simulated minute, regardless of whether prior jobs have
+finished; times in the scorecard are actual elapsed times, not scaled times.
+The replay covers catalog pulls and reuse, saved reads, identity and chart
+reads, and fixture-only billing exports. It does not run external staff
+automations, mail, database publishing, live inquiries, or monthly jobs.
+
+Stdout is a JSON scorecard with counts and timings only. Replay exits nonzero
+if startup fails, a request is skipped, an MCP call errors, or a queue job fails
+or does not finish. Compare with the [Ubuntu baseline](sim/weekday-baseline.json)
+under the same profile, browser and machine conditions. Browser fixtures cannot
+prove live export durations, selector behavior, or session recovery.
+
+#### Fault fixtures
+
 Set `PCNX_SIM_FAULT` before startup to select one offline fault. Leave it
 unset for normal simulator behavior. Use a fresh simulator state directory
 when exercising a fault so a cached export cannot skip the affected request.
