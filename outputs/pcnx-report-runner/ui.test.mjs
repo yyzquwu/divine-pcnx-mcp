@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { rm } from 'node:fs/promises';
+import { readFile, rm } from 'node:fs/promises';
 import { chromium } from 'playwright';
 import { uiFixture } from './ui-fixture.mjs';
 
@@ -33,4 +33,37 @@ test('browser refresh stores and downloads a census, exposes source date, and wo
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
     assert.deepEqual(errors,[]);
   }finally{await browser.close();await app.close();}
+});
+
+test('report re-download keeps the original file after saved census downloads and refreshes',async t=>{
+  const app=await uiFixture();
+  t.after(async()=>{await app.close();await rm(app.stateDir,{recursive:true,force:true});});
+  const browser=await chromium.launch({channel:'chrome',headless:true});
+  try{
+    const page=await browser.newPage();
+    const refresh=page.getByRole('button',{name:'Refresh census from PCNX',exact:true});
+    const savedDownload=page.getByRole('button',{name:'Download saved census',exact:true});
+    const reportDownload=page.getByRole('button',{name:'Download report',exact:true});
+    const fileFrom=async button=>{
+      const [download]=await Promise.all([page.waitForEvent('download'),button.click()]);
+      return {name:download.suggestedFilename(),contents:await readFile(await download.path(),'utf8')};
+    };
+    await page.goto(`${app.base}/#token=fictional-ui-test-token`);
+    await page.getByText('No saved data',{exact:true}).waitFor();
+    await refresh.click();
+    await savedDownload.waitFor();
+    await page.getByLabel('Report',{exact:true}).selectOption('census');
+    await page.getByLabel('Download format',{exact:true}).selectOption('xlsx');
+    const report=await fileFrom(page.getByRole('button',{name:/Run & download report/}));
+    assert.match(report.name,/\.xlsx$/);
+    assert.equal(report.contents,'Synthetic workbook fixture');
+    const census=await fileFrom(savedDownload);
+    assert.match(census.name,/\.csv$/);
+    assert.match(census.contents,/^"Census Report"/);
+    assert.deepEqual(await fileFrom(reportDownload),report,'saved census download must not replace the report');
+    await refresh.click();
+    await page.getByText('Validated',{exact:true}).waitFor();
+    await page.locator('#job').getByText(/validated/i).waitFor();
+    assert.deepEqual(await fileFrom(reportDownload),report,'census refresh must not replace the report');
+  }finally{await browser.close();}
 });
