@@ -68,7 +68,7 @@ jobs:
               "$5" sim/replay.mjs --day short
           ' _ "$(id -u)" "$(id -g)" "$HOME" "$PCNX_PYTHON" "$(command -v node)"
 
-      - name: Replay with outbound traffic blocked except loopback
+      - name: Replay with non-loopback adapters disconnected
         if: runner.os == 'Windows'
         timeout-minutes: 5
         shell: pwsh
@@ -76,23 +76,19 @@ jobs:
           PCNX_SIMULATOR: '1'
           PCNX_PYTHON: ${{ steps.python.outputs.python-path }}
         run: |
-          # This is a disposable hosted VM. Block egress for the entire replay process tree,
-          # including system services such as DNS, and restore the runner's network on exit.
-          $name = "pcnx-short-replay-$([guid]::NewGuid())"
-          $nonLoopback = @('0.0.0.0-126.255.255.255', '128.0.0.0-255.255.255.255', '::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff')
+          # Disconnect only this disposable runner, then restore the adapters for log upload.
+          $loopback = (Get-NetIPAddress -IPAddress 127.0.0.1).InterfaceIndex
+          $adapters = @(Get-NetAdapter -IncludeHidden | Where-Object { $_.Status -eq 'Up' -and $_.ifIndex -ne $loopback })
           try {
-            if (@(Get-NetFirewallProfile -PolicyStore ActiveStore | Where-Object { $_.Enabled -ne 'True' }).Count) {
-              throw 'The simulator requires all Windows Firewall profiles to be enabled.'
+            if ($adapters.Count) { Disable-NetAdapter -InputObject $adapters -Confirm:$false }
+            $connected = @(Get-NetIPInterface | Where-Object { $_.ConnectionState -eq 'Connected' -and $_.InterfaceIndex -ne $loopback })
+            if ($connected.Count) {
+              throw 'The Windows simulator requires loopback to be the only connected IP interface.'
             }
-            New-NetFirewallRule -Name $name -DisplayName $name -Profile Any -Direction Outbound -Action Block -RemoteAddress $nonLoopback | Out-Null
-            $rule = Get-NetFirewallRule -PolicyStore ActiveStore -Name $name
-            if ($rule.EnforcementStatus -ne 'Full') { throw 'The Windows replay isolation rule is not enforced.' }
             node sim/replay.mjs --day short
             $replayExit = $LASTEXITCODE
           } finally {
-            if (Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue) {
-              Remove-NetFirewallRule -Name $name
-            }
+            if ($adapters.Count) { Enable-NetAdapter -InputObject $adapters -Confirm:$false }
           }
           exit $replayExit
 
