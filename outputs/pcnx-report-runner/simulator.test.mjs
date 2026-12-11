@@ -439,6 +439,23 @@ test('weekday data is seed-stable, linked by episode, and models census and iden
   assert.equal(asOf(weekdayDate).find(row => row.id === referral.id && row.episode === referral.episode).discharge, '');
 });
 
+test('seeded printouts use the patient and requested record type and dates', async () => {
+  const { generateWeekdayData } = await import('./sim/weekday-data.mjs');
+  const { readPrintoutFilters, printoutOutput } = await import('./sim/printouts.mjs');
+  const data = generateWeekdayData(42);
+  const clients = [...data.clients.values()];
+  const output = (printout, patid, start_date = '2026-12-01', end_date = '2026-12-11') =>
+    printoutOutput(readPrintoutFilters(new URLSearchParams({ printout, patid, start_date, end_date }), false, clients), data);
+  const scoped = lines => lines.filter(line => /^(Date of Service|Medication Review Date):/.test(line));
+  assert.deepEqual(scoped(output('progress-note-printout', clients[0].id).lines), [
+    'Date of Service: 12/04/2026', 'Date of Service: 12/06/2026'
+  ]);
+  assert.deepEqual(scoped(output('progress-note-printout', clients[0].id, '2026-12-04', '2026-12-04').lines), ['Date of Service: 12/04/2026']);
+  assert.deepEqual(scoped(output('medications-printout', clients[0].id).lines), ['Medication Review Date: 12/03/2026']);
+  assert.equal(output('medications-printout', clients[2].id).empty, true);
+  assert.equal(output('progress-note-printout', clients.at(-1).id).empty, true);
+});
+
 test('seeded catalog exports preserve linked record counts and service batch separation', async () => {
   const { generateWeekdayData } = await import('./sim/weekday-data.mjs');
   const { catalogOutput } = await import('./sim/report-data.mjs');

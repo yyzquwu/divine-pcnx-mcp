@@ -108,7 +108,7 @@ export async function installReportRoutes(context, authenticated, weekday, searc
     if (searchParams.has('printout')) {
       const filters = readPrintoutFilters(searchParams, download, searchClients);
       if (!filters || !await authenticated()) return route.fallback();
-      const output = printoutOutput(filters);
+      const output = printoutOutput(filters, weekday);
       const headers = { 'cache-control': 'no-store' };
       if (!download) return route.fulfill({ headers, contentType: 'text/html; charset=utf-8', body: viewerPage(output, searchParams) });
       headers['content-disposition'] = `attachment; filename="${filters.spec.id}.pdf"`;

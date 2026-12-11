@@ -65,14 +65,19 @@ export function readPrintoutFilters(params, download, clients = homeClients) {
   return { spec, client, start, end };
 }
 
-export function printoutOutput({ spec, client, start, end }) {
+export function printoutOutput({ spec, client, start, end }, weekday) {
   const patient = `${client.name} (${client.id})`;
   const header = `Parameters Selected: Patient: ${patient}, Date Range: ${dateText(start)} - ${dateText(end)}`;
-  const empty = client.day < start || client.day > end;
+  const dates = weekday
+    ? (spec.id === 'progress-note-printout' ? weekday.notes : weekday.medications)
+      .filter(row => row.id === client.id).map(row => row.day)
+    : [client.day];
+  const fields = dates.filter(day => start <= day && day <= end).sort().map(day => `${spec.dateLabel}: ${dateText(day)}`);
+  const empty = fields.length === 0;
   const lines = [
     spec.form.toUpperCase(), header, `Patient Name (PATID): ${patient}`, `Provider: ${provider}`,
     ...(empty ? ['No Data Found for Selected Parameters'] :
-      [`${spec.dateLabel}: ${dateText(client.day)}`, 'Synthetic simulator printout, not a clinical record.'])
+      [...fields, 'Synthetic simulator printout, not a clinical record.'])
   ];
   return { header, empty, formats: ['pdf'], lines };
 }
