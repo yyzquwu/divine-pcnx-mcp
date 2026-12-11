@@ -475,3 +475,109 @@ test('the synthetic billing forms export verified files through MCP', { timeout:
     await app.close();
   }
 });
+
+test('synthetic client searches and chart navigation go through MCP and saved snapshots', { timeout: 120000 }, async t => {
+  const dir = await isolated(t);
+  const { createServer } = await import('./server.mjs');
+  const { buildServer } = await import('./mcp-server.mjs');
+  const { newRunnerContext, origin } = await import('./report.mjs');
+  process.env.PCNX_SIMULATOR = '1';
+  process.env.PCNX_STATE_DIR = dir;
+  const app = await createServer({ port: 0, browserWorkers: 2 });
+  const server = buildServer({ toolset: 'compact' });
+  const [ct, st] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: 'simulator-client-chart-test', version: '1' });
+  const call = async (name, args) => {
+    const result = await client.callTool({ name, arguments: args });
+    assert.equal(result.isError, undefined, result.content[0].text);
+    return JSON.parse(result.content[0].text);
+  };
+  const run = async (name, args) => {
+    const queued = await call(name, args);
+    return call('pcnx_job', { job_id: queued.id, wait_ms: 25000 });
+  };
+  const capture = async (name, args, parts = {}) => {
+    const job = await run(name, args);
+    assert.equal(job.state, 'complete', `${name}: ${JSON.stringify(job)}`);
+    return call(name, { snapshot_id: job.id, ...parts });
+  };
+  const sage = args => capture('pcnx_sage_client_lookup', { last_name: 'Synthetic', ...args });
+  const chart = (part, args) => capture('pcnx_patient_chart', { parts: [part], ...args }, { parts: [part] });
+
+  try {
+    await server.connect(st);
+    await client.connect(ct);
+    assert.equal((await call('pcnx_connect', {})).state, 'ready');
+    const { proveHomeCommaSpacing } = await import('./sim/proof-client-search.test.mjs');
+    await proveHomeCommaSpacing(app.runner.page);
+    const probe = (page, method) => page.evaluate(async method => {
+      try {
+        await fetch('/sim/client-search?last=Synthetic', { method });
+        return 'served';
+      } catch {
+        return 'blocked';
+      }
+    }, method);
+    assert.equal(await probe(app.runner.page, 'POST'), 'blocked');
+    const locked = await newRunnerContext(app.runner, app.runner.browser, {});
+    try {
+      const page = await locked.newPage();
+      await page.goto(origin + '/#/home');
+      assert.equal(await probe(page, 'GET'), 'blocked');
+    } finally { await locked.close(); }
+
+    for (const query of ['Alpha Synthetic', '901']) {
+      const home = await capture('pcnx_patient_search', { query });
+      assert.equal(home.source.identity_verified, false);
+      assert.deepEqual(home.rows.map(row => [row.source_patid, row.name]), [['000901', 'Synthetic, Alpha']]);
+    }
+
+    const duplicate = await sage({ first_name: 'Alpha', dob: '1990-01-02' });
+    assert.equal(duplicate.source.read_only_surface_verified, true);
+    assert.equal(duplicate.source.changed_clinical_records, false);
+    assert.equal(duplicate.source.coverage.captured_pages, 2);
+    assert.equal(duplicate.source.coverage.visible_results_exhausted, true);
+    assert.equal(duplicate.source.identity_match.status, 'ambiguous_ids');
+    assert.equal(duplicate.source.identity_match.source_patid, undefined);
+    assert.deepEqual(duplicate.source.identity_match.exact_source_patids, ['000901', '901']);
+    assert.deepEqual(duplicate.rows.map(row => row.source_patid), ['000901', '901']);
+    const missingDob = await sage({ first_name: 'Alpha' });
+    assert.equal(missingDob.source.identity_match.status, 'missing_identifiers');
+    assert.deepEqual(missingDob.rows.map(row => row.source_patid), ['000901', '901', '000904']);
+
+    const near = await sage({ first_name: 'Gamma', dob: '1992-03-04' });
+    assert.equal(near.source.identity_match.status, 'no_exact_match');
+    assert.deepEqual(near.source.identity_match.near_candidates.map(row => [row.source_patid, row.reason]),
+      [['000903', 'middle_initial']]);
+    const unique = await sage({ first_name: 'Beta', dob: '1991-02-03' });
+    assert.equal(unique.source.identity_match.status, 'unique_name_dob_match');
+    assert.equal(unique.source.identity_match.source_patid, '000902');
+    assert.equal(unique.source.identity_verified, false);
+
+    const wrongName = await run('pcnx_patient_chart', { parts: ['profile'], patid: '000901', expected_name: 'Synthetic, Beta' });
+    assert.equal(wrongName.state, 'complete');
+    assert.equal(wrongName.result.state, 'needs_selection');
+    assert.equal(wrongName.result.identity_verified, false);
+
+    const profile = await chart('profile', { patid: '000901', expected_name: 'Synthetic, Alpha' });
+    assert.equal(profile.source.identity.source_patid, '000901');
+    assert.equal(profile.source.profile.identity.header_verified, true);
+    assert.equal(profile.source.profile.identity.selected_client_verified, true);
+    assert.equal(profile.source.profile.demographics.date_of_birth.value, '1990-01-02');
+    assert.equal(profile.source.profile.episode_scope, 'All Episodes');
+    assert.equal(profile.source.profile.episode_summary.current_episode, null);
+    assert.deepEqual(profile.rows.map(row => row.source_episode_id), ['01', '02']);
+
+    const loc = await chart('loc', { patid: '000901', episode: 'episode-02' });
+    assert.equal(loc.source.chart_summary.actual_scope.chart_view.value, 'episode-02');
+    assert.equal(loc.source.chart_summary.actual_scope.header.label, 'All Episodes');
+    assert.deepEqual(loc.rows.map(row => [row.PATID, row['Actual Level of Care']]), [['000901', '2.1']]);
+    const invalid = await run('pcnx_patient_chart', { parts: ['loc'], patid: '000901', episode: '02' });
+    assert.equal(invalid.state, 'failed');
+    assert.equal(invalid.code, 'EPISODE_SELECTION_REQUIRED');
+  } finally {
+    await client.close();
+    await server.close();
+    await app.close();
+  }
+});

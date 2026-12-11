@@ -368,6 +368,15 @@ authorization scope), and download CSV or XLSX through the report viewer.
 Home search also supports the three billing exports. FY2023+ Contract
 Performance offers CSV and XLSX, and the connector prefers CSV. EOB Summary
 by Date is XLSX-only, and Check/EFT Number is XLSX-only with one workbook per
-check. The simulator fulfills its own browser routes and aborts other requests.
+check.
+
+Home also finds fixed synthetic clients by name or patient ID. Admission
+(Outpatient) Client Search runs read-only and includes leading-zero variants
+and same-DOB near matches that Home does not show. From Home results, the
+connector can verify the chart header, capture the profile across All Episodes,
+and read synthetic ASAM records for an exact episode. Document indexes,
+previews, WebNow, and printouts are not simulated yet.
+
+The simulator fulfills its own browser routes and aborts other requests.
 - `Build-PCNX.ps1` packages the code with `README.md`, `package.json`, `package-lock.json`, `config.json` and `requirements-pdf.txt`; `Verify-PCNXPackage.ps1` checks each file against `manifest.json` (SHA-256); it runs under Windows PowerShell 5.1 and PowerShell 7, and `Update-PCNX.ps1` runs it on every download before changing anything. Update `manifest.json` when this file changes.
 - Browser fixtures cannot prove PCNX server behaviour; confirm it at rollout.
