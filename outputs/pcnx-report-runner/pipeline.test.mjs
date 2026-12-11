@@ -16,6 +16,7 @@ const stateDirs = [];
 after(() => Promise.all(stateDirs.map(d => rm(d, { recursive: true, force: true }))));
 const filters = { report: 'census', start_date: '2000-01-01', end_date: '2026-09-24', programs: ['ALL'], format: 'csv' };
 const csv = '"Census Report"\r\n"Patient ID","Patient Name","Program","Patient Status","Site Admission Date","Date of Discharge"\r\n"00123","Fictional, A","Site A","Active","7/1/2024",""\r\n"00123","Fictional, A","Site B","Discharged","7/2/2024","9/1/2026"\r\n"00456","Fictional B","Site A","Active","9/2/2026",""\r\n';
+const xlsx = 'Synthetic workbook fixture';
 async function fixture(options={}) {
   const stateDir = await mkdtemp(path.join(tmpdir(),'pcnx-test-'));stateDirs.push(stateDir);
   const downloads = path.join(stateDir,'downloads'); await mkdir(downloads);
@@ -24,8 +25,9 @@ async function fixture(options={}) {
     run: async (f,id) => {
       calls++; if (delay) await new Promise(r => setTimeout(r,delay));
       if (fail) throw new ReportError('DOWNLOAD_FAILED','Fictional failed download.',502);
-      const name = `${id}.csv`, result = { name, format: 'csv', records: 3, bytes: Buffer.byteLength(csv), empty: false, programs: f.programs, warnings: [] };
-      await writeFile(path.join(downloads,name),csv);
+      const contents = f.format === 'xlsx' ? xlsx : csv;
+      const name = id+'.'+f.format, result = { name, format: f.format, records: 3, bytes: Buffer.byteLength(contents), empty: false, programs: f.programs, warnings: [] };
+      await writeFile(path.join(downloads,name),contents);
       await writeFile(path.join(downloads,`${name}.json`),JSON.stringify({ ...f,...result,provider,generated_at: new Date().toISOString() }));
       return result;
     } };
@@ -161,6 +163,46 @@ test('MCP SDK handshake and tool calls cover refresh, status, query, export and 
     for(const [name,extra] of [['pcnx_patients',{query:'123'}],['pcnx_patient_profile',{patid:'123'}],['pcnx_patient_documents',{expected_name:'Another Patient'}],['pcnx_document',{kind:'medications'}],['pcnx_document_detail',{document_id:j.id+':1'}]])assert.equal((await client.callTool({name,arguments:{snapshot_id:j.id,...extra}})).isError,true);
     assert.equal((await client.callTool({name:'pcnx_patient_documents',arguments:{patid:'123',category:'Patient Information'}})).isError,true);
     const bad=await client.callTool({name:'pcnx_census',arguments:{limit:501}});assert.equal(bad.isError,true);
+  } finally {await client.close();await f.app.close();}
+});
+
+test('MCP reads the saved census during an XLSX sign-in hold without losing the original export',async () => {
+  const f=await fixture(),client=new Client({name:'fictional-hold-e2e',version:'1.0'});
+  const transport=new StdioClientTransport({command:process.execPath,args:[path.join(root,'mcp.mjs')],env:{...process.env,PCNX_TOOLSET:'compact',PCNX_CONNECTION_FILE:path.join(f.stateDir,'private','connection.json')},stderr:'pipe'});
+  try {
+    await client.connect(transport);
+    const call=async (name,args={})=>{
+      const result=await client.callTool({name,arguments:args});
+      assert.ok(!result.isError,JSON.stringify(result));
+      return JSON.parse(result.content[0].text);
+    };
+    const {data:saved}=await f.post('/api/data/refresh',{...filters,max_age_minutes:0});
+    assert.equal((await f.app.queue.wait(saved.id)).state,'complete');
+    f.signed(false);
+    const {status,data:exportJob}=await f.post('/api/reports/export',{...filters,format:'xlsx'});
+    assert.equal(status,202);
+    const job_id=exportJob.id;
+    const held=await call('pcnx_job',{job_id,wait_ms:1000});
+    assert.equal(held.state,'waiting_sign_in');
+    assert.equal(held.id,job_id);
+
+    const census=await call('pcnx_query',{domain:'census',fields:['Patient ID']});
+    assert.equal(census.snapshot.id,saved.id);
+    assert.deepEqual(census.rows,[{'Patient ID':'00123'},{'Patient ID':'00123'},{'Patient ID':'00456'}]);
+    assert.equal((await call('pcnx_job',{job_id})).state,'waiting_sign_in');
+    assert.equal(f.calls(),1,'saved query must not trigger a live export');
+
+    assert.equal((await call('pcnx_connect')).state,'ready');
+    const complete=await call('pcnx_job',{job_id,wait_ms:1000});
+    assert.equal(complete.state,'complete');
+    const file=await call('pcnx_job',{job_id,output:'file'});
+    assert.equal(file.id,job_id);
+    assert.equal(file.filename,job_id+'.xlsx');
+    const download=await fetch(f.app.base+file.download_url,{headers:{'X-PCNX-Token':f.app.token}});
+    assert.equal(download.status,200);
+    assert.equal(await download.text(),xlsx);
+    assert.equal(f.calls(),2);
+    assert.equal(f.app.store.jobs().length,2);
   } finally {await client.close();await f.app.close();}
 });
 

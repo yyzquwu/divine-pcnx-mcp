@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Store, key } from './store.mjs';
 import { patientSnapshots } from './document-store.mjs';
+import { provider } from './report.mjs';
 
 const f = { report:'census',programs:['ALL'],start_date:'2000-01-01',end_date:'2026-09-30',format:'csv' };
 const job = (id,filters=f,state='complete') => ({id,filters,state,message:id});
@@ -22,6 +23,24 @@ const oldFresh = (s,b) => {
   return {...b,age_minutes:Math.round((Date.now()-Date.parse(b.generated_at))/60000),stale:Date.now()-Date.parse(b.generated_at)>86400000||!!(a&&['failed','waiting_sign_in'].includes(a.state)&&a.id!==b.id),last_refresh:a?{id:a.id,state:a.state,code:a.code,message:a.message}:null};
 };
 const memory = t => { const s=new Store(':memory:'); t.after(()=>s.close()); return s; };
+
+test('CSV ingest saves the same row JSON for literal property names and empty cells',async t=>{
+  const dir=await mkdtemp(path.join(tmpdir(),'pcnx-ingest-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const s=memory(t),name='census.csv',file=path.join(dir,name);
+  const columns=['Patient ID','Program','__proto__','Patient Status','Site Admission Date','Date of Discharge','constructor','2','Note'];
+  const cells=[['00123','Site A','literal','Active','9/1/2026','','ctor','two','comma, and "quotes"'],['00123','Site B','','Discharged','9/2/2026','9/3/2026','','','']];
+  const line=row=>row.map(cell=>'"'+cell.replaceAll('"','""')+'"').join(',');
+  await writeFile(file,['Census Report',line(columns),...cells.map(line)].join('\r\n'));
+  await writeFile(file+'.json',JSON.stringify({...f,provider,records:cells.length,generated_at:new Date().toISOString()}));
+  const j={...job('csv',f,'running'),result:{name,records:cells.length}};
+  const b=await s.ingest(j,dir);
+  const expected=cells.map(row=>Object.fromEntries(columns.map((key,i)=>[key,row[i]])));
+  assert.deepEqual(b.columns,columns);
+  assert.equal(b.unique_clients,1);
+  assert.deepEqual(s.query('census',{snapshot_id:b.id}).rows,expected);
+  assert.deepEqual(s.db.prepare('SELECT d FROM rows WHERE batch=? ORDER BY seq').all(b.id).map(r=>r.d),expected.map(row=>JSON.stringify(row)));
+});
 
 test('old database upgrades retain rows, source hashes, insertion order and legacy insert compatibility',async t=>{
   const dir=await mkdtemp(path.join(tmpdir(),'pcnx-store-')),file=path.join(dir,'old.sqlite');
@@ -204,4 +223,30 @@ test('migration failure rolls back historical keys and applied markers together 
  assert.throws(()=>new Store(file));
  const check=new DatabaseSync(file);try{assert.equal(check.prepare('SELECT k FROM jobs').get().k,rawKey);assert.equal(check.prepare('SELECT COUNT(*) n FROM store_migrations').get().n,0);check.prepare('UPDATE batches SET k=?').run(rawKey);}finally{check.close();}
  const s=new Store(file);try{assert.equal(s.db.prepare('SELECT COUNT(*) n FROM store_migrations').get().n,2);assert.equal(s.db.prepare('SELECT k FROM jobs').get().k,key(JSON.parse(rawKey)));assert.equal(s.db.prepare('SELECT COUNT(*) n FROM archive_outbox').get().n,1);}finally{s.close();}
+});
+
+test('filtered query plans use covering row indexes, stmt LRU retains hot queries, and snapshots deduplicate scope lookups',t=>{
+ const s=memory(t),at=Date.now();t.mock.method(Date,'now',()=>at);
+ const af={...f,report:'authorization-status'};
+ const b=batch('auth',af);put(s,b);s.save(job(b.id,af));
+ for(let i=0;i<50;i++)row(s,b.id,i,String(1000+i%10),i%2?'Site B':'Site A',i%3?'Pending':'Approved',i%2?'IOP':'OP',`2026-06-${String(i%28+1).padStart(2,'0')}`);
+ const plan=(sql,...args)=>s.db.prepare('EXPLAIN QUERY PLAN '+sql).all(...args).map(r=>r.detail).join(' | ');
+ assert.match(plan("SELECT d FROM rows WHERE batch=? AND patid=? COLLATE NOCASE AND patid!='' ORDER BY seq LIMIT ? OFFSET ?",b.id,'1001',10,0),/USING INDEX rows_patient_query/);
+ assert.match(plan("SELECT site,status,COUNT(*),COUNT(DISTINCT patid) FROM rows WHERE batch=? AND patid=? COLLATE NOCASE AND patid!='' GROUP BY 1,2 ORDER BY 1,2",b.id,'1001'),/USING COVERING INDEX rows_patient_query/);
+ assert.match(plan('SELECT COUNT(*),COUNT(DISTINCT patid) FROM rows WHERE batch=? AND end_date>=? AND end_date<=?',b.id,'2026-06-01','2026-06-15'),/USING COVERING INDEX rows_end_date_query/);
+ assert.match(plan("SELECT COUNT(*),COUNT(DISTINCT patid) FROM rows WHERE batch=? AND loc=? COLLATE NOCASE AND loc!=''",b.id,'IOP'),/USING COVERING INDEX rows_loc_query/);
+ const res=s.query('authorization-status',{level_of_care:'iop',end_from:'2026-06-01',end_to:'2026-06-15'});
+ assert.ok(res.records>0&&res.rows.every(r=>r.loc==='IOP'&&r.end>='2026-06-01'&&r.end<='2026-06-15'));
+ // LRU keeps a recently used statement while evicting the least recently used one.
+ const hot='SELECT 1 AS hot';s.stmt(hot);
+ for(let i=0;i<127;i++)s.stmt(`SELECT ${i+2} AS n`);
+ s.stmt(hot);s.stmt('SELECT 999 AS extra');
+ assert.equal(s.stmts.has(hot),true);assert.equal(s.stmts.has('SELECT 2 AS n'),false);
+ // snapshots() deduplicates scope queries across batches with identical scopes while matching fresh().
+ for(let i=0;i<10;i++){const id=`c${i}`;put(s,batch(id,f));s.save(job(id,f));}
+ s.save(job('c-fail',f,'failed'));
+ let scopeQueries=0;const orig=s.stmt.bind(s);t.mock.method(s,'stmt',sql=>{if(sql.includes('FROM jobs WHERE json_extract'))scopeQueries++;return orig(sql);});
+ const list=s.snapshots();
+ assert.equal(scopeQueries,2);
+ for(const snap of list)assert.deepEqual(snap,oldFresh(s,s.batch(snap.id)));
 });

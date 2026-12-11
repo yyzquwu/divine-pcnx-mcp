@@ -3,6 +3,7 @@ import { savedDate } from './patient-data.mjs';
 import { ReportError } from './report.mjs';
 
 const domains=['services-closed','services-submitted','progress-notes'];
+const maxCachedDates=1024;
 const obj=v=>v&&typeof v==='object'&&!Array.isArray(v);
 const fail=m=>{throw new ReportError('INVALID_QUERY',m);};
 const empty=state=>({state,source_rows:null,group_count:null,groups:null,patients:null,next_offset:null});
@@ -14,7 +15,7 @@ export function patientActivity(store,v) {
   const selected=v.domains??domains,limit=v.limit??100,offset=v.offset??0;
   if(!Array.isArray(selected)||!selected.length||selected.some(d=>!domains.includes(d)))fail('Choose service-closed, service-submitted or progress-note evidence domains.');
   if(!Number.isSafeInteger(limit)||limit<1||limit>500||!Number.isSafeInteger(offset)||offset<0)fail('Use limit 1–500 and a nonnegative safe offset.');
-  const q=patientSources(store,{patids:v.patids,domains:selected,snapshot_ids:v.snapshot_ids}),results={};
+  const q=patientSources(store,{patids:v.patids,domains:selected,snapshot_ids:v.snapshot_ids}),results={},dates=new Map();
   for(const domain of selected) {
     const src=q.sources[domain];
     if(src.state!=='available'){results[domain]=empty(src.state);continue;}
@@ -28,7 +29,9 @@ export function patientActivity(store,v) {
         source_rows++;counts.set(r.patid,counts.get(r.patid)+1);
         const k=JSON.stringify([r.patid,r.v0,r.v1]);
         if(!groups.has(k))groups.set(k,{patid:r.patid,program:r.v0,status:r.v1,source_rows:0,missing_dates:0,unreadable_dates:0,after_as_of_rows:0,voided_date_populated_rows:0,latest_date:null,latest_tie_count:0,latest_source_rows:[]});
-        const g=groups.get(k),d=savedDate(r.v2),ref={source_row_number:r.seq+1,recorded_date:r.v2,service_date:d,...(fm.voided_date?{voided_date:r.v3}:{})};g.source_rows++;
+        let d=dates.get(r.v2);
+        if(d===undefined){d=savedDate(r.v2);if(dates.size<maxCachedDates)dates.set(r.v2,d);}
+        const g=groups.get(k),ref={source_row_number:r.seq+1,recorded_date:r.v2,service_date:d,...(fm.voided_date?{voided_date:r.v3}:{})};g.source_rows++;
         if(r.v3!=null&&String(r.v3).trim())g.voided_date_populated_rows++;
         if(!d){g[r.v2==null||!String(r.v2).trim()?'missing_dates':'unreadable_dates']++;continue;}
         if(d>v.as_of){g.after_as_of_rows++;continue;}

@@ -135,7 +135,7 @@ const ROW_MESSAGES = {
 const normCell = s => s.replace(/\s+/g, ' ').trim().toLowerCase();
 // Same result as normCell() of the whole text: only whitespace runs other than a single ' ' are rewritten (replacing a lone
 // ' ' with ' ' is a no-op), so the whole-file pass does not build one replacement per cell separator.
-const flatText = rows => rows.flat().join(' ').replace(/\s{2,}|[^\S ]/g, ' ').trim().toLowerCase();
+const flatText = rows => rows.map(row => row.join(' ')).join(' ').replace(/\s{2,}|[^\S ]/g, ' ').trim().toLowerCase();
 const EMPTY_MARKER = /no data found|no records found/i;
 const idColumnOf = spec => {
   const fe = spec?.id === 'financial-eligibility-change';

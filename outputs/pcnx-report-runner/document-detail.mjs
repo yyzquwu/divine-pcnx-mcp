@@ -1,5 +1,5 @@
 import {readFile,stat} from 'node:fs/promises';
-import {createHash} from 'node:crypto';
+import {hash as digest} from 'node:crypto';
 import path from 'node:path';
 import {ReportError} from './report.mjs';
 import {guard,canon,nameKey} from './documents.mjs';
@@ -8,7 +8,7 @@ import {captureImages,imageSignature} from './document-images.mjs';
 import {captureEmbeddedPdf} from './document-pdf.mjs';
 import {documentFile,queryNameMatches} from './document-store.mjs';
 
-const hash = s => createHash('sha256').update(s).digest('hex');
+const hash = s => digest('sha256',s,'hex');
 const fail = (code,message,status=409) => {throw new ReportError(code,message,status);};
 const fingerprint = (category,cells) => hash(JSON.stringify([category,cells]));
 const cats = ['Patient Information','Admission/Intake','CalOMS','Financial Eligibility','Clinical Documentation','Discharge','ROI','Historical Forms'];
@@ -38,14 +38,14 @@ export async function resolveDocument(store,dir,indexSnapshotId,documentId) {
   if(j.filters.expected_name!==undefined&&(typeof j.filters.expected_name!=='string'||!j.filters.expected_name.trim()||nameKey(j.filters.expected_name)!==nameKey(d.identity.name)))fail('IDENTITY_MISMATCH','The parent index identity differs from its requested name.');
   if(j.filters.query!==undefined&&!queryNameMatches(j.filters.query,d.identity))fail('IDENTITY_MISMATCH','The parent index identity differs from its requested name.');
   if(j.result.identity!=null&&(!obj(j.result.identity)||!patid(j.result.identity.patid)||typeof j.result.identity.name!=='string'||!j.result.identity.name.trim()||canon(j.result.identity.patid)!==canon(d.identity.patid)||nameKey(j.result.identity.name)!==nameKey(d.identity.name)))fail('IDENTITY_MISMATCH','The parent index identity differs from its saved completion metadata.');
-  const ids=new Set(),groups=new Map();let entry;
+  const ids=new Set();let entry;
   for(const e of d.entries){
     const cells=e?.source?.cells;
     if(!obj(e)||typeof e.document_id!=='string'||!e.document_id.startsWith(indexSnapshotId+':')||!/^\d{1,8}$/.test(e.document_id.slice(indexSnapshotId.length+1))||ids.has(e.document_id)||!cats.includes(e.category)||!Array.isArray(cells)||cells.length!==6||cells.some(s=>typeof s!=='string')||!cells[0]||e.document_type!==cells[0]||e.metadata_fingerprint!==fingerprint(e.category,cells))fail('SOURCE_CHANGED','Document references or metadata do not match the saved source rows.');
-    ids.add(e.document_id);groups.set(e.metadata_fingerprint,(groups.get(e.metadata_fingerprint)||0)+1);if(e.document_id===documentId)entry=e;
+    ids.add(e.document_id);if(e.document_id===documentId)entry=e;
   }
   if(!entry) fail('DOCUMENT_NOT_FOUND','The document reference does not identify one index row.',404);
-  if(groups.get(entry.metadata_fingerprint)!==1) fail('DOCUMENT_AMBIGUOUS','Multiple source rows share this document metadata. A stable source identifier or verified printout is required.');
+  if(d.entries.some(e=>e!==entry&&e.metadata_fingerprint===entry.metadata_fingerprint)) fail('DOCUMENT_AMBIGUOUS','Multiple source rows share this document metadata. A stable source identifier or verified printout is required.');
   return {identity:d.identity,entry,source:{snapshot_id:indexSnapshotId,source_file:file,sha256:j.result.sha256,generated_at:d.generated_at}};
 }
 

@@ -38,6 +38,50 @@ async function call(client, name, args = {}) {
   return JSON.parse(r.content[0].text);
 }
 
+test('compact JSON keeps exact bytes and does not mutate backend responses', async t => {
+  function freeze(value) {
+    if (value !== null && typeof value === 'object') {
+      for (const child of Object.values(value)) freeze(child);
+      Object.freeze(value);
+    }
+    return value;
+  }
+  const saved = [{ notes: 'pcnx_fetch', tool: 'pcnx_census' }];
+  const unchanged = {
+    records: [null, { state: 'ready', count: 2 }],
+    rows: saved, entries: saved, items: saved,
+  };
+  const input = {
+    ...unchanged,
+    records: [null, unchanged.records[1], 'Use pcnx_fetch.', {
+      ['__proto__']: 'pcnx_jobs',
+      next_query: { arguments: { patid: '123' }, tool: 'pcnx_patient_snapshots' },
+      example_query: { tool: 'pcnx_census' },
+    }],
+  };
+  const expected = {
+    ...unchanged,
+    records: [null, unchanged.records[1], 'Use pcnx_report (mode auto).', {
+      ['__proto__']: 'pcnx_job (job_ids)',
+      next_query: { tool: 'pcnx_snapshots', arguments: { patid: '123' } },
+      example_query: { note: 'No compact continuation for this result; use the compact tool list.' },
+    }],
+  };
+  const before = JSON.stringify(input);
+  freeze(input);
+  freeze(unchanged);
+  let response = unchanged;
+  const { client, close } = await connect(fakeApi(() => response));
+  t.after(close);
+  for (const [backend, output] of [[unchanged, unchanged], [input, expected], [input, expected]]) {
+    response = backend;
+    const result = await client.callTool({ name: 'pcnx_status', arguments: {} });
+    assert.equal(result.isError, undefined);
+    assert.deepEqual(result.content, [{ type: 'text', text: JSON.stringify(output) }]);
+  }
+  assert.equal(JSON.stringify(input), before);
+});
+
 test('billing auth probe queues only the empty metadata request',async()=>{
   const api=fakeApi(()=>({id:JOB,state:'queued'})),{client,close}=await connect(api);
   try{const out=await call(client,'pcnx_billing_auth_probe');assert.equal(out.id,JOB);assert.deepEqual(api.calls.map(c=>[c.url,c.body]),[['/api/reports/billing-auth-probe',{}]]);}finally{await close();}
@@ -400,20 +444,84 @@ test('pcnx_document_detail returns one inline image by default and up to max_ima
   const bytes = Buffer.from('png-bytes');
   const sha256 = createHash('sha256').update(bytes).digest('hex');
   const pages = Array.from({ length: 3 }, (_, i) => ({ source_file: `/cache/${i}.png`, sha256, page: i + 1 }));
-  const api = fakeApi((url, body) => ({ record_unit: 'rendered preview images', rows: pages.slice(body.offset, body.offset + body.limit) }));
+  const api = fakeApi((url, { limit, offset }) => ({
+    record_unit: 'rendered preview images', limit, offset, rows: pages.slice(offset, offset + limit),
+  }));
   const { client, close } = await connect(api, { readFile: async () => bytes });
   try {
     const one = await client.callTool({ name: 'pcnx_document_detail', arguments: { snapshot_id: UUID } });
     assert.equal(one.content.length, 2, 'text plus one image');
     assert.equal(one.content[1].type, 'image');
-    assert.equal(api.calls.at(-1).body.limit, 1);
+    assert.equal(JSON.parse(one.content[0].text).limit, 1);
+    assert.deepEqual(api.calls.map(c => c.body.limit), [25]);
 
-    // Three rows fit max_images=3, so no narrower re-read is needed.
+    // Three rows fit max_images=3, so the original request limit is unchanged.
     const three = await client.callTool({ name: 'pcnx_document_detail', arguments: { snapshot_id: UUID, max_images: 3 } });
     assert.equal(three.content.length, 4);
     assert.equal(api.calls.at(-1).body.limit, 25);
     assert.match((await callError(client, 'pcnx_document_detail', { snapshot_id: UUID, max_images: 4 })).message, /max_images|Invalid|too_big|expected/i);
     assert.match((await callError(client, 'pcnx_document_detail', { index_snapshot_id: UUID, document_id: 'd', max_images: 2 })).message, /"max_images" does not apply to a live preview/);
+  } finally { await close(); }
+});
+
+test('pcnx_document_detail pages rendered previews with one saved read per page', async () => {
+  const bytes = Array.from({ length: 6 }, (_, i) => Buffer.from(`png page ${i + 1}`));
+  const pages = bytes.map((b, i) => ({
+    source_file: `/cache/${i}.png`, sha256: createHash('sha256').update(b).digest('hex'), page: i + 1,
+  }));
+  const api = fakeApi((url, { limit, offset }) => ({
+    record_unit: 'rendered preview images', records: pages.length, limit, offset,
+    next_offset: offset + limit < pages.length ? offset + limit : null,
+    rows: pages.slice(offset, offset + limit),
+  }));
+  const reads = [];
+  const { client, close } = await connect(api, { readFile: async file => {
+    reads.push(file);
+    return bytes[pages.findIndex(row => row.source_file === file)];
+  } });
+  try {
+    let offset = 0;
+    for (const [limit, returnedLimit, nextOffset] of [[1, 1, 1], [3, 2, 3], [25, 2, 5], [1, 1, null]]) {
+      const r = await client.callTool({
+        name: 'pcnx_document_detail', arguments: { snapshot_id: UUID, offset, limit, max_images: 2 },
+      });
+      assert.ok(!r.isError, r.content[0].text);
+      const pageRows = pages.slice(offset, offset + returnedLimit);
+      const page = JSON.parse(r.content[0].text);
+      assert.deepEqual(page, {
+        record_unit: 'rendered preview images', records: pages.length, limit: returnedLimit, offset,
+        next_offset: nextOffset, rows: pageRows,
+      });
+      assert.deepEqual(r.content.slice(1), bytes.slice(offset, offset + returnedLimit).map(b => ({
+        type: 'image', mimeType: 'image/png', data: b.toString('base64'),
+      })));
+      assert.deepEqual(reads.splice(0), pageRows.map(row => row.source_file));
+      assert.deepEqual(api.calls.splice(0), [{
+        url: '/api/patient/documents/read', body: { snapshot_id: UUID, offset, limit, expected_action: 'document' }, timeout: undefined,
+      }]);
+      offset = page.next_offset;
+    }
+  } finally { await close(); }
+});
+
+test('pcnx_document_detail keeps saved text pagination independent of max_images', async () => {
+  const page = {
+    record_unit: 'visible document text lines', records: 10, limit: 3, offset: 2, next_offset: 5,
+    rows: [{ line: 3, text: 'third' }, { line: 4, text: 'fourth' }, { line: 5, text: 'fifth' }],
+  };
+  const api = fakeApi(() => page);
+  const { client, close } = await connect(api, { readFile: async () => assert.fail('text pages do not read image files') });
+  try {
+    const r = await client.callTool({
+      name: 'pcnx_document_detail', arguments: { snapshot_id: UUID, offset: 2, limit: 3, max_images: 1 },
+    });
+    assert.ok(!r.isError, r.content[0].text);
+    assert.equal(r.content.length, 1);
+    assert.deepEqual(JSON.parse(r.content[0].text), page);
+    assert.deepEqual(api.calls, [{
+      url: '/api/patient/documents/read',
+      body: { snapshot_id: UUID, offset: 2, limit: 3, expected_action: 'document' }, timeout: undefined,
+    }]);
   } finally { await close(); }
 });
 
