@@ -22,7 +22,7 @@
 // diagnostics are still recorded.
 export const SIGNIN_INERT = { enabled: true };
 export function configureSigninInert(cfg) {
-  let on = true; try { on = cfg?.signin_inert_recovery !== false; } catch { on = true; }
+  let on; try { on = cfg?.signin_inert_recovery !== false; } catch { on = true; }
   SIGNIN_INERT.enabled = on; return on;
 }
 

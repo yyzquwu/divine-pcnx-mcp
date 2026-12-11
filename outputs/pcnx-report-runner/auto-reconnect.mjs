@@ -603,9 +603,8 @@ export class AutoReconnect {
       if (had) { await this.journal({ event: 'reset', by: 'success', after_failures: s.consecutive_failures, last_failure_code: s.last_failure_code }); if (alerted) this.#alert({ event: 'auto_reconnect_recovered', kind: 'reconnected', code: s.last_failure_code, since: s.failing_since }); }
       return;
     }
-    let alerts = [];
     if (!reservation.failed) { reservation.failed = true; this.#applyFailure(stop_code, null, reservation); }
-    alerts = this.#alertsFor();
+    const alerts = this.#alertsFor();
     let persisted = true;
     try { await this.#persist(); } catch { persisted = false; await this.journal({ event: 'persist_failed', op: 'settle' }); }
     await this.journal({ event: 'outcome', source: reservation.source, outcome: 'failed', code: this.state.last_failure_code, consecutive_failures: this.state.consecutive_failures, next_allowed_at: this.check(reservation.source, { explicit: false })?.next_allowed_at ?? null, persisted });
