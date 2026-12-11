@@ -1590,7 +1590,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/worker-lifecycle.test.mjs",
-      "sha256": "a9c1d8c64541ee8b3846af9c80369fa64e8af253bf9bdb29c6d16f2ae2874089"
+      "sha256": "d7986f6bf17c5f1d15dfdadce52af5d7879e9dfc191856929e05d3bcc1f4528a"
     },
     {
       "path": "outputs/pcnx-report-runner/worker-teardown-native.test.mjs",
