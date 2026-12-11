@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { visibleReportFrame } from './sim-contract.mjs';
+import { selectCsvFormat, visibleReportFrame } from './sim-contract.mjs';
 
 const script = fileURLToPath(new URL('./sim-contract.mjs', import.meta.url));
 const runnerRequire = createRequire(new URL('../outputs/pcnx-report-runner/package.json', import.meta.url));
@@ -62,4 +62,13 @@ test('the viewer frame probe rejects a visible placeholder with the expected ID'
   assert.equal(await visibleReportFrame(page), true);
   await page.setContent('<div id="report_iframe">Synthetic placeholder</div>');
   await assert.rejects(visibleReportFrame(page), { name: 'TimeoutError' });
+});
+
+test('the CSV format probe requires the accessible label, not only the option value', async t => {
+  const page = await fixturePage(t);
+  const fixture = label => `<select id="FormatOptions"><option value="csv">${label}</option></select>`;
+  await page.setContent(fixture('Separated Values (CSV)'));
+  assert.deepEqual(await selectCsvFormat(page), ['csv']);
+  await page.setContent(fixture('Renamed synthetic option'));
+  await assert.rejects(selectCsvFormat(page), { name: 'TimeoutError' });
 });

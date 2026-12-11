@@ -31,6 +31,10 @@ export function visibleReportFrame(frame) {
   return visibleOnce(frame.locator('iframe[id$="_iframe"]:visible'));
 }
 
+export function selectCsvFormat(frame) {
+  return frame.locator('#FormatOptions').selectOption({ label: 'Separated Values (CSV)' });
+}
+
 async function checkContract(context, homeURL, reportById, parseCsv) {
   let checked = 0;
   const mismatch_probes = [];
@@ -75,7 +79,7 @@ async function checkContract(context, homeURL, reportById, parseCsv) {
     await probe(id + '.csv-columns', async () => {
       if (page.url() !== url || !await visibleOnce(exportButton)) return false;
       await exportButton.click();
-      await frame.locator('#FormatOptions').selectOption('csv');
+      await selectCsvFormat(frame);
       const [download] = await Promise.all([
         page.waitForEvent('download'), frame.getByRole('button', { name: 'Ok', exact: true }).click()
       ]);
