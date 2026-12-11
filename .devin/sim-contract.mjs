@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { performance } from 'node:perf_hooks';
 import { isDeepStrictEqual } from 'node:util';
+import { selectCsvFormat, visibleOnce, visibleReportFrame } from './sim-contract-probes.mjs';
 
 const homeLabel = 'What can I help you find?';
 const viewerPath = 'https://lasapcnx.netsmartcloud.com/AvatarNX-ReportViewer/View.aspx';
@@ -21,19 +22,7 @@ async function opensWithin(page, url, ready) {
   return performance.now() - start <= readyBudgetMs;
 }
 
-async function visibleOnce(locator) {
-  await locator.waitFor({ state: 'visible' });
-  return await locator.count() === 1;
-}
 const textbox = (page, name) => page.getByRole('textbox', { name, exact: true });
-
-export function visibleReportFrame(frame) {
-  return visibleOnce(frame.locator('iframe[id$="_iframe"]:visible'));
-}
-
-export function selectCsvFormat(frame) {
-  return frame.locator('#FormatOptions').selectOption({ label: 'Separated Values (CSV)' });
-}
 
 async function checkContract(context, homeURL, reportById, parseCsv) {
   let checked = 0;
@@ -132,19 +121,17 @@ async function simulator(fixture) {
   }
 }
 
-if (import.meta.main) {
-  const [mode, variant, ...rest] = process.argv.slice(2);
-  if (mode !== '--simulator' || (variant !== undefined && variant !== '--mismatch') || rest.length) {
-    console.error('Usage: node .devin/sim-contract.mjs --simulator [--mismatch]');
+const [mode, variant, ...rest] = process.argv.slice(2);
+if (mode !== '--simulator' || (variant !== undefined && variant !== '--mismatch') || rest.length) {
+  console.error('Usage: node .devin/sim-contract.mjs --simulator [--mismatch]');
+  process.exitCode = 2;
+} else {
+  try {
+    const result = await simulator(variant === '--mismatch' ? 'mismatch' : 'match');
+    console.log(JSON.stringify(result));
+    if (result.mismatched) process.exitCode = 1;
+  } catch {
+    console.log(JSON.stringify({ checked: 1, matched: 0, mismatched: 1, mismatch_probes: ['simulator.setup'] }));
     process.exitCode = 2;
-  } else {
-    try {
-      const result = await simulator(variant === '--mismatch' ? 'mismatch' : 'match');
-      console.log(JSON.stringify(result));
-      if (result.mismatched) process.exitCode = 1;
-    } catch {
-      console.log(JSON.stringify({ checked: 1, matched: 0, mismatched: 1, mismatch_probes: ['simulator.setup'] }));
-      process.exitCode = 2;
-    }
   }
 }

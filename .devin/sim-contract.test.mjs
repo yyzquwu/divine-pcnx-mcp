@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { selectCsvFormat, visibleReportFrame } from './sim-contract.mjs';
+import { selectCsvFormat, visibleReportFrame } from './sim-contract-probes.mjs';
 
 const script = fileURLToPath(new URL('./sim-contract.mjs', import.meta.url));
 const runnerRequire = createRequire(new URL('../outputs/pcnx-report-runner/package.json', import.meta.url));
