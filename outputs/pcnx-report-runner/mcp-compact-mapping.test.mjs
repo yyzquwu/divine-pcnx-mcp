@@ -38,6 +38,50 @@ async function call(client, name, args = {}) {
   return JSON.parse(r.content[0].text);
 }
 
+test('compact JSON keeps exact bytes and does not mutate backend responses', async t => {
+  function freeze(value) {
+    if (value !== null && typeof value === 'object') {
+      for (const child of Object.values(value)) freeze(child);
+      Object.freeze(value);
+    }
+    return value;
+  }
+  const saved = [{ notes: 'pcnx_fetch', tool: 'pcnx_census' }];
+  const unchanged = {
+    records: [null, { state: 'ready', count: 2 }],
+    rows: saved, entries: saved, items: saved,
+  };
+  const input = {
+    ...unchanged,
+    records: [null, unchanged.records[1], 'Use pcnx_fetch.', {
+      ['__proto__']: 'pcnx_jobs',
+      next_query: { arguments: { patid: '123' }, tool: 'pcnx_patient_snapshots' },
+      example_query: { tool: 'pcnx_census' },
+    }],
+  };
+  const expected = {
+    ...unchanged,
+    records: [null, unchanged.records[1], 'Use pcnx_report (mode auto).', {
+      ['__proto__']: 'pcnx_job (job_ids)',
+      next_query: { tool: 'pcnx_snapshots', arguments: { patid: '123' } },
+      example_query: { note: 'No compact continuation for this result; use the compact tool list.' },
+    }],
+  };
+  const before = JSON.stringify(input);
+  freeze(input);
+  freeze(unchanged);
+  let response = unchanged;
+  const { client, close } = await connect(fakeApi(() => response));
+  t.after(close);
+  for (const [backend, output] of [[unchanged, unchanged], [input, expected], [input, expected]]) {
+    response = backend;
+    const result = await client.callTool({ name: 'pcnx_status', arguments: {} });
+    assert.equal(result.isError, undefined);
+    assert.deepEqual(result.content, [{ type: 'text', text: JSON.stringify(output) }]);
+  }
+  assert.equal(JSON.stringify(input), before);
+});
+
 test('billing auth probe queues only the empty metadata request',async()=>{
   const api=fakeApi(()=>({id:JOB,state:'queued'})),{client,close}=await connect(api);
   try{const out=await call(client,'pcnx_billing_auth_probe');assert.equal(out.id,JOB);assert.deepEqual(api.calls.map(c=>[c.url,c.body]),[['/api/reports/billing-auth-probe',{}]]);}finally{await close();}
