@@ -161,8 +161,17 @@ export function readForm(root, max) {
     if (!scope || typeof scope.querySelectorAll !== 'function' || typeof scope.compareDocumentPosition !== 'function') return { holders, ctrls, info };
     const put = (m, k, phrase, member, via, role = null) => { const o = m.get(k); m.set(k, o && !sameGroup(o.phrase, phrase) ? { phrase: -2 } : { phrase: o ? o.phrase : phrase, member: o ? o.member && member : member, via: o ? o.via : via, role: o ? o.role ?? role : role }); };
     const interior = (h, phrase, via) => { put(holders, h, phrase, false, via); const p = primaryOf(h); if (p) put(ctrls, p, phrase, false, via); for (const x of h.querySelectorAll(CTRL)) if (x !== p) { const r = roleOf(x, phrase); if (r) put(ctrls, x, phrase, true, via, r); } };
+    let sequence;
     const trail = (from, phrase) => {
-      for (const x of Array.from(scope.querySelectorAll(SEQ)).filter(y => after(from, y)).slice(0, 8)) {
+      sequence ??= scope.querySelectorAll(SEQ);
+      let start = 0, end = sequence.length;
+      while (start < end) {
+        const mid = Math.floor((start + end) / 2);
+        if (after(from, sequence[mid])) end = mid;
+        else start = mid + 1;
+      }
+      for (let i = start; i < sequence.length && i < start + 8; i++) {
+        const x = sequence[i];
         const r = x.matches('ul,ol,[role="listbox"],label') || top(x, scope) || !['none', 'internal'].includes(nameOf(x)) ? null : roleOf(x, phrase);
         if (!r) break;
         put(ctrls, x, phrase, true, 'proximity', r);
@@ -337,8 +346,17 @@ export function readDropdownNames(els, max) {
     if (!scope || typeof scope.querySelectorAll !== 'function' || typeof scope.compareDocumentPosition !== 'function') return { holders, ctrls, info };
     const put = (m, k, phrase, member, via, role = null) => { const o = m.get(k); m.set(k, o && !sameGroup(o.phrase, phrase) ? { phrase: -2 } : { phrase: o ? o.phrase : phrase, member: o ? o.member && member : member, via: o ? o.via : via, role: o ? o.role ?? role : role }); };
     const interior = (h, phrase, via) => { put(holders, h, phrase, false, via); const p = primaryOf(h); if (p) put(ctrls, p, phrase, false, via); for (const x of h.querySelectorAll(CTRL)) if (x !== p) { const r = roleOf(x, phrase); if (r) put(ctrls, x, phrase, true, via, r); } };
+    let sequence;
     const trail = (from, phrase) => {
-      for (const x of Array.from(scope.querySelectorAll(SEQ)).filter(y => after(from, y)).slice(0, 8)) {
+      sequence ??= scope.querySelectorAll(SEQ);
+      let start = 0, end = sequence.length;
+      while (start < end) {
+        const mid = Math.floor((start + end) / 2);
+        if (after(from, sequence[mid])) end = mid;
+        else start = mid + 1;
+      }
+      for (let i = start; i < sequence.length && i < start + 8; i++) {
+        const x = sequence[i];
         const r = x.matches('ul,ol,[role="listbox"],label') || top(x, scope) || !['none', 'internal'].includes(nameOf(x)) ? null : roleOf(x, phrase);
         if (!r) break;
         put(ctrls, x, phrase, true, 'proximity', r);
