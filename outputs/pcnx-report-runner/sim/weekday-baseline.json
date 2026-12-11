@@ -1,9 +1,9 @@
 {
-  "elapsed_ms": 142227,
-  "ready_at_home_ms": 2545,
+  "elapsed_ms": 145083,
+  "ready_at_home_ms": 2660,
   "chrome_launches": 2,
-  "work_minutes": 1.929,
-  "held_minutes": 0.04,
+  "work_minutes": 2.002,
+  "held_minutes": 0.044,
   "jobs": {
     "submitted": 62,
     "complete": 62,
@@ -80,12 +80,12 @@
     "kept_window": {
       "count": 55,
       "p50": 139,
-      "p95": 236
+      "p95": 233
     },
     "new_window": {
       "count": 4,
-      "p50": 761,
-      "p95": 799
+      "p50": 926,
+      "p95": 935
     },
     "unclassified": {
       "count": 0,
@@ -95,51 +95,51 @@
   },
   "queue_wait_ms": {
     "count": 62,
-    "p50": 6090,
-    "p95": 14339
+    "p50": 6083,
+    "p95": 14597
   },
   "by_report": {
     "authorization-status": {
       "latency_ms": {
         "count": 3,
-        "p50": 4755,
-        "p95": 5308
+        "p50": 4808,
+        "p95": 5623
       },
       "queue_wait_ms": {
         "count": 3,
-        "p50": 13,
-        "p95": 14
+        "p50": 3,
+        "p95": 5
       }
     },
     "census": {
       "latency_ms": {
         "count": 4,
-        "p50": 4853,
-        "p95": 15732
+        "p50": 4904,
+        "p95": 15703
       },
       "queue_wait_ms": {
         "count": 4,
-        "p50": 6,
-        "p95": 10992
+        "p50": 4,
+        "p95": 11126
       }
     },
     "check-eft": {
       "latency_ms": {
         "count": 1,
-        "p50": 33510,
-        "p95": 33510
+        "p50": 37480,
+        "p95": 37480
       },
       "queue_wait_ms": {
         "count": 1,
-        "p50": 11714,
-        "p95": 11714
+        "p50": 13187,
+        "p95": 13187
       }
     },
     "contract-performance-2023": {
       "latency_ms": {
         "count": 1,
-        "p50": 6070,
-        "p95": 6070
+        "p50": 6076,
+        "p95": 6076
       },
       "queue_wait_ms": {
         "count": 1,
@@ -150,157 +150,157 @@
     "county-aid-code": {
       "latency_ms": {
         "count": 3,
-        "p50": 9220,
-        "p95": 9766
+        "p50": 9365,
+        "p95": 9971
       },
       "queue_wait_ms": {
         "count": 3,
-        "p50": 4791,
-        "p95": 5363
+        "p50": 4903,
+        "p95": 5646
       }
     },
     "diagnosis-history": {
       "latency_ms": {
         "count": 3,
-        "p50": 13881,
-        "p95": 14379
+        "p50": 14068,
+        "p95": 14575
       },
       "queue_wait_ms": {
         "count": 3,
-        "p50": 9293,
-        "p95": 9797
+        "p50": 9413,
+        "p95": 10061
       }
     },
     "discharge-reason": {
       "latency_ms": {
         "count": 4,
-        "p50": 9319,
-        "p95": 12548
+        "p50": 9497,
+        "p95": 12706
       },
       "queue_wait_ms": {
         "count": 4,
-        "p50": 4762,
-        "p95": 8007
+        "p50": 4889,
+        "p95": 8172
       }
     },
     "documents-in-draft": {
       "latency_ms": {
         "count": 3,
-        "p50": 13901,
-        "p95": 14435
+        "p50": 14095,
+        "p95": 14673
       },
       "queue_wait_ms": {
         "count": 3,
-        "p50": 9379,
-        "p95": 9906
+        "p50": 9544,
+        "p95": 10212
       }
     },
     "eob-summary": {
       "latency_ms": {
         "count": 1,
-        "p50": 11715,
-        "p95": 11715
+        "p50": 13188,
+        "p95": 13188
       },
       "queue_wait_ms": {
         "count": 1,
-        "p50": 6057,
-        "p95": 6057
+        "p50": 6083,
+        "p95": 6083
       }
     },
     "financial-eligibility-change": {
       "latency_ms": {
         "count": 3,
-        "p50": 9274,
-        "p95": 9751
+        "p50": 9355,
+        "p95": 10023
       },
       "queue_wait_ms": {
         "count": 3,
-        "p50": 4837,
-        "p95": 5383
+        "p50": 4915,
+        "p95": 5688
       }
     },
     "medication-history": {
       "latency_ms": {
         "count": 3,
-        "p50": 13763,
-        "p95": 14283
+        "p50": 13987,
+        "p95": 14503
       },
       "queue_wait_ms": {
         "count": 3,
-        "p50": 9235,
-        "p95": 9792
+        "p50": 9405,
+        "p95": 10011
       }
     },
     "patient-documents:index": {
       "latency_ms": {
         "count": 1,
-        "p50": 27633,
-        "p95": 27633
+        "p50": 27193,
+        "p95": 27193
       },
       "queue_wait_ms": {
         "count": 1,
-        "p50": 10084,
-        "p95": 10084
+        "p50": 9541,
+        "p95": 9541
       }
     },
     "patient-documents:sage_lookup": {
       "latency_ms": {
         "count": 8,
-        "p50": 4412,
-        "p95": 10060
+        "p50": 4708,
+        "p95": 9496
       },
       "queue_wait_ms": {
         "count": 8,
-        "p50": 3438,
-        "p95": 9086
+        "p50": 3687,
+        "p95": 8505
       }
     },
     "problem-list-reminder": {
       "latency_ms": {
         "count": 3,
-        "p50": 13932,
-        "p95": 14313
+        "p50": 14072,
+        "p95": 14565
       },
       "queue_wait_ms": {
         "count": 3,
-        "p50": 9321,
-        "p95": 9850
+        "p50": 9535,
+        "p95": 10099
       }
     },
     "progress-note-status": {
       "latency_ms": {
         "count": 7,
-        "p50": 18347,
-        "p95": 19879
+        "p50": 18434,
+        "p95": 20083
       },
       "queue_wait_ms": {
         "count": 7,
-        "p50": 13785,
-        "p95": 15445
+        "p50": 13885,
+        "p95": 15531
       }
     },
     "provider-services-closed": {
       "latency_ms": {
         "count": 7,
-        "p50": 18408,
-        "p95": 19957
+        "p50": 18445,
+        "p95": 20131
       },
       "queue_wait_ms": {
         "count": 7,
-        "p50": 13824,
-        "p95": 15508
+        "p50": 13903,
+        "p95": 15532
       }
     },
     "provider-services-submitted": {
       "latency_ms": {
         "count": 7,
-        "p50": 17176,
-        "p95": 18923
+        "p50": 17362,
+        "p95": 19182
       },
       "queue_wait_ms": {
         "count": 7,
-        "p50": 12496,
-        "p95": 14401
+        "p50": 12699,
+        "p95": 14600
       }
     }
   }

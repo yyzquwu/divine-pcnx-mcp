@@ -105,6 +105,25 @@ test('the replay scorecard separates repeats, joins, waits and kept windows with
   assert.doesNotMatch(JSON.stringify(output), /private-test-value|2026-01-/);
 });
 
+test('weekday wave timers start only at verified Home and retain their scheduled offsets', async () => {
+  const { dispatchWeekdayWaves, msPerMinute, weekdaySchedule } = await import('./sim/replay-profile.mjs');
+  const groups = weekdaySchedule().slice(0, 2);
+  const offsets = [];
+  const callers = [];
+  const wait = async offset => { offsets.push(offset); };
+  const dispatch = async ({ caller }) => { callers.push(caller); };
+  const { promise: ready, resolve: markReady } = Promise.withResolvers();
+  const running = dispatchWeekdayWaves(groups, ready, dispatch, wait);
+  await Promise.resolve();
+  assert.deepEqual(offsets, []);
+  markReady(true);
+  assert.deepEqual(await running, groups.map(() => ({ status: 'fulfilled', value: undefined })));
+  assert.deepEqual(offsets, [5 * msPerMinute, 10 * msPerMinute]);
+  assert.deepEqual(callers, groups.map(({ caller }) => caller));
+  assert.deepEqual(await dispatchWeekdayWaves(groups, Promise.resolve(false), dispatch, wait), []);
+  assert.equal(offsets.length, 2);
+});
+
 test('the production import graph excludes sim modules unless the switch is exactly 1', async t => {
   const dir = await isolated(t);
   const simulatorRoot = new URL('./sim/', import.meta.url).href;

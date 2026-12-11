@@ -411,8 +411,9 @@ path, starts its own loopback service in a new temporary
 directory and removes that directory after shutdown. The browser stays offline.
 It runs seed 42 through the real MCP tools, queue, browser workers and saved
 store. Weekday request waves from [WORKFLOWS §4](../../docs/WORKFLOWS.md#4-daily-schedule-at-a-glance)
-start 200 ms apart per simulated minute, regardless of whether prior jobs have
-finished; times in the scorecard are actual elapsed times, not scaled times.
+start on a clock that begins at verified Home and advances one simulated
+minute per 200 ms, regardless of whether prior jobs have finished. Times in
+the scorecard are actual elapsed times, not scaled times.
 The replay covers catalog pulls and reuse, saved reads, identity and chart
 reads, and fixture-only billing exports. It does not run external staff
 automations, mail, database publishing, live inquiries, or monthly jobs.

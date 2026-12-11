@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { generateWeekdayData, weekdayDate } from './weekday-data.mjs';
 
 export const replaySeed = 42;
@@ -60,5 +61,13 @@ export function weekdaySchedule() {
   ].map(([time, caller, requests]) => ({
     minute: minute(time), delay: (minute(time) - startOfDay) * msPerMinute,
     caller: `${caller}-${time.replace(':', '')}`, requests
+  }));
+}
+
+export async function dispatchWeekdayWaves(groups, ready, dispatch, wait = delay) {
+  if (!(await ready)) return [];
+  return Promise.allSettled(groups.map(async group => {
+    await wait(group.delay);
+    await dispatch(group);
   }));
 }

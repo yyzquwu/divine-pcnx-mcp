@@ -2,7 +2,6 @@ import { execFileSync } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 
 const jobTools = new Set(['pcnx_report', 'pcnx_billing_export', 'pcnx_patient_chart', 'pcnx_sage_client_lookup']);
 
@@ -20,7 +19,7 @@ async function replay() {
     process.env.PCNX_SIMULATOR = '1';
     process.env.PCNX_STATE_DIR = state;
     process.env.PCNX_PYTHON = python;
-    const { weekdaySchedule, replaySeed, morning } = await import('./replay-profile.mjs');
+    const { dispatchWeekdayWaves, weekdaySchedule, replaySeed, morning } = await import('./replay-profile.mjs');
     process.env.PCNX_SIM_DATA_SEED = String(replaySeed);
     const [{ createServer }, { createClient }, { buildServer }, { Client }, { InMemoryTransport },
       { sampleActivity, scorecard }, { pacificDay }] = await Promise.all([
@@ -71,12 +70,12 @@ async function replay() {
     let readyMs = null, catalogRequests = 0, dispatchedCalls = 1;
     finishActivity = sampleActivity(app);
     const connect = call('pcnx_connect', {}).then(result => {
-      if (result?.state === 'ready') readyMs = performance.now() - started;
+      if (result?.state !== 'ready') return false;
+      readyMs = performance.now() - started;
+      return true;
     });
-    const waves = scheduled.map(async ({ minute, delay: offset, caller, requests }) => {
-      await delay(Math.max(0, offset - (performance.now() - started)));
-      await connect;
-      if (readyMs === null || app.queue.paused) return;
+    const settled = await dispatchWeekdayWaves(scheduled, connect, async ({ minute, caller, requests }) => {
+      if (app.queue.paused) return;
       dispatchedCalls += requests.length;
       const results = await Promise.allSettled(requests.map(async ({ name, args }) => {
         if (name === 'pcnx_report') {
@@ -87,7 +86,6 @@ async function replay() {
       }));
       if (results.some(result => result.status === 'rejected')) throw new Error('MCP transport failed.');
     });
-    const settled = await Promise.allSettled([connect, ...waves]);
     if (settled.some(result => result.status === 'rejected')) throw new Error('MCP transport failed.');
     const usage = await call('pcnx_usage', { from: firstDay, to: pacificDay(Date.now()), include_freshness: false });
     const report = scorecard({
