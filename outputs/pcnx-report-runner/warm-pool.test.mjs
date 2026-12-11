@@ -211,6 +211,29 @@ test('6 | the idle timer closes a parked window; one timer, unref\'d, cleared wh
   y.c.advance(IDLE-100000);await y.w.warmDrain();assert.deepEqual(parkedRunners(y.w),[rb]);assert.equal(ra.ctx,null);
   y.c.advance(100000);await y.w.warmDrain();assert.equal(y.w.parked.length,0);assert.equal(rb.ctx,null);assert.equal(y.c.timers.length,0);
 });
+for(const when of ['before','during'])test(`6 | idle close uses capacity when acquire starts ${when} settling`,async()=>{
+  const x=pool({limit:1});
+  const {r}=await job(x.w,'a'),ctx=r.ctx;
+  const closing=Promise.withResolvers(),finishClose=Promise.withResolvers();
+  const close=ctx.close.bind(ctx);
+  ctx.close=async()=>{closing.resolve();await finishClose.promise;await close();};
+  const acquire=()=>x.w.acquire('b').then(()=>null,e=>e);
+  try{
+    const pending=when==='before'?acquire():null;
+    x.c.advance(IDLE);
+    await closing.promise;
+    assert.equal(x.w.parked.length,0);
+    assert.equal(ctx.closed,false);
+    const error=await (pending??acquire());
+    assert.equal(x.open(),1,'the settling context still occupies the only worker slot');
+    assert.equal(error?.code,'BUSY');
+    assert.equal(error.worker_capacity,true);
+    finishClose.resolve();await x.w.warmDrain();
+    assert.equal(ctx.closed,true);
+    assert.notEqual(await x.w.acquire('b'),r);
+    assert.equal(x.open(),1);
+  }finally{finishClose.resolve();await x.w.warmDrain();await x.w.close();}
+});
 test('6 | timer and acquire in the same tick: the window is either reused or closed, never both',async()=>{
   // Timer first: it takes the window synchronously; the acquire then opens a fresh one.
   {const x=pool();const {r}=await job(x.w,'a');const ctx=r.ctx;
