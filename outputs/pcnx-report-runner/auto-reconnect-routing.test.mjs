@@ -507,11 +507,13 @@ test('status messages say plainly that automatic sign-in retries by itself, and 
 });
 
 // ---- ending a streak through the server: any verified clean Home ------------------------------------------------------
-test('status reads only observe: they never route and never reset the streak by themselves', async () => {
+test('status reads only observe: they never route and never reset the streak by themselves', async t => {
   const c = clock(), dir = await tempDir(), g = await guardIn(dir, c);
   await g.settle(await g.reserve('sign_in'), { ok: false, stop_code: 'credentials_required' });
   const x = makeRunner({ guard: g, signed: true });
   x.r.idleReloadPage = x.r.page;
+  // Advance the reconnect clock without letting the independent Home watcher run.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const { app, done } = await serve({ runner: x.r, autoReconnect: g });
   try {
     c.advance(24 * 3600000);
@@ -590,13 +592,21 @@ for (const change of ['owned page replaced', 'replacement hold']) {
     } finally { await done(); }
   });
 }
-test('restart after a crash mid-attempt: the new server counts one interrupted failure, is not stopped, and an explicit Connect still routes', async () => {
+async function serveAfterInterruptedSignIn(t, elapsed) {
   const c = clock(), stateDir = await tempDir(), privateDir = path.join(stateDir, 'private');
   const g = await guardIn(privateDir, c);
   await g.reserve('sign_in'); // crash before routing or settling
+  c.advance(elapsed);
+  // The server still reopens persisted state, using the same synthetic clock as the interrupted attempt.
+  const open = AutoReconnect.open.bind(AutoReconnect);
+  t.mock.method(AutoReconnect, 'open', options => open({ ...options, ...c.opts }));
   const x = makeRunner({});
   const downloads = path.join(stateDir, 'downloads'); await mkdir(downloads);
   const app = await createServer({ port: 0, stateDir, downloads, runner: x.r, alertWebhook: '', browserWorkers: 1 });
+  return { app, privateDir, x };
+}
+test('restart after a crash mid-attempt: the new server counts one interrupted failure, is not stopped, and an explicit Connect still routes', async t => {
+  const { app, privateDir, x } = await serveAfterInterruptedSignIn(t, 5 * MIN);
   try {
     const s = await get(app, '/api/status');
     assert.deepEqual([s.auto_reconnect.stopped, s.auto_reconnect.last_failure_code, s.auto_reconnect.in_flight, s.auto_reconnect.retrying], [false, 'interrupted', false, true]);
@@ -605,6 +615,18 @@ test('restart after a crash mid-attempt: the new server counts one interrupted f
     assert.equal(r.status, 200); assert.equal(x.st.clicks, 1);
     assert.equal(app.autoReconnect.snapshot().consecutive_failures, 0);
     assert.equal(await readFile(path.join(privateDir, 'alerts.jsonl'), 'utf8').catch(e => e.code), 'ENOENT', 'one failure writes no alert');
+  } finally { await app.close(); }
+});
+test('restart after a crash mid-attempt: explicit Connect respects the minimum gap', async t => {
+  const { app, x } = await serveAfterInterruptedSignIn(t, 4 * MIN);
+  try {
+    const r = await post(app, '/api/session/open', { interactive: false });
+    assert.equal(r.status, 409);
+    const body = await r.json();
+    assert.equal(body.code, CODES.COOLDOWN);
+    assert.equal(body.retry_after_seconds, 60);
+    assert.equal(body.auto_reconnect.last_failure_code, 'interrupted');
+    noRouting(x);
   } finally { await app.close(); }
 });
 test('the server attaches and installs its guard, and removes it on close', async () => {

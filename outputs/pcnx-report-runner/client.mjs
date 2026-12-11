@@ -9,6 +9,11 @@ import { callerSlug } from './caller.mjs';
 const root = path.dirname(fileURLToPath(import.meta.url));
 // Read on each call, not at import: a relative or root-relative env value fails the call with INVALID_CONFIG and never reads a cwd-relative file.
 export function connectionFile(env = process.env) {
+  if (env.PCNX_SIMULATOR === '1') {
+    const dir = envPath('PCNX_STATE_DIR', env);
+    if (!dir || env.PCNX_CONNECTION_FILE) throw error('INVALID_CONFIG','Simulator clients require PCNX_STATE_DIR and use its connection file.');
+    return path.join(dir, 'private', 'connection.json');
+  }
   if (env.PCNX_CONNECTION_FILE) return envPath('PCNX_CONNECTION_FILE', env);
   return path.resolve(envPath('PCNX_STATE_DIR', env) || path.resolve(root,'../../work/pcnx-runner'),'private/connection.json');
 }
@@ -97,7 +102,7 @@ export function runLauncher(command,args,{spawn:start=spawn,timeout=90000}={}) {
   });
 }
 const launch = async () => {
-  if (process.env.PCNX_CONNECTION_FILE) throw error('SERVICE_UNAVAILABLE','Local PCNX service is unavailable.');
+  if (process.env.PCNX_SIMULATOR === '1' || process.env.PCNX_CONNECTION_FILE) throw error('SERVICE_UNAVAILABLE','Local PCNX service is unavailable.');
   await runLauncher('powershell.exe',['-NoProfile','-NonInteractive','-File',path.join(root,'Start.ps1'),'-NoOpen']);
 };
 
@@ -107,6 +112,7 @@ export function createClient({read = () => readFile(connectionFile(),'utf8'), st
   const connection = async () => {
     const c = JSON.parse(await read()), port = /^http:\/\/127\.0\.0\.1:(\d{1,5})$/.exec(c?.base)?.[1];
     if (!port || +port < 1 || +port > 65535 || typeof c.token !== 'string' || !/^[\x21-\x7e]{1,512}$/.test(c.token)) throw error('INVALID_CONNECTION','Invalid local PCNX connection.');
+    if ((c.simulator === true) !== (process.env.PCNX_SIMULATOR === '1')) throw error('INVALID_CONFIG','The PCNX client and service must agree on simulator mode.');
     return {base:c.base,token:c.token};
   };
   const restart = () => starting ||= (async () => {

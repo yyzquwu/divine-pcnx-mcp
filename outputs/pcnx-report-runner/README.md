@@ -346,5 +346,129 @@ Runtime order: Node `PCNX_NODE`, `$DIVINE_RUNTIME\node\bin\node.exe`, PATH, Code
 
 - `npm test` runs `node --test --test-concurrency=1 test.mjs *.test.mjs` serially with synthetic data. `prop.mjs` with `fast-check` supports property tests.
 - `mcp-compact-tools.snapshot.mjs` pins the tool surface (`mcp-compact-schema.test.mjs`).
+
+### Offline simulator (source checkout)
+
+Set `PCNX_SIMULATOR=1` and set `PCNX_STATE_DIR` to the absolute path of a dedicated
+scratch directory before running `npm start`. Start the MCP client with the same
+variables if you use it. Start the service directly from the checkout. Simulator
+mode uses its own connection file, keeps downloads under the simulator state
+directory, and refuses directories containing `login.dpapi` or `session.dpapi`.
+
+The local page shows a simulator banner and `pcnx_status` returns `simulator: true`.
+Call `pcnx_connect` to run the synthetic sign-in flow and reach Home without
+entering credentials. The simulator reuses the browser session for new windows
+while the service is running. Sessions expire after 12 hours by default. Set
+`PCNX_SIM_SESSION_TTL_SECONDS` to use a shorter lifetime in tests.
+
+For the offline idle-expiry scenario, set `PCNX_SIM_SESSION_MODE=idle` before
+starting the simulator. The same TTL setting now controls idle time and defaults
+to 120 minutes. An in-process harness advances only the fake site's clock with
+`app.runner.simulator.advanceTime(ms)`; no real wait is needed. Accepted
+authenticated fixture requests refresh the session. Pointer movement does not. An open Home
+stays signed in visually until its next Home request; a new context seeded from
+the expired session sees the expired-session dialog and a synthetic sign-in
+popup. This models the server behavior, not a connector recovery fix.
+
+Home search supports all 12 catalog reports. The forms use fixed synthetic
+records, honor each report's date and site choices (including the blank
+authorization scope), and download CSV or XLSX through the report viewer.
+
+To use weekday-sized data instead of the small catalog and client-search
+fixtures, set `PCNX_SIM_DATA_SEED=42` (any unsigned 32-bit decimal integer).
+The same seed recreates the same linked records without reading local data
+or the current clock. The dataset is anchored to December 11, 2026: it has
+190 open outpatient admissions and 480 open housing stays, plus discharged
+episodes and linked authorizations, notes, 271 responses, diagnoses,
+medications, plans and drafts. Search includes an Admission-only duplicate
+with a leading-zero ID variant, plus same-DOB near matches. For census
+windows ending October 23, 2026 or later, an outpatient discharge can
+disappear when the latest episode is a housing stay; earlier admissions
+can still appear outside the requested date range. Use a separate
+`PCNX_STATE_DIR` for each seed and for unseeded runs so saved reports
+never mix cohorts. Keep the seed unset to use the small smoke-test
+fixtures, including the fixed WebNow previews.
+
+#### Weekday replay
+
+Run from this directory in a source checkout with Node 24, the installed npm
+dependencies, Chrome, and Python 3 on PATH for billing verification. Bash:
+
+```sh
+PCNX_SIMULATOR=1 npm run --silent sim:replay -- --day weekday
+```
+
+PowerShell:
+
+```powershell
+$env:PCNX_SIMULATOR = '1'
+npm run --silent sim:replay -- --day weekday
+```
+
+The command requires the simulator switch. It ignores other inherited PCNX
+environment variables except an optional absolute `PCNX_PYTHON` executable
+path, starts its own loopback service in a new temporary
+directory and removes that directory after shutdown. The browser stays offline.
+It runs seed 42 through the real MCP tools, queue, browser workers and saved
+store. Weekday request waves from [WORKFLOWS §4](../../docs/WORKFLOWS.md#4-daily-schedule-at-a-glance)
+start on a clock that begins at verified Home and advances one simulated
+minute per 200 ms, regardless of whether prior jobs have finished. Times in
+the scorecard are actual elapsed times, not scaled times.
+The replay covers catalog pulls and reuse, saved reads, identity and chart
+reads, and fixture-only billing exports. It does not run external staff
+automations, mail, database publishing, live inquiries, or monthly jobs.
+
+Stdout is a JSON scorecard with counts and timings only. Replay exits nonzero
+if startup fails, a request is skipped, an MCP call errors, or a queue job fails
+or does not finish. Compare with the [Ubuntu baseline](sim/weekday-baseline.json)
+under the same profile, browser and machine conditions. Browser fixtures cannot
+prove live export durations, selector behavior, or session recovery.
+
+#### Fault fixtures
+
+Set `PCNX_SIM_FAULT` before startup to select one offline fault. Leave it
+unset for normal simulator behavior. Use a fresh simulator state directory
+when exercising a fault so a cached export cannot skip the affected request.
+
+| `PCNX_SIM_FAULT` | Synthetic behavior |
+|---|---|
+| `mfa-push`, `mfa-code` | Locked Home shows an inert verification marker. An intercepted popup can show the same marker so the connector stops with `mfa_required`, without any input or action. |
+| `login-expired`, `enterprise-overlay`, `login-stall` | Locked Home shows the expiry dialog, Enterprise authentication overlay, or “Logging you in...” stall. These are static and do not complete sign-in. |
+| `signin-unstyled` | Locked Home renders an unstyled sign-in marker with a disabled button. |
+| `popup-left-open` | The Enterprise button opens an inert same-origin popup that stays open. |
+| `discard-form` | A fresh authenticated Home document opens a census form with Discard visible. |
+| `report-date-warning` | The first complete end date entered on each open catalog form shows the future-date warning, even for a past date. |
+| `slow-report` | Valid catalog viewer requests cycle through delays of 250, 500, and 1000 ms. |
+| `stuck-processing` | The catalog viewer shows “Processing Report” without export controls. |
+| `interrupted-download`, `corrupt-download` | The catalog export request resets, or returns a short invalid file. |
+| `browser-disconnect` | The catalog viewer request aborts mid-job; Chrome remains connected and is not crashed or closed. |
+| `webnow-delay` | The synthetic two-page WebNow preview waits 250 ms before loading. |
+
+With `slow-report` or `webnow-delay`, set `PCNX_SIM_FAULT_DELAYS_MS` to
+a comma-separated schedule such as `100,500,0`. Supply 1 to 16 integers
+from 0 to 10000 ms. Matching requests consume the schedule in sequence.
+It repeats and resets on restart. Unknown names or invalid schedules fail startup.
+Sign-in markers replace the synthetic sign-in route for unauthenticated pages;
+they do not let the browser submit credentials, codes or a sign-in callback.
+
+Home search also supports the three billing exports. FY2023+ Contract
+Performance offers CSV and XLSX, and the connector prefers CSV. EOB Summary
+by Date is XLSX-only, and Check/EFT Number is XLSX-only with one workbook per
+check.
+
+Home also finds fixed synthetic clients by name or patient ID. Admission
+(Outpatient) Client Search runs read-only and includes leading-zero variants
+and same-DOB near matches that Home does not show. From Home results, the
+connector can verify the chart header, capture the profile across All Episodes,
+and read synthetic ASAM records for an exact episode. The All Doc index
+includes a two-page synthetic category. The connector verifies exact indexed
+rows and reads either a text preview or two image pages from the simulated
+WebNow frame. Image previews are not original documents and have no OCR.
+Progress Note and Patient Medications printouts use the verified patient and
+date range and export a synthetic PDF through the read-only report viewer.
+To run the simulator tests, set `PCNX_PYTHON` to the absolute path of a
+Python interpreter with `requirements-pdf.txt` installed.
+
+The simulator fulfills its own browser routes and aborts other requests.
 - `Build-PCNX.ps1` packages the code with `README.md`, `package.json`, `package-lock.json`, `config.json` and `requirements-pdf.txt`; `Verify-PCNXPackage.ps1` checks each file against `manifest.json` (SHA-256); it runs under Windows PowerShell 5.1 and PowerShell 7, and `Update-PCNX.ps1` runs it on every download before changing anything. Update `manifest.json` when this file changes.
 - Browser fixtures cannot prove PCNX server behaviour; confirm it at rollout.

@@ -26,6 +26,10 @@ import {switchEvidenceOn,recordSwitchEvidence,homeTeardownFacts} from './switch-
 const mainSurface=e=>{if(e&&typeof e==='object'&&['UNEXPECTED_OPEN_FORM','WORKER_REVIEW_REQUIRED','REPORT_DATE_REVIEW_REQUIRED'].includes(e.code))e.main_surface=true;return e;};
 
 export const origin = 'https://lasapcpcnx.netsmartcloud.com';
+export const launchRunnerBrowser = (runner, pw, options) => runner.simulator
+  ? runner.simulator.launchBrowser(pw, options) : pw.chromium.launch(options);
+export const newRunnerContext = (runner, browser, options) => runner.simulator
+  ? runner.simulator.newContext(browser, options) : browser.newContext(options);
 // Any visible dialog, modal or overlay on a PCNX page.
 export const DIALOG_SELECTOR = '[role="dialog"]:visible,[role="alertdialog"]:visible,dialog[open],.p-dialog:visible,.p-dialog-mask:visible,.p-confirm-dialog:visible,.modal.show:visible';
 export const provider = 'DIVINE HEALTHCARE SERVICES, INC.';
@@ -312,7 +316,7 @@ export class Runner {
     return cfg.auto_sign_in && await vault.exists('login');
   }
   async canConnect(){
-    if(this.page&&!this.page.isClosed())return true;
+    if(this.simulator||this.page&&!this.page.isClosed())return true;
     const {cfg,vault}=this.auth||await this.localVault();
     return !!((cfg.reuse_session&&await vault.exists('session'))||(cfg.auto_sign_in&&await vault.exists('login')));
   }
@@ -651,8 +655,8 @@ export class Runner {
     let candidate;
     try {
       const pw = this.pw ?? createRequire(import.meta.url)('playwright');
-      candidate = await pw.chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true,timeout:15000});
-      const ctx = await candidate.newContext({acceptDownloads:true,storageState:saved.storage_state});
+      candidate = await launchRunnerBrowser(this,pw,{channel:'chrome',headless:true,chromiumSandbox:true,timeout:15000});
+      const ctx = await newRunnerContext(this,candidate,{acceptDownloads:true,storageState:saved.storage_state});
       await installSessionStorage(ctx,saved.session_storage);
       ctx.setDefaultTimeout(25000);
       ctx.setDefaultNavigationTimeout(60000);
@@ -708,8 +712,8 @@ export class Runner {
     snapshot.session_storage=this.mergeTaskSeed({...this.auth.session?.session_storage,...snapshot.session_storage},page,context);
     let next;
     try{
-      next=await this.pw.chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true});this.authStats.browser_launches++;
-      const ctx=await next.newContext({acceptDownloads:true,storageState:snapshot.storage_state});
+      next=await launchRunnerBrowser(this,this.pw,{channel:'chrome',headless:true,chromiumSandbox:true});this.authStats.browser_launches++;
+      const ctx=await newRunnerContext(this,next,{acceptDownloads:true,storageState:snapshot.storage_state});
       await installSessionStorage(ctx,snapshot.session_storage);ctx.setDefaultTimeout(25000);ctx.setDefaultNavigationTimeout(60000);
       const p=await ctx.newPage();await p.goto(`${origin}/#/home`,{waitUntil:'domcontentloaded'});
       // Propagation: safe() verified the visible page at authenticated clean Home before the snapshot.
@@ -764,11 +768,11 @@ export class Runner {
     }
     // A dedicated session; any saved login/session is protected by Windows DPAPI.
     this.headless = headless;
-    this.browser = await this.pw.chromium.launch({ channel: 'chrome', headless, chromiumSandbox: true });
+    this.browser = await launchRunnerBrowser(this,this.pw,{channel:'chrome',headless,chromiumSandbox:true});
     this.authStats.browser_launches++;
     let restored=sessionState(transfer||this.auth.session);
-    try{this.ctx=await this.browser.newContext({acceptDownloads:true,...(restored?{storageState:restored.storage_state}:{})});}
-    catch(e){if(!restored)throw e;this.noteAuth('session_restore_failed');restored=null;this.auth.session=null;this.ctx=await this.browser.newContext({acceptDownloads:true});}
+    try{this.ctx=await newRunnerContext(this,this.browser,{acceptDownloads:true,...(restored?{storageState:restored.storage_state}:{})});}
+    catch(e){if(!restored)throw e;this.noteAuth('session_restore_failed');restored=null;this.auth.session=null;this.ctx=await newRunnerContext(this,this.browser,{acceptDownloads:true});}
     if(restored)await installSessionStorage(this.ctx,restored.session_storage);
     this.ctx.setDefaultTimeout(25000);
     this.ctx.setDefaultNavigationTimeout(60000);
