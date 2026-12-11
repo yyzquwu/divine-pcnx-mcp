@@ -1,6 +1,6 @@
 import { createRequire } from 'node:module';
 import { createHash } from 'node:crypto';
-import { readFile, writeFile, mkdir, rename, stat } from 'node:fs/promises';
+import { open, readFile, writeFile, mkdir, rename, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { prepareAuth, autoSignIn, bootstrapTaskSession, settleOpeningOverlay } from './auth.mjs';
 import { localVault } from './vault.mjs';
@@ -88,60 +88,139 @@ export function selectedMatches(actual, expected) {
 // archive comment, bytes before the first local header or after the end record, and data descriptors are accepted; local headers
 // and part contents are not read.
 export const WORKBOOK_PARTS = Object.freeze(['[Content_Types].xml', 'xl/workbook.xml']);
-function zipDirectoryNames(b, eocd) {
-  let size = b.readUInt32LE(eocd + 12), offset = b.readUInt32LE(eocd + 16), end = eocd;
-  const loc = eocd - 20;
-  if (loc >= 0 && b.readUInt32LE(loc) === 0x07064b50) { // ZIP64 end-of-central-directory locator
-    const declared = Number(b.readBigUInt64LE(loc + 8));
-    const at = [loc - 56, declared].find(i => Number.isSafeInteger(i) && i >= 0 && i + 56 <= loc && b.readUInt32LE(i) === 0x06064b50);
-    if (at !== undefined) { size = Number(b.readBigUInt64LE(at + 40)); offset = Number(b.readBigUInt64LE(at + 48)); end = at; }
+const ZIP_TAIL_BYTES = 22 + 0xffff + 20;
+const ZIP_READ_BYTES = 64 * 1024;
+const HASH_READ_BYTES = 1024 * 1024;
+function* zipDirectoryParts(tail, tailOffset, i) {
+  let size = tail.readUInt32LE(i + 12), offset = tail.readUInt32LE(i + 16), end = tailOffset + i;
+  const loc = end - 20;
+  if (i >= 20 && tail.readUInt32LE(i - 20) === 0x07064b50) {
+    const declared = Number(tail.readBigUInt64LE(i - 12));
+    for (const at of [loc - 56, declared]) {
+      if (!Number.isSafeInteger(at) || at < 0 || at + 56 > loc) continue;
+      const record = yield [at, 56];
+      if (record.readUInt32LE(0) !== 0x06064b50) continue;
+      size = Number(record.readBigUInt64LE(40)); offset = Number(record.readBigUInt64LE(48)); end = at;
+      break;
+    }
   }
   // The directory ends where the end record starts; its stated offset is off by any bytes placed before the archive.
   for (const start of [end - size, offset]) {
-    if (!Number.isSafeInteger(start) || start < 0 || start + 46 > end || b.readUInt32LE(start) !== 0x02014b50) continue;
-    const names = new Set();
-    for (let at = start; at + 46 <= end && b.readUInt32LE(at) === 0x02014b50;) {
-      const n = b.readUInt16LE(at + 28), next = at + 46 + n + b.readUInt16LE(at + 30) + b.readUInt16LE(at + 32);
+    if (!Number.isSafeInteger(start) || start < 0 || start + 46 > end) continue;
+    let readable = false, contentTypes = false, workbook = false;
+    for (let at = start; at + 46 <= end;) {
+      const header = yield [at, 46];
+      if (header.readUInt32LE(0) !== 0x02014b50) break;
+      const n = header.readUInt16LE(28), next = at + 46 + n + header.readUInt16LE(30) + header.readUInt16LE(32);
       if (next > end) break;
-      names.add(b.toString('latin1', at + 46, at + 46 + n)); at = next;
+      readable = true;
+      if (n === WORKBOOK_PARTS[0].length || n === WORKBOOK_PARTS[1].length) {
+        const name = (yield [at + 46, n]).toString('latin1');
+        contentTypes ||= name === WORKBOOK_PARTS[0];
+        workbook ||= name === WORKBOOK_PARTS[1];
+        if (contentTypes && workbook) return true;
+      }
+      at = next;
     }
-    if (names.size) return names;
+    if (readable) return false;
   }
   return null;
 }
-export function workbookVerdict(bytes) {
-  const b = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (b.length < 2 || b[0] !== 0x50 || b[1] !== 0x4b) return { ok: false, reason: 'not_pk' };
+function* workbookMetadata(size) {
+  if (size < 2 || (yield [0, 2]).readUInt16LE(0) !== 0x4b50) return { ok: false, reason: 'not_pk' };
+  const tailOffset = Math.max(0, size - ZIP_TAIL_BYTES);
+  const tail = yield [tailOffset, size - tailOffset];
   let reason = 'no_end_record';
-  for (let i = b.length - 22; i >= Math.max(0, b.length - 22 - 0xffff); i--) {
-    if (b.readUInt32LE(i) !== 0x06054b50) continue;
-    const names = zipDirectoryNames(b, i);
-    if (!names) { if (reason === 'no_end_record') reason = 'no_directory'; continue; }
-    if (WORKBOOK_PARTS.every(p => names.has(p))) return { ok: true, reason: 'workbook' };
-    reason = 'parts_missing';
+  for (let i = tail.length - 22; i >= Math.max(0, tail.length - 22 - 0xffff); i--) {
+    if (tail.readUInt32LE(i) !== 0x06054b50) continue;
+    const parts = yield* zipDirectoryParts(tail, tailOffset, i);
+    if (parts) return { ok: true, reason: 'workbook' };
+    if (parts === false) reason = 'parts_missing';
+    else if (reason === 'no_end_record') reason = 'no_directory';
   }
   return { ok: false, reason };
+}
+export function workbookVerdict(bytes) {
+  const b = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const metadata = workbookMetadata(b.length);
+  let result = metadata.next();
+  while (!result.done) {
+    const [at, length] = result.value;
+    result = metadata.next(b.subarray(at, at + length));
+  }
+  return result.value;
+}
+const invalidWorkbook = () => fail('INVALID_DOWNLOAD', 'The download is not an Excel workbook. It may be an error or login page.', 502);
+async function readExportBytes(file, buffer, length, position) {
+  for (let offset = 0; offset < length;) {
+    const { bytesRead } = await file.read(buffer, offset, length - offset, position + offset);
+    if (!bytesRead) invalidWorkbook();
+    offset += bytesRead;
+  }
+}
+async function fileWorkbookVerdict(file, size, first) {
+  const metadata = workbookMetadata(size);
+  let result = metadata.next(), tail, tailOffset, window, windowOffset, windowLength;
+  while (!result.done) {
+    const [at, length] = result.value;
+    if (at + length <= first.length) result = metadata.next(first.subarray(at, at + length));
+    else if (tail && at >= tailOffset && at + length <= size) result = metadata.next(tail.subarray(at - tailOffset, at - tailOffset + length));
+    else if (at + length === size) {
+      tail = Buffer.allocUnsafe(length);
+      tailOffset = at;
+      await readExportBytes(file, tail, length, at);
+      result = metadata.next(tail);
+    } else {
+      if (!window || at < windowOffset || at + length > windowOffset + windowLength) {
+        windowOffset = at;
+        windowLength = Math.min(ZIP_READ_BYTES, size - at);
+        window ??= Buffer.allocUnsafe(ZIP_READ_BYTES);
+        await readExportBytes(file, window, windowLength, at);
+      }
+      result = metadata.next(window.subarray(at - windowOffset, at - windowOffset + length));
+    }
+  }
+  return result.value;
 }
 // request (optional, DEFECT-DATAIN-09/-11): a CSV whose printed date range or patient selection contradicts it is refused as
 // REPORT_MISMATCH (csv.mjs printedScopeVerdict). sha256 (DEFECT-SURFACE-08): the digest of the exact bytes checked here; the
 // job result records it, so a download of the file after it was replaced is refused (server.mjs sendFile).
 // Dec 3 2026 (DEFECT-REPORT-09): a download larger than this is refused before it is read (the largest saved so far is 41 MiB).
 export const MAX_EXPORT_BYTES = 512 * 1024 * 1024;
-export async function readExport(file, format = 'xlsx', spec, request) {
-  const size = (await stat(file)).size;
+function assertExportSize(size) {
   if (size < 100) fail('INVALID_DOWNLOAD', 'PCNX returned an empty or incomplete file.', 502);
   if (size > MAX_EXPORT_BYTES) fail('INVALID_DOWNLOAD', 'PCNX returned a file larger than any report export (over 512 MiB). Nothing was imported.', 502);
-  const data = await readFile(file);
-  const sha256 = () => createHash('sha256').update(data).digest('hex');
+}
+export async function readExport(file, format = 'xlsx', spec, request) {
   if (format === 'csv') {
+    const size = (await stat(file)).size;
+    assertExportSize(size);
+    const data = await readFile(file);
+    const sha256 = () => createHash('sha256').update(data).digest('hex');
     try { return {bytes:size,csv:inspectCsv(data,spec,request),sha256:sha256()}; } catch (e) {
       if (e.printed_scope) { const d = e.printed_scope.contradictions.find(c => c.field !== 'patient'); throw Object.assign(new ReportError('REPORT_MISMATCH', 'Source CSV parameters name a different date range or patient selection than the request. Nothing was imported.', 502), d ? { mismatch: { field: d.field, expected: dateText(d.expected), observed: dateText(d.printed) } } : {}); }
       fail('INVALID_DOWNLOAD', spec?.history ? e.message : 'PCNX did not return a recognizable CSV report.', 502);
     }
   }
-  if (!workbookVerdict(data).ok)
-    fail('INVALID_DOWNLOAD', 'The download is not an Excel workbook. It may be an error or login page.', 502);
-  return {bytes:size,csv:null,sha256:sha256()};
+  const input = await open(file);
+  try {
+    const { size, mtimeMs } = await input.stat();
+    assertExportSize(size);
+    const chunk = Buffer.allocUnsafe(Math.min(size, HASH_READ_BYTES));
+    await readExportBytes(input, chunk, chunk.length, 0);
+    if (!(await fileWorkbookVerdict(input, size, chunk)).ok) invalidWorkbook();
+    const hash = createHash('sha256').update(chunk);
+    for (let at = chunk.length; at < size; at += chunk.length) {
+      const length = Math.min(chunk.length, size - at);
+      await readExportBytes(input, chunk, length, at);
+      hash.update(chunk.subarray(0, length));
+    }
+    const current = await input.stat();
+    if (current.size !== size || current.mtimeMs !== mtimeMs) invalidWorkbook();
+    return {bytes:size,csv:null,sha256:hash.digest('hex')};
+  } finally {
+    await input.close();
+  }
 }
 export async function verifyFile(file,format='xlsx',spec){return (await readExport(file,format,spec)).bytes;}
 // Called only after the verified file and its source metadata have been saved.

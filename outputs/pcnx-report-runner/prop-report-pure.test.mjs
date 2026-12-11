@@ -3,7 +3,7 @@
 // Records already proved by proof-report-*.test.mjs are not repeated here (see reports\bugs-report.md for the mapping).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, open, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
@@ -325,13 +325,31 @@ test('DEFECT-REPORT-08 GUARD | over arbitrary bytes, damaged archives and the B-
   assert.deepEqual(workbookVerdict(Buffer.alloc(0)), { ok: false, reason: 'not_pk' });
 });
 
-// B-HIST-036 -> DEFECT-REPORT-09 (fixed Dec 3 2026). stat and readFile are replaced through syncBuiltinESMExports (report.mjs imports
-// them as live bindings from node:fs/promises), so a huge download is simulated without writing it. CAP is the property's parameter;
-// readExport's cap is MAX_EXPORT_BYTES (512 MiB, far above the largest real download, 41 MiB).
+test('readExport hashes a multi-chunk ZIP64 workbook with a directory outside the EOCD read window and rejects damaged metadata', async () => {
+  const wide = zipBytes([
+    BASE_ENTRIES[0],
+    ['padding.txt', 'x'.repeat(2 * 1024 * 1024 + 13)],
+    ...Array.from({ length: 400 }, (_, i) => [`extra/${i}-${'x'.repeat(140)}`, '']),
+    ...BASE_ENTRIES.slice(1)
+  ], { zip64: true, comment: 'x'.repeat(0xffff) });
+  assert.deepEqual(await readExport(await put(wide)), { bytes: wide.length, csv: null, sha256: sha(wide) });
+  const eocd = wide.length - 0xffff - 22;
+  assert.ok(refusedAsNotWorkbook(await tryRead(wide.subarray(0, eocd + 21), 'xlsx')));
+  const directory = Number(wide.readBigUInt64LE(eocd - 20 - 56 + 48));
+  wide.writeUInt32LE(0, directory);
+  assert.ok(refusedAsNotWorkbook(await tryRead(wide, 'xlsx')));
+});
+
+// A huge stat is simulated without reading a file; the real XLSX boundary is covered by the sparse workbook below.
 const CAP = 512 * 1024 * 1024;
 async function withFakeFs(size, fn, bytes = Buffer.from('PK [Content_Types].xml xl/workbook.xml')) {
-  const fsp = createRequire(import.meta.url)('node:fs/promises'), real = { stat: fsp.stat, readFile: fsp.readFile }, calls = [];
+  const fsp = createRequire(import.meta.url)('node:fs/promises'), real = { stat: fsp.stat, readFile: fsp.readFile, open: fsp.open }, calls = [];
   fsp.stat = async () => ({ size }); fsp.readFile = async f => { calls.push(f); return bytes; };
+  fsp.open = async () => ({
+    stat: fsp.stat,
+    read: async () => { assert.fail('An out-of-range XLSX must not read any bytes'); },
+    close: async () => {}
+  });
   syncBuiltinESMExports();
   try { return await fn(calls); } finally { Object.assign(fsp, real); syncBuiltinESMExports(); }
 }
@@ -350,19 +368,23 @@ test('DEFECT-REPORT-09 pin (fixed Dec 3 2026) | a 5 GiB stat no longer reaches r
     assert.deepEqual(calls, []);
   });
   await withFakeFs(CAP, async calls => {
-    await readExport('C:/synthetic/edge.xlsx', 'xlsx').catch(() => {});
-    assert.deepEqual(calls, ['C:/synthetic/edge.xlsx']);
+    await readExport('C:/synthetic/edge.csv', 'csv', csvSpec).catch(() => {});
+    assert.deepEqual(calls, ['C:/synthetic/edge.csv']);
   });
+  const wb = zipBytes(BASE_ENTRIES), prefix = Buffer.from('PK');
+  const edge = await put(prefix);
+  const file = await open(edge, 'r+');
+  try { await file.write(wb, 0, wb.length, CAP - wb.length); } finally { await file.close(); }
+  const hash = createHash('sha256').update(prefix), zeros = Buffer.alloc(1024 * 1024);
+  for (let left = CAP - wb.length - prefix.length; left > 0; left -= zeros.length) hash.update(zeros.subarray(0, left));
+  assert.deepEqual(await readExport(edge), { bytes: CAP, csv: null, sha256: hash.update(wb).digest('hex') });
 });
-// GUARD (DEFECT-REPORT-09): every size from 100 bytes to the cap is read exactly as before: readFile once, and the same result (a
-// workbook's {bytes: the stat size, csv: null, sha256 of the bytes read}, or the same refusal as before for bytes that are not one).
-test('DEFECT-REPORT-09 GUARD | a download of any size up to the cap is read once and answered exactly as before', async () => {
+test('DEFECT-REPORT-09 GUARD | CSV of any size up to the cap is still read once and XLSX smaller than 100 bytes is not read', async () => {
   const wb = zipBytes(BASE_ENTRIES);
-  await fc.assert(fc.asyncProperty(fc.oneof(fc.integer({ min: 100, max: CAP }), fc.constantFrom(100, 1024 ** 2, 41 * 1024 ** 2, CAP - 1, CAP)), fc.constantFrom('xlsx', 'csv'), async (size, format) => withFakeFs(size, async calls => {
-    const r = await readExport('C:/synthetic/f.' + format, format, csvSpec).then(x => ({ ok: x }), e => ({ err: e }));
-    assert.deepEqual(calls, ['C:/synthetic/f.' + format]);
-    if (format === 'xlsx') assert.deepEqual(r.ok, { bytes: size, csv: null, sha256: sha(wb) });
-    else assert.ok(r.err?.code === 'INVALID_DOWNLOAD' && r.err.message !== TOO_LARGE);
+  await fc.assert(fc.asyncProperty(fc.oneof(fc.integer({ min: 100, max: CAP }), fc.constantFrom(100, 1024 ** 2, 41 * 1024 ** 2, CAP - 1, CAP)), async size => withFakeFs(size, async calls => {
+    const r = await readExport('C:/synthetic/f.csv', 'csv', csvSpec).then(x => ({ ok: x }), e => ({ err: e }));
+    assert.deepEqual(calls, ['C:/synthetic/f.csv']);
+    assert.ok(r.err?.code === 'INVALID_DOWNLOAD' && r.err.message !== TOO_LARGE);
   }, wb)), { numRuns: 60 });
   await withFakeFs(99, async calls => { await assert.rejects(readExport('C:/synthetic/small.xlsx', 'xlsx'), e => e.message === 'PCNX returned an empty or incomplete file.'); assert.deepEqual(calls, []); });
 });
