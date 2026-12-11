@@ -12,9 +12,24 @@ const readState=es=>{
  const visible=e=>!!e.getClientRects().length&&!e.closest('[aria-hidden="true"],[hidden]');
  const allowed=['id','data-key','data-rk','data-id','data-record-id','data-row-key','data-item-id','aria-rowindex','data-p-index'],selector=allowed.map(k=>`[${k}]`).join(',');
  const raw=[...p.querySelectorAll('tr:not([role]),[role="row"]')].filter(visible).map(r=>{
-  const limits={descendants:32,value_chars:128},truncated={descendants:false,values:false},attrs=e=>Object.fromEntries(allowed.flatMap(k=>{const v=e.getAttribute(k);if(v===null||/^\s*(?:\{|\[)/.test(v))return [];if(v.length>limits.value_chars)truncated.values=true;return [[k,v.slice(0,limits.value_chars)]];}));
-  const attributes=attrs(r),nodes=[...r.querySelectorAll(selector)].map((e,index)=>({e,index})).filter(({e})=>visible(e)&&!e.closest('input,textarea,select,[contenteditable="true"]'));truncated.descendants=nodes.length>limits.descendants;
-  return {cells:[...r.querySelectorAll('td:not([role]),[role="cell"]')].filter(visible).map(c=>c.textContent.trim()),attributes,dom_references:{verified_as_source_record_id:false,limits,truncated,descendants:nodes.slice(0,limits.descendants).map(({e,index})=>({tag:e.tagName.toLowerCase(),index,attributes:attrs(e)}))}};
+  const limits={descendants:32,value_chars:128},truncated={descendants:false,values:false},attrs=e=>{
+   const result={};
+   for(const k of allowed){
+    const v=e.getAttribute(k);
+    if(v===null||/^\s*(?:\{|\[)/.test(v))continue;
+    if(v.length>limits.value_chars)truncated.values=true;
+    result[k]=v.slice(0,limits.value_chars);
+   }
+   return result;
+  };
+  const attributes=attrs(r),nodes=r.querySelectorAll(selector),descendants=[];
+  for(let index=0;index<nodes.length;index++){
+   const e=nodes[index];
+   if(!visible(e)||e.closest('input,textarea,select,[contenteditable="true"]'))continue;
+   if(descendants.length===limits.descendants){truncated.descendants=true;break;}
+   descendants.push({tag:e.tagName.toLowerCase(),index,attributes:attrs(e)});
+  }
+  return {cells:[...r.querySelectorAll('td:not([role]),[role="cell"]')].filter(visible).map(c=>c.textContent.trim()),attributes,dom_references:{verified_as_source_record_id:false,limits,truncated,descendants}};
  }).filter(r=>r.cells.length);
  const range=p.innerText.match(/(\d+)\s+of\s+(\d+)\s+rows/),busy=p.getAttribute('aria-busy')==='true'||[...p.querySelectorAll('[aria-busy="true"],[role="progressbar"],.p-datatable-loading-overlay,.p-datatable-loading-icon')].some(visible);
  const loading_signals=[...p.querySelectorAll('[aria-busy="true"],[role="progressbar"],[class*="loading" i],[class*="spinner" i]')].filter(visible).slice(0,5).map(e=>JSON.stringify({tag:e.tagName.toLowerCase(),role:e.getAttribute('role'),class_name:(e.getAttribute('class')||'').slice(0,120),aria_busy:e.getAttribute('aria-busy')}));
