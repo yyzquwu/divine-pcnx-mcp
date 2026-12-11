@@ -63,7 +63,7 @@ ${control(spec.start, 'start')}${control(spec.end, 'end')}
 </form>`;
 }
 
-function bindForm(form, report, viewer, checks) {
+function bindForm(form, report, viewer, checks, fault) {
   const field = name => form.querySelector(`[data-field="${name}"]`);
   const options = element => [...element.querySelectorAll('[role="option"]')];
   const picked = element => options(element).filter(button => button.classList.contains('ui-state-highlight')).map(button => button.dataset.value);
@@ -134,11 +134,14 @@ function bindForm(form, report, viewer, checks) {
     for (const item of options(list)) item.onclick = () => choose(item);
   }
   const warning = form.querySelector('[data-warning]');
+  let forceWarning = !isBilling && fault === 'report-date-warning';
   end.onchange = () => {
     const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
     const future = form.hasAttribute('data-future-dates') ? [start, end].some(input => iso(input) > today)
       : field('basis')?.dataset.value === 'authorization-end' && iso(end) > today;
-    warning.hidden = !future;
+    const trigger = forceWarning && /^\d{4}-\d{2}-\d{2}$/.test(iso(end));
+    if (trigger) forceWarning = false;
+    warning.hidden = !(future || trigger);
   };
   form.querySelector('[data-accept]').onclick = () => { warning.hidden = true; };
   form.querySelector('[data-cancel]').onclick = () => { warning.hidden = true; end.value = ''; };
@@ -171,7 +174,7 @@ function bindForm(form, report, viewer, checks) {
   };
 }
 
-function bindHome(viewer, checks, admission, documentCategory) {
+function bindHome(viewer, checks, admission, documentCategory, fault) {
   const search = document.querySelector('#homeviewSearchText');
   const results = [...document.querySelectorAll('#home-search-results tr')];
   const noResults = document.querySelector('#home-results');
@@ -210,7 +213,7 @@ function bindHome(viewer, checks, admission, documentCategory) {
         patient = { id: patid, label: surface.querySelector('[aria-label="Client Name"]').textContent };
         bindChart(surface, documentCategory);
       } else if (surface.querySelector('[data-printout]')) bindPrintout(surface.querySelector('form'), id, viewer, previousPatient);
-      else bindForm(surface.querySelector('form'), id, viewer, checks);
+      else bindForm(surface.querySelector('form'), id, viewer, checks, fault);
     }
   };
   for (const row of results.filter(row => row.dataset.client || row.hasAttribute('data-admission'))) {
@@ -218,10 +221,13 @@ function bindHome(viewer, checks, admission, documentCategory) {
   }
   search.addEventListener('input', update);
   window.addEventListener('hashchange', display);
+  if (fault === 'discard-form' && location.hash === '#/home') {
+    history.replaceState(null, '', '#/form/census');
+  }
   display();
 }
 
-export function homeReports(clients) {
+export function homeReports(clients, fault) {
   const groups = [...Map.groupBy([...reportSpecs.values(), ...billingSpecs.values()], spec => spec.form).values()];
   const admission = { hash: admissionHash, endpoint: admissionEndpoint, pageSize: clients === undefined ? 1 : 50 };
   return `<section id="sim-home">
@@ -247,5 +253,5 @@ ${bindChartDocuments}
 ${bindChart}
 ${bindPrintout}
 (${bindHome})(${JSON.stringify(viewerOrigin + viewerPath)}, ${JSON.stringify(checks.map(({ number, date }) => ({ number, date })))},
-  ${JSON.stringify(admission)}, ${JSON.stringify(documentCategory)});</script>`;
+  ${JSON.stringify(admission)}, ${JSON.stringify(documentCategory)}${fault ? ', ' + JSON.stringify(fault) : ''});</script>`;
 }

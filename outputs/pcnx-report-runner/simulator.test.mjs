@@ -16,7 +16,8 @@ import { chromium } from 'playwright';
 async function isolated(t) {
   const dir = await mkdtemp(path.join(tmpdir(), 'pcnx-simulator-'));
   const keys = ['PCNX_SIMULATOR', 'PCNX_STATE_DIR', 'PCNX_DOWNLOADS_DIR', 'PCNX_CONNECTION_FILE',
-    'PCNX_SIM_SESSION_MODE', 'PCNX_SIM_SESSION_TTL_SECONDS', 'PCNX_SIM_DATA_SEED'];
+    'PCNX_SIM_SESSION_MODE', 'PCNX_SIM_SESSION_TTL_SECONDS', 'PCNX_SIM_DATA_SEED',
+    'PCNX_SIM_FAULT', 'PCNX_SIM_FAULT_DELAYS_MS'];
   const saved = keys.map(key => process.env[key]);
   for (const key of keys) delete process.env[key];
   t.after(async () => {
@@ -41,6 +42,7 @@ test('the production import graph excludes sim modules unless the switch is exac
   await import('./mcp-server.mjs');
   const localPage = await readFile(new URL('./index.html', import.meta.url), 'utf8');
   process.env.PCNX_SIM_DATA_SEED = '42';
+  process.env.PCNX_SIM_FAULT = 'invalid-when-enabled';
   for (const flag of [undefined, '0', 'true']) {
     if (flag === undefined) delete process.env.PCNX_SIMULATOR;
     else process.env.PCNX_SIMULATOR = flag;
@@ -360,6 +362,211 @@ test('idle expiry only appears on a server request and affects each seeded conte
   } finally {
     await app.close();
   }
+});
+
+test('the simulator rejects unknown fault settings before acquiring state', async t => {
+  const dir = await isolated(t);
+  const { createServer } = await import('./server.mjs');
+  const { SIMULATOR_MARKER } = await import('./paths.mjs');
+  process.env.PCNX_SIMULATOR = '1';
+  process.env.PCNX_STATE_DIR = dir;
+  for (const [name, delays] of [
+    ['', undefined], ['not-a-scenario', undefined], [undefined, '10'], ['login-stall', '10'],
+    ['slow-report', ''], ['slow-report', '1,'], ['slow-report', '-1'],
+    ['webnow-delay', '10\n'], ['webnow-delay', '10001']
+  ]) {
+    if (name === undefined) delete process.env.PCNX_SIM_FAULT;
+    else process.env.PCNX_SIM_FAULT = name;
+    if (delays === undefined) delete process.env.PCNX_SIM_FAULT_DELAYS_MS;
+    else process.env.PCNX_SIM_FAULT_DELAYS_MS = delays;
+    await assert.rejects(createServer({ port: 0 }), { code: 'INVALID_CONFIG' });
+    await assert.rejects(readFile(path.join(dir, 'private', SIMULATOR_MARKER)), { code: 'ENOENT' });
+  }
+});
+
+test('the simulator cycles delay schedules without random sampling', async t => {
+  const { default: timers } = await import('node:timers/promises');
+  const { simulatorFault } = await import('./sim/faults.mjs');
+  const sleep = t.mock.method(timers, 'setTimeout', async () => {});
+  const observed = () => sleep.mock.calls.map(call => call.arguments[0]);
+  const report = simulatorFault('slow-report', '3,0,1');
+  await report.wait();
+  await report.wait();
+  assert.deepEqual(observed(), [3]);
+  await report.wait();
+  await report.wait();
+  assert.deepEqual(observed(), [3, 1, 3]);
+  await simulatorFault('slow-report', '3,0,1').wait();
+  assert.deepEqual(observed(), [3, 1, 3, 3]);
+});
+
+test('named simulator faults produce deterministic local browser states', { timeout: 120000 }, async t => {
+  const dir = await isolated(t);
+  const { createServer } = await import('./server.mjs');
+  const { launchRunnerBrowser, newRunnerContext, origin, workbookVerdict } = await import('./report.mjs');
+  const { viewerOrigin, viewerPath } = await import('./sim/report-forms.mjs');
+  const { webnowOrigin, webnowPath } = await import('./sim/chart-documents.mjs');
+  const home = origin + '/#/home';
+  const params = new URLSearchParams({
+    report: 'census', start_date: '2026-10-01', end_date: '2026-10-31', programs: 'ALL'
+  });
+  const viewer = viewerOrigin + viewerPath + '?' + params;
+  const billingParams = new URLSearchParams({ report: 'eob-summary', start_date: '2026-10-20', end_date: '2026-10-27' });
+  const billingViewer = viewerOrigin + viewerPath + '?' + billingParams;
+  const exportUrl = query => viewerOrigin + '/AvatarNX-ReportViewer/sim/export?' + query;
+  process.env.PCNX_SIMULATOR = '1';
+  process.env.PCNX_STATE_DIR = path.join(dir, 'baseline');
+  const baseline = await createServer({ port: 0 });
+  const browser = await launchRunnerBrowser(baseline.runner, { chromium }, { channel: 'chrome' })
+    .finally(() => baseline.close());
+  t.after(() => browser.close());
+
+  const enterprise = page => page.getByRole('button', { name: 'Login with Enterprise Credentials', exact: true });
+  const openPopup = async page => {
+    const [popup] = await Promise.all([page.waitForEvent('popup'), enterprise(page).click()]);
+    return popup;
+  };
+  const scenario = async (name, check, { signed = false, delays } = {}) => {
+    await t.test(name, async () => {
+      process.env.PCNX_STATE_DIR = path.join(dir, name);
+      process.env.PCNX_SIM_FAULT = name;
+      if (delays === undefined) delete process.env.PCNX_SIM_FAULT_DELAYS_MS;
+      else process.env.PCNX_SIM_FAULT_DELAYS_MS = delays;
+      const app = await createServer({ port: 0 });
+      try {
+        const ctx = await newRunnerContext(app.runner, browser, { acceptDownloads: true });
+        try {
+          const page = await ctx.newPage();
+          await page.goto(home);
+          if (signed) {
+            const popup = await openPopup(page);
+            await popup.getByRole('button', { name: 'Next', exact: true }).click();
+            await page.locator('#synthetic-system').click();
+            await page.getByRole('button', { name: 'Logout', exact: true }).waitFor();
+          }
+          await check(page, ctx, app.runner);
+        } finally { await ctx.close(); }
+      } finally { await app.close(); }
+    });
+  };
+
+  for (const [name, marker, promptURL] of [
+    ['mfa-push', /Okta Verify.*Approve sign-in request/, 'https://auth.netsmartcloud.com/sim/mfa-interruption'],
+    ['mfa-code', /Verify your identity.*Enter the code/, 'https://login.microsoftonline.com/sim/mfa-interruption'],
+    ['login-expired', 'Login session has expired.'], ['enterprise-overlay', 'Enterprise authentication in progress...'],
+    ['login-stall', 'Logging you in...'], ['signin-unstyled', 'Locked']
+  ]) {
+    await scenario(name, async (page, ctx, runner) => {
+      assert.equal(await page.getByText(marker, { exact: true }).isVisible(), true);
+      assert.equal(await page.locator('input, textarea, [contenteditable], link[rel=stylesheet]').count(), 0);
+      if (name === 'signin-unstyled') assert.equal(await enterprise(page).isDisabled(), true);
+      assert.equal(ctx.pages().length, 1);
+      assert.deepEqual(await ctx.cookies(), []);
+      if (promptURL) {
+        const [popup] = await Promise.all([page.waitForEvent('popup'), page.evaluate(() => { window.open(); })]);
+        assert.equal((await popup.goto(promptURL)).status(), 200);
+        assert.equal(await popup.getByRole('alert').getByText(marker).isVisible(), true);
+        assert.equal(await popup.locator('form, input, textarea, button, a, [contenteditable]').count(), 0);
+        const requests = [];
+        ctx.on('request', request => requests.push(request.url()));
+        const result = await runner.bootstrapTaskSession(page, () => runner.isAuthenticated(page), { timeout: 4000 });
+        assert.equal(result.ready, false);
+        assert.equal(result.reason, 'mfa_required');
+        assert.equal(runner.autoReconnect.snapshot().person_needed, 'mfa_required');
+        assert.deepEqual(result.popups, [popup]);
+        assert.equal(popup.isClosed(), false);
+        assert.equal(popup.url(), promptURL);
+        assert.deepEqual(requests, []);
+        assert.deepEqual(await ctx.cookies(), []);
+      }
+      await assert.rejects(page.goto(origin + '/sim/callback'), /ERR_BLOCKED_BY_CLIENT/);
+      await assert.rejects(page.goto(viewer), /ERR_BLOCKED_BY_CLIENT/);
+    });
+  }
+  await scenario('popup-left-open', async (page, ctx) => {
+    const popup = await openPopup(page);
+    await popup.getByText('Synthetic sign-in popup left open.').waitFor();
+    assert.equal(new URL(popup.url()).origin, origin);
+    assert.equal(await popup.locator('input, button, a').count(), 0);
+    assert.equal(ctx.pages().length, 2);
+    assert.deepEqual(await ctx.cookies(), []);
+  });
+
+  await scenario('report-date-warning', async page => {
+    await page.goto(origin + '/#/form/census');
+    const dates = page.locator('input[name=end]');
+    await dates.fill('10/31/2001');
+    await dates.press('Tab');
+    const warn = page.getByRole('alertdialog').filter({ hasText: 'Future date entered.' });
+    assert.equal(await warn.isVisible(), true);
+    await warn.getByRole('button', { name: 'Cancel' }).click();
+    assert.equal(await dates.inputValue(), '');
+    await dates.fill('10/30/2001');
+    await dates.press('Tab');
+    assert.equal(await warn.isVisible(), false);
+  }, { signed: true });
+  await scenario('discard-form', async page => {
+    assert.equal(page.url(), origin + '/#/form/census');
+    assert.equal(await page.getByRole('button', { name: 'Discard', exact: true }).isVisible(), true);
+    assert.equal(await page.locator('[id^=nxSubmitButton_]').count(), 1);
+  }, { signed: true });
+  await scenario('slow-report', async page => {
+    const begin = performance.now();
+    assert.equal((await page.goto(viewer)).ok(), true);
+    assert.ok(performance.now() - begin >= 90);
+    assert.equal(await page.locator('#Viewer').count(), 1);
+  }, { signed: true, delays: '100,0' });
+  await scenario('stuck-processing', async page => {
+    await page.goto(viewer);
+    assert.equal(await page.getByRole('status').textContent(), 'Processing Report');
+    assert.equal(await page.locator('#Viewer').count(), 0);
+    assert.equal((await page.goto(billingViewer)).ok(), true);
+    assert.equal(await page.locator('#Viewer').count(), 1);
+  }, { signed: true });
+  await scenario('browser-disconnect', async page => {
+    await assert.rejects(page.goto(viewer), /ERR_CONNECTION_ABORTED/);
+    assert.equal(browser.isConnected(), true);
+    assert.equal(page.isClosed(), false);
+  }, { signed: true });
+  await scenario('interrupted-download', async page => {
+    assert.equal((await page.goto(viewer)).ok(), true);
+    await assert.rejects(page.goto(viewerOrigin + '/AvatarNX-ReportViewer/sim/export?' + params + '&format=csv'), /ERR_CONNECTION_RESET/);
+    const [download] = await Promise.all([
+      page.waitForEvent('download'),
+      assert.rejects(page.goto(exportUrl(billingParams + '&format=xlsx')), /Download is starting|ERR_ABORTED/)
+    ]);
+    assert.equal(workbookVerdict(await readFile(await download.path())).ok, true);
+  }, { signed: true });
+  await scenario('webnow-delay', async page => {
+    const begin = performance.now();
+    const url = webnowOrigin + webnowPath + '?document=synthetic-plan';
+    assert.equal((await page.goto(url)).ok(), true);
+    assert.ok(performance.now() - begin >= 90);
+    assert.equal(await page.getByTitle('Current Page').inputValue(), '1');
+    assert.equal(await page.locator('img').count(), 2);
+  }, { signed: true, delays: '100' });
+});
+
+test('the connector rejects the synthetic corrupt export instead of completing the download', { timeout: 60000 }, async t => {
+  const dir = await isolated(t);
+  const { createServer } = await import('./server.mjs');
+  process.env.PCNX_SIMULATOR = '1';
+  process.env.PCNX_STATE_DIR = dir;
+  process.env.PCNX_SIM_FAULT = 'corrupt-download';
+  const app = await createServer({ port: 0, browserWorkers: 1 });
+  try {
+    assert.equal((await app.runner.connect({ interactive: false })).state, 'ready');
+    const headers = { 'x-pcnx-token': app.token, 'content-type': 'application/json' };
+    const response = await fetch(app.base + '/api/reports/download', {
+      method: 'POST', headers, signal: AbortSignal.timeout(45000),
+      body: JSON.stringify({ report: 'census', start_date: '2026-10-01', end_date: '2026-10-31', programs: ['ALL'], format: 'csv' })
+    });
+    assert.equal(response.status, 502);
+    const result = await response.json();
+    assert.equal(result.code, 'INVALID_DOWNLOAD');
+    const job = await (await fetch(app.base + '/api/jobs/' + result.id, { headers })).json();
+    assert.equal(job.state, 'failed');
+  } finally { await app.close(); }
 });
 
 test('simulator state can reopen for the same seed but cannot mix cohorts', async t => {

@@ -70,13 +70,14 @@ const svg = (page, color) => `data:image/svg+xml;base64,${Buffer.from(
   `<svg xmlns="http://www.w3.org/2000/svg" width="140" height="110"><rect width="140" height="110" fill="${color}"/><text x="8" y="24">Synthetic page ${page}</text></svg>`
 ).toString('base64')}`;
 
-export async function installWebnowRoutes(context, authenticated) {
+export async function installWebnowRoutes(context, authenticated, fault) {
   await context.route(url => url.origin === webnowOrigin && url.pathname === webnowPath, async route => {
     const request = route.request();
     const params = [...new URL(request.url()).searchParams];
     if (request.method() !== 'GET' || !request.isNavigationRequest()
       || params.length !== 1 || params[0][0] !== 'document' || params[0][1] !== scan
       || !await authenticated()) return route.fallback();
+    if (fault?.name === 'webnow-delay') await fault.wait();
     const pages = ['lightblue', 'lightgreen'].map((color, i) => `<li><img src="${svg(i + 1, color)}"></li>`).join('');
     return route.fulfill({ contentType: 'text/html; charset=utf-8', headers: { 'cache-control': 'no-store' },
       body: `<!doctype html><html lang="en"><main><ul>${pages}</ul><input id="current-page-display" title="Current Page" value="1" readonly></main></html>` });

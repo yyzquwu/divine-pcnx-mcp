@@ -9,6 +9,10 @@ export const simulatorIdentifierHash = createHash('sha256').update(identifier).d
 const identifierURL = 'https://auth.netsmartcloud.com/sim/identifier';
 const ssoURL = 'https://login.microsoftonline.com/sim/sso';
 const callbackURL = origin + '/sim/callback';
+const mfaURLs = new Map([
+  ['mfa-push', new URL('/sim/mfa-interruption', identifierURL).href],
+  ['mfa-code', new URL('/sim/mfa-interruption', ssoURL).href]
+]);
 const selectSystem = '/sim/select-system';
 const signOut = '/sim/sign-out';
 const sessionCookie = 'pcnx_sim_session';
@@ -125,12 +129,13 @@ async function sessionValue(request) {
   return header.split(';').map(part => part.trim()).find(part => part.startsWith(prefix))?.slice(prefix.length);
 }
 
-export async function installSignInRoutes(context, sessions, reports) {
+export async function installSignInRoutes(context, sessions, reports, fault) {
   const pages = new Map([
     [origin + '/', async request => {
       const value = await sessionValue(request);
       const status = sessions.use(value);
       if (status === 'active') return { body: home(sessions.advanceTime ? undefined : Number(value), reports) };
+      if (fault?.signinMarker) return { body: fault.signinMarker };
       if (status === 'expired') return { body: expiredHome(reports), setCookie: cookie('', 0) };
       return { body: locked };
     }],
@@ -146,6 +151,14 @@ export async function installSignInRoutes(context, sessions, reports) {
       return { body: openHome, setCookie: cookie('', 0) };
     }]
   ]);
+  if (fault?.signinMarker) {
+    for (const url of [identifierURL, ssoURL, callbackURL, origin + selectSystem]) pages.delete(url);
+    const mfaURL = mfaURLs.get(fault.name);
+    if (mfaURL) pages.set(mfaURL, () => ({ body: fault.signinMarker }));
+    if (fault.name === 'popup-left-open') {
+      pages.set(origin + '/sim/interrupted-popup', () => ({ body: '<p role="status">Synthetic sign-in popup left open.</p>' }));
+    }
+  }
   await context.route(url => pages.has(url.origin + url.pathname) && !url.search, async route => {
     const request = route.request();
     if (request.method() !== 'GET' || !request.isNavigationRequest()) return route.fallback();
