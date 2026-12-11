@@ -1,5 +1,6 @@
 import { dateText } from '../report.mjs';
 import { homeClients } from './client-search.mjs';
+import { documentFixtures } from './chart-documents.mjs';
 import { escapeMarkup } from './report-format.mjs';
 
 const categories = ['Patient Information', 'Admission/Intake', 'CalOMS', 'Financial Eligibility',
@@ -25,6 +26,7 @@ export function chartTemplates() {
   return homeClients.map(client => {
     const { id, name, dob, day } = client;
     const options = episodeOptions(client);
+    const documents = documentFixtures(client);
     const assessments = id === '000901' ? [
       { episode: 'episode-01', cells: [id, 'Synthetic ASAM', provider, '01/06/2025', '01/06/2025', 'Synthetic Reviewer', 'Final', '1.0'] },
       { episode: 'episode-02', cells: [id, 'Synthetic ASAM', provider, dateText(day), dateText(day), 'Synthetic Reviewer', 'Final', '2.1'] }
@@ -44,7 +46,8 @@ export function chartTemplates() {
 <section data-chart hidden>
   <div role="tablist">${categories.map((category, index) =>
     `<button role="tab" aria-selected="${index === 0}">${category}</button>`).join('')}</div>
-  <section role="tabpanel" aria-label="${categories[0]}">0 of 0 rows</section>
+  <section role="tabpanel" aria-label="${categories[0]}">${documents.grid}</section>
+  ${documents.viewer}
 </section>
 <section data-assessments hidden>
   <label>Chart View Episode <select aria-label="Chart View Episode">${options}</select></label>
@@ -62,10 +65,11 @@ export function chartTemplates() {
   }).join('');
 }
 
-export function bindChart(surface) {
+export function bindChart(surface, category) {
   const chart = surface.querySelector('[data-chart]');
   const panel = chart.querySelector('[role="tabpanel"]');
   const tabs = [...chart.querySelectorAll('[role="tab"]')];
+  const resetDocuments = bindChartDocuments(chart, category);
   const assessments = surface.querySelector('[data-assessments]');
   const launch = surface.querySelector('[aria-label="Launch Chart Button"]');
   const headerEpisode = surface.querySelector('[aria-label="Header Episode"]');
@@ -83,6 +87,7 @@ export function bindChart(surface) {
   for (const tab of tabs) tab.onclick = () => {
     for (const other of tabs) other.setAttribute('aria-selected', String(tab === other));
     panel.setAttribute('aria-label', tab.textContent);
+    resetDocuments();
   };
   launch.onclick = () => {
     chartEpisode.value = headerEpisode.value;

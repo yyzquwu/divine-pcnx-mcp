@@ -4,6 +4,8 @@ import { billingSpecs, checks } from './report-billing.mjs';
 import { escapeMarkup } from './report-format.mjs';
 import { admissionEndpoint, admissionForm, admissionHash, admissionSurface, bindAdmission, clientSearchRows } from './client-search.mjs';
 import { bindChart, chartTemplates } from './client-chart.mjs';
+import { bindChartDocuments, documentCategory } from './chart-documents.mjs';
+import { bindPrintout, printoutSpecs, printoutTemplate } from './printouts.mjs';
 
 export const reportSpecs = new Map(reports.map(spec => [spec.id, spec]));
 export const viewerOrigin = 'https://lasapcnx.netsmartcloud.com';
@@ -169,7 +171,7 @@ function bindForm(form, report, viewer, checks) {
   };
 }
 
-function bindHome(viewer, checks, admission) {
+function bindHome(viewer, checks, admission, documentCategory) {
   const search = document.querySelector('#homeviewSearchText');
   const results = [...document.querySelectorAll('#home-search-results tr')];
   const noResults = document.querySelector('#home-results');
@@ -189,19 +191,25 @@ function bindHome(viewer, checks, admission) {
     noResults.hidden = !query || results.some(row => !row.hidden);
   };
   const surface = document.querySelector('#report-surface');
+  let patient;
   const display = () => {
+    const previousPatient = patient;
+    patient = undefined;
     const id = location.hash.match(/^#\/form\/([a-z0-9-]+)$/)?.[1];
     const patid = location.hash.match(/^#\/clients\?patid=(\d+)$/)?.[1];
     const template = location.hash === admission.hash ? document.querySelector('#admission-client-search')
       : patid ? document.querySelector(`#client-${patid}`) : id && document.querySelector(`#form-${id}`);
-    document.querySelector('#sim-home').hidden = !!template;
+    document.querySelector('#sim-home').hidden = !!template && !patid;
     search.value = '';
     update();
     surface.replaceChildren();
     if (template) {
       surface.append(template.content.cloneNode(true));
       if (location.hash === admission.hash) bindAdmission(surface, admission.endpoint);
-      else if (patid) bindChart(surface);
+      else if (patid) {
+        patient = { id: patid, label: surface.querySelector('[aria-label="Client Name"]').textContent };
+        bindChart(surface, documentCategory);
+      } else if (surface.querySelector('[data-printout]')) bindPrintout(surface.querySelector('form'), id, viewer, previousPatient);
       else bindForm(surface.querySelector('form'), id, viewer, checks);
     }
   };
@@ -220,7 +228,7 @@ export function homeReports() {
 <label for="homeviewSearchText">What can I help you find?</label>
 <input id="homeviewSearchText" type="text" placeholder="What can I help you find?">
 <p id="home-results" role="status" hidden>No matching forms in the simulator.</p>
-<table id="home-search-results"><tbody>${groups.map(([spec]) => `<tr hidden><td>
+<table id="home-search-results"><tbody>${[...groups.map(([spec]) => spec), ...printoutSpecs].map(spec => `<tr hidden><td>
   <a href="#/form/${spec.id}">${escapeMarkup(spec.form)}</a><button aria-label="Undock ${escapeMarkup(spec.form)}">Undock</button>
 </td></tr>`).join('')}
 <tr hidden data-admission><td><a href="${admissionHash}">${admissionForm}</a></td>
@@ -229,11 +237,14 @@ ${clientSearchRows()}</tbody></table>
 </section>
 <div id="report-surface"></div>
 ${groups.map(group => `<template id="form-${group[0].id}">${reportForm(group)}</template>`).join('')}
+${printoutSpecs.map(printoutTemplate).join('')}
 ${admissionSurface()}
 ${chartTemplates()}
 <script>${bindForm}
 ${bindAdmission}
+${bindChartDocuments}
 ${bindChart}
+${bindPrintout}
 (${bindHome})(${JSON.stringify(viewerOrigin + viewerPath)}, ${JSON.stringify(checks.map(({ number, date }) => ({ number, date })))},
-  ${JSON.stringify({ hash: admissionHash, endpoint: admissionEndpoint })});</script>`;
+  ${JSON.stringify({ hash: admissionHash, endpoint: admissionEndpoint })}, ${JSON.stringify(documentCategory)});</script>`;
 }
