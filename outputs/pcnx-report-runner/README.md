@@ -424,6 +424,13 @@ or does not finish. Compare with the [Ubuntu baseline](sim/weekday-baseline.json
 under the same profile, browser and machine conditions. Browser fixtures cannot
 prove live export durations, selector behavior, or session recovery.
 
+Use `--day short` for the same seeded replay driver with just four jobs:
+census, authorization status, chart documents, and EOB summary. On pull
+requests the Ubuntu and Windows short simulator jobs run with loopback-only
+networking. They fail on crashes or incomplete or failed work and log the
+scorecard; no performance limits are enforced yet. This is not the full
+weekday replay.
+
 #### Fault fixtures
 
 Set `PCNX_SIM_FAULT` before startup to select one offline fault. Leave it

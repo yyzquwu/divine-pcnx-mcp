@@ -29,6 +29,24 @@ const authList = [report('authorization-status'), report('census')];
 const saved = domain => request('pcnx_query', { domain, limit: 1 });
 const sourceSet = request('pcnx_source_set', { requests: authList.map(({ args: { limit, wait_ms, ...filters } }) => filters) });
 const status = request('pcnx_status');
+const documents = client => request('pcnx_patient_chart', {
+  patid: client.id, expected_name: client.name, parts: ['documents']
+});
+const billing = id => request('pcnx_billing_export', {
+  report: id, start_date: '2026-10-20', end_date: '2026-10-27', wait_ms: 0
+});
+const schedule = waves => waves.map(([time, caller, requests]) => ({
+  minute: minute(time), delay: (minute(time) - startOfDay) * msPerMinute,
+  caller: `${caller}-${time.replace(':', '')}`, requests
+}));
+
+export function shortSchedule() {
+  const [client] = generateWeekdayData(replaySeed).clients.values();
+  return schedule([
+    ['06:35', 'short-reports', authList],
+    ['06:40', 'short-evidence', [documents(client), billing('eob-summary')]]
+  ]);
+}
 
 export function weekdaySchedule() {
   const clients = [...generateWeekdayData(replaySeed).clients.values()];
@@ -38,12 +56,11 @@ export function weekdaySchedule() {
     return request('pcnx_sage_client_lookup', { last_name, first_name, dob: `${year}-${month}-${day}` });
   };
   const [evidence] = clients;
-  const docs = request('pcnx_patient_chart', { patid: evidence.id, expected_name: evidence.name, parts: ['documents'] });
-  return [
+  return schedule([
     ['06:40', 'db-build', [sourceSet]],
     ['06:45', 'daily-pulls', daily],
     ['07:00', 'readiness', [status]],
-    ['07:30', 'caseload', [...reports.map(id => report(id)), ...clients.slice(0, 4).map(lookup), docs]],
+    ['07:30', 'caseload', [...reports.map(id => report(id)), ...clients.slice(0, 4).map(lookup), documents(evidence)]],
     ['08:15', 'rbh-auth-list', authList],
     ['08:25', 'dmc-auth-list', authList],
     ['09:15', 'dashboard-census', [report('census')]],
@@ -53,15 +70,11 @@ export function weekdaySchedule() {
     ['11:00', 'leadership', leadership],
     ['11:15', 'projection', [saved('census'), saved('authorizations')]],
     ['12:15', 'housing-roster', [report('census'), ...clients.slice(190, 194).map(lookup)]],
-    ['13:00', 'billing', ['contract-performance-2023', 'eob-summary', 'check-eft'].map(id =>
-      request('pcnx_billing_export', { report: id, start_date: '2026-10-20', end_date: '2026-10-27', wait_ms: 0 }))],
+    ['13:00', 'billing', ['contract-performance-2023', 'eob-summary', 'check-eft'].map(billing)],
     ['16:30', 'daily-pulls', daily],
     ['17:00', 'leadership', leadership],
     ['17:50', 'preflight', [status]]
-  ].map(([time, caller, requests]) => ({
-    minute: minute(time), delay: (minute(time) - startOfDay) * msPerMinute,
-    caller: `${caller}-${time.replace(':', '')}`, requests
-  }));
+  ]);
 }
 
 export async function dispatchWeekdayWaves(groups, ready, dispatch, wait = delay) {

@@ -22,6 +22,80 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  sim:
+    name: Short simulator (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: outputs/pcnx-report-runner
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: outputs/pcnx-report-runner/package-lock.json
+
+      - uses: actions/setup-python@v5
+        id: python
+        with:
+          python-version: '3.12'
+
+      - name: Install replay dependencies
+        run: |
+          python -m pip install --disable-pip-version-check -r requirements-pdf.txt
+          npm ci
+
+      - name: Replay inside a loopback-only network namespace
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        shell: bash
+        env:
+          PCNX_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          sudo -n unshare --net -- bash -euc '
+            ip link set lo up
+            exec setpriv --reuid "$1" --regid "$2" --init-groups env -i \
+              HOME="$3" PATH=/usr/bin:/bin PCNX_SIMULATOR=1 PCNX_PYTHON="$4" \
+              "$5" sim/replay.mjs --day short
+          ' _ "$(id -u)" "$(id -g)" "$HOME" "$PCNX_PYTHON" "$(command -v node)"
+
+      - name: Replay with outbound traffic blocked except loopback
+        if: runner.os == 'Windows'
+        timeout-minutes: 5
+        shell: pwsh
+        env:
+          PCNX_SIMULATOR: '1'
+          PCNX_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          # This is a disposable hosted VM. Block egress for the entire replay process tree,
+          # including system services such as DNS, and restore the runner's network on exit.
+          $name = "pcnx-short-replay-$([guid]::NewGuid())"
+          $nonLoopback = @('0.0.0.0-126.255.255.255', '128.0.0.0-255.255.255.255', '::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff')
+          try {
+            if (@(Get-NetFirewallProfile -PolicyStore ActiveStore | Where-Object { $_.Enabled -ne 'True' }).Count) {
+              throw 'The simulator requires all Windows Firewall profiles to be enabled.'
+            }
+            New-NetFirewallRule -Name $name -DisplayName $name -Profile Any -Direction Outbound -Action Block -RemoteAddress $nonLoopback | Out-Null
+            $rule = Get-NetFirewallRule -PolicyStore ActiveStore -Name $name
+            if ($rule.EnforcementStatus -ne 'Full') { throw 'The Windows replay isolation rule is not enforced.' }
+            node sim/replay.mjs --day short
+            $replayExit = $LASTEXITCODE
+          } finally {
+            if (Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue) {
+              Remove-NetFirewallRule -Name $name
+            }
+          }
+          exit $replayExit
+
   ubuntu:
     name: Ubuntu shard ${{ matrix.shard }}/4
     strategy:
