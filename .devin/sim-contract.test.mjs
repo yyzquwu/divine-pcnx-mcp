@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { visibleReportFrame } from './sim-contract.mjs';
 
 const script = fileURLToPath(new URL('./sim-contract.mjs', import.meta.url));
+const runnerRequire = createRequire(new URL('../outputs/pcnx-report-runner/package.json', import.meta.url));
 function run(...args) {
   const result = spawnSync(process.execPath, [script, ...args], {
     encoding: 'utf8', timeout: 90_000, env: { ...process.env, DEBUG: 'pw:api' }
@@ -35,4 +38,28 @@ test('the contract refuses non-simulator modes and caller-provided destinations'
     assert.equal(stdout, '');
     assert.equal(stderr.trim(), 'Usage: node .devin/sim-contract.mjs --simulator [--mismatch]');
   }
+});
+
+async function fixturePage(t) {
+  const { chromium } = runnerRequire('playwright');
+  const browser = await chromium.launch({
+    channel: 'chrome', headless: true, chromiumSandbox: true,
+    proxy: { server: 'http://127.0.0.1:9', bypass: '<-loopback>' },
+    args: ['--host-resolver-rules=MAP * ~NOTFOUND', '--disable-quic', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp']
+  });
+  t.after(() => browser.close());
+  const context = await browser.newContext({ offline: true, serviceWorkers: 'block' });
+  await context.route('**/*', route => route.abort('blockedbyclient'));
+  await context.routeWebSocket('**/*', socket => socket.close());
+  const page = await context.newPage();
+  page.setDefaultTimeout(500);
+  return page;
+}
+
+test('the viewer frame probe rejects a visible placeholder with the expected ID', async t => {
+  const page = await fixturePage(t);
+  await page.setContent('<iframe id="report_iframe"></iframe>');
+  assert.equal(await visibleReportFrame(page), true);
+  await page.setContent('<div id="report_iframe">Synthetic placeholder</div>');
+  await assert.rejects(visibleReportFrame(page), { name: 'TimeoutError' });
 });
