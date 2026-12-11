@@ -361,6 +361,15 @@ entering credentials. The simulator reuses the browser session for new windows
 while the service is running. Sessions expire after 12 hours by default. Set
 `PCNX_SIM_SESSION_TTL_SECONDS` to use a shorter lifetime in tests.
 
+For the offline idle-expiry scenario, set `PCNX_SIM_SESSION_MODE=idle` before
+starting the simulator. The same TTL setting now controls idle time and defaults
+to 120 minutes. An in-process harness advances only the fake site's clock with
+`app.runner.simulator.advanceTime(ms)`; no real wait is needed. Accepted
+authenticated fixture requests refresh the session. Pointer movement does not. An open Home
+stays signed in visually until its next Home request; a new context seeded from
+the expired session sees the expired-session dialog and a synthetic sign-in
+popup. This models the server behavior, not a connector recovery fix.
+
 Home search supports all 12 catalog reports. The forms use fixed synthetic
 records, honor each report's date and site choices (including the blank
 authorization scope), and download CSV or XLSX through the report viewer.

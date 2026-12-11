@@ -15,7 +15,7 @@ import { chromium } from 'playwright';
 
 async function isolated(t) {
   const dir = await mkdtemp(path.join(tmpdir(), 'pcnx-simulator-'));
-  const keys = ['PCNX_SIMULATOR', 'PCNX_STATE_DIR', 'PCNX_DOWNLOADS_DIR', 'PCNX_CONNECTION_FILE', 'PCNX_SIM_SESSION_TTL_SECONDS'];
+  const keys = ['PCNX_SIMULATOR', 'PCNX_STATE_DIR', 'PCNX_DOWNLOADS_DIR', 'PCNX_CONNECTION_FILE', 'PCNX_SIM_SESSION_MODE', 'PCNX_SIM_SESSION_TTL_SECONDS'];
   const saved = keys.map(key => process.env[key]);
   for (const key of keys) delete process.env[key];
   t.after(async () => {
@@ -276,6 +276,85 @@ test('the simulator expires an open Home and blocks unmatched routes on the fixt
     assert.equal(renewed.state, 'ready', JSON.stringify(renewed.auth_session.last_task));
     assert.deepEqual(renewed.auth_session.last_task.actions, ['Enterprise', 'Next', 'DIVI']);
     await assert.rejects(app.runner.page.goto(origin + '/sim/unhandled'), /ERR_BLOCKED_BY_CLIENT/);
+  } finally {
+    await app.close();
+  }
+});
+
+test('idle expiry only appears on a server request and affects each seeded context', { timeout: 60000 }, async t => {
+  const dir = await isolated(t);
+  const { createServer } = await import('./server.mjs');
+  const { newRunnerContext, origin } = await import('./report.mjs');
+  const { viewerOrigin, viewerPath } = await import('./sim/report-forms.mjs');
+  process.env.PCNX_SIMULATOR = '1';
+  process.env.PCNX_STATE_DIR = dir;
+  process.env.PCNX_SIM_SESSION_MODE = 'unknown';
+  await assert.rejects(createServer({ port: 0 }), { code: 'INVALID_CONFIG' });
+  process.env.PCNX_SIM_SESSION_MODE = 'idle';
+  const app = await createServer({ port: 0, browserWorkers: 3 });
+  const minute = 60_000;
+  const home = origin + '/#/home';
+  const viewer = viewerOrigin + viewerPath;
+  const report = viewer + '?report=census&start_date=2026-10-01&end_date=2026-10-31&programs=ALL';
+  const logout = page => page.getByRole('button', { name: 'Logout', exact: true });
+  const assertExpired = async (page, navigate) => {
+    const [popup] = await Promise.all([page.waitForEvent('popup'), navigate()]);
+    await popup.waitForURL('https://auth.netsmartcloud.com/sim/identifier');
+    const dialog = page.getByRole('dialog', { name: 'Enterprise Login Error' });
+    assert.equal(await dialog.getByText('Login session has expired.', { exact: true }).isVisible(), true);
+    assert.equal(await logout(page).isVisible(), false);
+    assert.equal(await popup.getByRole('textbox', { name: 'Netsmart ID' }).isEditable(), false);
+    return popup;
+  };
+  try {
+    const connected = await app.runner.connect({ interactive: false });
+    assert.equal(connected.state, 'ready', JSON.stringify(connected.auth_session.last_task));
+    const { advanceTime } = app.runner.simulator;
+    assert.throws(() => advanceTime(-1), RangeError);
+    const main = app.runner.page;
+    const storageState = await app.runner.ctx.storageState();
+    const seeded = () => newRunnerContext(app.runner, app.runner.browser, { storageState });
+
+    advanceTime(119 * minute);
+    const active = await seeded();
+    try {
+      const page = await active.newPage();
+      assert.equal((await page.goto(report)).ok(), true);
+      assert.equal(await page.locator('#Viewer').count(), 1);
+      assert.equal(active.pages().length, 1);
+    } finally { await active.close(); }
+
+    advanceTime(119 * minute);
+    assert.equal(await logout(main).isVisible(), true);
+    const stillActive = await seeded();
+    try {
+      const page = await stillActive.newPage();
+      await assert.rejects(page.goto(viewer + '?report=unknown'), /ERR_BLOCKED_BY_CLIENT/);
+    } finally { await stillActive.close(); }
+    await main.mouse.move(15, 15);
+    advanceTime(minute);
+
+    for (let i = 0; i < 3; i++) {
+      if (i) advanceTime(5_000);
+      const stale = await seeded();
+      try {
+        const denied = await stale.newPage();
+        await assert.rejects(denied.goto(report), /ERR_BLOCKED_BY_CLIENT/);
+        await denied.close();
+        const page = await stale.newPage();
+        await assertExpired(page, () => page.goto(home));
+      } finally { await stale.close(); }
+    }
+    assert.equal(await logout(main).isVisible(), true);
+    assert.equal(await app.runner.isAuthenticated(), true);
+    assert.equal(app.runner.ctx.pages().length, 1);
+    const popup = await assertExpired(main, () => main.reload());
+    assert.equal(await app.runner.isAuthenticated(), false);
+    await popup.close();
+    await main.reload();
+    await main.getByRole('heading', { name: 'Locked' }).waitFor();
+    const renewed = await app.runner.connect({ interactive: false });
+    assert.equal(renewed.state, 'ready', JSON.stringify(renewed.auth_session.last_task));
   } finally {
     await app.close();
   }
