@@ -51,7 +51,7 @@ export function admissionSurface() {
 </template>`;
 }
 
-export function bindAdmission(surface, endpoint) {
+export function bindAdmission(surface, endpoint, pageSize) {
   const form = surface.querySelector('form');
   const table = surface.querySelector('table');
   const body = table.tBodies[0];
@@ -60,19 +60,19 @@ export function bindAdmission(surface, endpoint) {
   let rows = [], index = 0;
   const render = () => {
     body.replaceChildren();
-    const row = rows[index];
-    if (row) {
+    for (const row of rows.slice(index, index + pageSize)) {
       const tr = body.insertRow();
       for (const value of [row.name, row.id, row.dob]) tr.insertCell().textContent = value;
-    } else {
+    }
+    if (!rows.length) {
       const cell = body.insertRow().insertCell();
       cell.colSpan = 3;
       cell.textContent = 'No records found';
     }
-    pager.hidden = rows.length < 2;
-    next.disabled = index + 1 >= rows.length;
+    pager.hidden = rows.length <= pageSize;
+    next.disabled = index + pageSize >= rows.length;
   };
-  next.onclick = () => { index++; render(); };
+  next.onclick = () => { index += pageSize; render(); };
   form.querySelector('#nx-admission-search-cancel').onclick = () => { location.hash = '#/home'; };
   form.onsubmit = async event => {
     event.preventDefault();

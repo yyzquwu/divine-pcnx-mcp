@@ -552,6 +552,11 @@ test('weekday census exports and identity searches use the configured seed throu
     assert.equal(lookup.source.identity_match.status, 'ambiguous_ids');
     assert.deepEqual(lookup.source.identity_match.exact_source_patids, [primary.id, String(Number(primary.id))]);
     assert.ok(lookup.source.identity_match.near_candidates.some(row => row.reason === 'middle_initial'));
+    const broad = await capture('pcnx_sage_client_lookup', { last_name });
+    assert.equal(broad.records, data.clients.size + data.admissionOnly.length);
+    assert.equal(broad.source.coverage.visible_results_exhausted, true);
+    assert.ok(broad.source.coverage.captured_pages > 1);
+    assert.equal(broad.source.identity_match.status, 'missing_identifiers');
     const chart = await capture('pcnx_patient_chart', { parts: ['profile'], patid: primary.id, expected_name: primary.name }, { parts: ['profile'] });
     assert.equal(chart.source.identity.source_patid, primary.id);
     assert.equal(chart.source.profile.identity.header_verified, true);
