@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp,writeFile,rm } from 'node:fs/promises';
+import fs,{ mkdtemp,writeFile,rm } from 'node:fs/promises';
 import { randomUUID,createHash } from 'node:crypto';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
+import { setTimeout as delay } from 'node:timers/promises';
 import path from 'node:path';
 import { Store } from './store.mjs';
 import { validateDocuments } from './documents.mjs';
@@ -52,10 +54,66 @@ test('LOC reuse respects the exact observed episode selector',async t=>{
   const f=await fixture(t),x=await f.seed('loc',{filters:{episode:'Episode 2'}});assert.equal((await f.read({action:'loc',patid:'123',episode:'Episode 2',max_age_minutes:60})).id,x.j.id);assert.equal((await f.read({action:'loc',patid:'123',episode:'Episode 3',max_age_minutes:60})).state,'queued');assert.equal((await f.read({action:'loc',patid:'123',max_age_minutes:60})).state,'queued');
 });
 
-async function chart(f,age=5) {
+const chartRequest={action:'chart',patid:'123',max_age_minutes:60};
+async function chart(f,age=5,evidence={}) {
   const id=randomUUID(),at=new Date(Date.now()-age*60000).toISOString(),parts=['profile','index','loc'].map(action=>({id:randomUUID(),data:{action,identity,identity_verified:true,generated_at:at,changed_clinical_records:false,...(action==='profile'?{profile:{episodes:[],coverage:{}}}:action==='index'?{entries:[],coverage:{}}:{chart_summary:{assessments:[],records:0,assessment_state:'visible_empty',requested_scope:{requested:null},coverage:{}}})},records:0,record_unit:'synthetic',actual_scope:{},coverage:{}}));
+  for(const c of parts)Object.assign(c.data,evidence);
   const result=await saveChartBundle(f.s,f.dir,id,identity,parts);f.s.save({id,filters:validateDocuments({action:'chart',patid:'123'}),state:'complete',created_at:result.generated_at,finished_at:result.generated_at,result});return {id,result,parts};
 }
+
+async function withEvidenceReads(intercept,run) {
+  const read=fs.readFile;
+  fs.readFile=(file,...options)=>typeof file==='string'?intercept(path.basename(file),()=>read(file,...options)):read(file,...options);
+  syncBuiltinESMExports();
+  try{return await run();}finally{fs.readFile=read;syncBuiltinESMExports();}
+}
+
+test('a chart hit starts all child evidence reads after reading the manifest and waits for them',async t=>{
+  const f=await fixture(t),x=await chart(f),seen=[];
+  const childFiles=x.parts.map(c=>c.id+'.json'),started=Promise.withResolvers(),release=Promise.withResolvers();
+  await withEvidenceReads(async(file,read)=>{
+    seen.push(file);
+    if(childFiles.includes(file)){
+      if(seen.length===4)started.resolve();
+      await release.promise;
+    }
+    return read();
+  },async()=>{
+    const pending=f.read(chartRequest);
+    const timer=setTimeout(()=>started.reject(new Error('Child reads did not overlap')),5000);
+    try{
+      await started.promise;
+      assert.equal(seen[0],x.id+'.json');
+      assert.deepEqual(seen.slice(1).sort(),childFiles.sort());
+    }finally{
+      clearTimeout(timer);
+      release.resolve();
+      await pending;
+    }
+    const r=await pending;
+    assert.equal(r.id,x.id);
+    assert.equal(r.cache_hashes_verified,true);
+    assert.equal(f.submitted.length,0);
+  });
+});
+
+test('a fresh chart submitted during the last child read takes precedence over a verified hit',async t=>{
+  const f=await fixture(t),x=await chart(f);
+  let fresh;
+  await withEvidenceReads(async(file,read)=>{
+    const bytes=await read();
+    if(file===x.parts.at(-1).id+'.json')fresh=await f.read({...chartRequest,max_age_minutes:0});
+    return bytes;
+  },async()=>{
+    const r=await f.read(chartRequest);
+    assert.ok(fresh);
+    assert.equal(r.id,fresh.id);
+    assert.equal(r.state,'queued');
+    assert.equal(r.cache_hashes_verified,undefined);
+    assert.equal(r.cache_miss_code,undefined);
+    assert.equal(f.submitted.length,1);
+  });
+});
 
 test('chart reuse verifies every component and its children can satisfy exact-ID profile/index/LOC requests',async t=>{
   const f=await fixture(t),x=await chart(f),r=await f.read({action:'chart',patid:'123',max_age_minutes:60});assert.equal(r.id,x.id);assert.equal(r.cache_hashes_verified,true);
@@ -63,10 +121,44 @@ test('chart reuse verifies every component and its children can satisfy exact-ID
 });
 
 test('a fresh chart manifest cannot hide expired or changed child evidence',async t=>{
-  let f=await fixture(t),x=await chart(f,61);assert.equal((await f.read({action:'chart',patid:'123',max_age_minutes:60})).state,'queued');
+  let f=await fixture(t),x=await chart(f,61);const expired=await f.read({action:'chart',patid:'123',max_age_minutes:60});assert.equal(expired.state,'queued');assert.equal(expired.cache_miss_code,'CACHE_IDENTITY_OR_SCOPE');assert.equal(expired.cache_hashes_verified,undefined);
   f=await fixture(t);x=await chart(f);await writeFile(path.join(f.dir,x.parts[1].id+'.json'),'altered synthetic index');const r=await f.read({action:'chart',patid:'123',max_age_minutes:60});assert.equal(r.state,'queued');assert.equal(r.cache_miss_code,'SOURCE_CHANGED');
+});
+
+test('a chart rechecks evidence on subsequent hits and retains the first child error in manifest order',async t=>{
+  const f=await fixture(t),x=await chart(f);
+  assert.equal((await f.read(chartRequest)).cache_hashes_verified,true);
+  await writeFile(x.result.components[0].source_file,'altered synthetic profile');
+  const last=f.s.job(x.parts.at(-1).id);
+  f.s.save({...last,result:{...last.result,identity_verified:false}});
+  const r=await f.read(chartRequest);
+  assert.equal(r.state,'queued');
+  assert.equal(r.cache_miss_code,'SOURCE_CHANGED');
+  assert.equal(r.cache_hashes_verified,undefined);
+  assert.equal(f.submitted.length,1);
 });
 
 test('bad cache arguments are rejected before submitting work and unsupported actions retain their old contract',async t=>{
   const f=await fixture(t);for(const v of [null,[],{action:'profile',patid:'123',max_age_minutes:-1},{action:'profile',patid:'123',max_age_minutes:1441},{action:'profile',patid:'123',max_age_minutes:'60'},{action:'lookup',query:'ALPHA EXAMPLE',max_age_minutes:0},{action:'profile',patid:'123',unexpected:true}])await assert.rejects(f.read(v));assert.equal(f.submitted.length,0);assert.equal((await f.read({action:'lookup',query:'ALPHA EXAMPLE'})).state,'queued');
+});
+
+if(process.env.CHART_CACHE_BENCH==='1')test('chart cache offline benchmark',async t=>{
+  const delayMs=Number(process.env.CHART_CACHE_BENCH_DELAY_MS??0),iterations=200,warmups=20,payloadBytes=64*1024;
+  assert.ok(Number.isFinite(delayMs)&&delayMs>=0);
+  const f=await fixture(t),x=await chart(f,5,{note:'x'.repeat(payloadBytes)});
+  const children=new Set(x.parts.map(c=>c.id+'.json')),samples=[];
+  await withEvidenceReads(async(file,read)=>{
+    if(delayMs&&children.has(file))await delay(delayMs);
+    return read();
+  },async()=>{
+    for(let i=0;i<warmups+iterations;i++){
+      const start=performance.now(),r=await f.read(chartRequest),elapsed=performance.now()-start;
+      assert.equal(r.id,x.id);
+      assert.equal(r.cache_hashes_verified,true);
+      if(i>=warmups)samples.push(elapsed);
+    }
+  });
+  samples.sort((a,b)=>a-b);
+  const percentile=p=>Number(samples[Math.ceil(samples.length*p)-1].toFixed(3));
+  console.log(JSON.stringify({iterations,warmups,payloadBytes,delayMs,p50_ms:percentile(.5),p95_ms:percentile(.95),peak_rss_kib:process.resourceUsage().maxRSS}));
 });
