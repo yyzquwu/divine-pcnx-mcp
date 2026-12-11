@@ -167,3 +167,47 @@ test('export window errors keep their code and name the compact replacement', as
     assert.doesNotMatch(err.message, /pcnx_fetch/);
   } finally { await close(); }
 });
+
+test('job errors include a compact next_query hint that executes through pcnx_job', async () => {
+  const jobId = randomUUID();
+  const api = stubApi(url => {
+    if (url === '/api/data/live') {
+      throw Object.assign(new Error('Saved CSV could not be read.'), { code: 'SOURCE_READ_FAILED', job_id: jobId, retry_after_seconds: 15 });
+    }
+    if (url === `/api/jobs/${jobId}?wait_ms=0`) {
+      return { id: jobId, state: 'complete', status_url: `/api/jobs/${jobId}` };
+    }
+    throw new Error(`unexpected backend call ${url}`);
+  });
+  const { client, close } = await connect(api);
+  try {
+    const names = await compactNames(client);
+    const err = await callError(client, 'pcnx_report', { mode: 'live', report: 'census', start_date: '2026-10-01', end_date: '2026-10-02' });
+    assert.equal(err.code, 'SOURCE_READ_FAILED');
+    assert.equal(err.job_id, jobId);
+    assert.equal(err.status_url, `/api/jobs/${jobId}`);
+    assert.equal(err.retry_after_seconds, 15);
+    assert.deepEqual(err.next_query, { tool: 'pcnx_job', arguments: { job_id: jobId } });
+    assertCompactOnly(JSON.stringify(err), names, 'job error');
+
+    const status = await call(client, err.next_query.tool, err.next_query.arguments);
+    assert.equal(status.data.id, jobId);
+    assert.equal(status.data.state, 'complete');
+    assertCompactOnly(status.raw, names, 'job error continuation');
+  } finally { await close(); }
+});
+
+test('errors without job_id omit job_id, status_url and next_query', async () => {
+  const api = stubApi(() => {
+    throw Object.assign(new Error('Service busy.'), { code: 'PCNX_UNAVAILABLE', retry_after_seconds: 10 });
+  });
+  const { client, close } = await connect(api);
+  try {
+    const err = await callError(client, 'pcnx_status');
+    assert.equal(err.code, 'PCNX_UNAVAILABLE');
+    assert.equal(err.retry_after_seconds, 10);
+    assert.equal('job_id' in err, false);
+    assert.equal('status_url' in err, false);
+    assert.equal('next_query' in err, false);
+  } finally { await close(); }
+});
