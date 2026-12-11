@@ -29,14 +29,16 @@ export function columnMap(columns,spec) {
 export const problemListColumns={patid:['PATID','Patient ID'],program:['Program'],created:['Date Created','Created Date'],plan_type:['Problem List Type'],next_review:['Next Review Date','Next Review'],next_update:['Next Update Date','Next Update'],counselor:['Primary Counselor','Counselor']};
 export const draftColumns={patient:['Patient Name (ID)','Patient Name (PATID)','Client Name (PATID)','Patient Name','PATID'],episode:['Episode','Episode Number'],form:['Form','Form Name'],program:['Program'],status:['Form Status','Document Routing Status','Status'],note_date:['Note Date','Date of Service'],discharge_date:['Discharge Date'],data_entry_date:['Data Entry Date'],note_type:['Note Type'],provider:['Provider Name'],entry_by:['Data Entry By']};
 
-function reportBatches(store,report,pins) {
-  const out=[];
-  for(const r of store.stmt('SELECT d FROM batches WHERE report=? ORDER BY rowid DESC').iterate(report)){try{const b=JSON.parse(r.d);if(obj(b?.filters)&&Array.isArray(b.columns)&&(!pins||pins.has(b.id)))out.push(b);}catch{}}
-  return out;
+function* reportBatches(store,report,pins) {
+  for(const r of store.stmt('SELECT d FROM batches WHERE report=? ORDER BY rowid DESC').iterate(report)){
+    let b;
+    try{b=JSON.parse(r.d);}catch{continue;}
+    if(obj(b?.filters)&&Array.isArray(b.columns)&&(!pins||pins.has(b.id)))yield b;
+  }
 }
 const sourceMeta=(store,b,role,extra={})=>{const f=store.fresh(b);return {role,report:b.report,snapshot_id:b.id,generated_at:b.generated_at,start_date:b.filters.start_date??null,end_date:b.filters.end_date??null,date_basis:b.filters.date_basis??null,programs:b.filters.programs,all_sites:allSites(b),records:b.records,sha256:b.sha256??null,stale:f.stale,age_minutes:f.age_minutes,last_refresh:f.last_refresh,...extra};};
 function contextSource(store,domain,v) {
-  const report={admissions:'census',authorizations:'authorization-status'}[domain],pin=v.pins?reportBatches(store,report,new Set(v.pins))[0]:null;
+  const report={admissions:'census',authorizations:'authorization-status'}[domain],pin=v.pins?firstBatch(store,report,new Set(v.pins)):null;
   if(v.pins&&!pin)return {state:'missing',error:{code:'NO_SNAPSHOT',message:`No pinned ${report} snapshot.`}};
   return patientSource(store,domain,pin?.id,true);
 }
@@ -50,7 +52,15 @@ export function coverWindow(list,from,to,max=8) {
   }
   return {chosen,gaps};
 }
-const latestOf=(store,report,pins)=>{const l=reportBatches(store,report,pins);return l.find(allSites)??l[0]??null;};
+function firstBatch(store,report,pins) {
+  for(const b of reportBatches(store,report,pins))return b;
+  return null;
+}
+function latestOf(store,report,pins) {
+  let first=null;
+  for(const b of reportBatches(store,report,pins)){if(allSites(b))return b;first??=b;}
+  return first;
+}
 const notCaptured=report=>({state:'source_not_captured',error:{code:'NO_SNAPSHOT',message:`No saved ${report} snapshot yet. This list cannot be built until that report has been exported; missing data is unknown.`}});
 
 function authorizationsEnding(store,v,as_of,days,useRules=false) {
@@ -195,7 +205,7 @@ export function planDueItems(rows,{as_of,to,rd=null,rules=false}) {
 }
 
 function plansDue(store,v,as_of,days,useRules=false) {
-  const to=addDays(as_of,days),pins=v.pins?new Set(v.pins):null,list=reportBatches(store,'problem-list-reminder',pins);
+  const to=addDays(as_of,days),pins=v.pins?new Set(v.pins):null,list=[...reportBatches(store,'problem-list-reminder',pins)];
   if(!list.length)return notCaptured('problem-list-reminder');
   // One newest snapshot per date basis (Review / Update report types), ALL sites preferred.
   const chosen=[],bases=new Set();for(const b of [...list.filter(allSites),...list.filter(b=>!allSites(b))]){const k=b.filters.date_basis??'';if(!bases.has(k)&&chosen.length<2){bases.add(k);chosen.push(b);}}
@@ -230,7 +240,9 @@ function draftsAging(store,v,as_of,days,useRules=false) {
     for(const r of store.stmt(`SELECT patid,seq,${ks.map((_,i)=>'json_extract(d,?) v'+i).join(',')} FROM rows WHERE batch=? ORDER BY seq`).iterate(...ks.map(p),b.id)){
       const x=Object.fromEntries(ks.map((k,i)=>[k,r['v'+i]]));if(v.site&&!same(x.program,v.site))continue;rows++;
       const patid=/^\d+$/.test(r.patid??'')?r.patid:(String(x.patient??'').match(/\((\d+)\)\s*$/)?.[1]??null);
-      const [field,date]=[['note_date',savedDate(x.note_date)],['discharge_date',savedDate(x.discharge_date)],['data_entry_date',savedDate(x.data_entry_date)]].find(([,d])=>d)??[null,null];
+      let field='note_date',date=savedDate(x.note_date);
+      if(!date){field='discharge_date';date=savedDate(x.discharge_date);}
+      if(!date){field='data_entry_date';date=savedDate(x.data_entry_date);}
       if(!date){undated++;continue;}const age=daysBetween(as_of,date);
       // L: progress notes dated by their service (Note Date) follow the SAPC completion rule; everything else keeps the day count.
       const note=useRules&&field==='note_date'&&isProgressNote(x.form),crisis=note&&isCrisis(x.note_type),deadline=note?(crisis?addDays(date,1):addBusinessDays(date,3)):null;
