@@ -26,13 +26,14 @@ export async function submitDocuments(store,queue,dir,input) {
       if(saved.source.identity_verified!==true||saved.source.generated_at!==j.result.generated_at||!id||id.verified_in_chart_header!==true||id.episode_scope!=='All Episodes'||canon(f.patid)!==canon(id.patid)||f.expected_name&&nameKey(f.expected_name)!==nameKey(id.name))invalid();
       if(f.action==='chart') {
         if(saved.records!==3||new Set(saved.rows.map(c=>c.action)).size!==3||actions.filter(a=>a!=='chart').some(a=>!saved.rows.some(c=>c.action===a)))invalid();
-        for(const c of saved.rows) {
+        const checks=await Promise.allSettled(saved.rows.map(async c=>{
           const child=store.job(c.snapshot_id);
           const childAge=(Date.now()-Date.parse(c.generated_at))/60000;
           if(child?.parent_snapshot_id!==j.id||child.result?.sha256!==c.sha256||child.result?.generated_at!==c.generated_at||child.result?.identity_verified!==true||!Number.isFinite(childAge)||childAge<0||childAge>age)invalid();
           const part=await readDocuments(store,dir,{snapshot_id:c.snapshot_id,expected_action:c.action,limit:1});
           if(part.source.identity_verified!==true||part.source.generated_at!==c.generated_at||!same(part.source.identity,id)||part.source.identity.episode_scope!=='All Episodes')invalid();
-        }
+        }));
+        for(const check of checks)if(check.status==='rejected')throw check.reason;
       }
       // A concurrent fresh request or failed attempt takes precedence over reuse.
       const latest=store.stmt('SELECT id,state FROM jobs WHERE k=? ORDER BY rowid DESC LIMIT 1').get(key(f));
