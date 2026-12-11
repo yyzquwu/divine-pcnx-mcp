@@ -76,17 +76,29 @@ export function patientOverview(store,v) {
   return {patid:v.patid,identity_policy:identity,selection_note:selection,read_only:true,live_refresh_performed:false,limit_per_domain:limit,domains:data,completeness:'Saved-source overview only. Missing sources and zero matches do not prove absence. Each domain is independently dated and paged; records are not merged across episodes or reports.'};
 }
 
+const candidateReadError = () => ({code:'SOURCE_READ_FAILED',message:'Saved identity candidates could not be read. No identity or absence conclusion can be drawn.'});
+const candidateIdentity = 'Numeric padding equivalence produces candidates only. Exact source IDs remain separate and are never merged. Verify source identity, including observed names and chart context, before querying or combining records. Observed names are limited source evidence, not verified identities.';
+
+function candidateSource(store,d,id) {
+  try {
+    let b=id?store.batch(id):store.latest(d.report,!!d.history);
+    if(!b&&d.history&&!id)b=store.latest(d.report);
+    if(!b||b.report!==d.report)return {source:null,state:'missing',error:{code:'NO_SNAPSHOT',message:'No matching saved source. Source absence does not establish patient absence.'}};
+    const fresh=store.fresh(b),source={snapshot_id:b.id,report:b.report,filters:b.filters,generated_at:b.generated_at,coverage_start:b.coverage_start,coverage_end:b.coverage_end,date_basis:b.date_basis,sha256:b.sha256,stale:fresh.stale,age_minutes:fresh.age_minutes,last_refresh:fresh.last_refresh,selection:id?'explicit_snapshot':d.history&&!b.quality?'latest_all_sites_unvalidated':'latest_validated_all_sites'};
+    if(d.history&&!b.quality)return {source,state:'unvalidated',error:{code:'HISTORY_NOT_VALIDATED',message:'Legacy history source lacks validated history quality; refresh before using identity candidates.'}};
+    return {source,state:'available',batch:b};
+  } catch {
+    return {source:null,state:'error',error:candidateReadError()};
+  }
+}
+
 export function patientIds(store,v) {
   if(obj(v)&&Object.hasOwn(v,'patids'))return patientIdsBatch(store,v);
   const {domains,ids}=selectDomains(v),canonical=v.patid.replace(/^0+(?=\d)/,''),variants=Array.from({length:65-canonical.length},(_,i)=>canonical.padStart(canonical.length+i,'0'));
   const result=Object.fromEntries(domains.map(domain=>{
-    const d=defs[domain],base={domain,report:d.report,source:null,candidate_id_count:null,matching_source_rows:null,candidates:null,identity_verified:false};
+    const d=defs[domain],{batch:b,source,state,error}=candidateSource(store,d,ids[domain]),base={domain,report:d.report,source,candidate_id_count:null,matching_source_rows:null,candidates:null,identity_verified:false};
+    if(state!=='available')return [domain,{...base,state,error}];
     try {
-      let b=ids[domain]?store.batch(ids[domain]):store.latest(d.report,!!d.history);
-      if(!b&&d.history&&!ids[domain])b=store.latest(d.report);
-      if(!b||b.report!==d.report)return [domain,{...base,state:'missing',error:{code:'NO_SNAPSHOT',message:'No matching saved source. Source absence does not establish patient absence.'}}];
-      const fresh=store.fresh(b),source={snapshot_id:b.id,report:b.report,filters:b.filters,generated_at:b.generated_at,coverage_start:b.coverage_start,coverage_end:b.coverage_end,date_basis:b.date_basis,sha256:b.sha256,stale:fresh.stale,age_minutes:fresh.age_minutes,last_refresh:fresh.last_refresh,selection:ids[domain]?'explicit_snapshot':d.history&&!b.quality?'latest_all_sites_unvalidated':'latest_validated_all_sites'};base.source=source;
-      if(d.history&&!b.quality)return [domain,{...base,source,state:'unvalidated',error:{code:'HISTORY_NOT_VALIDATED',message:'Legacy history source lacks validated history quality; refresh before using identity candidates.'}}];
       const rr=store.stmt(`SELECT patid,COUNT(*) source_rows FROM rows WHERE batch=? AND patid IN (${variants.map(()=>'?').join(',')}) GROUP BY patid ORDER BY length(patid),patid`).all(b.id,...variants);
       const cols=nameFields[d.report].filter(c=>b.columns?.includes(c)),paths=cols.map(jsonPath);
       const candidates=rr.map(r=>{
@@ -95,26 +107,26 @@ export function patientIds(store,v) {
       });
       return [domain,{...base,state:candidates.length?'candidates':'empty',source,candidate_id_count:candidates.length,matching_source_rows:rr.reduce((n,r)=>n+r.source_rows,0),candidates,...(!candidates.length?{no_match_note:'No numeric-padding candidates in this saved source scope. This does not establish absence of a patient or records.'}:{})}];
     } catch {
-      return [domain,{...base,state:'error',error:{code:'SOURCE_READ_FAILED',message:'Saved identity candidates could not be read. No identity or absence conclusion can be drawn.'}}];
+      return [domain,{...base,state:'error',error:candidateReadError()}];
     }
   }));
-  return {requested_patid:v.patid,numeric_padding_key:canonical,read_only:true,live_refresh_performed:false,identity_policy:'Numeric padding equivalence produces candidates only. Exact source IDs remain separate and are never merged. Verify source identity, including observed names and chart context, before querying or combining records. Observed names are limited source evidence, not verified identities.',selection_note:selection,domains:result};
+  return {requested_patid:v.patid,numeric_padding_key:canonical,read_only:true,live_refresh_performed:false,identity_policy:candidateIdentity,selection_note:selection,domains:result};
 }
 
 function patientIdsBatch(store,v) {
   const {patids,...rest}=v;
   if(!Array.isArray(patids)||!patids.length||patids.length>50||patids.some(id=>!validId(id))||new Set(patids).size!==patids.length||Object.hasOwn(rest,'patid'))fail('Supply either patid or 1–50 distinct exact numeric-string patids.');
-  const {domains,ids}=selectDomains({...rest,patid:patids[0]}),first=patientIds(store,{patid:patids[0],domains,snapshot_ids:ids}),canonical=id=>id.replace(/^0+(?=\d)/,''),keys=[...new Set(patids.map(canonical))],variants=keys.flatMap(k=>Array.from({length:65-k.length},(_,i)=>k.padStart(k.length+i,'0'))),marks=variants.map(()=>'?').join(','),sources={},pinned={};
+  const {domains,ids}=selectDomains({...rest,patid:patids[0]}),canonical=id=>id.replace(/^0+(?=\d)/,''),keys=[...new Set(patids.map(canonical))],variants=keys.flatMap(k=>Array.from({length:65-k.length},(_,i)=>k.padStart(k.length+i,'0'))),marks=variants.map(()=>'?').join(','),sources={},pinned={};
   const patients=patids.map(patid=>({requested_patid:patid,numeric_padding_key:canonical(patid),identity_verified:false,padding_overlap_inputs:patids.filter(id=>id!==patid&&canonical(id)===canonical(patid)),domains:{}}));
   for(const domain of domains) {
-    const q=first.domains[domain],available=['candidates','empty'].includes(q.state),src=sources[domain]={state:available?'available':q.state,report:q.report,...q.source,...(q.error?{error:q.error}:{})};let candidates=new Map();
-    if(available)try {
+    const d=defs[domain],{batch:b,source,state,error}=candidateSource(store,d,ids[domain]),src=sources[domain]={state,report:d.report,...source,...(error?{error}:{})};const candidates=new Map();
+    if(state==='available')try {
       pinned[domain]=src.snapshot_id;
-      const b=store.batch(src.snapshot_id),cols=nameFields[q.report].filter(c=>b.columns?.includes(c)),paths=cols.map(jsonPath),names=cols.length?`(SELECT json_group_array(json(n)) FROM (SELECT json_object(${cols.map(()=> '?,json_extract(d,?)').join(',')}) n FROM rows WHERE batch=? AND patid=c.patid AND (${cols.map(()=>"NULLIF(TRIM(json_extract(d,?)),'') IS NOT NULL").join(' OR ')}) GROUP BY n ORDER BY MIN(seq) LIMIT 4))`:"'[]'";
+      const cols=nameFields[d.report].filter(c=>b.columns?.includes(c)),paths=cols.map(jsonPath),names=cols.length?`(SELECT json_group_array(json(n)) FROM (SELECT json_object(${cols.map(()=> '?,json_extract(d,?)').join(',')}) n FROM rows WHERE batch=? AND patid=c.patid AND (${cols.map(()=>"NULLIF(TRIM(json_extract(d,?)),'') IS NOT NULL").join(' OR ')}) GROUP BY n ORDER BY MIN(seq) LIMIT 4))`:"'[]'";
       const sql=`WITH counts AS (SELECT patid,COUNT(*) source_rows FROM rows WHERE batch=? AND patid IN (${marks}) GROUP BY patid) SELECT c.*,${names} names FROM counts c ORDER BY length(patid),patid`,args=[b.id,...variants,...(cols.length?[...cols.flatMap((c,i)=>[c,paths[i]]),b.id,...paths]:[])];
       for(const r of store.stmt(sql).all(...args)){const k=canonical(r.patid),nn=JSON.parse(r.names);if(!candidates.has(k))candidates.set(k,[]);candidates.get(k).push({patid:r.patid,source_rows:r.source_rows,identity_verified:false,observed_names:nn.slice(0,3),observed_names_truncated:nn.length>3,name_fields_available:cols});}
-    } catch {src.state='error';src.error={code:'SOURCE_READ_FAILED',message:'Saved identity candidates could not be read. No identity or absence conclusion can be drawn.'};delete pinned[domain];}
+    } catch {src.state='error';src.error=candidateReadError();delete pinned[domain];}
     for(const p of patients){const cc=candidates.get(p.numeric_padding_key)??[];p.domains[domain]=src.state==='available'?{state:cc.length?'candidates':'empty',candidate_id_count:cc.length,matching_source_rows:cc.reduce((n,c)=>n+c.source_rows,0),candidates:cc,identity_verified:false,...(!cc.length?{no_match_note:'No numeric-padding candidates in this saved source scope. This does not establish absence of a patient or records.'}:{})}:{state:src.state,candidate_id_count:null,matching_source_rows:null,candidates:null,identity_verified:false};}
   }
-  return {read_only:true,live_refresh_performed:false,patient_count:patients.length,identity_policy:first.identity_policy,selection_note:first.selection_note,snapshot_ids:pinned,sources,patients,limitations:['Shared source metadata applies to every returned patient/domain cell; retain its dates, scope, hash and refresh state.','Padding-equivalent input IDs remain separate; padding_overlap_inputs flags repeated candidate sets without joining identities.','Deduplicate repeated external-board IDs before this call, then map results back to every original board item. Missing board IDs require separate identity review.']};
+  return {read_only:true,live_refresh_performed:false,patient_count:patients.length,identity_policy:candidateIdentity,selection_note:selection,snapshot_ids:pinned,sources,patients,limitations:['Shared source metadata applies to every returned patient/domain cell; retain its dates, scope, hash and refresh state.','Padding-equivalent input IDs remain separate; padding_overlap_inputs flags repeated candidate sets without joining identities.','Deduplicate repeated external-board IDs before this call, then map results back to every original board item. Missing board IDs require separate identity review.']};
 }
