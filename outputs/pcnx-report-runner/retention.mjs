@@ -155,19 +155,28 @@ export async function runRetention({ stateDir, downloads = defaultDownloads(), d
       FROM batches b JOIN archive_outbox o ON o.snapshot_id=b.id WHERE o.state='published' AND b.at < ? ORDER BY b.at`).all(cutoff);
     const raw = { candidates: [], gone: 0, bytes: 0, sidecar_bytes: 0, downloads_refused: dl.refused, skipped: { not_regular_file: 0, hash_mismatch: 0, relative_path: 0, outside_state: 0 } };
     if (dl.refused) report.errors.push(`downloads refused: ${dl.refused}`);
-    for (const row of published) {
-      if (!row.source_file) { raw.skipped.relative_path++; continue; }
-      if (!isFullyQualified(row.source_file)) { raw.skipped.relative_path++; continue; }
+    const inspectRaw = async row => {
+      if (!row.source_file || !isFullyQualified(row.source_file)) { raw.skipped.relative_path++; return; }
       let st;
-      try { st = await lstat(row.source_file); } catch (e) { if (e.code === 'ENOENT') { raw.gone++; continue; } throw e; }
-      if (!st.isFile()) { raw.skipped.not_regular_file++; continue; }
-      if (await unsafeTarget(row.source_file, rawRoots)) { raw.skipped.outside_state++; continue; }
-      if (row.sha256 && (await sha256File(row.source_file)) !== row.sha256) { raw.skipped.hash_mismatch++; continue; }
+      try { st = await lstat(row.source_file); } catch (e) { if (e.code === 'ENOENT') { raw.gone++; return; } throw e; }
+      if (!st.isFile()) { raw.skipped.not_regular_file++; return; }
+      if (await unsafeTarget(row.source_file, rawRoots)) { raw.skipped.outside_state++; return; }
+      if (row.sha256 && (await sha256File(row.source_file)) !== row.sha256) { raw.skipped.hash_mismatch++; return; }
       const sidecar = `${row.source_file}.json`;
       const sc = await lstat(sidecar).catch(() => null);
       const sidecarOk = !!sc?.isFile() && !(await unsafeTarget(sidecar, rawRoots));
-      raw.candidates.push({ batch: row.id, file: row.source_file, bytes: st.size, sidecar: sidecarOk ? sidecar : null, sidecar_bytes: sidecarOk ? sc.size : 0 });
-      raw.bytes += st.size; raw.sidecar_bytes += sidecarOk ? sc.size : 0;
+      return { batch: row.id, file: row.source_file, bytes: st.size, sidecar: sidecarOk ? sidecar : null, sidecar_bytes: sidecarOk ? sc.size : 0 };
+    };
+    const scanWidth = apply ? 1 : 8;
+    for (let i = 0; i < published.length; i += scanWidth) {
+      const inspected = await Promise.allSettled(published.slice(i, i + scanWidth).map(inspectRaw));
+      for (const result of inspected) {
+        if (result.status === 'rejected') throw result.reason;
+        const candidate = result.value;
+        if (!candidate) continue;
+        raw.candidates.push(candidate);
+        raw.bytes += candidate.bytes; raw.sidecar_bytes += candidate.sidecar_bytes;
+      }
     }
     // Left join so batches without an outbox row are visible, not silently dropped.
     const byState = db.prepare(`SELECT COALESCE(o.state,'(no outbox row)') s, COUNT(*) n FROM batches b LEFT JOIN archive_outbox o ON o.snapshot_id=b.id WHERE b.at < ? GROUP BY s`).all(cutoff);
