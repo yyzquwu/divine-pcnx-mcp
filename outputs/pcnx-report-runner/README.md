@@ -395,7 +395,7 @@ when exercising a fault so a cached export cannot skip the affected request.
 
 | `PCNX_SIM_FAULT` | Synthetic behavior |
 |---|---|
-| `mfa-push`, `mfa-code` | Locked Home shows an inert verification marker with no input or action. |
+| `mfa-push`, `mfa-code` | Locked Home shows an inert verification marker. An intercepted popup can show the same marker so the connector stops with `mfa_required`, without any input or action. |
 | `login-expired`, `enterprise-overlay`, `login-stall` | Locked Home shows the expiry dialog, Enterprise authentication overlay, or “Logging you in...” stall. These are static and do not complete sign-in. |
 | `signin-unstyled` | Locked Home renders an unstyled sign-in marker with a disabled button. |
 | `popup-left-open` | The Enterprise button opens an inert same-origin popup that stays open. |

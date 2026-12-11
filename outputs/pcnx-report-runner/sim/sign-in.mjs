@@ -9,6 +9,10 @@ export const simulatorIdentifierHash = createHash('sha256').update(identifier).d
 const identifierURL = 'https://auth.netsmartcloud.com/sim/identifier';
 const ssoURL = 'https://login.microsoftonline.com/sim/sso';
 const callbackURL = origin + '/sim/callback';
+const mfaURLs = new Map([
+  ['mfa-push', new URL('/sim/mfa-interruption', identifierURL).href],
+  ['mfa-code', new URL('/sim/mfa-interruption', ssoURL).href]
+]);
 const selectSystem = '/sim/select-system';
 const signOut = '/sim/sign-out';
 const sessionCookie = 'pcnx_sim_session';
@@ -149,6 +153,8 @@ export async function installSignInRoutes(context, sessions, reports, fault) {
   ]);
   if (fault?.signinMarker) {
     for (const url of [identifierURL, ssoURL, callbackURL, origin + selectSystem]) pages.delete(url);
+    const mfaURL = mfaURLs.get(fault.name);
+    if (mfaURL) pages.set(mfaURL, () => ({ body: fault.signinMarker }));
     if (fault.name === 'popup-left-open') {
       pages.set(origin + '/sim/interrupted-popup', () => ({ body: '<p role="status">Synthetic sign-in popup left open.</p>' }));
     }

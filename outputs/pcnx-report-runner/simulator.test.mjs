@@ -444,23 +444,41 @@ test('named simulator faults produce deterministic local browser states', { time
             await page.locator('#synthetic-system').click();
             await page.getByRole('button', { name: 'Logout', exact: true }).waitFor();
           }
-          await check(page, ctx);
+          await check(page, ctx, app.runner);
         } finally { await ctx.close(); }
       } finally { await app.close(); }
     });
   };
 
-  for (const [name, marker] of [
-    ['mfa-push', /Okta Verify.*Approve sign-in request/], ['mfa-code', /Verify your identity.*Enter the code/],
+  for (const [name, marker, promptURL] of [
+    ['mfa-push', /Okta Verify.*Approve sign-in request/, 'https://auth.netsmartcloud.com/sim/mfa-interruption'],
+    ['mfa-code', /Verify your identity.*Enter the code/, 'https://login.microsoftonline.com/sim/mfa-interruption'],
     ['login-expired', 'Login session has expired.'], ['enterprise-overlay', 'Enterprise authentication in progress...'],
     ['login-stall', 'Logging you in...'], ['signin-unstyled', 'Locked']
   ]) {
-    await scenario(name, async (page, ctx) => {
+    await scenario(name, async (page, ctx, runner) => {
       assert.equal(await page.getByText(marker, { exact: true }).isVisible(), true);
       assert.equal(await page.locator('input, textarea, [contenteditable], link[rel=stylesheet]').count(), 0);
       if (name === 'signin-unstyled') assert.equal(await enterprise(page).isDisabled(), true);
       assert.equal(ctx.pages().length, 1);
       assert.deepEqual(await ctx.cookies(), []);
+      if (promptURL) {
+        const [popup] = await Promise.all([page.waitForEvent('popup'), page.evaluate(() => { window.open(); })]);
+        assert.equal((await popup.goto(promptURL)).status(), 200);
+        assert.equal(await popup.getByRole('alert').getByText(marker).isVisible(), true);
+        assert.equal(await popup.locator('form, input, textarea, button, a, [contenteditable]').count(), 0);
+        const requests = [];
+        ctx.on('request', request => requests.push(request.url()));
+        const result = await runner.bootstrapTaskSession(page, () => runner.isAuthenticated(page), { timeout: 4000 });
+        assert.equal(result.ready, false);
+        assert.equal(result.reason, 'mfa_required');
+        assert.equal(runner.autoReconnect.snapshot().person_needed, 'mfa_required');
+        assert.deepEqual(result.popups, [popup]);
+        assert.equal(popup.isClosed(), false);
+        assert.equal(popup.url(), promptURL);
+        assert.deepEqual(requests, []);
+        assert.deepEqual(await ctx.cookies(), []);
+      }
       await assert.rejects(page.goto(origin + '/sim/callback'), /ERR_BLOCKED_BY_CLIENT/);
       await assert.rejects(page.goto(viewer), /ERR_BLOCKED_BY_CLIENT/);
     });
