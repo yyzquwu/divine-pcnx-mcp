@@ -2,6 +2,18 @@
 
 Read this first. The full guide to how Divine uses this connector is `docs/WORKFLOWS.md`. The connector reference is `outputs/pcnx-report-runner/README.md`.
 
+## Routine coding decisions for Devin
+
+For routine, reversible choices within the assigned task, take the approach you
+recommend and continue without asking me to choose. Follow existing conventions,
+run the relevant checks and briefly explain any meaningful tradeoff in the PR.
+This includes naming, small refactors, test cases and documentation.
+
+If a decision would change the requested outcome or needs authority you don't
+have, ask one focused question and continue any independent work. Keep all
+existing approvals for merges, deployments, live operations, access and data
+changes. This instruction never overrides a stop condition or a required check.
+
 ## What this is
 
 A local Windows service and MCP connector (`outputs/pcnx-report-runner`) for Divine Healthcare Services, an outpatient and recovery-housing substance use treatment provider that reports to SAPC (Los Angeles County). It drives the PCNX (Netsmart / Sage) web application in a dedicated Chrome through Playwright, downloads read-only reports and chart evidence, validates them into a local SQLite store, and serves saved data over MCP (stdio, 32 compact tools in `mcp-compact.mjs`) and a loopback HTTP API. Validated captures are archived to Divine's internal PostgreSQL database.
