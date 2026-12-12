@@ -590,21 +590,33 @@ for (const change of ['owned page replaced', 'replacement hold']) {
     } finally { await done(); }
   });
 }
-test('restart after a crash mid-attempt: the new server counts one interrupted failure, is not stopped, and an explicit Connect still routes', async () => {
+test('restart after a crash mid-attempt: one interrupted failure, then explicit Connect routes at the minimum gap', async () => {
   const c = clock(), stateDir = await tempDir(), privateDir = path.join(stateDir, 'private');
   const g = await guardIn(privateDir, c);
   await g.reserve('sign_in'); // crash before routing or settling
+  // Reload from disk on the same simulated timeline. The gap starts at reservation, the backoff at restart.
+  c.advance(2 * MIN);
+  const alerts = [];
+  const restarted = await guardIn(privateDir, c, {}, { alert: a => alerts.push(a) });
   const x = makeRunner({});
   const downloads = path.join(stateDir, 'downloads'); await mkdir(downloads);
-  const app = await createServer({ port: 0, stateDir, downloads, runner: x.r, alertWebhook: '', browserWorkers: 1 });
+  const app = await createServer({ port: 0, stateDir, downloads, runner: x.r, autoReconnect: restarted, alertWebhook: '', browserWorkers: 1 });
   try {
     const s = await get(app, '/api/status');
     assert.deepEqual([s.auto_reconnect.stopped, s.auto_reconnect.last_failure_code, s.auto_reconnect.in_flight, s.auto_reconnect.retrying], [false, 'interrupted', false, true]);
-    assert.ok(s.auto_reconnect.next_allowed_at, 'the automatic retry is scheduled');
+    assert.equal(s.auto_reconnect.consecutive_failures, 1);
+    assert.equal(s.auto_reconnect.next_allowed_at, new Date(c.t.now + 5 * MIN).toISOString());
+    const early = await post(app, '/api/session/open', { interactive: false });
+    assert.equal(early.status, 409);
+    assert.equal((await early.json()).code, CODES.COOLDOWN);
+    assert.equal(x.st.clicks, 0);
+
+    c.advance(3 * MIN);
+    assert.equal(restarted.check()?.reason, 'backoff', 'automatic retry still has two minutes to wait');
     const r = await post(app, '/api/session/open', { interactive: false });
     assert.equal(r.status, 200); assert.equal(x.st.clicks, 1);
     assert.equal(app.autoReconnect.snapshot().consecutive_failures, 0);
-    assert.equal(await readFile(path.join(privateDir, 'alerts.jsonl'), 'utf8').catch(e => e.code), 'ENOENT', 'one failure writes no alert');
+    assert.deepEqual(alerts, [], 'one failure emits no alert');
   } finally { await app.close(); }
 });
 test('the server attaches and installs its guard, and removes it on close', async () => {
