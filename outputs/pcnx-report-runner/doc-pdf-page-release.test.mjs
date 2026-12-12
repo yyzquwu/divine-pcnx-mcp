@@ -119,8 +119,12 @@ async function batchScene(t,single){
 
 for(const action of ['document','documents'])for(const change of ['clean','disabled','late-save','reuse','earlier','keyboard','replace','detach','extra','selection','identity','episode','counter','text','typed','form','single','outside','panel']){
  test(action+' dispatch / '+change,async t=>{
-  const {documents}=await import('./documents.mjs'),s=await batchScene(t,change==='single'),f=await fixture(t,1),r=await f.workers.acquire(action);
-  if(change!=='disabled')r.auth.cfg.verified_pdf_cleanup=true;
+  const {documents}=await import('./documents.mjs'),s=await batchScene(t,change==='single'),f=await fixture(t,1);
+  if(change!=='disabled')f.owner.auth.cfg.verified_pdf_cleanup=true;
+  const r=await f.workers.acquire(action);
+  assert.equal(r.auth.cfg.verified_pdf_cleanup===true,change!=='disabled');
+  assert.equal(r.auth.cfg.reuse_session,false);
+  assert.equal(r.auth.cfg.auto_sign_in,false);
   const acquire=r.acquireTaskPage.bind(r);
   let p,reviews=0,mutated=false;
   const mutate=async()=>{

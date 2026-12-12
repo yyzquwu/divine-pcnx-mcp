@@ -469,6 +469,21 @@ test('FU1-2 | reuse: the window gets this acquire\'s session snapshot (as a fres
   await x.w.close();
 });
 
+test('Only an explicit PDF cleanup opt-in follows a reused worker, including revocation',async()=>{
+  const x=pool();let first;
+  try{
+    for(const [i,flag] of [undefined,true,'true',true,false].entries()){
+      x.owner.auth.cfg.verified_pdf_cleanup=flag;
+      const id='option-'+i,r=await x.w.acquire(id);
+      first??=r;assert.equal(r,first);
+      const expected={auto_sign_in:false,reuse_session:false,headless:false};
+      if(flag===true)expected.verified_pdf_cleanup=true;
+      assert.deepEqual(r.auth.cfg,expected);
+      await x.w.release(id,{completed:true});
+    }
+  }finally{await x.w.close();}
+});
+
 // FU1-3: a usable window whose slot is gone (pool not stopping) goes back to the parked list with its time; nothing else moves.
 test('FU1-3 | a usable parked window whose slot was released during the proof is parked again with its time; other parked windows are untouched',async()=>{
   const x=pool({limit:3});
