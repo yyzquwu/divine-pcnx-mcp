@@ -34,10 +34,10 @@ It runs on one Windows laptop owned by the operator (the person who runs Divine'
 |---|---|---|---|
 | 5.1 | Morning caseload and reminder sync | 07:30 Mon-Sat, done by 08:45 | ~12 exports, chart evidence, identity lookups |
 | 5.2 | RBH / DMC authorization list emails | 08:15 / 08:25 weekdays | authorization-status (entry basis), census |
-| 5.3 | Daily pulls and internal-DB capture | 06:45, 10:00, 10:45, 16:30 | ~15 report windows; census, auth, notes |
+| 5.3 | Daily pulls and internal-DB capture | 06:45, 10:00, 10:45 | ~15 report windows; census, auth, notes |
 | 5.4 | monday dashboards and auth date sync | 09:30 Mon-Sat, monthly | saved-data reads only |
-| 5.5 | RBH roster cross-check | 12:15 (retry 14:15) | census reuse, Admission Client Search |
-| 5.6 | RBH leadership site and billing panel | 11:00, 13:00, 17:00 | census, discharge-reason, billing exports |
+| 5.5 | RBH roster cross-check (read-only) | 12:15 (retry 14:15) | census reuse, Admission Client Search |
+| 5.6 | RBH leadership site and billing panel | Site paused, billing operator-only | census, discharge-reason, billing exports |
 | 5.7 | Monthly active Medi-Cal list | monthly | county-aid-code, census, `pcnx_inquire_month` |
 | 5.8 | CalOMS data-quality reconciliation | monthly | 6 CSVs, chart and document reads |
 | 5.9 | Quarterly MAT report | quarterly | diagnosis and medication history |
@@ -46,7 +46,7 @@ It runs on one Windows laptop owned by the operator (the person who runs Divine'
 | 5.12 | Discharge and close-out reconciliations | ad hoc | multi-window notes/services, activity, changes |
 | 5.13 | Identity checks and intake ID lookups | inside other jobs | sage lookup, patient search, match |
 | 5.14 | Plan and draft worklists (new) | planned | problem-list-reminder, documents-in-draft, worklist |
-| 5.15 | Billing exports for finance | worker + month end | `pcnx_billing_export` (never in live checks) |
+| 5.15 | Billing exports for finance | operator-only | `pcnx_billing_export` (never in live checks) |
 
 Typical windows: census 2000-01-01 to today, ALL; authorization-status `authorization-entry` 2020-01-01 to today, ALL; notes and services the last 30 days (31-day maximum per export). The `authorization-end` basis with future dates is unreliable; callers filter entry-basis rows by end date.
 

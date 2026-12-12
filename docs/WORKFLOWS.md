@@ -70,26 +70,26 @@ Callers apply these rules, not the connector. They explain which reports and fie
 
 ## 4. Daily schedule at a glance
 
-> This table is the historical `--day weekday` benchmark. For the Dec 11, 2026 PC schedule and exclusions, see [current replay](../outputs/pcnx-report-runner/README.md#current-operations-replay).
+> This is the current PC schedule. The weekday benchmark retains earlier jobs for comparison. See [current replay](../outputs/pcnx-report-runner/README.md#current-operations-replay) for the opt-in synthetic workload and exclusions.
 
 Times are Pacific. Each job is a caller of the same connector. Several overlap in the morning, which is when holds and sign-in problems hurt most.
 
 | Time | Job | Main PCNX use |
 |---|---|---|
 | Every 5 min | Watchdog | Starts the service if absent; one non-interactive connect |
-| 06:35 to 17:50, several times | Preflight | `GET /api/status`, non-interactive session open |
+| Before scheduled pulls | Preflight | `GET /api/status`, non-interactive session open |
 | 06:40 | Internal DB daily build | Saved data only |
-| 06:45, 10:45, 16:30 | Daily pulls | About 15 report windows per run |
+| 06:45, 10:45 | Daily pulls | About 15 report windows per run |
 | 07:30 (Mon to Sat) | Caseload and reminder sync | About 12 exports + chart evidence + identity lookups |
 | 08:15 / 08:25 (Mon to Fri) | RBH / DMC authorization list emails | Authorization Status + Census (shared export) |
 | 09:00 | monday native reminder emails fire | None (depends on the 07:30 job finishing by 08:45) |
 | 09:15 | Dashboard census | Census |
 | 09:30 (Mon to Sat) | monday dashboards daily check | Reuses morning captures; no new exports |
 | 10:00 | Internal DB capture | Census, Authorization Status, Progress Note Status |
-| 11:00, 17:00 | RBH leadership site refresh | Census, Discharge Reason, services, billing files |
+| Paused | RBH leadership site refresh | No scheduled refresh |
 | 11:15 (weekdays) | Projection shadow | Saved data |
-| 12:15 (retry 14:15) (Mon to Sat) | RBH roster cross-check | Census (reuses 11:00 if under 3 h), Admission Client Search |
-| 13:00 | RBH billing worker | Billing exports (outside blocked hours) |
+| 12:15 (retry 14:15) (Mon to Sat) | RBH roster cross-check (read-only) | Fresh census, Admission Client Search |
+| Operator only | RBH billing exports | Scheduled tasks disabled |
 | Monthly / quarterly | Eligibility list, CalOMS reconciliation, housing discharge list, MAT report, dashboards monthly refresh | See section 5 |
 
 ---
@@ -135,7 +135,7 @@ Each workflow lists: purpose, who uses the result, when it runs, connector tools
 
 - **Purpose.** Keep a fresh, validated copy of the core reports so other jobs read saved data instead of exporting again. Feed the internal database (the long-term record and the base for future reports).
 - **Who uses it.** Every other workflow; leadership reports built from the database.
-- **When.** Daily pulls 06:45, 10:45, 16:30 (about 15 report windows per run). Internal DB capture 10:00 (one try a day, start cutoff about 10:35). Preflight connects before them.
+- **When.** Daily pulls 06:45, 10:45 (about 15 report windows per run). Internal DB capture 10:00 (one try a day, start cutoff about 10:35). Preflight connects before them.
 - **Connector use.** `pcnx_report` mode `auto`/`refresh` (or HTTP `/api/data/fetch`, `/api/data/live`) for census (2000-01-01 to today, ALL), authorization-status (entry basis, 2020-01-01 to today, ALL), progress-note-status (last 30 days), provider-services closed and submitted (31-day windows), discharge-reason, county-aid-code, financial-eligibility-change, medication-history, diagnosis-history. `pcnx_source_set` for saved, pending and missing windows. `pcnx_workflow` / `pcnx_workflow_status` for the database workflow engine.
 - **Outputs.** Connector snapshots (SQLite) and archive rows in PostgreSQL.
 - **Failures seen.** Pulls at 06:45 and 10:45 failed with `report_review_hold` (Dec 7). The 10:00 capture never ran when the connector was held. Census and authorization workers that hit a dialog at start-up turned a sign-in problem into a global review hold (Dec 1, Dec 5). Before December, about half of report exports repeated a window already pulled the same day, and census was pulled 4 to 12 times a day with the same window.
@@ -154,12 +154,12 @@ Each workflow lists: purpose, who uses the result, when it runs, connector tools
 
 ### 5.5 RBH roster cross-check and housing presence
 
-- **Purpose.** Compare the housing roster (who actually lives in each house) with PCNX admissions and the intake board. Catch new residents nobody added and people who left. Add clear-cut new admissions automatically (at most 3 a day).
+- **Purpose.** Compare the housing roster (who actually lives in each house) with PCNX admissions and the intake board. Catch new residents nobody added and people who left. Report discrepancies for human review. This cross-check is read-only.
 - **Who uses it.** Housing managers, the case manager, the program director.
 - **When.** 12:15 Monday to Saturday, retry at 14:15 only if incomplete.
-- **Connector use.** Census (reuses the 11:00 capture when under 3 hours old), discharge-reason. For census-missing people: `pcnx_sage_client_lookup` (last name, first name, exact DOB; at most 8 people per run; double surnames get an extra search). `pcnx_match` for saved IDs.
-- **Outputs.** Tiered lists to the operator; up to 3 roster additions a day.
-- **Rules.** Identity; three-state presence (admitted / record only / no record); a new PCNX housing admission that an intake confirms for the same house goes on staff lists the same day.
+- **Connector use.** Census (verify freshness independently of the paused site refresh), discharge-reason. For census-missing people: `pcnx_sage_client_lookup` (last name, first name, exact DOB; at most 8 people per run; double surnames get an extra search). `pcnx_match` for saved IDs.
+- **Outputs.** Report to the operator only. Never add residents or edit roster or board records.
+- **Rules.** Distinguish admitted, record only and no record. Flag possible admissions for review. Treat unavailable sources as unknown.
 - **Failures seen.** Blocked by PCNX holds and by failed roster/monday reads (Dec 7). Admission Client Searches run one at a time, about 11 s each. 28 queued lookups failed in 2 s with `UNEXPECTED_OPEN_FORM` (Dec 7) before 0.19.1 made them wait.
 - **Better means.** Lookups that never fail because of a surface they did not open. Two lookups at a time if proven safe. A lookup result that always carries `near_candidates`.
 
@@ -167,11 +167,11 @@ Each workflow lists: purpose, who uses the result, when it runs, connector tools
 
 - **Purpose.** A leadership website with housing occupancy, service tiles and RBH billing figures.
 - **Who uses it.** The program director and leadership.
-- **When.** 11:00 and 17:00 for the site; a billing worker at 13:00 daily (weekly backfill). The billing worker is blocked from 09:30 to 12:30 and 15:00 to 19:30 so it never competes with morning work. A housing PDF used to be produced here; it was retired on Dec 8 2026 because the live roster replaced it.
+- **When.** Site refresh paused. Scheduled billing exports disabled. Do not restart either job. The housing PDF remains retired.
 - **Connector use.**
   - Census (2025-01-01 to today, ALL), discharge-reason (about the last week), provider-services.
   - Billing: `pcnx_billing_export` for `contract-performance-2023` (month windows), `check-eft` (one file per check, groups of 25), `eob-summary`. Operator-run only; never in a Devin live check.
-- **Outputs.** Site data files; billing files archived to the database; an 8-day billing freshness line on the page.
+- **Outputs.** Existing site data may be stale. Verify freshness before use.
 - **Rules.** Billing data older than 8 Pacific days is labeled. Services are billed later than delivered; low early-month service tiles are billing lag.
 - **Failures seen.** The site runner requires zero active and zero set-aside workers, so one set-aside worker blocks the site stage. Check/EFT failed 60% of the time and EOB summary 33% (Oct 21 to Nov 11); the 20th check of one week opens a dialog every time; 4 of 7 files of one week were quarantined (`REPORT_MISMATCH`, needs a person). Sign-out during a check/EFT pass. Lid-close sleep made scheduled installs miss.
 - **Better means.** Billing jobs that fail cleanly and early (before Process) and never leave a hold that blocks the next morning. A set-aside window that does not stop unrelated reads.
@@ -262,7 +262,7 @@ Each workflow lists: purpose, who uses the result, when it runs, connector tools
 
 - **Purpose.** Contract performance, check/EFT and EOB files for monthly finance figures (all programs, and RBH on the site).
 - **Who uses it.** The billing lead and leadership.
-- **When.** The RBH billing worker (section 5.6) and month-end backfills.
+- **When.** Operator only, including backfills. Scheduled billing exports are disabled.
 - **Connector use.** `pcnx_billing_export` only (exclusive, never replayed after Process). Never part of a Devin live check.
 - **Failures seen.** See 5.6. Billing is the most failure-prone path; its holds have blocked morning work.
 - **Better means.** Lower failure rate, failures before Process, no lingering holds.
