@@ -1,33 +1,62 @@
-# Divine PCNX MCP — Windows download
+# Divine PCNX MCP
 
-Source candidate: **0.17.15**, based on the installed 0.17.14 release, fixes false Home-verification timeouts and distinguishes browser-review holds from genuine report-date warnings. Home proof remains bounded and verifies authentication, dialogs/forms, page/context ownership and retained-page inventories. Existing intake, billing, privacy and date-entry safeguards are preserved. Release validation and activation receipts identify the exact installed package.
+I built this local Model Context Protocol (MCP) server for the reports I pull at Divine. When two requests need the same census, I want to know whether the first export still covers the right dates and sites before I ask PCNX for another one.
 
-## Other machine
+The connector runs on Windows. It uses a dedicated Chrome session to read PCNX (Sage), checks each export against the request, and saves validated results in SQLite. Codex, Claude Code and local scripts can then work from the same capture, even when PCNX is offline.
 
-1. Download the latest release ZIP from this private GitHub repository while signed in to the same GitHub account. Extract to a permanent folder, such as `Documents\Divine-PCNX`.
-2. Install Google Chrome. Node.js and Python can use Codex's bundled runtimes when present; otherwise install Node 24 LTS and Python 3.12 or later from their official sites.
-3. Double-click **Install PCNX.cmd**. It installs pinned Node dependencies and a separate PDF Python environment, backs up the Codex configuration, and registers `divine-pcnx`. It preserves other MCP entries. Setup downloads npm from the official registry if npm is missing.
-4. Reopen Codex. Open **Start PCNX.cmd**, click **Connect PCNX**, and finish the normal PCNX/Microsoft/SAGE sign-in on this machine. Connect again to resume waiting jobs.
-5. Ask Codex to check `pcnx_status`; confirm the version you installed, then request a fresh report to verify your second-machine session.
+[Windows releases](https://github.com/yyzquwu/divine-pcnx-mcp/releases) · [Runner guide](outputs/pcnx-report-runner/README.md) · [MCP tools](outputs/pcnx-report-runner/README.md#mcp-tools) · [Troubleshooting](outputs/pcnx-report-runner/README.md#troubleshooting)
 
-Installation affects this Windows user. `Install-PCNX.ps1 -NoRegister` prepares dependencies and generates `mcp-config.toml` without changing the Codex configuration. Do not run setup from a temporary Downloads folder that you plan to remove.
+## Start with a read-only check
 
-The Codex `divine-pcnx` entry must keep the layout setup writes: a `[mcp_servers.divine-pcnx]` table with `command` and `args`, and `env` either inline or in a following `[mcp_servers.divine-pcnx.env]` table. Install, Update, Rollback and Prune check both registrations before they change anything. If the entry is in any other form (quoted or inline-table headers, dotted keys, a comment that mentions `divine-pcnx` outside the entry, or a duplicate), they stop with a message and change nothing. Edit that entry by hand to the layout above, or remove it, and run again. The Codex config must be saved as UTF-8 (with or without a byte order mark), the only encoding Codex reads; a file in another encoding (UTF-16, or a character saved in another code page) is refused the same way, unchanged. Install and Rollback change the Claude Code and Codex registrations together: if the second write fails, the first file is put back exactly as it was, and if that is not possible the message says which release each client is on.
+After setup, I use this prompt to check the connection without opening a chart or starting a report.
 
-## Removing old releases
+> Run `pcnx_status`. Tell me the installed version, whether the service is ready and whether anything needs my attention. If it’s ready, use `pcnx_reports` to list the available reports. Don’t start an export.
 
-`Prune-PCNXReleases.ps1` is a dry run until you add `-Apply`. Prune only removes self-contained, code-only, unregistered releases; releases that link to shared data are always kept. It always keeps the newest three releases (`-Keep` changes that number), the release it runs from, and any release a Claude Code or Codex registration uses. A release is also kept when it contains a junction or symlink, a `work` or `private` folder, a `downloads` folder with files, or a database, WAL, DPAPI, CSV or XLSX file. If a registration cannot be read with certainty, the run is refused before any further release is removed.
+For a census request, I check the sites, date range and capture time before using the result. Two requests for the same dates can cover different sites. **A missing row means the answer is unknown.** A census alone can’t establish enrollment, discharge or occupancy.
 
-## Updates
+| When I need… | How I request it |
+| --- | --- |
+| A recent report | `pcnx_report` in `auto` mode reuses an exact, validated match up to 60 minutes old by default. Otherwise it requests an export. |
+| A report under its own freshness rules | `live` can reuse a capture when policy allows it. Check `reused` and the capture time. |
+| A new export | Set `max_age_minutes` to `0` in `auto` or `refresh`. This skips saved captures and can join an identical pending export. |
 
-Install GitHub CLI from https://cli.github.com and run `gh auth login` once on the other machine. Double-click **Update PCNX.cmd** to fetch the latest release, check it with `Verify-PCNXPackage.ps1` (its SHA-256, only allowed file names and no private data, every file listed once in the manifest with a matching hash, the required helpers, matching versions and the generic `config.json`), and replace only manifest-listed software files. A release that fails this check is refused before anything is backed up or replaced, the download is removed, and the message gives the reason. Each manifest path must be a plain relative path inside the release, and the local `config.json` is never replaced. Every file is backed up before any is replaced; if a file cannot be replaced or setup then fails, the previous files are put back, and every outcome names the backup folder. The updater refuses to run while the local service or MCP is running. Close Codex and stop the local PCNX service while idle, then update and reopen Codex.
+See [saved versus live](outputs/pcnx-report-runner/README.md#saved-versus-live) for the matching rules and exceptions.
 
-Saved data stays under `work\pcnx-runner\private`; exports stay under `outputs\pcnx-report-runner\downloads`. Updates preserve both. GitHub contains software only: no patient database, exports, documents, passwords, browser profiles, sign-in sessions, or connection tokens. You must sign in separately on each machine. GitHub distributes this Windows application; the MCP and PCNX browser still run locally.
+## Install on Windows
 
-New development on the source machine must be published as a new release before the other machine can download it. This package does not add a scheduled publisher.
+You’ll need authorized PCNX access, Google Chrome, Node.js 24 LTS (22.13 minimum) and Python 3.12 or newer. Setup can use the runtimes bundled with Codex when available.
 
-The complete application documentation is in `outputs/pcnx-report-runner/README.md`.
+1. Download **pcnx-mcp-windows.zip** from [Releases](https://github.com/yyzquwu/divine-pcnx-mcp/releases). Extract it to a permanent folder such as `Documents\Divine-PCNX`.
+2. Run **Install PCNX.cmd**. It installs pinned dependencies, creates the Python environment for PDFs and registers `divine-pcnx` for the current Windows user in Codex and Claude Code.
+3. Reopen your MCP client. Run **Start PCNX.cmd**, select **Connect PCNX** and complete sign-in and verification in the dedicated browser. Select **Connect PCNX** again to resume waiting jobs.
+4. Run the status check above. Compare the installed version with the release you downloaded. A branch can contain changes that haven’t shipped yet.
 
-References: [GitHub release downloads](https://cli.github.com/manual/gh_release_download), [Codex MCP configuration](https://learn.chatgpt.com/docs/extend/mcp?surface=cli).
+<details>
+<summary>Client registration and configuration</summary>
 
-Version 0.14.7 includes fresh report access, saved-data retrieval, optional database archive integration, faster encrypted checkpoints, unattended report-search recovery, and the latest PDF reader recovery. Database archiving requires the separately configured Divine database worker; its private configuration is not distributed in this package.
+Run `.\Install-PCNX.ps1 -NoRegister` from the extracted folder to install dependencies and write `mcp-config.toml` without editing client registrations. Use `-SkipClaude` or `-SkipCodex` to skip one client.
+
+Keep Codex’s config in UTF-8. The installer expects one `[mcp_servers.divine-pcnx]` table with `command` and `args`. Keep `env` inline or in a following `[mcp_servers.divine-pcnx.env]` table. Duplicate entries, quoted headers, dotted keys and references outside the entry can stop setup. If preflight fails, correct the entry before trying again.
+
+Install and rollback check both registrations. If the second write fails, the script attempts to restore the first file and reports any mismatch.
+
+</details>
+
+## Data and access
+
+PCNX access is read-only. The connector doesn’t enter passwords, answer MFA prompts or change clinical or billing records. If a job is on hold, check the reason and next step in `pcnx_status`. Never retry a billing job that may already have clicked **Process**.
+
+| Local data | Default location |
+| --- | --- |
+| Saved data and private session state | `work\pcnx-runner\private` |
+| Downloaded reports | `outputs\pcnx-report-runner\downloads` |
+
+Sign in separately on each machine. Keep records, exports, screenshots, credentials and session files out of GitHub. Use synthetic examples in issues and tests. Optional database archiving requires a separately configured worker.
+
+## Maintain an installation
+
+- **Update.** Install [GitHub CLI](https://cli.github.com/) and run `gh auth login` once. When the queue is idle, close MCP clients and stop the service. Run **Update PCNX.cmd** and reopen the client. The updater verifies the ZIP and manifest, backs up software files, and preserves local configuration and data. Check the reported backup path if recovery is needed.
+- **Roll back.** Run `.\Rollback-PCNX.ps1` to list installed releases. Preview the registration change with `.\Rollback-PCNX.ps1 -To '<release>' -WhatIf`.
+- **Clean up.** Run `.\Prune-PCNXReleases.ps1` to review candidates. Only `-Apply` removes eligible releases. By default it keeps the newest three, the current folder, registered releases and folders containing links or private data.
+
+For offline development, see the [test instructions](outputs/pcnx-report-runner/README.md#development) and the [simulator guide on `devin/integration`](https://github.com/yyzquwu/divine-pcnx-mcp/blob/devin/integration/outputs/pcnx-report-runner/README.md#offline-simulator-source-checkout).
