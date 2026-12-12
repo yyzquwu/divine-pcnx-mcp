@@ -26,6 +26,10 @@ import {switchEvidenceOn,recordSwitchEvidence,homeTeardownFacts} from './switch-
 const mainSurface=e=>{if(e&&typeof e==='object'&&['UNEXPECTED_OPEN_FORM','WORKER_REVIEW_REQUIRED','REPORT_DATE_REVIEW_REQUIRED'].includes(e.code))e.main_surface=true;return e;};
 
 export const origin = 'https://lasapcpcnx.netsmartcloud.com';
+export const launchRunnerBrowser = (runner, pw, options) => runner.simulator
+  ? runner.simulator.launchBrowser(pw, options) : pw.chromium.launch(options);
+export const newRunnerContext = (runner, browser, options) => runner.simulator
+  ? runner.simulator.newContext(browser, options) : browser.newContext(options);
 // Any visible dialog, modal or overlay on a PCNX page.
 export const DIALOG_SELECTOR = '[role="dialog"]:visible,[role="alertdialog"]:visible,dialog[open],.p-dialog:visible,.p-dialog-mask:visible,.p-confirm-dialog:visible,.modal.show:visible';
 export const provider = 'DIVINE HEALTHCARE SERVICES, INC.';
@@ -193,13 +197,24 @@ export async function findReport(r,p,spec,{timeout=8000}={}){
 async function liveAuthenticated(page){
   return !!page&&!page.isClosed()&&new URL(page.url()).origin===origin&&await page.locator('#app-login-niam-unlock-button:visible,#app-login-niam-login-button:visible').count()===0&&await page.getByRole('button',{name:'Logout',exact:true}).isVisible()&&/AVPM\s*\|\s*DIVI\s*\|/.test(await page.locator('body').innerText());
 }
-function editedTaskField(page,ownedSearch){
-  return page.locator('input:visible,textarea:visible,select:visible,[contenteditable]:visible').evaluateAll((fields,ownedSearch)=>fields.some(field=>{
+// Recheck live capture ownership on EACH review. A missing or changed owned field is itself unsafe.
+async function editedTaskField(page,ownedSearch,pdf){
+  if(pdf!==undefined&&(!pdf||!Number.isInteger(pdf.total)||pdf.total<2||pdf.total>100))return true;
+  return page.locator('input:visible,textarea:visible,select:visible,[contenteditable]:visible').evaluateAll((fields,{ownedSearch,pdf})=>{
+    const label=field=>(field.getAttribute('aria-labelledby')?.split(/\s+/).map(id=>document.getElementById(id)?.textContent).join(' ')||
+      field.getAttribute('aria-label')||[...(field.labels||[])].map(label=>label.textContent).join(' ')).trim();
+    const pageBoxes=fields.filter(field=>field.tagName==='INPUT'&&field.type==='number'&&(label(field)||field.getAttribute('title')||'').trim()==='Page');
+    const ownedPageBox=pdf?.box;
+    if(pdf&&(!pdf.unchanged?.()||pageBoxes.length!==1||pageBoxes[0]!==ownedPageBox||!ownedPageBox.isConnected||
+      pdf.nodes.some(node=>!node.isConnected)||!pdf.terminal.page.isConnected||!pdf.terminal.layer.isConnected||
+      !pdf.toolbar.contains(ownedPageBox)||ownedPageBox.disabled||ownedPageBox.readOnly||
+      ownedPageBox.value!==String(pdf.total)||ownedPageBox.min!=='1'||ownedPageBox.max!==String(pdf.total)))return true;
+    return fields.some(field=>{
     if(field.disabled||field.readOnly)return false;
     if(field.isContentEditable)return !!field.innerHTML.trim();
     if(field.tagName==='TEXTAREA')return !!field.value;
-    const name=(field.getAttribute('aria-labelledby')?.split(/\s+/).map(id=>document.getElementById(id)?.textContent).join(' ')||
-      field.getAttribute('aria-label')||[...(field.labels||[])].map(label=>label.textContent).join(' ')).trim();
+    if(field===ownedPageBox)return false;
+    const name=label(field);
     if(field.tagName==='SELECT'){
       if(['Header Episode','Chart View Episode'].includes(name))return false;
       const options=[...field.options],defaults=options.filter(option=>option.defaultSelected);
@@ -212,11 +227,12 @@ function editedTaskField(page,ownedSearch){
     if(field.type==='file')return !!field.files?.length;
     if(name==='What can I help you find?'&&field.value===ownedSearch)return false;
     return field.value!==field.defaultValue;
-  }),ownedSearch).catch(()=>true);
+    });
+  },{ownedSearch,pdf}).catch(()=>true);
 }
 // The owned task surface review of Runner.acquireTaskPage, moved here unchanged (Dec 8 2026) so the window's own page
 // (acquireOwnTaskPage) runs the same review. s: the task's page, anchor, context, readOnly, reuseOnly, acquired, annotate.
-async function taskReview(r,{page,anchor,context,readOnly,reuseOnly,acquired,annotate},{finish=false,ownedSubmitId,requiredHome=false,ownedSearch}={}){
+async function taskReview(r,{page,anchor,context,readOnly,reuseOnly,acquired,annotate},{finish=false,ownedSubmitId,requiredHome=false,ownedSearch,ownedPdfPage}={}){
       if(page.isClosed())return null;
       if(requiredHome){
         let safe=false;
@@ -224,10 +240,15 @@ async function taskReview(r,{page,anchor,context,readOnly,reuseOnly,acquired,ann
         if(!safe){const e=new ReportError('WORKER_REVIEW_REQUIRED','The owned read-only task did not return to clean Home; its original window was preserved.',409);e.worker_review_required=true;return e;}
       }
       if(!r.preserveTaskReview&&!readOnly&&!reuseOnly)return null;
+      // Page verification can take time. Sample the whole surface AFTER it on both reviews.
+      let pdf;
+      if(finish&&readOnly&&ownedPdfPage!==undefined){
+        try{pdf=(await ownedPdfPage(page))??null;}catch{pdf=null;}
+      }
       const modal=await r.modalError(page),authenticated=await r.isAuthenticated(page);
       const submits=await page.locator('[id^="nxSubmitButton_"]:visible').evaluateAll(es=>es.map(e=>e.id)),ownedForm=finish&&ownedSubmitId&&submits.length===1&&submits[0]===ownedSubmitId;
       if((reuseOnly||finish&&acquired)&&new URL(page.url()).origin!==origin||modal&&modal.code!=='SIGN_IN_REQUIRED'||!ownedForm&&(await page.getByRole('button',{name:'Discard',exact:true}).isVisible()||submits.length)||!finish&&authenticated&&page.url()!==`${origin}/#/home`||context.pages().some(p=>p!==anchor&&p!==page&&!p.isClosed())||
-        finish&&readOnly&&await editedTaskField(page,ownedSearch)){
+        finish&&readOnly&&await editedTaskField(page,ownedSearch,pdf)){
         const e=!reuseOnly&&modal&&modal.code!=='SIGN_IN_REQUIRED'?modal:new ReportError('WORKER_REVIEW_REQUIRED',reuseOnly?'The owned task opened an unexpected form or popup. Review its original window before continuing.':'The document task opened an unexpected form or popup. Review its original window before continuing.',409);e.worker_review_required=true;return annotate(e,finish);
       }
       return null;
@@ -312,7 +333,7 @@ export class Runner {
     return cfg.auto_sign_in && await vault.exists('login');
   }
   async canConnect(){
-    if(this.page&&!this.page.isClosed())return true;
+    if(this.simulator||this.page&&!this.page.isClosed())return true;
     const {cfg,vault}=this.auth||await this.localVault();
     return !!((cfg.reuse_session&&await vault.exists('session'))||(cfg.auto_sign_in&&await vault.exists('login')));
   }
@@ -428,10 +449,10 @@ export class Runner {
     };
     // Dec 8 2026: the review itself moved unchanged into taskReview (above the class) so the own-page path runs the same one.
     const reviewError=o=>taskReview(this,{page,anchor,context,readOnly,reuseOnly,acquired,annotate},o);
-    const release=async({ownedSubmitId,ownedForm,requiredHome=false,ownedSearch}={})=>{
+    const release=async({ownedSubmitId,ownedForm,requiredHome=false,ownedSearch,ownedPdfPage}={})=>{
       if(released||preserved)return;released=true;
       if(this.preserveTaskReview&&this.ctx===context&&this.page===page&&context.pages().every(p=>p===anchor||p===page||p.isClosed())&&await returnOwnedPrintout(page,DIALOG_SELECTOR,origin,{form:ownedForm,submitId:ownedSubmitId})&&!await this.waitAuthenticated(page))fail('SIGN_IN_REQUIRED','The owned printout page did not return to its authenticated state.',409);
-      const review=await reviewError({finish:true,ownedSubmitId,requiredHome,ownedSearch});if(review){released=false;preserved=true;throw review;}
+      const review=await reviewError({finish:true,ownedSubmitId,requiredHome,ownedSearch,ownedPdfPage});if(review){released=false;preserved=true;throw review;}
       try{
         if(this.ctx===context){
           let candidate=null,authLost=false;
@@ -451,7 +472,7 @@ export class Runner {
         }
       }finally{
         if(readOnly){
-          const confirm=await reviewError({finish:true,ownedSubmitId,requiredHome,ownedSearch});
+          const confirm=await reviewError({finish:true,ownedSubmitId,requiredHome,ownedSearch,ownedPdfPage});
           if(confirm){preserved=true;throw confirm;}
         }
         if(this.page===page)this.page=anchor&&!anchor.isClosed()?anchor:null;
@@ -651,8 +672,8 @@ export class Runner {
     let candidate;
     try {
       const pw = this.pw ?? createRequire(import.meta.url)('playwright');
-      candidate = await pw.chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true,timeout:15000});
-      const ctx = await candidate.newContext({acceptDownloads:true,storageState:saved.storage_state});
+      candidate = await launchRunnerBrowser(this,pw,{channel:'chrome',headless:true,chromiumSandbox:true,timeout:15000});
+      const ctx = await newRunnerContext(this,candidate,{acceptDownloads:true,storageState:saved.storage_state});
       await installSessionStorage(ctx,saved.session_storage);
       ctx.setDefaultTimeout(25000);
       ctx.setDefaultNavigationTimeout(60000);
@@ -708,8 +729,8 @@ export class Runner {
     snapshot.session_storage=this.mergeTaskSeed({...this.auth.session?.session_storage,...snapshot.session_storage},page,context);
     let next;
     try{
-      next=await this.pw.chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true});this.authStats.browser_launches++;
-      const ctx=await next.newContext({acceptDownloads:true,storageState:snapshot.storage_state});
+      next=await launchRunnerBrowser(this,this.pw,{channel:'chrome',headless:true,chromiumSandbox:true});this.authStats.browser_launches++;
+      const ctx=await newRunnerContext(this,next,{acceptDownloads:true,storageState:snapshot.storage_state});
       await installSessionStorage(ctx,snapshot.session_storage);ctx.setDefaultTimeout(25000);ctx.setDefaultNavigationTimeout(60000);
       const p=await ctx.newPage();await p.goto(`${origin}/#/home`,{waitUntil:'domcontentloaded'});
       // Propagation: safe() verified the visible page at authenticated clean Home before the snapshot.
@@ -764,11 +785,11 @@ export class Runner {
     }
     // A dedicated session; any saved login/session is protected by Windows DPAPI.
     this.headless = headless;
-    this.browser = await this.pw.chromium.launch({ channel: 'chrome', headless, chromiumSandbox: true });
+    this.browser = await launchRunnerBrowser(this,this.pw,{channel:'chrome',headless,chromiumSandbox:true});
     this.authStats.browser_launches++;
     let restored=sessionState(transfer||this.auth.session);
-    try{this.ctx=await this.browser.newContext({acceptDownloads:true,...(restored?{storageState:restored.storage_state}:{})});}
-    catch(e){if(!restored)throw e;this.noteAuth('session_restore_failed');restored=null;this.auth.session=null;this.ctx=await this.browser.newContext({acceptDownloads:true});}
+    try{this.ctx=await newRunnerContext(this,this.browser,{acceptDownloads:true,...(restored?{storageState:restored.storage_state}:{})});}
+    catch(e){if(!restored)throw e;this.noteAuth('session_restore_failed');restored=null;this.auth.session=null;this.ctx=await newRunnerContext(this,this.browser,{acceptDownloads:true});}
     if(restored)await installSessionStorage(this.ctx,restored.session_storage);
     this.ctx.setDefaultTimeout(25000);
     this.ctx.setDefaultNavigationTimeout(60000);

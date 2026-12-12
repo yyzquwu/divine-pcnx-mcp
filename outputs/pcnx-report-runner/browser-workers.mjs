@@ -1,10 +1,16 @@
-import {Runner,ReportError,origin} from './report.mjs';
+import {Runner,ReportError,origin,launchRunnerBrowser,newRunnerContext} from './report.mjs';
 import {captureSession,installSessionStorage} from './session.mjs';
 import {reportById} from './catalog.mjs';
 import {autoClose} from './harmless-close.mjs';
 import {settleOpeningOverlay} from './auth.mjs';
 import {reportCode,reportSurface} from './report-diagnostics.mjs';
 import {switchEvidenceOn,recordSwitchEvidence,homeClassifyFacts,carefulCancelFacts} from './switch-evidence.mjs';
+// Only inherit the opt-in. Worker windows must never sign in or reuse the owner's vault.
+function workerConfig(owner,cfg={auto_sign_in:false,reuse_session:false,headless:false}){
+  if(owner.auth?.cfg?.verified_pdf_cleanup===true)cfg.verified_pdf_cleanup=true;
+  else delete cfg.verified_pdf_cleanup;
+  return cfg;
+}
 // 0.18.45: a main-session surface found while preparing a wave is not this job's doing (hold-policy.mjs mainSurface).
 const MAIN_SURFACE=new Set(['UNEXPECTED_OPEN_FORM','WORKER_REVIEW_REQUIRED','REPORT_DATE_REVIEW_REQUIRED']);
 // Careful rules (Dec 3 2026), each behind its own switch and OFF by default: off, the pool does exactly what it did before
@@ -338,8 +344,8 @@ export class BrowserWorkers {
   #warmLease(id,slot,r,seed){
     slot.runner=r;r.ownerJob=id;r.warm.jobs++;r.warmReused=true;
     delete r.taskAuthDiagnostics;delete r.authMessage;
-    // Use this acquire's snapshot, keeping the window's own task seed and config.
-    r.auth={cfg:r.auth?.cfg??{auto_sign_in:false,reuse_session:false,headless:false},session:seed.snapshot};
+    // Use this acquire's snapshot and refresh the opt-in without changing the window's own task seed.
+    r.auth={cfg:workerConfig(this.owner,r.auth?.cfg),session:seed.snapshot};
     for(const set of [r.ownedPages,r.createdPages])if(set instanceof Set)for(const p of [...set])if(p!==r.page&&p.isClosed())set.delete(p);
     this.warmStats.reused++;this.warmStats.last_reuse_at=new Date(this.warmNow()).toISOString();
     return r;
@@ -418,7 +424,7 @@ export class BrowserWorkers {
     if(this.browser?.isConnected())return this.browser;
     // A retained warning must stay in its original, operator-accessible surface.
     // The anchor can remain hidden; worker contexts use a separate visible browser.
-    if(!this.launching)this.launching=this.owner.pw.chromium.launch({channel:'chrome',headless:false,chromiumSandbox:true}).then(b=>this.browser=b).finally(()=>{this.launching=null;});
+    if(!this.launching)this.launching=launchRunnerBrowser(this.owner,this.owner.pw,{channel:'chrome',headless:false,chromiumSandbox:true}).then(b=>this.browser=b).finally(()=>{this.launching=null;});
     return this.launching;
   }
   async requireHome(r,transition){
@@ -491,14 +497,14 @@ export class BrowserWorkers {
         if(this.active.size+this.held.size>this.limit)throw Object.assign(new ReportError('BUSY','All browser workers are occupied.',409),{worker_capacity:true});
       }
       const r=new Runner(owner.dir,owner.pw,{bootstrapTaskSession:owner.bootstrapTaskSession});slot.runner=r;
-      r.headless=false;r.preserveTaskReview=true;r.auth={cfg:{auto_sign_in:false,reuse_session:false,headless:false},session:seed.snapshot};
+      r.headless=false;r.preserveTaskReview=true;r.auth={cfg:workerConfig(owner),session:seed.snapshot};
       // Dec 8 2026 (own page): the window asks the pool whether warm windows are on now (Runner.ownPageAllowed; read only).
       r.warmOn=()=>!!this.warm;
       this.#requireCurrentSeed(seed);
       const browser=await this.reviewBrowser(seed);
       if(!this.stopping)this.#requireCurrentSeed(seed);
       if(this.stopping)throw new ReportError('STOPPING','The worker pool is stopping.',503);
-      r.ctx=await browser.newContext({acceptDownloads:true,storageState:seed.snapshot.storage_state});
+      r.ctx=await newRunnerContext(owner,browser,{acceptDownloads:true,storageState:seed.snapshot.storage_state});
       // Dec 8 2026 (warm windows, only when on): the window's birth time, jobs served and the owner identity it was seeded from.
       if(this.warm){const {snapshot,...identity}=seed;this.warmStats.opened++;r.warm={createdAt:this.warmNow(),jobs:1,seed:identity};r.warmReused=false;}
       // DEFECT-WORKERS-03 (Dec 3 2026): the worker's own close is installed as soon as its context exists. Before, a pool

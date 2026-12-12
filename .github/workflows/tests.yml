@@ -1,0 +1,282 @@
+# Offline checks for every pull request: the full test suite on Ubuntu and on Windows, plus the
+# Windows package build, package verification (PowerShell 7 and Windows PowerShell 5.1) and a clean
+# install into a throwaway folder. Nothing here signs in to PCNX or touches client data; there are
+# no secrets in this workflow. Live PCNX checks stay attended (see .devin/).
+#
+# The suite runs one file at a time (shared Chrome, real processes) and takes about 50 minutes per OS, so each OS
+# is split into 4 parallel shards by test file (node --test-shard). The summary jobs keep the check names
+# 'Test suite (ubuntu-latest)' and 'Test suite (windows-latest)' that the Auto-merge workflow requires.
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main, devin/integration, devin/manual-windows-weekday]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sim:
+    name: ${{ matrix.weekday && 'Weekday' || 'Short' }} simulator (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            weekday: false
+          - os: windows-latest
+            weekday: ${{ github.event_name == 'push' && github.ref == 'refs/heads/devin/manual-windows-weekday' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.weekday && 20 || 10 }}
+    defaults:
+      run:
+        working-directory: outputs/pcnx-report-runner
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: outputs/pcnx-report-runner/package-lock.json
+
+      - uses: actions/setup-python@v5
+        id: python
+        with:
+          python-version: '3.12'
+
+      - name: Install replay dependencies
+        run: |
+          python -m pip install --disable-pip-version-check -r requirements-pdf.txt
+          npm ci
+
+      - name: Replay inside a loopback-only network namespace
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        shell: bash
+        env:
+          PCNX_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          sudo -n unshare --net -- bash -euc '
+            ip link set lo up
+            exec setpriv --reuid "$1" --regid "$2" --init-groups env -i \
+              HOME="$3" PATH=/usr/bin:/bin PCNX_SIMULATOR=1 PCNX_PYTHON="$4" \
+              "$5" sim/replay.mjs --day short
+          ' _ "$(id -u)" "$(id -g)" "$HOME" "$PCNX_PYTHON" "$(command -v node)"
+
+      - name: Replay with non-loopback adapters disconnected
+        if: runner.os == 'Windows'
+        timeout-minutes: ${{ matrix.weekday && 15 || 5 }}
+        shell: pwsh
+        env:
+          PCNX_SIMULATOR: '1'
+          PCNX_PYTHON: ${{ steps.python.outputs.python-path }}
+          PCNX_REPLAY_DAY: ${{ matrix.weekday && 'weekday' || 'short' }}
+        run: |
+          # Disconnect only this disposable runner, then restore the adapters for log upload.
+          $loopback = (Get-NetIPAddress -IPAddress 127.0.0.1).InterfaceIndex
+          $adapters = @(Get-NetAdapter -IncludeHidden | Where-Object { $_.Status -eq 'Up' -and $_.ifIndex -ne $loopback })
+          try {
+            if ($adapters.Count) { Disable-NetAdapter -InputObject $adapters -Confirm:$false }
+            $connected = @(Get-NetIPInterface | Where-Object { $_.ConnectionState -eq 'Connected' -and $_.InterfaceIndex -ne $loopback })
+            if ($connected.Count) {
+              throw 'The Windows simulator requires loopback to be the only connected IP interface.'
+            }
+            Write-Host 'Verified Windows replay network: loopback only.'
+            node sim/replay.mjs --day $env:PCNX_REPLAY_DAY
+            $replayExit = $LASTEXITCODE
+            Write-Host "Windows replay exit code: $replayExit"
+          } finally {
+            if ($adapters.Count) { Enable-NetAdapter -InputObject $adapters -Confirm:$false }
+          }
+          exit $replayExit
+
+  ubuntu:
+    name: Ubuntu shard ${{ matrix.shard }}/4
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: outputs/pcnx-report-runner
+    steps:
+      # Full history: the lifecycle guards read pre-fix scripts by blob id and skip on a shallow clone.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: outputs/pcnx-report-runner/package-lock.json
+
+      - uses: actions/setup-python@v5
+        id: python
+        with:
+          python-version: '3.12'
+
+      # PyMuPDF is the shipped reader; pypdf is the fallback reader the PDF regression suites also exercise;
+      # ReportLab only generates test fixture PDFs (CI-only, not a shipped requirement).
+      - name: Install PDF readers and the fixture generator
+        run: python -m pip install --disable-pip-version-check -r requirements-pdf.txt pypdf==5.4.0 reportlab==4.2.5
+
+      # Without these the PDF suites look for the DivineTools Python that exists only on Anson's PC and skip.
+      - name: Point tests at this runner's Python
+        run: |
+          for v in PCNX_PYTHON PCNX_PDF_PYTHON PCNX_PROOF_PYTHON; do echo "$v=${{ steps.python.outputs.python-path }}" >> "$GITHUB_ENV"; done
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      # The visible-worker tests launch headed Chrome; Ubuntu has no display without Xvfb.
+      # REPORT-ONLY for now: the connector ships only on Windows, and about 70 tests still assume Windows (vault
+      # .dpapi paths, BillingKernel, PowerShell helpers). Failures show in the job log and summary but do not block;
+      # the Windows shards are the gate. Remove continue-on-error once the Linux-portability issue is closed.
+      # Step-level limit: one Linux test file can hang (seen Dec 9, worker lifecycle); a hang then ends this report-only
+      # step instead of timing out the job, which would fail the required Test suite (ubuntu-latest) summary.
+      - name: Run tests (virtual display, report-only)
+        continue-on-error: true
+        timeout-minutes: 25
+        shell: bash
+        run: xvfb-run -a node ../../.github/scripts/run-shard.mjs ${{ matrix.shard }} 4
+
+  windows:
+    name: Windows shard ${{ matrix.shard }}/4
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: outputs/pcnx-report-runner
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: outputs/pcnx-report-runner/package-lock.json
+
+      - uses: actions/setup-python@v5
+        id: python
+        with:
+          python-version: '3.12'
+
+      - name: Install PDF readers and the fixture generator
+        run: python -m pip install --disable-pip-version-check -r requirements-pdf.txt pypdf==5.4.0 reportlab==4.2.5
+
+      # PCNX_POWERSHELL stays unset, as on Anson's PC: the release-path tests use Windows PowerShell 5.1 and the
+      # package tests resolve pwsh.exe from PATH. (Forcing pwsh 7 everywhere added ANSI colour and line wrapping to
+      # the error text those tests match.)
+      # TEMP/TMP move to a long path on C: (C:\pcnx-tests). The runner's default TEMP is the 8.3 short name
+      # C:\Users\RUNNER~1\..., which the release-identity checks compare against long process paths; and it must stay on
+      # C: because D: (RUNNER_TEMP) has 8.3 names disabled, which INV-SCRIPTS-13's short-spelling case needs.
+      - name: Point tests at this runner's Python and a long-path TEMP
+        shell: pwsh
+        env:
+          PYTHON_PATH: ${{ steps.python.outputs.python-path }}
+        run: |
+          $tmp = 'C:\pcnx-tests'
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          $lines = @("PCNX_PYTHON=$env:PYTHON_PATH", "PCNX_PDF_PYTHON=$env:PYTHON_PATH", "PCNX_PROOF_PYTHON=$env:PYTHON_PATH", "TEMP=$tmp", "TMP=$tmp")
+          $lines | Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8
+          $lines
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      # cmd, not pwsh: Windows PowerShell 5.1 started from a pwsh 7 process tree inherits pwsh's PSModulePath and then
+      # cannot load its own built-in modules (Get-FileHash "not recognized"). node --test expands the glob itself.
+      - name: Run tests (failing files re-run once)
+        shell: cmd
+        # run-shard.mjs re-runs failing files once and lists flaky ones in the job summary.
+        run: node ../../.github/scripts/run-shard.mjs ${{ matrix.shard }} 4
+
+  suite-ubuntu:
+    name: Test suite (ubuntu-latest)
+    needs: ubuntu
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      # Passes when every Ubuntu shard ran to the end (test failures there are report-only, see above).
+      - name: All Ubuntu shards completed
+        run: |
+          echo "shards: ${{ needs.ubuntu.result }}"
+          test "${{ needs.ubuntu.result }}" = "success"
+
+  suite-windows:
+    name: Test suite (windows-latest)
+    needs: windows
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: All Windows shards passed
+        run: |
+          echo "shards: ${{ needs.windows.result }}"
+          test "${{ needs.windows.result }}" = "success"
+
+  package:
+    name: Windows package build and clean install
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Parse every PowerShell script (PowerShell 7 and Windows PowerShell 5.1)
+        shell: pwsh
+        run: |
+          $script = Join-Path $env:RUNNER_TEMP 'parse-check.ps1'
+          Set-Content -LiteralPath $script -Encoding utf8 -Value @'
+          $bad = 0
+          foreach ($file in Get-ChildItem -Recurse -Filter *.ps1 -File | Where-Object { $_.FullName -notmatch '\\node_modules\\' }) {
+              $errors = $null
+              [void][System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$null, [ref]$errors)
+              foreach ($e in $errors) { $bad++; Write-Output ('{0}:{1}: {2}' -f $file.Name, $e.Extent.StartLineNumber, $e.Message) }
+          }
+          if ($bad) { Write-Output "$bad parse error(s) under PowerShell $($PSVersionTable.PSVersion)"; exit 1 }
+          Write-Output "All scripts parse under PowerShell $($PSVersionTable.PSVersion)"
+          '@
+          pwsh -NoProfile -File $script
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          powershell -NoProfile -ExecutionPolicy Bypass -File $script
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Build release package
+        shell: pwsh
+        run: ./Build-PCNX.ps1 -OutputDirectory "$env:RUNNER_TEMP\release"
+
+      - name: Verify package under Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'release'
+          & .\Verify-PCNXPackage.ps1 -PackagePath (Join-Path $out 'pcnx-mcp-windows.zip') -ChecksumPath (Join-Path $out 'SHA256SUMS.txt') -SourceRoot $PWD.Path
+
+      - name: Clean install into a throwaway folder
+        shell: pwsh
+        run: ./Test-PCNXInstall.ps1 -PackagePath "$env:RUNNER_TEMP\release\pcnx-mcp-windows.zip"

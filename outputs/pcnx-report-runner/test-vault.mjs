@@ -7,7 +7,6 @@
 import { mkdir, realpath, readFile, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { createServer as createRealServer } from './server.mjs';
 import { BillingKernel } from './billing-kernel.mjs';
 
 const ENTRIES = ['login', 'session', 'test'];
@@ -119,5 +118,6 @@ export class TestKernel {
 // A test must name its own stateDir: the default state folder is never used with a test vault.
 export async function createTestServer(options = {}) {
   if (!options.stateDir) throw new Error('createTestServer needs an explicit stateDir.');
+  const { createServer: createRealServer } = await import('./server.mjs');
   return createRealServer({ ...options, ownershipKernel: options.ownershipKernel ?? new TestKernel(), vault: options.vault ?? new TestVault(path.join(options.stateDir, 'private')) });
 }

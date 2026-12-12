@@ -218,9 +218,11 @@ test('the default layout keeps the state dir and downloads as separate trees; th
 });
 
 test('defaultDownloads resolves like the server: PCNX_DOWNLOADS_DIR first, else downloads beside the code', () => {
-  assert.equal(defaultDownloads({ env: {}, codeDir: 'C:\\code' }), path.resolve('C:\\code', 'downloads'));
-  assert.equal(defaultDownloads({ env: { PCNX_DOWNLOADS_DIR: 'D:\\exports' }, codeDir: 'C:\\code' }), path.resolve('D:\\exports'));
-  assert.equal(defaultDownloads({ env: { PCNX_DOWNLOADS_DIR: '' }, codeDir: 'C:\\code' }), path.resolve('C:\\code', 'downloads'));
+  const codeDir = path.join(tmpdir(), 'code');
+  const downloadsDir = path.join(tmpdir(), 'exports');
+  assert.equal(defaultDownloads({ env: {}, codeDir }), path.resolve(codeDir, 'downloads'));
+  assert.equal(defaultDownloads({ env: { PCNX_DOWNLOADS_DIR: downloadsDir }, codeDir }), path.resolve(downloadsDir));
+  assert.equal(defaultDownloads({ env: { PCNX_DOWNLOADS_DIR: '' }, codeDir }), path.resolve(codeDir, 'downloads'));
 });
 
 test('parseArgs takes an optional downloads root and leaves it unset otherwise', () => {

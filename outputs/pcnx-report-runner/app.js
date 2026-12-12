@@ -36,7 +36,11 @@ async function status() {
     const s = await (await api('/api/status')).json();
     $('status').textContent = ({ ready: 'Ready to export', closed: s.auto_sign_in ? 'Automatic sign-in configured' : 'Not connected', sign_in_required: 'Sign-in needed', wrong_provider: 'Select Divine Healthcare', review_required: 'PCNX dialog open: review', running: 'Export in progress' })[s.state];
     if (s.hold?.reason === 'sign_in') $('status').textContent = 'Waiting for PCNX Home';
-    $('session-message').textContent = s.hold?.reason === 'sign_in' ? s.hold.next_step : s.message;
+    const signInHold = s.hold?.reason === 'sign_in';
+    const simulatorSignIn = s.simulator && (signInHold || s.state === 'closed' || s.state === 'sign_in_required');
+    $('session-message').textContent = simulatorSignIn
+      ? 'Click Connect PCNX to sign in to the simulator.'
+      : signInHold ? s.hold.next_step : s.message;
     $('run').disabled = active;
   } catch (e) { $('status').textContent = 'Connection unavailable'; $('session-message').textContent = e.message; $('run').disabled = true; }
   await savedStatus();
