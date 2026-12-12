@@ -431,6 +431,33 @@ networking. They fail on crashes or incomplete or failed work and log the
 scorecard; no performance limits are enforced yet. This is not the full
 weekday replay.
 
+### Current operations replay
+
+With the same simulator switch and dependencies, run
+`npm run --silent sim:replay -- --day current`. This opt-in snapshot models
+Friday, Dec 11, 2026 Pacific. It reads no PC configuration at runtime.
+Compare only like profiles. The original weekday and short inputs stay fixed.
+
+- Enabled Windows triggers supply preflight status reads at 06:35, 07:05,
+  09:05 and 10:35, build at 06:40, pulls at 06:45 and 10:45, dashboard
+  census at 09:15 and projection at 11:15. Startup connects once.
+- The installed daily set supplies 15 morning and 14 midday windows.
+  Both include census, authorization entry, month-to-date closed and submitted
+  services, three 31-day slices each of notes and both service reports, and
+  discharge reasons. County aid is morning only. Pulls request fresh reports
+  to exercise the queue. The compressed clock does not simulate the scheduler's
+  60-minute skip, concurrency cap, retry policy or real elapsed cache age.
+- Active Codex rules supply caseload at 07:30, dashboards at 09:30 and the
+  read-only roster cross-check at 12:15. The operations plan supplies RBH and
+  DMC authorization reads at 08:15 and 08:25 and DB capture at 10:00.
+  These are representative seeded requests, including saved queries, source
+  set, identity lookups and a chart document index. No staff action runs.
+- Excludes the paused 11:00 and 17:00 site refreshes, removed 16:30 pull,
+  retired housing PDF, disabled billing tasks and obsolete preflights.
+  Assumes a healthy day without the conditional 10:30 authorization recovery
+  or 14:15 roster retry. Watchdogs, receipt checks, board-only syncs, periodic
+  drafts and unscheduled work add no waves.
+
 #### Fault fixtures
 
 Set `PCNX_SIM_FAULT` before startup to select one offline fault. Leave it

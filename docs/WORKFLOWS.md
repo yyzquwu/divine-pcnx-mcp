@@ -70,6 +70,8 @@ Callers apply these rules, not the connector. They explain which reports and fie
 
 ## 4. Daily schedule at a glance
 
+> This table is the historical `--day weekday` benchmark. For the Dec 11, 2026 PC schedule and exclusions, see [current replay](../outputs/pcnx-report-runner/README.md#current-operations-replay).
+
 Times are Pacific. Each job is a caller of the same connector. Several overlap in the morning, which is when holds and sign-in problems hurt most.
 
 | Time | Job | Main PCNX use |
