@@ -1,42 +1,49 @@
-# Offline checks for every pull request: the full test suite on Ubuntu and on Windows, plus the
-# Windows package build, package verification (PowerShell 7 and Windows PowerShell 5.1) and a clean
-# install into a throwaway folder. Nothing here signs in to PCNX or touches client data; there are
-# no secrets in this workflow. Live PCNX checks stay attended (see .devin/).
-#
-# The suite runs one file at a time (shared Chrome, real processes) and takes about 50 minutes per OS, so each OS
-# is split into 4 parallel shards by test file (node --test-shard). The summary jobs keep the check names
-# 'Test suite (ubuntu-latest)' and 'Test suite (windows-latest)' that the Auto-merge workflow requires.
-name: Tests
-
+# Temporary diagnostic only. This draft must never be merged.
+name: PCNX matched worker-fixture check
 on:
   pull_request:
-  push:
-    branches: [main, devin/integration]
-  workflow_dispatch:
-
+    branches: [devin/integration]
+    types: [opened, synchronize]
 permissions:
   contents: read
-
-concurrency:
-  group: tests-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  sim:
-    name: Short simulator (${{ matrix.os }})
+  proof:
+    name: Explicit Windows short-name and junction proof — ${{ matrix.arm.name }}
+    if: >-
+      github.event.pull_request.draft &&
+      github.head_ref == 'devin/1797034145-pcnx-39-matched-run' &&
+      github.event.pull_request.base.sha == '42fd90b7423f06d0b1cd92e88e8915e64088d184'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+        arm:
+          - {name: baseline, sha: '42fd90b7423f06d0b1cd92e88e8915e64088d184', tree: '0f7a090fa611bed3a334ad99a48eae3ef6a7d271'}
+          - {name: candidate, sha: '4ef74c0d0807449d0347b44670075238efbd3cf9', tree: '5880d64f262a296bc9c4d4b4b19bbc95b5f381bb'}
+    runs-on: windows-latest
+    timeout-minutes: 16
     defaults:
       run:
         working-directory: outputs/pcnx-report-runner
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ matrix.arm.sha }}
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Verify the exact checkout
+        shell: bash
+        env:
+          SHA: ${{ matrix.arm.sha }}
+          TREE: ${{ matrix.arm.tree }}
+        run: |
+          set -euo pipefail
+          actual=$(git rev-parse HEAD)
+          tree=$(git rev-parse 'HEAD^{tree}')
+          test "$actual" = "$SHA"
+          test "$tree" = "$TREE"
+          echo "EXACT_CHECKOUT $actual $tree"
+          git log -1 --format='PARENTS %P'
 
       - uses: actions/setup-node@v4
         with:
@@ -48,6 +55,115 @@ jobs:
         id: python
         with:
           python-version: '3.12'
+
+      - name: Runner and tool versions
+        shell: pwsh
+        run: |
+          "RUNNER_IMAGE $env:ImageOS $env:ImageVersion $env:RUNNER_ARCH"
+          node --version
+          npm --version
+          python --version
+          if ($IsWindows) {
+            $chrome = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"
+            if (Test-Path $chrome) { "Chrome $((Get-Item $chrome).VersionInfo.ProductVersion)" }
+            "PowerShell $($PSVersionTable.PSVersion)"
+          } else {
+            google-chrome --version
+          }
+
+      - name: Install PDF readers and the fixture generator
+        run: python -m pip install --disable-pip-version-check -r requirements-pdf.txt pypdf==5.4.0 reportlab==4.2.5
+
+      # PCNX_POWERSHELL stays unset, as on Anson's PC: the release-path tests use Windows PowerShell 5.1 and the
+      # package tests resolve pwsh.exe from PATH. (Forcing pwsh 7 everywhere added ANSI colour and line wrapping to
+      # the error text those tests match.)
+      # TEMP/TMP move to a long path on C: (C:\pcnx-tests). The runner's default TEMP is the 8.3 short name
+      # C:\Users\RUNNER~1\..., which the release-identity checks compare against long process paths; and it must stay on
+      # C: because D: (RUNNER_TEMP) has 8.3 names disabled, which INV-SCRIPTS-13's short-spelling case needs.
+      - name: Point tests at this runner's Python and a long-path TEMP
+        shell: pwsh
+        env:
+          PYTHON_PATH: ${{ steps.python.outputs.python-path }}
+        run: |
+          $tmp = 'C:\pcnx-tests'
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          $lines = @("PCNX_PYTHON=$env:PYTHON_PATH", "PCNX_PDF_PYTHON=$env:PYTHON_PATH", "PCNX_PROOF_PYTHON=$env:PYTHON_PATH", "TEMP=$tmp", "TMP=$tmp")
+          $lines | Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8
+          $lines
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Run unchanged INV-SCRIPTS-13 and require a real pass
+        shell: cmd
+        run: |
+          node --test --test-reporter=tap --test-name-pattern="^INV-SCRIPTS-13" proof-scripts-prune.test.mjs > "%RUNNER_TEMP%\short-name-proof.tap" 2>&1
+          set "PROOF_EXIT=%ERRORLEVEL%"
+          type "%RUNNER_TEMP%\short-name-proof.tap"
+          if not "%PROOF_EXIT%"=="0" exit /b %PROOF_EXIT%
+          findstr /R /C:"ok [0-9][0-9]* - INV-SCRIPTS-13 " "%RUNNER_TEMP%\short-name-proof.tap" | findstr /V /I /C:"# SKIP" /C:"# TODO" >nul || exit /b 1
+
+  sim:
+    name: Short simulator (${{ matrix.os }}) — ${{ matrix.arm.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arm:
+          - {name: baseline, sha: '42fd90b7423f06d0b1cd92e88e8915e64088d184', tree: '0f7a090fa611bed3a334ad99a48eae3ef6a7d271'}
+          - {name: candidate, sha: '4ef74c0d0807449d0347b44670075238efbd3cf9', tree: '5880d64f262a296bc9c4d4b4b19bbc95b5f381bb'}
+        os: [ubuntu-latest, windows-latest]
+    needs: proof
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: outputs/pcnx-report-runner
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.arm.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the exact checkout
+        shell: bash
+        env:
+          SHA: ${{ matrix.arm.sha }}
+          TREE: ${{ matrix.arm.tree }}
+        run: |
+          set -euo pipefail
+          actual=$(git rev-parse HEAD)
+          tree=$(git rev-parse 'HEAD^{tree}')
+          test "$actual" = "$SHA"
+          test "$tree" = "$TREE"
+          echo "EXACT_CHECKOUT $actual $tree"
+          git log -1 --format='PARENTS %P'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: outputs/pcnx-report-runner/package-lock.json
+
+      - uses: actions/setup-python@v5
+        id: python
+        with:
+          python-version: '3.12'
+
+      - name: Runner and tool versions
+        shell: pwsh
+        run: |
+          "RUNNER_IMAGE $env:ImageOS $env:ImageVersion $env:RUNNER_ARCH"
+          node --version
+          npm --version
+          python --version
+          if ($IsWindows) {
+            $chrome = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"
+            if (Test-Path $chrome) { "Chrome $((Get-Item $chrome).VersionInfo.ProductVersion)" }
+            "PowerShell $($PSVersionTable.PSVersion)"
+          } else {
+            google-chrome --version
+          }
 
       - name: Install replay dependencies
         run: |
@@ -93,11 +209,15 @@ jobs:
           exit $replayExit
 
   ubuntu:
-    name: Ubuntu shard ${{ matrix.shard }}/4
+    name: Ubuntu shard ${{ matrix.shard }}/4 — ${{ matrix.arm.name }}
     strategy:
       fail-fast: false
       matrix:
+        arm:
+          - {name: baseline, sha: '42fd90b7423f06d0b1cd92e88e8915e64088d184', tree: '0f7a090fa611bed3a334ad99a48eae3ef6a7d271'}
+          - {name: candidate, sha: '4ef74c0d0807449d0347b44670075238efbd3cf9', tree: '5880d64f262a296bc9c4d4b4b19bbc95b5f381bb'}
         shard: [1, 2, 3, 4]
+    needs: proof
     runs-on: ubuntu-latest
     timeout-minutes: 45
     defaults:
@@ -107,7 +227,23 @@ jobs:
       # Full history: the lifecycle guards read pre-fix scripts by blob id and skip on a shallow clone.
       - uses: actions/checkout@v4
         with:
+          ref: ${{ matrix.arm.sha }}
           fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the exact checkout
+        shell: bash
+        env:
+          SHA: ${{ matrix.arm.sha }}
+          TREE: ${{ matrix.arm.tree }}
+        run: |
+          set -euo pipefail
+          actual=$(git rev-parse HEAD)
+          tree=$(git rev-parse 'HEAD^{tree}')
+          test "$actual" = "$SHA"
+          test "$tree" = "$TREE"
+          echo "EXACT_CHECKOUT $actual $tree"
+          git log -1 --format='PARENTS %P'
 
       - uses: actions/setup-node@v4
         with:
@@ -119,6 +255,21 @@ jobs:
         id: python
         with:
           python-version: '3.12'
+
+      - name: Runner and tool versions
+        shell: pwsh
+        run: |
+          "RUNNER_IMAGE $env:ImageOS $env:ImageVersion $env:RUNNER_ARCH"
+          node --version
+          npm --version
+          python --version
+          if ($IsWindows) {
+            $chrome = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"
+            if (Test-Path $chrome) { "Chrome $((Get-Item $chrome).VersionInfo.ProductVersion)" }
+            "PowerShell $($PSVersionTable.PSVersion)"
+          } else {
+            google-chrome --version
+          }
 
       # PyMuPDF is the shipped reader; pypdf is the fallback reader the PDF regression suites also exercise;
       # ReportLab only generates test fixture PDFs (CI-only, not a shipped requirement).
@@ -141,16 +292,145 @@ jobs:
       # step instead of timing out the job, which would fail the required Test suite (ubuntu-latest) summary.
       - name: Run tests (virtual display, report-only)
         continue-on-error: true
-        timeout-minutes: 25
+        timeout-minutes: 26
         shell: bash
-        run: xvfb-run -a node ../../.github/scripts/run-shard.mjs ${{ matrix.shard }} 4
+        run: |
+          python -u - xvfb-run -a node ../../.github/scripts/run-shard.mjs ${{ matrix.shard }} 4 <<'PY'
+          import collections
+          import json
+          import os
+          import pathlib
+          import re
+          import selectors
+          import signal
+          import subprocess
+          import sys
+          import time
+
+
+          def process_shape(group):
+              processes = {}
+              for path in pathlib.Path("/proc").glob("[0-9]*/stat"):
+                  try:
+                      stat = path.read_text().rsplit(") ", 1)[1].split()
+                      if stat[0] != "Z":
+                          processes[int(path.parent.name)] = (int(stat[1]), int(stat[2]))
+                  except (OSError, ValueError, IndexError):
+                      continue
+              members = {pid for pid, (_, pgid) in processes.items() if pgid == group}
+              while True:
+                  children = {pid for pid, (parent, _) in processes.items() if parent in members}
+                  if children <= members:
+                      break
+                  members.update(children)
+              roles = collections.Counter()
+              fixtures = set()
+              for pid in members:
+                  try:
+                      parts = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+                  except OSError:
+                      continue
+                  if not parts[0]:
+                      continue
+                  executable = os.path.basename(os.fsdecode(parts[0])).lower()
+                  if executable in {"node", "nodejs"}:
+                      if b"--test" in parts:
+                          role = "node-test-runner"
+                      else:
+                          names = [
+                              os.path.basename(os.fsdecode(part)) for part in parts[1:]
+                              if re.fullmatch(rb"(?:[^\x00]*/)?(?:test|[\w.-]+\.test)\.mjs", part)
+                          ]
+                          fixtures.update(names)
+                          role = "node-active-fixture" if names else "node-other"
+                  elif "chrome" in executable or "chromium" in executable:
+                      role = "chrome"
+                  elif executable == "xvfb":
+                      role = "Xvfb"
+                  elif any(part.endswith(b"/xvfb-run") for part in parts[:2]):
+                      role = "xvfb-run"
+                  elif "python" in executable:
+                      role = "python"
+                  else:
+                      role = "other"
+                  roles[role] += 1
+              return {"process_types": dict(roles), "active_fixtures": sorted(fixtures)}
+
+
+          start = time.monotonic()
+          limit = 1500
+          process = subprocess.Popen(sys.argv[1:], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+          last_test = None
+          pending = b""
+
+
+          def snapshot(reason, **extra):
+              print("MATCHED_SHARD " + json.dumps({
+                  "reason": reason, "elapsed_s": round(time.monotonic() - start, 1),
+                  "last_reported_test": last_test, **process_shape(process.pid), **extra
+              }), flush=True)
+
+
+          def terminate():
+              for sig in (signal.SIGTERM, signal.SIGKILL):
+                  try:
+                      os.killpg(process.pid, sig)
+                  except ProcessLookupError:
+                      return
+                  if sig == signal.SIGTERM:
+                      time.sleep(2)
+
+
+          def cancelled(signum, frame):
+              snapshot("cancelled", signal=signum)
+              terminate()
+              raise SystemExit(128 + signum)
+
+
+          signal.signal(signal.SIGTERM, cancelled)
+          signal.signal(signal.SIGINT, cancelled)
+          selector = selectors.DefaultSelector()
+          selector.register(process.stdout, selectors.EVENT_READ)
+          warned = False
+          while True:
+              ready = selector.select(0.25)
+              if ready:
+                  data = os.read(process.stdout.fileno(), 65536)
+                  if data:
+                      sys.stdout.buffer.write(data)
+                      sys.stdout.buffer.flush()
+                      *lines, pending = (pending + data).split(b"\n")
+                      for line in lines:
+                          result = re.match(r"^\s*([✔✖﹣⚠]) (.*)", line.decode("utf-8", errors="replace"))
+                          if result:
+                              last_test = " ".join(result.group(2).split())[:300]
+                  elif process.poll() is None:
+                      selector.unregister(process.stdout)
+              code = process.poll()
+              if code is not None and (not ready or not data):
+                  snapshot("exited", exit_code=code)
+                  raise SystemExit(code if code >= 0 else 128 - code)
+              elapsed = time.monotonic() - start
+              if not warned and elapsed >= limit - 60:
+                  warned = True
+                  snapshot("one-minute-before-timeout")
+              if elapsed >= limit:
+                  snapshot("timeout", exit_code=124)
+                  terminate()
+                  raise SystemExit(124)
+
+          PY
 
   windows:
-    name: Windows shard ${{ matrix.shard }}/4
+    name: Windows shard ${{ matrix.shard }}/4 — ${{ matrix.arm.name }}
     strategy:
       fail-fast: false
       matrix:
+        arm:
+          - {name: baseline, sha: '42fd90b7423f06d0b1cd92e88e8915e64088d184', tree: '0f7a090fa611bed3a334ad99a48eae3ef6a7d271'}
+          - {name: candidate, sha: '4ef74c0d0807449d0347b44670075238efbd3cf9', tree: '5880d64f262a296bc9c4d4b4b19bbc95b5f381bb'}
         shard: [1, 2, 3, 4]
+    needs: proof
     runs-on: windows-latest
     timeout-minutes: 45
     defaults:
@@ -159,7 +439,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ matrix.arm.sha }}
           fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the exact checkout
+        shell: bash
+        env:
+          SHA: ${{ matrix.arm.sha }}
+          TREE: ${{ matrix.arm.tree }}
+        run: |
+          set -euo pipefail
+          actual=$(git rev-parse HEAD)
+          tree=$(git rev-parse 'HEAD^{tree}')
+          test "$actual" = "$SHA"
+          test "$tree" = "$TREE"
+          echo "EXACT_CHECKOUT $actual $tree"
+          git log -1 --format='PARENTS %P'
 
       - uses: actions/setup-node@v4
         with:
@@ -171,6 +467,21 @@ jobs:
         id: python
         with:
           python-version: '3.12'
+
+      - name: Runner and tool versions
+        shell: pwsh
+        run: |
+          "RUNNER_IMAGE $env:ImageOS $env:ImageVersion $env:RUNNER_ARCH"
+          node --version
+          npm --version
+          python --version
+          if ($IsWindows) {
+            $chrome = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"
+            if (Test-Path $chrome) { "Chrome $((Get-Item $chrome).VersionInfo.ProductVersion)" }
+            "PowerShell $($PSVersionTable.PSVersion)"
+          } else {
+            google-chrome --version
+          }
 
       - name: Install PDF readers and the fixture generator
         run: python -m pip install --disable-pip-version-check -r requirements-pdf.txt pypdf==5.4.0 reportlab==4.2.5
@@ -202,35 +513,37 @@ jobs:
         # run-shard.mjs re-runs failing files once and lists flaky ones in the job summary.
         run: node ../../.github/scripts/run-shard.mjs ${{ matrix.shard }} 4
 
-  suite-ubuntu:
-    name: Test suite (ubuntu-latest)
-    needs: ubuntu
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      # Passes when every Ubuntu shard ran to the end (test failures there are report-only, see above).
-      - name: All Ubuntu shards completed
-        run: |
-          echo "shards: ${{ needs.ubuntu.result }}"
-          test "${{ needs.ubuntu.result }}" = "success"
-
-  suite-windows:
-    name: Test suite (windows-latest)
-    needs: windows
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      - name: All Windows shards passed
-        run: |
-          echo "shards: ${{ needs.windows.result }}"
-          test "${{ needs.windows.result }}" = "success"
-
   package:
-    name: Windows package build and clean install
+    name: Windows package build and clean install — ${{ matrix.arm.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arm:
+          - {name: baseline, sha: '42fd90b7423f06d0b1cd92e88e8915e64088d184', tree: '0f7a090fa611bed3a334ad99a48eae3ef6a7d271'}
+          - {name: candidate, sha: '4ef74c0d0807449d0347b44670075238efbd3cf9', tree: '5880d64f262a296bc9c4d4b4b19bbc95b5f381bb'}
+    needs: proof
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.arm.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the exact checkout
+        shell: bash
+        env:
+          SHA: ${{ matrix.arm.sha }}
+          TREE: ${{ matrix.arm.tree }}
+        run: |
+          set -euo pipefail
+          actual=$(git rev-parse HEAD)
+          tree=$(git rev-parse 'HEAD^{tree}')
+          test "$actual" = "$SHA"
+          test "$tree" = "$TREE"
+          echo "EXACT_CHECKOUT $actual $tree"
+          git log -1 --format='PARENTS %P'
 
       - uses: actions/setup-node@v4
         with:
@@ -239,6 +552,21 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+
+      - name: Runner and tool versions
+        shell: pwsh
+        run: |
+          "RUNNER_IMAGE $env:ImageOS $env:ImageVersion $env:RUNNER_ARCH"
+          node --version
+          npm --version
+          python --version
+          if ($IsWindows) {
+            $chrome = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"
+            if (Test-Path $chrome) { "Chrome $((Get-Item $chrome).VersionInfo.ProductVersion)" }
+            "PowerShell $($PSVersionTable.PSVersion)"
+          } else {
+            google-chrome --version
+          }
 
       - name: Parse every PowerShell script (PowerShell 7 and Windows PowerShell 5.1)
         shell: pwsh
@@ -273,3 +601,15 @@ jobs:
       - name: Clean install into a throwaway folder
         shell: pwsh
         run: ./Test-PCNXInstall.ps1 -PackagePath "$env:RUNNER_TEMP\release\pcnx-mcp-windows.zip"
+
+  matched-completion:
+    name: Matched-run job status (inspect raw Linux results)
+    runs-on: ubuntu-latest
+    needs: [proof, sim, ubuntu, windows, package]
+    if: always()
+    steps:
+      - name: Report status without treating report-only Ubuntu as a passing comparison
+        run: |
+          echo "Proof: ${{ needs.proof.result }}; simulator: ${{ needs.sim.result }}; Linux jobs: ${{ needs.ubuntu.result }}; Windows: ${{ needs.windows.result }}; package: ${{ needs.package.result }}"
+          echo "Linux requires inspection of named failures, retries and MATCHED_SHARD outcomes."
+          test "${{ needs.proof.result }}/${{ needs.sim.result }}/${{ needs.ubuntu.result }}/${{ needs.windows.result }}/${{ needs.package.result }}" = "success/success/success/success/success"
