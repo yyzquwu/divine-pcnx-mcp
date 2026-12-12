@@ -296,7 +296,7 @@ export async function captureDetail(p,identity,entry,update=()=>{},options={}) {
         embedded=await captureEmbeddedPdf({content,verify,dir:opt.image_dir,id:opt.image_id});if(embedded.rendered_images)images=embedded.rendered_images;break;
       }
       if(data.editable){
-        paged=await capturePagedPreview({content,verify:()=>selected(),isReady:async()=>await content.count()===1&&await content.isVisible()&&await viewer.getByRole('button',{name:'Print',exact:true}).isEnabled()&&await viewer.getByRole('progressbar').count()===0,inspect:locator=>locator.evaluate(readPreview),substantive:text=>contentState(text,entry.document_type)==='substantive',initial:data,update,options:opt});
+        paged=await capturePagedPreview({viewer,content,verify:()=>selected(),isReady:async()=>await viewer.getByRole('tabpanel',{includeHidden:true}).count()===1&&await content.count()===1&&await content.isVisible()&&await viewer.getByRole('button',{name:'Print',exact:true}).isEnabled()&&await viewer.getByRole('progressbar').count()===0,inspect:locator=>locator.evaluate(readPreview),substantive:text=>contentState(text,entry.document_type)==='substantive',initial:data,update,options:opt});
         if(paged)break;
         fail('EDITABLE_DOCUMENT','The selected panel contains editable fields; it was not accepted as a read-only preview.',422);
       }

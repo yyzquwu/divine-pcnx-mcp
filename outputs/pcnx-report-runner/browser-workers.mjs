@@ -5,6 +5,12 @@ import {autoClose} from './harmless-close.mjs';
 import {settleOpeningOverlay} from './auth.mjs';
 import {reportCode,reportSurface} from './report-diagnostics.mjs';
 import {switchEvidenceOn,recordSwitchEvidence,homeClassifyFacts,carefulCancelFacts} from './switch-evidence.mjs';
+// Only inherit the opt-in. Worker windows must never sign in or reuse the owner's vault.
+function workerConfig(owner,cfg={auto_sign_in:false,reuse_session:false,headless:false}){
+  if(owner.auth?.cfg?.verified_pdf_cleanup===true)cfg.verified_pdf_cleanup=true;
+  else delete cfg.verified_pdf_cleanup;
+  return cfg;
+}
 // 0.18.45: a main-session surface found while preparing a wave is not this job's doing (hold-policy.mjs mainSurface).
 const MAIN_SURFACE=new Set(['UNEXPECTED_OPEN_FORM','WORKER_REVIEW_REQUIRED','REPORT_DATE_REVIEW_REQUIRED']);
 // Careful rules (Dec 3 2026), each behind its own switch and OFF by default: off, the pool does exactly what it did before
@@ -341,8 +347,8 @@ export class BrowserWorkers {
         // Per-job fields a fresh window starts without (see reports/warm.md); the window's own task seed is kept.
         delete r.taskAuthDiagnostics;delete r.authMessage;
         // Follow-up 1: seeded as a fresh window is, from this acquire's prepare() snapshot (a chart job's task tab is seeded
-        // from r.auth.session merged with the window's own taskSeed, Runner.acquireTaskPage); the cfg object is unchanged.
-        r.auth={cfg:r.auth?.cfg??{auto_sign_in:false,reuse_session:false,headless:false},session:seed.snapshot};
+        // from r.auth.session merged with the window's own taskSeed, Runner.acquireTaskPage). Refresh the opt-in per job.
+        r.auth={cfg:workerConfig(o,r.auth?.cfg),session:seed.snapshot};
         for(const set of [r.ownedPages,r.createdPages])if(set instanceof Set)for(const p of [...set])if(p!==r.page&&p.isClosed())set.delete(p);
         this.warmStats.reused++;this.warmStats.last_reuse_at=new Date(this.warmNow()).toISOString();
         return r;
@@ -472,7 +478,7 @@ export class BrowserWorkers {
         if(this.active.size+this.held.size>this.limit)throw Object.assign(new ReportError('BUSY','All browser workers are occupied.',409),{worker_capacity:true});
       }
       const r=new Runner(owner.dir,owner.pw,{bootstrapTaskSession:owner.bootstrapTaskSession});slot.runner=r;
-      r.headless=false;r.preserveTaskReview=true;r.auth={cfg:{auto_sign_in:false,reuse_session:false,headless:false},session:seed.snapshot};
+      r.headless=false;r.preserveTaskReview=true;r.auth={cfg:workerConfig(owner),session:seed.snapshot};
       // Dec 8 2026 (own page): the window asks the pool whether warm windows are on now (Runner.ownPageAllowed; read only).
       r.warmOn=()=>!!this.warm;
       const browser=await this.reviewBrowser(seed);
