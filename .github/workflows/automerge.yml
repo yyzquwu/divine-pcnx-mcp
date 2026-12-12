@@ -3,7 +3,7 @@
 # applies the gate itself. A PR is merged only when ALL of these hold:
 #   - base branch is devin/integration (main and release branches are never auto-merged)
 #   - opened from this repository (not a fork), not a draft, no "no-automerge" label
-#   - the three Tests jobs passed on the PR's current head commit, and every other check on that commit finished
+#   - both short simulators and the three suite/package jobs passed on the PR's current head commit, and every other check on that commit finished
 #     as success, neutral or skipped (this includes review bots that publish checks)
 #   - no unresolved, non-outdated review thread, and no "changes requested" review
 #   - GitHub reports it mergeable (no conflicts)
@@ -23,6 +23,7 @@ permissions:
   contents: write
   pull-requests: write
   checks: read
+  actions: read
 
 concurrency:
   group: automerge
@@ -38,23 +39,43 @@ jobs:
           script: |
             const { owner, repo } = context.repo;
             const BASE = 'devin/integration';
-            const REQUIRED = ['Test suite (ubuntu-latest)', 'Test suite (windows-latest)', 'Windows package build and clean install'];
+            const SIM = ['Short simulator (ubuntu-latest)', 'Short simulator (windows-latest)'];
+            const REQUIRED = [...SIM, 'Test suite (ubuntu-latest)', 'Test suite (windows-latest)', 'Windows package build and clean install'];
             const OK = new Set(['success', 'neutral', 'skipped']);
             const prs = await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', base: BASE, per_page: 100 });
             for (const listed of prs) {
               const n = listed.number, why = msg => core.info(`#${n} not merged: ${msg}`);
               if (listed.draft) { why('draft'); continue; }
               if (listed.head.repo?.full_name !== `${owner}/${repo}`) { why('fork'); continue; }
-              if (listed.labels.some(l => l.name === 'no-automerge')) { why('no-automerge label'); continue; }
+              if (listed.labels.some(l => l.name.toLowerCase() === 'no-automerge')) { why('no-automerge label'); continue; }
               const sha = listed.head.sha;
-              const checks = await github.paginate(github.rest.checks.listForRef, { owner, repo, ref: sha, per_page: 100 });
-              // Latest run per check name (a re-run supersedes the failed attempt).
-              const latest = new Map();
-              for (const c of checks) { const prev = latest.get(c.name); if (!prev || new Date(c.started_at) > new Date(prev.started_at)) latest.set(c.name, c); }
-              const missing = REQUIRED.filter(name => latest.get(name)?.conclusion !== 'success');
+              const checks = await github.paginate(github.rest.checks.listForRef, { owner, repo, ref: sha, filter: 'latest', per_page: 100 });
+              // Reject conflicting results, even if a newer result has the same name.
+              const latest = new Map(checks.map(c => [c.name,c]));
+              const passed = c => c?.head_sha === sha && c.status === 'completed' && c.conclusion === 'success';
+              const missing = REQUIRED.filter(name => !passed(latest.get(name)));
               if (missing.length) { why(`required checks not passed: ${missing.join(', ')}`); continue; }
-              const notOk = [...latest.values()].filter(c => c.status !== 'completed' || !OK.has(c.conclusion));
+              const notOk = checks.filter(c => c.status !== 'completed' || !OK.has(c.conclusion));
               if (notOk.length) { why(`checks pending or failed: ${notOk.map(c => `${c.name}=${c.conclusion ?? c.status}`).join(', ')}`); continue; }
+              // Bind all required results to the newest Tests PR run and its current attempt.
+              // Do not combine old green jobs with a queued run or a partial rerun.
+              const runs = await github.paginate(github.rest.actions.listWorkflowRunsForRepo,
+                { owner, repo, event: 'pull_request', head_sha: sha, per_page: 100 });
+              const run = runs.filter(r => /^\.github\/workflows\/tests\.yml(?:@\S+)?$/.test(r.path) && r.head_branch === listed.head.ref)
+                .sort((a, b) => b.id - a.id)[0];
+              if (!run || run.head_sha !== sha || run.status !== 'completed' || run.conclusion !== 'success' ||
+                  !run.run_attempt || !run.check_suite_id || !run.pull_requests?.some(p => p.number === n && p.base?.ref === BASE && p.head?.sha === sha)) {
+                why('no successful current Tests run for this PR'); continue;
+              }
+              const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRunAttempt,
+                { owner, repo, run_id: run.id, attempt_number: run.run_attempt, per_page: 100 });
+              if (!REQUIRED.every(name => {
+                const matches = jobs.filter(j => j.name === name);
+                const c = latest.get(name);
+                return matches.length === 1 && passed(matches[0]) && c.app?.slug === 'github-actions' &&
+                  c.check_suite?.id === run.check_suite_id && c.url && matches[0].check_run_url === c.url &&
+                  checks.filter(x => x.name === name).length === 1;
+              })) { why('missing, ambiguous or stale required job results'); continue; }
               // Every page of review threads; any unresolved thread blocks (branch protection also requires all
               // conversations resolved, outdated ones included).
               let pr, open = 0, after = null;
@@ -76,6 +97,8 @@ jobs:
                 // argument guards only the head. This narrows a retarget race to the gap between two API calls.
                 const now = (await github.rest.pulls.get({ owner, repo, pull_number: n })).data;
                 if (now.base.ref !== BASE || now.head.sha !== sha) { why('base or head changed just before merge'); continue; }
+                if (now.draft || now.state !== 'open' || now.head.repo?.full_name !== listed.head.repo.full_name ||
+                    now.labels.some(l => l.name.toLowerCase() === 'no-automerge')) { why('eligibility changed'); continue; }
                 await github.rest.pulls.merge({ owner, repo, pull_number: n, sha, merge_method: 'merge' });
                 core.notice(`#${n} merged into ${BASE} at ${sha.slice(0, 7)}`);
               } catch (e) { why(`merge refused: ${e.message}`); }

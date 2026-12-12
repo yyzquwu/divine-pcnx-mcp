@@ -1,0 +1,22 @@
+name: Integration merge guard tests
+on:
+  pull_request:
+    paths:
+      - .github/workflows/automerge.yml
+      - .github/workflows/test-automerge.yml
+      - .github/test-automerge.mjs
+permissions:
+  contents: read
+jobs:
+  eligibility:
+    name: Synthetic merge eligibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - run: node .github/test-automerge.mjs
