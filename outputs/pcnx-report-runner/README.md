@@ -431,7 +431,13 @@ networking. They fail on crashes or incomplete or failed work and log the
 scorecard; no performance limits are enforced yet. This is not the full
 weekday replay.
 
-### Current operations replay
+To request a hosted Windows weekday run, push an already-reviewed, green
+commit from `devin/integration` to `devin/manual-windows-weekday` without
+force. Only a push to that exact branch selects the historical `--day weekday`
+profile. Find the loopback verification, scorecard and replay exit code in the
+**Weekday simulator (windows-latest)** job of the **Tests** workflow.
+
+#### Current operations replay
 
 With the same simulator switch and dependencies, run
 `npm run --silent sim:replay -- --day current`. This opt-in snapshot models
