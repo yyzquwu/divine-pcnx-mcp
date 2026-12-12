@@ -1,8 +1,8 @@
 {
-  "version": "0.19.1",
+  "version": "0.19.2",
   "repository": "yyzquwu/divine-pcnx-mcp",
-  "built_at": "2026-12-08T12:58:21.0000000Z",
-  "source_date_epoch": 1796734701,
+  "built_at": "2026-12-12T00:10:48.0000000Z",
+  "source_date_epoch": 1797034248,
   "files": [
     {
       "path": ".gitignore",
@@ -329,6 +329,10 @@
       "sha256": "962d3828353feb1de5807648ab18315e2c2cb58678b6d1437e9eb032f3b8b7c9"
     },
     {
+      "path": "outputs/pcnx-report-runner/doc-pdf-page-release.test.mjs",
+      "sha256": "6e7682e3def660187695c4e30f12555e21a2c7b346e9807e5d34ab0849ca029d"
+    },
+    {
       "path": "outputs/pcnx-report-runner/document-batch.mjs",
       "sha256": "3db77b6f9a1d50064e13b8cbd85281719ba7b0b9fd9da21b42034f8f065648de"
     },
@@ -410,7 +414,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/document-viewer.mjs",
-      "sha256": "9ec9248aeba693e73fdd24b4ef8fe86d469a5f0bd146e1ca09a986c1c8f9e892"
+      "sha256": "93f19635b842aa2b05dc316c3cc7b57a8059582cdc97f8bad7dea79f1d27ad70"
     },
     {
       "path": "outputs/pcnx-report-runner/document-viewer.test.mjs",
@@ -430,7 +434,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/documents.mjs",
-      "sha256": "4a43d6356a8b4fc3768dfd833d9a8e918198b140083eb8635f06e0f666e3a719"
+      "sha256": "c0974857da131952cc6dc2dfe4d94b81080f6ff5785da9e03c79d9fd715df35f"
     },
     {
       "path": "outputs/pcnx-report-runner/documents.test.mjs",
@@ -642,7 +646,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/package-lock.json",
-      "sha256": "7ea35d2eb94db4a07bf35717a1a89f01e365ab607828f4f1e535aa1731667e87"
+      "sha256": "0b530752eac02a58c2e391148909bd8925cfeb045c73b0ff63e71f6c1a168355"
     },
     {
       "path": "outputs/pcnx-report-runner/package-release.test.mjs",
@@ -650,7 +654,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/package.json",
-      "sha256": "2d0e999b3b07f7c7656e9b1f703fc5739cfb5aace709ba5cb099246ee287ee5a"
+      "sha256": "8d61c7e962d2f697bf039736c4731cab0e5a6ad8f9a1c5b704b6fb70a42b6636"
     },
     {
       "path": "outputs/pcnx-report-runner/parallel-browser.test.mjs",
@@ -1354,7 +1358,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/report.mjs",
-      "sha256": "cbda991c38b30900bb65d8bee59ff6d66b1ef50a80adbc789480d74e2ab234d5"
+      "sha256": "2a7e9212d6489e8acafa7b0f2192079673b0e52ed987c5e4aeb8375708a6615a"
     },
     {
       "path": "outputs/pcnx-report-runner/request-keys.test.mjs",
