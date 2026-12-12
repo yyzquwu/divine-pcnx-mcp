@@ -55,7 +55,7 @@ export function validateDocuments(v){
 export async function documents(r,v,id,dir,update,store){
  if(v.action==='sage_lookup')return (await import('./sage-client-search.mjs')).sageClientLookup(r,v,id,dir,update);
  let clock=Date.now();const mark=(key,message,extra)=>{const now=Date.now();update(message,{...extra,[key]:Math.max(0,now-clock)});clock=now;};
- let parent,ownedSubmitId,ownedSearch;
+ let parent,ownedSubmitId,ownedSearch,ownedPdfPage;
  if(v.action==='document'){
   parent=await (await import('./document-detail.mjs')).resolveDocument(store,dir,v.index_snapshot_id,v.document_id);
   v={...v,patid:parent.identity.patid,expected_name:parent.identity.name};
@@ -109,7 +109,10 @@ export async function documents(r,v,id,dir,update,store){
     return await saveChartBundle(store,dir,id,identity,children);
    }
    if(v.action==='documents'){
-    const data=await (await import('./document-batch.mjs')).captureDocumentBatch(store,dir,id,p,identity,parent,update),file=path.join(dir,`${id}.json`),b=JSON.stringify(data,null,2);
+    // Pass live ownership only for the final reverified item of a complete batch.
+    const {captureDetail}=await import('./document-detail.mjs'),{ownedPdfPreviewPage}=await import('./document-viewer.mjs');let lastCapture=null;
+    const data=await (await import('./document-batch.mjs')).captureDocumentBatch(store,dir,id,p,identity,parent,update,async(...a)=>lastCapture=await captureDetail(...a)),file=path.join(dir,`${id}.json`),b=JSON.stringify(data,null,2);
+    const final=data.items.at(-1);if(data.batch_status==='complete'&&final?.state==='preview_captured'&&final.final_preview_verified===true)ownedPdfPage=ownedPdfPreviewPage(lastCapture);
     await mkdir(dir,{recursive:true});await writeFile(file,b,{flag:'wx'});
     return {snapshot_id:id,action:'documents',identity,identity_verified:true,batch_status:data.batch_status,records:data.items.length,coverage:data.coverage,generated_at:data.generated_at,source_file:file,sha256:createHash('sha256').update(b).digest('hex')};
    }
@@ -122,6 +125,8 @@ export async function documents(r,v,id,dir,update,store){
    if(['profile','document'].includes(v.action)){
     update(v.action==='profile'?'Reading labeled patient information and all visible episodes':'Reading the selected chart document preview');
     const data={action:v.action,identity,identity_verified:true,...(v.action==='profile'?{profile:await (await import('./patient-profile.mjs')).captureProfile(p,identity)}:{document:await (await import('./document-detail.mjs')).captureDetail(p,identity,parent.entry,update,{image_dir:dir,image_id:id}),index_snapshot_id:v.index_snapshot_id,document_id:v.document_id,parent_sha256:parent.source.sha256}),generated_at:new Date().toISOString(),changed_clinical_records:false};
+    // Dec 11 2026: a single document read also leaves its verified preview open (see the documents batch above).
+    if(v.action==='document')ownedPdfPage=(await import('./document-viewer.mjs')).ownedPdfPreviewPage(data.document);
     await mkdir(dir,{recursive:true});const file=path.join(dir,`${id}.json`),b=JSON.stringify(data,null,2);await writeFile(file,b);
     return {snapshot_id:id,source_file:file,sha256:createHash('sha256').update(b).digest('hex'),action:v.action,identity,identity_verified:true,generated_at:data.generated_at,records:v.action==='profile'?data.profile.episodes.length:data.document.rendered_images?.length??data.document.lines.length,coverage:(data.profile||data.document).coverage};
    }
@@ -157,7 +162,9 @@ export async function documents(r,v,id,dir,update,store){
   throw e;
  }finally{try{
   const cleared=task.ownPage===true&&ownedSearch!==undefined?await clearOwnSearch(p):true;
-  await task.release({ownedSubmitId,ownedForm:v.form,ownedSearch});
+  // Keep the original hold behavior unless this installation explicitly opts in.
+  const allowPager=r.auth?.cfg?.verified_pdf_cleanup===true;
+  await task.release({ownedSubmitId,ownedForm:v.form,ownedSearch,ownedPdfPage:allowPager?ownedPdfPage:undefined});
   if(!cleared)throw Object.assign(new ReportError('WORKER_REVIEW_REQUIRED','The patient search could not be cleared from the worker window. Its original window was preserved for review.',409),{worker_review_required:true});
  }finally{r.busy=false;}}
 }

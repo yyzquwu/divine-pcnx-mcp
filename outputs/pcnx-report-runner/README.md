@@ -1,5 +1,9 @@
 # PCNX Report Runner
 
+The optional `verified_pdf_cleanup` setting defaults to off. Keep it off until attended validation confirms the preview structure.
+With explicit boolean true, a fully verified multi-page read can distinguish its own page counter from a user edit.
+Both cleanup reviews recheck the preview, selection, identity and input ownership. Missing evidence or a changed page retains the window for review.
+
 A local Windows service and MCP connector for Divine. It drives the PCNX (Sage) web application in a dedicated Chrome session through Playwright, downloads read-only reports and patient chart evidence, validates and saves them in a local SQLite store, and serves saved data to agents over MCP (stdio) and to local scripts over a loopback HTTP API.
 
 Installing, updating, rolling back and pruning releases are covered in the package README at the repository root. Release history is in git; past fixes are pinned by the property tests (`prop-*.test.mjs`) and invariant proofs (`proof-*.test.mjs`).
