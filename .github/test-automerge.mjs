@@ -30,6 +30,11 @@ async function test(edit,expected=false){
   assert.equal(merged,expected,String(edit));count++;
 }
 const states=['success','missing','neutral','skipped','stale','pending','failure','cancelled','timed_out','action_required','startup_failure','stale-head','queued'];
+await test(({runs})=>runs[0].path += '@refs/pull/59/merge',true);
+await test(({runs})=>runs[0].path += '@refs/heads/feature/one',true);
+await test(({runs})=>runs[0].path += '@');
+await test(({runs})=>runs[0].path += '.old@refs/heads/main');
+await test(({runs})=>runs.push({...runs[0],id:11,path:runs[0].path+'@refs/pull/59/merge',status:'queued'}));
 for(const a of states) for(const b of states) await test(({checks})=>{
   for(const i of [1,0]){
     const s=[a,b][i],c=checks[i];

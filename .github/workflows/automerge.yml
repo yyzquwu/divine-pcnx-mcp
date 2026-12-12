@@ -61,7 +61,7 @@ jobs:
               // Do not combine old green jobs with a queued run or a partial rerun.
               const runs = await github.paginate(github.rest.actions.listWorkflowRunsForRepo,
                 { owner, repo, event: 'pull_request', head_sha: sha, per_page: 100 });
-              const run = runs.filter(r => r.path === '.github/workflows/tests.yml' && r.head_branch === listed.head.ref)
+              const run = runs.filter(r => /^\.github\/workflows\/tests\.yml(?:@\S+)?$/.test(r.path) && r.head_branch === listed.head.ref)
                 .sort((a, b) => b.id - a.id)[0];
               if (!run || run.head_sha !== sha || run.status !== 'completed' || run.conclusion !== 'success' ||
                   !run.run_attempt || !run.check_suite_id || !run.pull_requests?.some(p => p.number === n && p.base?.ref === BASE && p.head?.sha === sha)) {
