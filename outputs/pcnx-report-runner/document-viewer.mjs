@@ -34,6 +34,12 @@ async function sameBinding(binding,handles){
   return binding.ready&&await binding.page.evaluate((node,original)=>node===original&&node.isConnected,handles.page)&&await binding.layer.evaluate((node,original)=>node===original&&node.isConnected,handles.layer);
 }
 
+// Only a live capture can supply this capability. No DOM references or callbacks enter a snapshot.
+const owners=new WeakMap();
+export function ownedPdfPreviewPage(captured){
+  return owners.get(captured?.source_extraction);
+}
+
 // Read-only cleanup gate. Caller must separately recheck patient, source
 // selection, exact panel title and viewer readiness before and after this call.
 export async function verifyCapturedPdfPreview({content,source,inspect}){
@@ -55,7 +61,7 @@ export async function verifyCapturedPdfPreview({content,source,inspect}){
 
 // This is deliberately specific to the observed PCNX PDF toolbar. A generic
 // writable spinbutton is not evidence that a clinical form is read-only.
-export async function capturePagedPreview({content,verify,isReady,inspect,substantive,initial,update=()=>{},options={}}){
+export async function capturePagedPreview({viewer,content,verify,isReady,inspect,substantive,initial,update=()=>{},options={}}){
   const diagnostic={phase:'validating_toolbar',expected_page:null,current_page:null,reported_total:null,accepted_page_count:0,next_page_clicks:0,reason:null,text_length:null,text_sha256:null,previous_page_sha256:null,recent_samples:[]};let doc,handles;
   try{
   const first=shape(initial);if(!first)return null;
@@ -64,6 +70,27 @@ export async function capturePagedPreview({content,verify,isReady,inspect,substa
   if(first.page!==1)fail('DOCUMENT_PAGE_UNVERIFIED','A PDF preview must start on verified page one; no page selector was edited.');
   if(first.total>Math.min(opt.maxPages,100))fail('DOCUMENT_TOO_LARGE','The PDF preview exceeds the bounded page count.');
   doc=content.getByRole('document');const next=content.getByRole('button',{name:'Next Page',exact:true}),lines=[],pages=[],bodyHash=createHash('sha256');let bytes=0,previous=null;
+  // Pin the original toolbar before any Next Page click, including inside an open shadow root.
+  const targets=[];
+  if(viewer&&first.total>1){
+    const toolbar=content.getByRole('toolbar'),box=toolbar.getByRole('spinbutton',{name:'Page',exact:true});
+    targets.push(viewer,content,doc,toolbar,box,...names.map(name=>toolbar.getByRole('button',{name,exact:true})));
+  }
+  const originals=targets.length?await Promise.all(targets.map(async l=>{
+    const nodes=await l.elementHandles();
+    return nodes.length===1?nodes[0]:null;
+  })):null;
+  // Keep provenance in the browser for the lifetime of this preview only.
+  const unchanged=await originals?.[4]?.evaluateHandle(box=>{
+    const {form,name,defaultValue,parentNode}=box,attr=box.getAttribute('form');
+    let dirty=false;
+    const mark=()=>{dirty=true;};
+    for(const event of ['beforeinput','input','change'])box.addEventListener(event,mark,true);
+    new MutationObserver(mark).observe(box,{attributes:true,attributeFilter:['form','name','value','type']});
+    return ()=>!dirty&&box.isConnected&&box.parentNode===parentNode&&box.form===form&&
+      box.getAttribute('form')===attr&&box.name===name&&box.defaultValue===defaultValue;
+  });
+  let terminal;
   for(let expected=1;expected<=first.total;expected++){
     update(`Reading PDF preview page ${expected} of ${first.total}`);
     Object.assign(diagnostic,{phase:'awaiting_page',expected_page:expected,previous_page_sha256:previous,text_length:null,text_sha256:null,reason:'unready',poll_count:0});
@@ -113,13 +140,35 @@ export async function capturePagedPreview({content,verify,isReady,inspect,substa
     const size=Buffer.byteLength(accepted.text,'utf8');bytes+=size;if(bytes>Math.min(opt.maxBytes,200000))fail('DOCUMENT_TOO_LARGE','The PDF preview exceeds the bounded rendered-text byte count.');
     const pageLines=accepted.text.split(/\r?\n/).map(text=>text.trim()).filter(Boolean);for(const text of pageLines)lines.push({line:lines.length+1,page:expected,text});
     pages.push({page:expected,sha256:accepted.sha256,line_count:pageLines.length,bytes:size,binding:'unique_data_page_number_text_layer',data_loaded:true});bodyHash.update(`Page ${expected}\n${accepted.text}\n`);previous=accepted.sha256;
-    await handles.page.dispose();await handles.layer.dispose();handles=null;
+    if(originals&&expected===first.total)terminal=handles;
+    else{await handles.page.dispose();await handles.layer.dispose();}
+    handles=null;
     diagnostic.accepted_page_count=pages.length;
     if(expected<first.total){diagnostic.phase='next_page';await verify();if(!await isReady()||!await next.isEnabled())fail('DOCUMENT_PAGE_UNVERIFIED','The next PDF page is unavailable before the reported final page.');await next.click();diagnostic.next_page_clicks++;}
   }
   diagnostic.phase='final_capture_verification';await verify();
   if(!await isReady())fail('DOCUMENT_PAGE_UNVERIFIED','The PDF preview stopped being ready before capture completed.');
-  return {lines,fields:[],text_sha256:bodyHash.digest('hex'),source_extraction:{scope:'verified_form_tabpanel_document_page_text_layer',method:'verified_paginated_pdf_preview',page_binding:'unique_data_page_number_text_layer',reported_page_count:first.total,captured_page_count:pages.length,all_reported_pages_captured:true,page_metadata:pages,rendered_text_bytes:bytes,text_hash_basis:'UTF-8 page text in order with Page N headers and trailing LF',next_page_clicks:Math.max(0,pages.length-1),original_document_verified:false},coverage:{preview_only:true,full_document_completeness:false,longitudinal_completeness:false,paginated_preview:true,reported_page_count:first.total,captured_page_count:pages.length,all_reported_preview_pages_captured:true,original_document_verified:false,pdf_cleanup_verified:false}};
+  const result={lines,fields:[],text_sha256:bodyHash.digest('hex'),source_extraction:{scope:'verified_form_tabpanel_document_page_text_layer',method:'verified_paginated_pdf_preview',page_binding:'unique_data_page_number_text_layer',reported_page_count:first.total,captured_page_count:pages.length,all_reported_pages_captured:true,page_metadata:pages,rendered_text_bytes:bytes,text_hash_basis:'UTF-8 page text in order with Page N headers and trailing LF',next_page_clicks:Math.max(0,pages.length-1),original_document_verified:false},coverage:{preview_only:true,full_document_completeness:false,longitudinal_completeness:false,paginated_preview:true,reported_page_count:first.total,captured_page_count:pages.length,all_reported_preview_pages_captured:true,original_document_verified:false,pdf_cleanup_verified:false}};
+  if(originals)owners.set(result.source_extraction,async page=>{
+    const changed=()=>fail('DOCUMENT_PAGE_UNVERIFIED','The PDF cleanup binding changed.');
+    if(page!==content.page()||originals.some(x=>!x)||!await isReady())changed();
+    await verify();
+    await verifyCapturedPdfPreview({content,source:result.source_extraction,inspect});
+    // A verified final page alone cannot explain earlier text that has changed.
+    for(const saved of pages.slice(0,-1)){
+      const b=await pageBinding(doc,saved.page,first.total);
+      if(!b.ready)changed();
+      const current=await inspect(b.layer);
+      if(current.busy||current.editable||current.readonly_controls||current.extraction.limit_exceeded||
+         current.extraction.native_controls_total||current.extraction.iframe_count||hash(current.text.trim())!==saved.sha256)changed();
+    }
+    await verify();
+    if(!await isReady()||!await sameBinding(await pageBinding(doc,first.total,first.total),terminal))changed();
+    for(const [i,target] of targets.entries())
+      if(!await target.evaluateAll((nodes,original)=>nodes.length===1&&nodes[0]===original&&original.isConnected,originals[i]))changed();
+    return {box:originals[4],toolbar:originals[3],nodes:originals,terminal,total:first.total,unchanged};
+  });
+  return result;
   }catch(e){
     if(doc)try{if(await doc.count()===1)diagnostic.document_shape=await doc.evaluate(root=>{
       const attrs=['data-page-number','data-page-index','data-page','aria-pageindex','aria-posinset'],classes=['page','textLayer','canvasWrapper','pdfViewer'];
