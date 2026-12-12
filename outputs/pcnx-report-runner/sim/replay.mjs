@@ -16,7 +16,7 @@ async function replay(day) {
     process.env.PCNX_SIMULATOR = '1';
     process.env.PCNX_STATE_DIR = state;
     process.env.PCNX_PYTHON = python;
-    const { dispatchWeekdayWaves, weekdaySchedule, shortSchedule, replaySeed, morning } = await import('./replay-profile.mjs');
+    const { dispatchWeekdayWaves, weekdaySchedule, currentSchedule, shortSchedule, replaySeed, morning } = await import('./replay-profile.mjs');
     process.env.PCNX_SIM_DATA_SEED = String(replaySeed);
     const [{ createServer }, { createClient }, { buildServer }, { Client }, { InMemoryTransport },
       { sampleActivity, scorecard }, { pacificDay }] = await Promise.all([
@@ -61,7 +61,7 @@ async function replay(day) {
     };
     const started = performance.now();
     const firstDay = pacificDay(Date.now());
-    const scheduled = day === 'short' ? shortSchedule() : weekdaySchedule();
+    const scheduled = ({ short: shortSchedule, weekday: weekdaySchedule, current: currentSchedule })[day]();
     const morningRequests = new Map();
     const scheduledCalls = scheduled.reduce((total, group) => total + group.requests.length, 1);
     let readyMs = null, catalogRequests = 0, dispatchedCalls = 1;
@@ -93,6 +93,7 @@ async function replay(day) {
     const { failed, unfinished, complete } = report.jobs;
     // Every short-profile call after connecting is expected to produce one distinct job.
     const completedShortWork = day !== 'short' || complete === scheduledCalls - 1;
+    if (day === 'current') report.profile = day;
     return { report, ok: readyMs !== null && dispatchedCalls === scheduledCalls && !failed && !unfinished && !Object.keys(mcpErrors).length && completedShortWork };
   } finally {
     finishActivity?.();
@@ -106,8 +107,8 @@ async function replay(day) {
 }
 
 const [option, day, ...rest] = process.argv.slice(2);
-if (process.env.PCNX_SIMULATOR !== '1' || option !== '--day' || !['weekday', 'short'].includes(day) || rest.length) {
-  console.error('SIM_REPLAY_INVALID_CONFIG: Set PCNX_SIMULATOR=1 and pass --day weekday or --day short.');
+if (process.env.PCNX_SIMULATOR !== '1' || option !== '--day' || !['weekday', 'short', 'current'].includes(day) || rest.length) {
+  console.error('SIM_REPLAY_INVALID_CONFIG: Set PCNX_SIMULATOR=1 and pass --day weekday, --day short or --day current.');
   process.exitCode = 1;
 } else {
   try {

@@ -1,8 +1,8 @@
 {
   "version": "0.19.1",
   "repository": "yyzquwu/divine-pcnx-mcp",
-  "built_at": "2026-12-12T00:53:04.0000000Z",
-  "source_date_epoch": 1797036784,
+  "built_at": "2026-12-12T01:34:33.0000000Z",
+  "source_date_epoch": 1797039273,
   "files": [
     {
       "path": ".gitignore",
@@ -74,7 +74,7 @@
     },
     {
       "path": "outputs/pcnx-report-runner/README.md",
-      "sha256": "b18884a713c882db8f761cf7caf7a8f6eb54552c49ed7a7def1e5f2340702b95"
+      "sha256": "e8c0fe0d0bcb5dffcd0d8fbaa61ce26122b068c87fe3275a3cb44179db5d5e01"
     },
     {
       "path": "outputs/pcnx-report-runner/Start PCNX Reports.cmd",
@@ -915,6 +915,10 @@
     {
       "path": "outputs/pcnx-report-runner/proof-scripts-tomloracle.py",
       "sha256": "28d1fe11a5efcc0186c6bac638139c65b2855e2fa69d418b186360105f6cb334"
+    },
+    {
+      "path": "outputs/pcnx-report-runner/proof-sim-current.test.mjs",
+      "sha256": "e1baecd9920db744f62a09457497e633fea2df573e2ab337b8dd42912935ad15"
     },
     {
       "path": "outputs/pcnx-report-runner/proof-sim-replay-python.test.mjs",
