@@ -11,7 +11,7 @@ name: Tests
 on:
   pull_request:
   push:
-    branches: [main, devin/integration]
+    branches: [main, devin/integration, devin/manual-windows-weekday]
   workflow_dispatch:
 
 permissions:
@@ -23,13 +23,17 @@ concurrency:
 
 jobs:
   sim:
-    name: Short simulator (${{ matrix.os }})
+    name: ${{ matrix.weekday && 'Weekday' || 'Short' }} simulator (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            weekday: false
+          - os: windows-latest
+            weekday: ${{ github.event_name == 'push' && github.ref == 'refs/heads/devin/manual-windows-weekday' }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: ${{ matrix.weekday && 20 || 10 }}
     defaults:
       run:
         working-directory: outputs/pcnx-report-runner
@@ -70,11 +74,12 @@ jobs:
 
       - name: Replay with non-loopback adapters disconnected
         if: runner.os == 'Windows'
-        timeout-minutes: 5
+        timeout-minutes: ${{ matrix.weekday && 15 || 5 }}
         shell: pwsh
         env:
           PCNX_SIMULATOR: '1'
           PCNX_PYTHON: ${{ steps.python.outputs.python-path }}
+          PCNX_REPLAY_DAY: ${{ matrix.weekday && 'weekday' || 'short' }}
         run: |
           # Disconnect only this disposable runner, then restore the adapters for log upload.
           $loopback = (Get-NetIPAddress -IPAddress 127.0.0.1).InterfaceIndex
@@ -85,8 +90,10 @@ jobs:
             if ($connected.Count) {
               throw 'The Windows simulator requires loopback to be the only connected IP interface.'
             }
-            node sim/replay.mjs --day short
+            Write-Host 'Verified Windows replay network: loopback only.'
+            node sim/replay.mjs --day $env:PCNX_REPLAY_DAY
             $replayExit = $LASTEXITCODE
+            Write-Host "Windows replay exit code: $replayExit"
           } finally {
             if ($adapters.Count) { Enable-NetAdapter -InputObject $adapters -Confirm:$false }
           }

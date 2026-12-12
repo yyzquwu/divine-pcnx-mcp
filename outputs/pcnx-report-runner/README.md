@@ -431,6 +431,12 @@ networking. They fail on crashes or incomplete or failed work and log the
 scorecard; no performance limits are enforced yet. This is not the full
 weekday replay.
 
+To request a hosted Windows weekday run, push an already-reviewed, green
+commit from `devin/integration` to `devin/manual-windows-weekday` without
+force. Only a push to that exact branch selects the 62-job weekday profile.
+Find the loopback verification, scorecard and replay exit code in the
+**Weekday simulator (windows-latest)** job of the **Tests** workflow.
+
 #### Fault fixtures
 
 Set `PCNX_SIM_FAULT` before startup to select one offline fault. Leave it
